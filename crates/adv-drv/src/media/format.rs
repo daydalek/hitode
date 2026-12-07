@@ -149,7 +149,14 @@ pub(super) fn media(codec: &CodecFormat) -> (Vec<u8>, Vec<u8>) {
             extradata,
         } => {
             let aac = matches!(*format_tag, 0xff | 0x1610);
-            let header = if aac { 30 } else { 18 };
+            let mpeg1 = *format_tag == 0x50 && extradata.is_empty();
+            let header = if aac {
+                30
+            } else if mpeg1 {
+                40
+            } else {
+                18
+            };
             let mut out = vec![0; header + extradata.len()];
             short(&mut out, 0, if aac { 0x1610 } else { *format_tag });
             short(&mut out, 2, *channels);
@@ -159,7 +166,18 @@ pub(super) fn media(codec: &CodecFormat) -> (Vec<u8>, Vec<u8>) {
             short(&mut out, 14, *bits);
             let extra = (out.len() - 18) as u16;
             short(&mut out, 16, extra);
-            out[header..].copy_from_slice(extradata);
+            if mpeg1 {
+                // MPEG1WAVEFORMAT metadata for DirectShow/winedmo MP1/MP2 streams:
+                // fwHeadLayer = ACM_MPEG_LAYER2 (2), dwHeadBitrate, fwHeadMode, fwHeadFlags.
+                short(&mut out, 18, 2);
+                put(&mut out, 20, bytes_per_second.saturating_mul(8));
+                short(&mut out, 24, if *channels == 1 { 8 } else { 1 });
+                if *rate >= 32_000 {
+                    short(&mut out, 30, 0x0010);
+                }
+            } else {
+                out[header..].copy_from_slice(extradata);
+            }
             (AUDIO.to_vec(), out)
         }
         CodecFormat::Video {
@@ -205,7 +223,14 @@ pub(super) fn parse_media(
             block_align: word(&data, 12) as u16,
             bits: bits as u16,
             bytes_per_second: word(&data, 8),
-            extradata: data[if tag == 0x1610 { 30 } else { 18 }..].to_vec(),
+            extradata: data[if tag == 0x1610 && data.len() >= 30 {
+                30
+            } else if tag == 0x50 && data.len() >= 40 {
+                40
+            } else {
+                18.min(data.len())
+            }..]
+                .to_vec(),
         };
         let sample = match (tag, bits) {
             (1, 8) => 1,
@@ -275,5 +300,33 @@ pub(super) fn parse_media(
         ))
     } else {
         Err("unsupported media major type".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mpeg_audio_media_emits_mpeg1_wave_format() {
+        let codec = CodecFormat::Audio {
+            format_tag: 0x50,
+            rate: 44_100,
+            channels: 2,
+            block_align: 1,
+            bits: 0,
+            bytes_per_second: 16_000,
+            extradata: Vec::new(),
+        };
+        let (major, data) = media(&codec);
+        assert_eq!(major, AUDIO);
+        assert_eq!(data.len(), 40);
+        assert_eq!(u16::from_le_bytes(data[0..2].try_into().unwrap()), 0x50);
+        assert_eq!(u16::from_le_bytes(data[16..18].try_into().unwrap()), 22);
+        // fwHeadLayer = ACM_MPEG_LAYER2, dwHeadBitrate = 128000, fwHeadMode = STEREO, fwHeadFlags = ID_MPEG1
+        assert_eq!(u16::from_le_bytes(data[18..20].try_into().unwrap()), 2);
+        assert_eq!(word(&data, 20), 128_000);
+        assert_eq!(u16::from_le_bytes(data[24..26].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(data[30..32].try_into().unwrap()), 0x0010);
     }
 }

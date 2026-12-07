@@ -145,6 +145,21 @@ jobs:
           hdiutil detach -quiet "$mount"
           COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/dist/Hitode-$VERSION-macos-arm64.app.tar.gz" \
             -C "$stage" Hitode.app
+      - name: Build and package standalone adv-run CLI
+        if: matrix.platform == 'macos'
+        run: |
+          PATH="$GITHUB_WORKSPACE/target/macos-ffmpeg/bin:$PATH" \
+            cargo build --release --locked --target aarch64-apple-darwin -p adv-run --features adv-shell/gpu,adv-shell/media
+          cli_stage="$RUNNER_TEMP/adv-run-stage"
+          mkdir -p "$cli_stage"
+          cp target/aarch64-apple-darwin/release/adv-run "$cli_stage/adv-run"
+          strip -x "$cli_stage/adv-run"
+          codesign --force --sign - --options runtime \
+            --entitlements apps/adv-launcher/src-tauri/macos.entitlements "$cli_stage/adv-run"
+          codesign --verify --strict "$cli_stage/adv-run"
+          python3 tools/privacy/scan.py --artifacts "$cli_stage"
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/dist/Hitode-$VERSION-adv-run-macos-arm64.tar.gz" \
+            -C "$cli_stage" adv-run
       - name: Collect license texts
         if: matrix.platform == 'macos'
         run: |
