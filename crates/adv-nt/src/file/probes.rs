@@ -95,12 +95,19 @@ pub(crate) type Found = Result<(PathBuf, Metadata, Metadata), Status>;
 /// The revision a probe starts in; its result is kept only if nothing changed.
 pub(crate) type Revision = (u64, u64, u64);
 
+fn names_revision() -> u64 {
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    {
+        adv_wineserver::names_revision()
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    {
+        0
+    }
+}
+
 pub(crate) fn revision() -> Revision {
-    (
-        REVISION.get(),
-        adv_wineserver::names_revision(),
-        FILE_REVISION.get(),
-    )
+    (REVISION.get(), names_revision(), FILE_REVISION.get())
 }
 
 #[derive(Default)]
@@ -158,7 +165,7 @@ impl Probes {
     }
 
     pub(crate) fn get(&mut self, key: &Key) -> Option<Found> {
-        self.get_at(key, adv_wineserver::names_revision())
+        self.get_at(key, names_revision())
     }
 
     fn get_at(&mut self, key: &Key, names_rev: u64) -> Option<Found> {
@@ -167,7 +174,7 @@ impl Probes {
     }
 
     pub(crate) fn insert(&mut self, since: Revision, key: Key, found: Found) {
-        self.insert_at(since, key, found, adv_wineserver::names_revision());
+        self.insert_at(since, key, found, names_revision());
     }
 
     fn insert_at(&mut self, since: Revision, key: Key, found: Found, names_rev: u64) {

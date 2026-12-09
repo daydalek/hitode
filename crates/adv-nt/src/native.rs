@@ -714,7 +714,15 @@ pub(crate) fn bind_relocated(
         }
 
         if let Some(link) = ext.try_get::<crate::server::Link>() {
-            services.thread = link.known_tid(sys.current).unwrap_or(0);
+            #[cfg(any(target_vendor = "apple", target_os = "android"))]
+            {
+                services.thread = link.known_tid(sys.current).unwrap_or(0);
+            }
+            #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+            {
+                let _ = sys;
+                services.thread = 0;
+            }
             services.state = std::rc::Rc::as_ptr(&link.files).cast();
         } else {
             services.thread = 0;
