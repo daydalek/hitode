@@ -145,6 +145,22 @@ impl Hub {
             link.setPaused(true);
         }
     }
+    pub(crate) fn request_frame_clock(&self) -> bool {
+        let Some(link) = self.link.borrow().clone() else {
+            return false;
+        };
+        if self.occluded.get() || self.sleeping.get() {
+            self.pause_frame_clock();
+            return true;
+        }
+        let mut clock = self.frame_clock.get();
+        let unpause = clock.request();
+        self.frame_clock.set(clock);
+        if unpause {
+            link.setPaused(false);
+        }
+        true
+    }
     pub(crate) fn push(&self, event: Event) {
         self.events.borrow_mut().push_back(event);
         if let Some(wake) = self.wake.borrow().as_ref() {
@@ -172,9 +188,11 @@ impl Hub {
                 width.min(65535) | height.min(65535) << 16
             },
         });
-        self.occluded.set(minimized);
+        let was_occluded = self.occluded.replace(minimized);
         if minimized {
             self.pause_frame_clock();
+        } else if was_occluded {
+            self.request_frame_clock();
         }
         self.push(Event::Repaint);
     }
@@ -187,16 +205,20 @@ impl Hub {
         }
     }
     pub(crate) fn set_occluded(&self, occluded: bool) {
-        self.occluded.set(occluded);
+        let was_occluded = self.occluded.replace(occluded);
         if occluded {
             self.pause_frame_clock();
+        } else if was_occluded {
+            self.request_frame_clock();
         }
         self.push(Event::Repaint);
     }
     pub(crate) fn sleep(&self, sleeping: bool) {
-        self.sleeping.set(sleeping);
+        let was_sleeping = self.sleeping.replace(sleeping);
         if sleeping {
             self.pause_frame_clock();
+        } else if was_sleeping {
+            self.request_frame_clock();
         }
         self.push(Event::AudioSuspended(sleeping));
         self.push(Event::Repaint);
@@ -204,6 +226,8 @@ impl Hub {
     pub(crate) fn pause(&self, paused: bool) {
         if paused {
             self.pause_frame_clock();
+        } else {
+            self.request_frame_clock();
         }
         self.push(Event::Paused(paused));
     }
@@ -272,9 +296,13 @@ define_class!(
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn window_did_change_occlusion(&self, note: &NSNotification) {
             if notification_window(note) == self.ivars().main.get() {
-                // SAFETY: the notification was checked against our retained window.
-                let window = unsafe { &*(self.ivars().main.get() as *const NSWindow) };
-                self.ivars().set_occluded(!window.occlusionState().contains(NSWindowOcclusionState::Visible));
+                self.sync_occlusion(false);
+            }
+        }
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, notification: &NSNotification) {
+            if notification_window(notification) == self.ivars().main.get() {
+                self.sync_occlusion(true);
             }
         }
         #[unsafe(method(windowDidResignKey:))]
@@ -286,30 +314,26 @@ define_class!(
         }
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, notification: &NSNotification) {
-            let hub = self.ivars();
-            if notification_window(notification) == hub.main.get() {
-                hub.push(Event::Repaint);
+            if notification_window(notification) == self.ivars().main.get() {
+                self.sync_occlusion(false);
             }
         }
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_full_screen(&self, notification: &NSNotification) {
-            let hub = self.ivars();
-            if notification_window(notification) == hub.main.get() {
-                hub.push(Event::Repaint);
+            if notification_window(notification) == self.ivars().main.get() {
+                self.sync_occlusion(true);
             }
         }
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_full_screen(&self, notification: &NSNotification) {
-            let hub = self.ivars();
-            if notification_window(notification) == hub.main.get() {
-                hub.push(Event::Repaint);
+            if notification_window(notification) == self.ivars().main.get() {
+                self.sync_occlusion(true);
             }
         }
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn window_did_change_backing(&self, notification: &NSNotification) {
-            let hub = self.ivars();
-            if notification_window(notification) == hub.main.get() {
-                hub.push(Event::Repaint);
+            if notification_window(notification) == self.ivars().main.get() {
+                self.sync_occlusion(false);
             }
         }
     }
@@ -322,7 +346,12 @@ define_class!(
             NSApplicationTerminateReply::TerminateLater
         }
         #[unsafe(method(applicationDidBecomeActive:))]
-        fn application_did_become_active(&self, _note: &NSNotification) { self.ivars().activate(true); }
+        fn application_did_become_active(&self, _note: &NSNotification) {
+            self.ivars().activate(true);
+            if self.ivars().occluded.get() {
+                self.sync_occlusion(true);
+            }
+        }
         #[unsafe(method(applicationDidResignActive:))]
         fn application_did_resign_active(&self, _note: &NSNotification) { self.ivars().activate(false); }
         #[unsafe(method(applicationDidHide:))]
@@ -435,6 +464,30 @@ impl Target {
         let this = Self::alloc(mtm).set_ivars(hub);
         // SAFETY: NSObject's init has this signature.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Re-reads the window's live occlusion state and wakes the frame clock
+    /// when visible, recovering from AppKit Space/fullscreen transitions that
+    /// leave `occluded` stale or pause `CADisplayLink` mid-transition.
+    fn sync_occlusion(&self, wake_clock: bool) {
+        let hub = self.ivars();
+        let main = hub.main.get();
+        if main == 0 {
+            return;
+        }
+        // SAFETY: `main` is checked against our retained window.
+        let window = unsafe { &*(main as *const NSWindow) };
+        let occluded = !window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible);
+        if hub.occluded.get() != occluded {
+            hub.set_occluded(occluded);
+        } else {
+            if !occluded && wake_clock {
+                hub.request_frame_clock();
+            }
+            hub.push(Event::Repaint);
+        }
     }
 }
 
