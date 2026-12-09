@@ -1,0 +1,329 @@
+# Builds only the artifacts Maltoria consumes for its Hitode (adv-run) backend:
+#   1. Hitode-<version>-adv-run-macos-arm64.tar.gz  (standalone Apple Silicon CLI)
+#   2. wine11-sse-strip.tar.xz                      (patched Wine 11.0 i386 userland + OpenAL)
+#   3. adv-run-manifest.json & SHA256SUMS.txt
+#
+# Publishes the GitHub Release for tag `adv-run-v<version>` and updates
+# `adv-run-manifest.json` on the static `runtime-channel` branch so Maltoria
+# can check for and download updates without GitHub API rate-limit issues.
+name: Maltoria Hitode Runtime
+
+on:
+  push:
+    tags:
+      - 'adv-run-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing adv-run-v* tag to build and publish (e.g. adv-run-v0.3.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adv-run-runtime-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_RELEASE_LTO: fat
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  WINE_SOURCE_URL: 'https://dl.winehq.org/wine/source/11.0/wine-11.0.tar.xz'
+  WINE_SOURCE_SHA256: 'c07a6857933c1fc60dff5448d79f39c92481c1e9db5aa628db9d0358446e0701'
+  OPENAL_SOURCE_URL: 'https://openal-soft.org/openal-releases/openal-soft-1.19.1.tar.bz2'
+  OPENAL_SOURCE_SHA256: '5c2f87ff5188b95e0dc4769719a9d89ce435b8322b4478b95dd4b427fe84b2e9'
+
+jobs:
+  build-cli:
+    name: build adv-run (macOS ARM64)
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Validate tag against workspace version
+        run: |
+          if [[ "$TAG" != adv-run-v* ]]; then
+            echo "Tag must start with adv-run-v (got: $TAG)"
+            exit 1
+          fi
+          version="${TAG#adv-run-v}"
+          base_version="${version%%-*}"
+          grep -qx "version = \"$base_version\"" Cargo.toml || {
+            echo "Cargo.toml workspace version does not match $base_version"
+            exit 1
+          }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/dist"
+
+      - name: Prepare Xcode and Rust toolchains
+        run: |
+          xcodebuild -version
+          echo "LIBCLANG_PATH=$(dirname "$(dirname "$(xcrun --find clang)")")/lib" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin
+          rustc --version
+          cargo --version
+
+      - name: Cache pinned static FFmpeg
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            target/macos-ffmpeg/*/install
+            target/macos-ffmpeg/*.tar.xz
+          key: macos-arm64-ffmpeg-${{ hashFiles('tools/macos/build.py', 'tools/macos/ffmpeg.json') }}
+
+      - name: Build pinned static FFmpeg
+        run: python3 tools/macos/build.py --ffmpeg-only
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: adv-run-macos-arm64-${{ hashFiles('tools/macos/build.py', 'tools/macos/ffmpeg.json') }}
+          cache-on-failure: true
+
+      - name: Build, sign, verify, and archive standalone adv-run CLI
+        run: |
+          min_macos=$(python3 -c 'import json; print(json.load(open("tools/macos/ffmpeg.json"))["minimum_macos"])')
+          MACOSX_DEPLOYMENT_TARGET="$min_macos" \
+          PATH="$GITHUB_WORKSPACE/target/macos-ffmpeg/bin:$PATH" \
+            cargo build --release --locked --target aarch64-apple-darwin \
+              -p adv-run --features adv-shell/gpu,adv-shell/media
+          cli_stage="$RUNNER_TEMP/adv-run-stage"
+          mkdir -p "$cli_stage"
+          cp target/aarch64-apple-darwin/release/adv-run "$cli_stage/adv-run"
+          strip -x "$cli_stage/adv-run"
+          codesign --force --sign - --options runtime \
+            --entitlements apps/adv-launcher/src-tauri/macos.entitlements "$cli_stage/adv-run"
+          codesign --verify --strict "$cli_stage/adv-run"
+          otool -L "$cli_stage/adv-run"
+          if otool -L "$cli_stage/adv-run" | grep -Eq '/opt/homebrew|/usr/local'; then
+            echo "adv-run unexpectedly links third-party dynamic libraries"
+            exit 1
+          fi
+          "$cli_stage/adv-run" --help >/dev/null
+          python3 tools/privacy/scan.py --artifacts "$cli_stage"
+          COPYFILE_DISABLE=1 tar -czf \
+            "$RUNNER_TEMP/dist/Hitode-$VERSION-adv-run-macos-arm64.tar.gz" \
+            -C "$cli_stage" adv-run
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: adv-run-cli
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  build-wine:
+    name: build wine11-sse-strip (Linux i386/MinGW)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install Wine i386 and MinGW build dependencies
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison \
+            bzip2 \
+            ca-certificates \
+            cmake \
+            curl \
+            flex \
+            gcc-multilib \
+            libfreetype-dev:i386 \
+            make \
+            mingw-w64 \
+            patch \
+            pkg-config \
+            xz-utils \
+            zlib1g-dev:i386
+
+      - name: Restore cached wine11-sse-strip tarball when Wine patches are unchanged
+        id: wine-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wine-cache/wine11-sse-strip.tar.xz
+          key: wine11-sse-strip-v1-${{ hashFiles('tools/wine/**') }}
+
+      - name: Download and verify Wine 11.0 and OpenAL Soft 1.19.1 sources
+        if: steps.wine-cache.outputs.cache-hit != 'true'
+        run: |
+          work="$RUNNER_TEMP/wine-work"
+          mkdir -p "$work"
+          curl -fLsS --retry 5 --retry-delay 5 "$WINE_SOURCE_URL" -o "$work/wine-11.0.tar.xz"
+          printf '%s  %s\n' "$WINE_SOURCE_SHA256" "$work/wine-11.0.tar.xz" | sha256sum -c -
+          tar -xf "$work/wine-11.0.tar.xz" -C "$work"
+
+          curl -fLsS --retry 5 --retry-delay 5 "$OPENAL_SOURCE_URL" -o "$work/openal-soft-1.19.1.tar.bz2"
+          printf '%s  %s\n' "$OPENAL_SOURCE_SHA256" "$work/openal-soft-1.19.1.tar.bz2" | sha256sum -c -
+          tar -xf "$work/openal-soft-1.19.1.tar.bz2" -C "$work"
+
+      - name: Build patched Wine 11.0 userland, prefix template, and OpenAL Soft
+        if: steps.wine-cache.outputs.cache-hit != 'true'
+        run: |
+          work="$RUNNER_TEMP/wine-work"
+          src="$work/wine-11.0"
+          build="$work/build-wine"
+          dist="$work/dist-wine"
+          stripped="$work/stage/wine11-sse-strip"
+          mkdir -p "$work/stage" "$RUNNER_TEMP/wine-cache"
+
+          sh tools/wine/build-media.sh "$src" "$build" "$dist" "$stripped"
+          test -x "$dist/usr/local/bin/wine"
+          test -x "$dist/usr/local/bin/wineserver"
+          sh tools/wine/prefix-template.sh "$dist/usr/local" "$stripped/share/hitode/prefix"
+          sh tools/wine/build-openal.sh \
+            "$work/openal-soft-1.19.1" \
+            "$work/build-openal" \
+            "$dist" \
+            "$stripped"
+
+          for required in \
+            lib/wine/i386-windows/ntdll.dll \
+            lib/wine/i386-windows/winegstreamer.dll \
+            lib/wine/i386-windows/soft_oal.dll \
+            lib/wine/i386-windows/openal32.dll \
+            lib/wine/i386-unix/win32u.so \
+            share/hitode/prefix/system.reg \
+            share/hitode/prefix/user.reg \
+            share/hitode/prefix/userdef.reg \
+            share/hitode/prefix/links.tsv \
+            share/hitode/identity/ntdll.dll.tsv \
+            share/hitode/identity/soft_oal.dll.tsv; do
+            test -f "$stripped/$required" || { echo "Missing required runtime file: $required"; exit 1; }
+          done
+
+          python3 tools/privacy/scan.py --artifacts "$stripped"
+          tar -cJf "$RUNNER_TEMP/wine-cache/wine11-sse-strip.tar.xz" \
+            -C "$work/stage" wine11-sse-strip
+
+      - name: Stage wine11-sse-strip artifact
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          cp "$RUNNER_TEMP/wine-cache/wine11-sse-strip.tar.xz" "$RUNNER_TEMP/dist/wine11-sse-strip.tar.xz"
+          ls -lh "$RUNNER_TEMP/dist/wine11-sse-strip.tar.xz"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wine-runtime
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publish release and runtime-channel
+    needs: [build-cli, build-wine]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Assemble manifest, checksums, and release notes
+        run: |
+          version="${TAG#adv-run-v}"
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          cp "$RUNNER_TEMP"/artifacts/adv-run-cli/* "$out/"
+          cp "$RUNNER_TEMP"/artifacts/wine-runtime/* "$out/"
+
+          cli_name="Hitode-$version-adv-run-macos-arm64.tar.gz"
+          wine_name="wine11-sse-strip.tar.xz"
+          test -f "$out/$cli_name"
+          test -f "$out/$wine_name"
+
+          cli_sha=$(sha256sum "$out/$cli_name" | awk '{print $1}')
+          wine_sha=$(sha256sum "$out/$wine_name" | awk '{print $1}')
+          published_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          python3 - "$out/adv-run-manifest.json" "$GITHUB_REPOSITORY" "$TAG" "$version" \
+            "$cli_name" "$cli_sha" "$wine_name" "$wine_sha" "$published_at" <<'PY'
+          import json, sys, urllib.parse
+          out_path, repo, tag, version, cli_name, cli_sha, wine_name, wine_sha, published_at = sys.argv[1:]
+          quoted_tag = urllib.parse.quote(tag, safe="")
+          base = f"https://github.com/{repo}/releases/download/{quoted_tag}"
+          manifest = {
+              "schemaVersion": 1,
+              "version": version,
+              "tag": tag,
+              "cliDownloadURL": f"{base}/{cli_name}",
+              "cliSHA256": cli_sha,
+              "wineRuntimeDownloadURL": f"{base}/{wine_name}",
+              "wineRuntimeSHA256": wine_sha,
+              "publishedAt": published_at,
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+
+          (cd "$out" && sha256sum "$cli_name" "$wine_name" adv-run-manifest.json > SHA256SUMS.txt)
+          cat "$out/adv-run-manifest.json"
+          cat "$out/SHA256SUMS.txt"
+
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Standalone Hitode \`adv-run\` runtime bundle for Maltoria (macOS Apple Silicon).
+
+          ## Assets
+
+          - \`$cli_name\` — standalone Apple Silicon \`adv-run\` CLI (static FFmpeg, GPU + Media, ad-hoc signed with Hardened Runtime + \`allow-jit\`)
+          - \`$wine_name\` — patched Wine 11.0 i386 userland + OpenAL Soft 1.19.1 + prefix template + code identity tables
+          - \`adv-run-manifest.json\` — machine-readable manifest published to the \`runtime-channel\` branch
+          - \`SHA256SUMS.txt\` — SHA-256 checksums for all assets
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${TAG#adv-run-v}"
+          out="$RUNNER_TEMP/release"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
+              "$out/Hitode-$version-adv-run-macos-arm64.tar.gz" \
+              "$out/wine11-sse-strip.tar.xz" \
+              "$out/adv-run-manifest.json" \
+              "$out/SHA256SUMS.txt"
+            if [[ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == "true" ]]; then
+              gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
+            fi
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --title "Hitode adv-run $version" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              "$out/Hitode-$version-adv-run-macos-arm64.tar.gz" \
+              "$out/wine11-sse-strip.tar.xz" \
+              "$out/adv-run-manifest.json" \
+              "$out/SHA256SUMS.txt"
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
+          fi
+
+      - name: Update static runtime-channel branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 tools/release/publish_adv_run_channel.py --tag "$TAG"
