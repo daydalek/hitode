@@ -44,6 +44,8 @@ jobs:
     name: build adv-run (macOS ARM64)
     runs-on: macos-26
     timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/adv-run-ci
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -89,6 +91,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: '. -> target/adv-run-ci'
           key: adv-run-macos-arm64-${{ hashFiles('tools/macos/build.py', 'tools/macos/ffmpeg.json') }}
           cache-on-failure: true
 
@@ -101,7 +104,7 @@ jobs:
               -p adv-run --features adv-shell/gpu,adv-shell/media
           cli_stage="$RUNNER_TEMP/adv-run-stage"
           mkdir -p "$cli_stage"
-          cp target/aarch64-apple-darwin/release/adv-run "$cli_stage/adv-run"
+          cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/adv-run" "$cli_stage/adv-run"
           strip -x "$cli_stage/adv-run"
           codesign --force --sign - --options runtime \
             --entitlements apps/adv-launcher/src-tauri/macos.entitlements "$cli_stage/adv-run"
@@ -127,7 +130,7 @@ jobs:
   build-wine:
     name: build wine11-sse-strip (Linux i386/MinGW)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -184,15 +187,29 @@ jobs:
           stripped="$work/stage/wine11-sse-strip"
           mkdir -p "$work/stage" "$RUNNER_TEMP/wine-cache"
 
+          echo "[$(date -u +%H:%M:%S)] Starting build-media.sh (cores: $(nproc))"
           sh tools/wine/build-media.sh "$src" "$build" "$dist" "$stripped"
+
+          echo "[$(date -u +%H:%M:%S)] Ensuring wine and wineserver binaries for prefix-template.sh"
+          mkdir -p "$dist/usr/local/bin"
+          test -x "$dist/usr/local/bin/wine" || cp "$build/loader/wine" "$dist/usr/local/bin/wine"
+          test -x "$dist/usr/local/bin/wineserver" || cp "$build/server/wineserver" "$dist/usr/local/bin/wineserver"
+          if [ -x "$build/loader/wine-preloader" ] && [ ! -x "$dist/usr/local/bin/wine-preloader" ]; then
+            cp "$build/loader/wine-preloader" "$dist/usr/local/bin/wine-preloader"
+          fi
           test -x "$dist/usr/local/bin/wine"
           test -x "$dist/usr/local/bin/wineserver"
-          sh tools/wine/prefix-template.sh "$dist/usr/local" "$stripped/share/hitode/prefix"
+
+          echo "[$(date -u +%H:%M:%S)] Starting prefix-template.sh"
+          timeout 600 sh tools/wine/prefix-template.sh "$dist/usr/local" "$stripped/share/hitode/prefix"
+
+          echo "[$(date -u +%H:%M:%S)] Starting build-openal.sh"
           sh tools/wine/build-openal.sh \
             "$work/openal-soft-1.19.1" \
             "$work/build-openal" \
             "$dist" \
             "$stripped"
+          echo "[$(date -u +%H:%M:%S)] Completed Wine + OpenAL build"
 
           for required in \
             lib/wine/i386-windows/ntdll.dll \
