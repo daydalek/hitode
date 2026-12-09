@@ -586,6 +586,20 @@ impl DirectDraw {
         Ok(true)
     }
 
+    /// Mark a primary surface lost if the active display mode changed outside
+    /// DirectDraw (for example via USER32 ChangeDisplaySettings).
+    fn check_external_mode_loss<P: Presenter>(&mut self, surfaces: &Surfaces<P>, sid: u32) {
+        if self.display.is_some()
+            && self.caps(sid)[0] & creation::PRIMARY != 0
+            && self
+                .creation_modes
+                .get(&sid)
+                .is_some_and(|&mode| mode != front::modes::current(surfaces))
+        {
+            self.lost.entry(sid).or_insert(Loss::Mode);
+        }
+    }
+
     /// The capabilities surface `sid` reports.
     fn caps(&self, sid: u32) -> [u32; 4] {
         self.described
@@ -2280,8 +2294,13 @@ impl DirectDraw {
                 }
             }
             api::IS_LOST | api::RESTORE => match kind {
-                Kind::Surface(sid) if id == api::IS_LOST && self.lost.contains_key(&sid) => {
-                    SURFACE_LOST
+                Kind::Surface(sid) if id == api::IS_LOST => {
+                    self.check_external_mode_loss(surfaces, sid);
+                    if self.lost.contains_key(&sid) {
+                        SURFACE_LOST
+                    } else {
+                        0
+                    }
                 }
                 Kind::Surface(sid) => {
                     if let Some(display) = &self.display
@@ -2537,6 +2556,8 @@ impl DirectDraw {
                 ) else {
                     return Ok(INVALID);
                 };
+                self.check_external_mode_loss(surfaces, dst);
+                self.check_external_mode_loss(surfaces, src);
                 if self.display.is_some()
                     && (self.lost.contains_key(&dst) || self.lost.contains_key(&src))
                 {
@@ -2603,6 +2624,7 @@ impl DirectDraw {
                     let Some(dst) = self.surface_id(objects, a[0]) else {
                         return Ok(INVALID);
                     };
+                    self.check_external_mode_loss(surfaces, dst);
                     if self.display.is_some() && self.lost.contains_key(&dst) {
                         return Ok(SURFACE_LOST);
                     }
