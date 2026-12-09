@@ -21,6 +21,7 @@ const SET_POSITIONS: u32 = 14;
 const SET_RATE: u32 = 17;
 const GET_PREROLL: u32 = 19;
 
+const POSITIONING_MASK: u32 = 0x7;
 const ABSOLUTE: u32 = 1;
 const RETURN_TIME: u32 = 8;
 /// AM_SEEKING_CanSeekAbsolute through AM_SEEKING_CanGetDuration.
@@ -404,8 +405,12 @@ fn set_positions(
             if seekers.is_empty() {
                 return then(env, E_NOTIMPL, current_value, stop_value);
             }
-            // A run still waiting for its members to pause is not paused again.
-            if g(env, graph).state != RUNNING || g(env, graph).pending_run.is_some() {
+            // No-position requests still forward ReturnTime while retaining
+            // running filter state; a run still waiting to pause is not paused again.
+            let positioning =
+                (current_flags & POSITIONING_MASK) != 0 || (stop_flags & POSITIONING_MASK) != 0;
+            if !positioning || g(env, graph).state != RUNNING || g(env, graph).pending_run.is_some()
+            {
                 return position_all(
                     env,
                     graph,
@@ -483,7 +488,10 @@ fn position_all(
             if stop_flags & RETURN_TIME != 0 {
                 stop = read_i64(env, scratch + 8).unwrap_or(0);
             }
-            position = Some(answer);
+            // Keep the graph clock snapshot for no-position requests.
+            if current_flags & POSITIONING_MASK != 0 {
+                position = Some(answer);
+            }
             fold_outcome.set((S_OK, current, stop, position));
             true
         }),
