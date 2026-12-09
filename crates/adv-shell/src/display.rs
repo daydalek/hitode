@@ -620,7 +620,7 @@ impl Presenter {
         let mut batch: [Option<Result<Feedback, String>>; 3] = [None, None, None];
         let mut count = 0usize;
         let presents = self.display.totals().presents;
-        if presents != self.attached {
+        if presents != self.attached || self.display.needs_refresh() {
             self.attached = presents;
             batch[count] = Some(Ok(Feedback::Attached));
             count += 1;

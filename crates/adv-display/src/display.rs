@@ -852,6 +852,11 @@ impl Display {
     fn showing(&self) -> bool {
         self.compositor.is_some() && self.settings.view.0 != 0 && self.settings.view.1 != 0
     }
+    /// Whether an encoded or waiting frame is gated on the next display
+    /// refresh, so the UI's frame clock must stay active to advance `refresh`.
+    pub fn needs_refresh(&self) -> bool {
+        self.showing() && (self.held.is_some() || self.deferred.is_some())
+    }
     fn max_unlatched(&self) -> usize {
         if self.caps.warm_buffers >= 3 { 2 } else { 1 }
     }
@@ -2505,5 +2510,65 @@ mod tests {
         );
         assert_eq!(ctl.spawned.lock().unwrap().len(), 1);
         assert_eq!(ctl.max_concurrent.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn needs_refresh_signals_when_unocclude_redraw_is_held_on_same_refresh() {
+        let (device, mut queue, mut display, _ctl) = setup_display(Upscaler::Off);
+        display.refreshed(1);
+        let buffer = device
+            .create_buffer(&adv_gpu::resource::BufferDesc {
+                size: 64 * 48 * 4,
+                usage: adv_gpu::resource::BufferUsage::STORAGE
+                    | adv_gpu::resource::BufferUsage::COPY_SRC,
+                memory: adv_gpu::resource::Memory::Upload,
+                label: "test frame",
+            })
+            .unwrap();
+        let frame = Frame {
+            info: FrameInfo {
+                serial: 1,
+                canvas: (64, 48),
+                base: BaseKind::Software { indexed: false },
+                damage: Region::whole((64, 48)),
+                video: Default::default(),
+                cursor_regions: Default::default(),
+                windows: Default::default(),
+            },
+            base: Base::Software {
+                buffer,
+                pitch: 64 * 4,
+                extent: (64, 48),
+                format: ingest::PixelFormat::Bgra32,
+                palette: None,
+            },
+            video: vec![],
+            windows: vec![],
+            published_at: Instant::now(),
+            on_read: None,
+        };
+        display.present(&mut queue, frame).unwrap();
+        assert_eq!(display.totals().presents, 1);
+        assert!(!display.needs_refresh());
+
+        // Simulate transient occlusion during fullscreen transition (`view = (0, 0)`).
+        let mut hidden = display.settings.clone();
+        hidden.view = (0, 0);
+        display.settings(&mut queue, hidden).unwrap();
+        assert!(!display.needs_refresh());
+
+        // Returning to windowed size while the frame clock is still at refresh 1
+        // holds the retained redraw; `needs_refresh()` must tell the UI to wake it.
+        let mut windowed = display.settings.clone();
+        windowed.view = (256, 192);
+        display.settings(&mut queue, windowed).unwrap();
+        assert_eq!(display.totals().presents, 1);
+        assert!(display.needs_refresh());
+
+        // Once the woken frame clock advances `refresh`, `service()` attaches it.
+        display.refreshed(2);
+        display.service(&mut queue).unwrap();
+        assert_eq!(display.totals().presents, 2);
+        assert!(!display.needs_refresh());
     }
 }
