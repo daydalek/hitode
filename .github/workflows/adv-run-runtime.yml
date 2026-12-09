@@ -167,8 +167,9 @@ jobs:
       - name: Download and verify Wine 11.0 and OpenAL Soft 1.19.1 sources
         if: steps.wine-cache.outputs.cache-hit != 'true'
         run: |
-          work="$RUNNER_TEMP/wine-work"
+          work="/tmp/wine-work"
           mkdir -p "$work"
+          df -h /tmp
           curl -fLsS --retry 5 --retry-delay 5 "$WINE_SOURCE_URL" -o "$work/wine-11.0.tar.xz"
           printf '%s  %s\n' "$WINE_SOURCE_SHA256" "$work/wine-11.0.tar.xz" | sha256sum -c -
           tar -xf "$work/wine-11.0.tar.xz" -C "$work"
@@ -180,12 +181,20 @@ jobs:
       - name: Build patched Wine 11.0 userland, prefix template, and OpenAL Soft
         if: steps.wine-cache.outputs.cache-hit != 'true'
         run: |
-          work="$RUNNER_TEMP/wine-work"
+          work="/tmp/wine-work"
           src="$work/wine-11.0"
           build="$work/build-wine"
           dist="$work/dist-wine"
           stripped="$work/stage/wine11-sse-strip"
           mkdir -p "$work/stage" "$RUNNER_TEMP/wine-cache"
+
+          echo "[$(date -u +%H:%M:%S)] Pre-building OpenAL Soft (fail fast before Wine)"
+          sh tools/wine/build-openal.sh \
+            "$work/openal-soft-1.19.1" \
+            "$work/build-openal" \
+            "$work/openal-check-dist" \
+            "$work/openal-check-stripped"
+          rm -rf "$work/openal-check-dist" "$work/openal-check-stripped"
 
           echo "[$(date -u +%H:%M:%S)] Starting build-media.sh (cores: $(nproc))"
           sh tools/wine/build-media.sh "$src" "$build" "$dist" "$stripped"
