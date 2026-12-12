@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "version": "0.3.1",
-  "tag": "adv-run-v0.3.1",
-  "cliDownloadURL": "https://github.com/daydalek/hitode/releases/download/adv-run-v0.3.1/Hitode-0.3.1-adv-run-macos-arm64.tar.gz",
-  "cliSHA256": "18c1f57f3349ee5df88b07eb4f45b6b4baddb18977c042cf7031ec2b09f48135",
-  "wineRuntimeDownloadURL": "https://github.com/daydalek/hitode/releases/download/adv-run-v0.3.1/wine11-sse-strip.tar.xz",
-  "wineRuntimeSHA256": "1b377e5f30fc94518c20a3aa4d9067434c3cd7e437ff3738711f90018838c43a",
-  "publishedAt": "2026-12-09T17:26:09Z"
+  "version": "0.3.2",
+  "tag": "adv-run-v0.3.2",
+  "cliDownloadURL": "https://github.com/daydalek/hitode/releases/download/adv-run-v0.3.2/Hitode-0.3.2-adv-run-macos-arm64.tar.gz",
+  "cliSHA256": "2e939e306bb10eb199952db01f6d26c0942409a8d640ab987f0d17e3d2b26933",
+  "wineRuntimeDownloadURL": "https://github.com/daydalek/hitode/releases/download/adv-run-v0.3.2/wine11-sse-strip.tar.xz",
+  "wineRuntimeSHA256": "1d0df3475145a75a172cc8cf8e3d15f83e182a3d31028fab4decf2273ad01ad9",
+  "publishedAt": "2026-12-12T05:50:40Z"
 }
