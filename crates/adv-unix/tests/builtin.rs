@@ -1,5 +1,5 @@
 //! Wine loads a test-only host module in place of its own version.dll.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 #[path = "../../adv-nt/tests/common/mod.rs"]
 mod common;

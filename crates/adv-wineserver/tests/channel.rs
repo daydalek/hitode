@@ -1,5 +1,5 @@
 //! The client and server share pipe queues while retaining real descriptors.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::ffi::{c_int, c_void};
 use std::os::fd::AsRawFd;

@@ -23,7 +23,7 @@ adv-sync = { path = "../adv-sync" }
 adv-report = { path = "../adv-report" }
 png = "0.17"
 
-[target.'cfg(not(any(target_os = "macos", target_os = "android")))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "android", target_os = "linux")))'.dependencies]
 adv-device = { path = "../adv-device", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -58,6 +58,16 @@ adv-gpu = { path = "../adv-gpu" }
 adv-device = { path = "../adv-device", features = ["device", "gpu"] }
 adv-runtime = { path = "../adv-runtime", features = ["gpu"] }
 ndk-sys = "0.6"
+log = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+adv-display = { path = "../adv-display" }
+adv-gpu = { path = "../adv-gpu" }
+adv-device = { path = "../adv-device", features = ["device", "gpu"] }
+adv-runtime = { path = "../adv-runtime", features = ["gpu"] }
+raw-window-handle = "0.6"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "x11"] }
+libc = "0.2"
 log = "0.4"
 
 [target.'cfg(target_os = "ios")'.dependencies]

@@ -28,11 +28,11 @@ thread_local! {
 }
 
 fn names_revision() -> u64 {
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
     {
         adv_wineserver::names_revision()
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
     {
         0
     }

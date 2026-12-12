@@ -1,7 +1,7 @@
 //! Text records (WINE-UNIX-8) from a guest that draws known lines through the
 //! GDI text entry points, measures without drawing, fetches a glyph, and moves
 //! the drawn text to a window and other DIBs.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use adv_runtime::wine::session::{Config, Host, SessionOptions, Stop, TextProbe};
 use adv_runtime::wine::text_records::{

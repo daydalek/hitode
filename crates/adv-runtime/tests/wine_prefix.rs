@@ -2,7 +2,7 @@
 //! program sees the template's user and the virtual machine, never the host.
 //!
 //! It needs `ADV_WINE_DIST`, as the probe tests do.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::fs::File;
 use std::io::Read;

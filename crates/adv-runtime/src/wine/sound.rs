@@ -10,7 +10,7 @@ use adv_machine::{Machine, Outcome};
 
 pub(super) const MODULE: &str = "dsound.dll";
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 impl super::session::Session {
     pub fn directsound_create_failures(&self) -> std::collections::BTreeMap<&'static str, u64> {
         let mut failures = std::collections::BTreeMap::new();

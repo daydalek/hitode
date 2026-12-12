@@ -6,6 +6,10 @@
 mod apple;
 #[cfg(target_vendor = "apple")]
 pub use apple::LayerCompositor;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::SwapchainCompositor;
 
 use crate::plan::{CompositorCaps, Layers, Tiles};
 use adv_gpu::{PresentImage, Token, queue::Fence};

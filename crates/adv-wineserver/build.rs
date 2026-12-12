@@ -24,7 +24,8 @@ fn main() {
     println!("cargo:rerun-if-changed=c");
     println!("cargo:rerun-if-changed=../../vendor/wine");
     let apple = std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple");
-    if !apple && std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if !apple && !matches!(os.as_str(), "android" | "linux") {
         return;
     }
     let wine = Path::new("../../vendor/wine");
@@ -94,12 +95,34 @@ fn link_server(build: &cc::Build, apple: bool) {
             .arg(&merged));
     } else {
         let tools = build.get_compiler().path().parent().unwrap().to_owned();
-        run(Command::new(tools.join("ld.lld"))
+        let tool = |candidates: &[&str]| -> PathBuf {
+            for name in candidates {
+                let beside = tools.join(name);
+                if beside.exists() {
+                    return beside;
+                }
+            }
+            for name in candidates {
+                if Command::new(name)
+                    .arg("--version")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    return PathBuf::from(name);
+                }
+            }
+            PathBuf::from(candidates[0])
+        };
+        let linker = tool(&["ld.lld", "ld"]);
+        run(Command::new(linker)
             .arg("-r")
             .args(&objects)
             .arg("-o")
             .arg(&merged));
-        let mut localize = Command::new(tools.join("llvm-objcopy"));
+        let objcopy = tool(&["llvm-objcopy", "objcopy"]);
+        let mut localize = Command::new(objcopy);
         for name in EXPORTS {
             localize.arg(format!("--keep-global-symbol={name}"));
         }

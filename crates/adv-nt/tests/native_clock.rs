@@ -1,6 +1,6 @@
 //! Native performance counter against Wine's real system call stub.
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 use adv_wineserver as _;
 use std::path::Path;
 

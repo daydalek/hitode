@@ -25,7 +25,7 @@ cc = "1"
 [dev-dependencies]
 adv-device = { path = "../adv-device" }
 
-[target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]
+[target.'cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))'.dependencies]
 adv-wineserver = { path = "../adv-wineserver" }
 
 [lints]

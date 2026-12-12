@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(find(&root, &alias(added)), Some(root.join(added)));
         std::fs::remove_file(root.join(added)).unwrap();
         assert_eq!(find(&root, &alias(added)), None);
-        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
         rename_through_nt(&root, name);
         for index in 0..257 {
             let directory = root.join(index.to_string());
@@ -320,7 +320,7 @@ mod tests {
         assert!(volume_case_sensitive(true, true, flags, flags));
     }
 
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
     fn rename_through_nt(root: &Path, name: &str) {
         let Some(install) = wine::dist() else {
             return;

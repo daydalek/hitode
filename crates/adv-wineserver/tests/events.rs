@@ -1,5 +1,5 @@
 //! Ordinary server descriptors do not enter full-array kernel waits.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 #[path = "common/handshake.rs"]
 mod common;

@@ -6,7 +6,7 @@
 //! both, and a call that faults must fault on the same byte.
 //! `ADV_WINE_DIST` names the distribution; without it the test is skipped.
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 use adv_wineserver as _;
 use std::path::Path;
 

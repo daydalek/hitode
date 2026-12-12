@@ -1,5 +1,5 @@
 //! Native WinMM and DirectSound feed a host-output reader in a headless session.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::fs::File;
 use std::io::Read;

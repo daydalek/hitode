@@ -30,7 +30,7 @@ adv-drv = { path = "../adv-drv" }
 adv-nt = { path = "../adv-nt" }
 adv-unix = { path = "../adv-unix" }
 
-[target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]
+[target.'cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))'.dependencies]
 adv-wineserver = { path = "../adv-wineserver" }
 
 [dev-dependencies]
@@ -42,7 +42,7 @@ adv-samples = { path = "../adv-samples" }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm"] }
 png = "0.17"
 
-[target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dev-dependencies]
+[target.'cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))'.dev-dependencies]
 libc = "0.2"
 
 [lints]

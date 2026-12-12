@@ -5,7 +5,7 @@ use adv_cpu::{
 };
 use adv_machine::{Clock, Machine, RunResult, layout::PARK_ADDR};
 use adv_nt::dispatch::Platform;
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 use adv_wineserver as _;
 use std::path::{Path, PathBuf};
 

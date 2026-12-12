@@ -181,7 +181,7 @@ struct Driver {
 use crate::window::{Projection, Window};
 #[cfg(target_os = "macos")]
 type View = Retained<GameView>;
-#[cfg(mobile)]
+#[cfg(any(mobile, target_os = "linux"))]
 type View = Rc<GameView>;
 #[cfg(target_os = "android")]
 #[path = "session/android.rs"]
@@ -324,6 +324,10 @@ impl Session {
         #[cfg(target_os = "macos")]
         {
             worker.vsync = Some(view.vsync());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            worker.vsync = Some(view.vsync.clone());
         }
         #[cfg(mobile)]
         {
@@ -479,6 +483,10 @@ impl Session {
                     Ok(())
                 }),
             );
+            Ok(Self { driver })
+        }
+        #[cfg(target_os = "linux")]
+        {
             Ok(Self { driver })
         }
         #[cfg(target_os = "macos")]
@@ -770,6 +778,18 @@ impl Session {
     pub fn dialog_event(&self, event: DialogEvent) {
         self.driver.view.hub().push(Event::Dialog(event));
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wake_event(&self) -> WakeEvent {
+        self.driver.wake.clone()
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn drive_linux(&self) -> Option<Instant> {
+        self.driver.drive_returning_deadline()
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn refreshed_linux(&self) {
+        self.driver.refreshed();
+    }
 }
 impl Driver {
     #[cfg(target_os = "android")]
@@ -946,6 +966,20 @@ impl Driver {
             ui.refreshed();
         }
     }
+    #[cfg(target_os = "linux")]
+    fn drive_returning_deadline(&self) -> Option<Instant> {
+        match self.tick() {
+            Ok(next) => next,
+            Err(error) => {
+                self.pending
+                    .borrow_mut()
+                    .get_or_insert_with(|| Err(RunError::from(error)));
+                self.finish_pending();
+                None
+            }
+        }
+    }
+    #[cfg(any(mobile, target_os = "macos"))]
     fn drive(&self) {
         let next = match self.tick() {
             Ok(next) => next,
@@ -1044,6 +1078,11 @@ impl Drop for Driver {
             NSProcessInfo::processInfo().endActivity(&self.activity);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_cli(options: Options) -> Result<u8, String> {
+    crate::window::linux::run_cli(options)
 }
 
 #[cfg(target_os = "macos")]

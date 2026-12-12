@@ -179,6 +179,7 @@ impl Ui {
         self.shared.refreshes.fetch_add(1, Ordering::Relaxed);
         self.shared.settings.lock().unwrap().poke();
     }
+    #[cfg(mobile)]
     pub fn trim(&mut self) {
         let mut m = self.shared.settings.lock().unwrap();
         m.trim = true;
@@ -287,21 +288,22 @@ fn save_display_pipeline_cache(cache: &adv_gpu::pipeline::PipelineCache, path: &
     }
 }
 pub(crate) fn platform_caps(device: Option<&Device>) -> plan::CompositorCaps {
+    let linux = cfg!(target_os = "linux");
     plan::CompositorCaps {
-        fractional_crops: !cfg!(target_os = "android"),
+        fractional_crops: !cfg!(any(target_os = "android", target_os = "linux")),
         scales: true,
         nearest: !cfg!(target_os = "android"),
         rotates: cfg!(target_os = "android"),
-        yuv_layers: true,
-        solid_color_layers: true,
-        damage_hints: true,
+        yuv_layers: !linux,
+        solid_color_layers: !linux,
+        damage_hints: !linux,
         presentable_compressed: device.is_some_and(|d| {
             d.caps()
                 .format(adv_gpu::present::COLOR_FORMAT)
                 .contains(adv_gpu::FormatCaps::PRESENTABLE_COMPRESSED)
         }),
         tile: device.map_or((0, 0), |d| d.caps().limits.tile),
-        warm_buffers: 0,
+        warm_buffers: if linux { 2 } else { 0 },
     }
 }
 #[allow(dead_code)]
@@ -320,6 +322,7 @@ pub(crate) fn open(
 #[cfg(any(
     target_os = "android",
     target_os = "macos",
+    target_os = "linux",
     all(test, feature = "media")
 ))]
 pub(crate) fn open_with<T>(
@@ -408,7 +411,7 @@ pub(crate) fn channel_with_cache(
         },
     ))
 }
-#[cfg(any(target_os = "macos", all(test, feature = "media")))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, feature = "media")))]
 pub(crate) fn headless(
     software: bool,
     view: (u32, u32),

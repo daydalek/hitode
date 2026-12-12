@@ -1087,7 +1087,10 @@ fn segmented_io(env: &mut Env<'_>, args: &[u32], writing: bool) -> Outcome {
     }
 }
 
-#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+#[cfg(all(
+    test,
+    any(target_vendor = "apple", target_os = "android", target_os = "linux")
+))]
 mod tests {
     use super::*;
     use crate::protocol::{GetFileInfoRequest, Request};

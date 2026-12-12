@@ -36,6 +36,7 @@
 #include <mach/mach_time.h>
 #else
 #include <sys/epoll.h>
+#include <stddef.h>
 #endif
 
 #define TICKS_PER_SEC 10000000
@@ -589,11 +590,38 @@ static int socket_call_at( struct socket_call *call )
     return call->ret;
 }
 
+#ifdef __linux__
+static int socket_call_proc_fd(
+    int (*func)( int, const struct sockaddr *, socklen_t ),
+    int dir, int fd, const struct sockaddr *addr, socklen_t len )
+{
+    const struct sockaddr_un *un = (const struct sockaddr_un *)addr;
+    size_t path_cap = len > offsetof( struct sockaddr_un, sun_path )
+        ? (size_t)(len - offsetof( struct sockaddr_un, sun_path )) : 0;
+    size_t path_len = strnlen( un->sun_path, path_cap );
+    struct sockaddr_un resolved;
+    memset( &resolved, 0, sizeof( resolved ) );
+    resolved.sun_family = AF_UNIX;
+    int written = snprintf( resolved.sun_path, sizeof( resolved.sun_path ),
+                            "/proc/self/fd/%d/%.*s", dir, (int)path_len, un->sun_path );
+    if (written > 0 && (size_t)written < sizeof( resolved.sun_path ))
+    {
+        socklen_t resolved_len = (socklen_t)(offsetof( struct sockaddr_un, sun_path ) + (size_t)written + 1);
+        return func( fd, (const struct sockaddr *)&resolved, resolved_len );
+    }
+    return -2;
+}
+#endif
+
 int hitode_bind( int fd, const struct sockaddr *addr, socklen_t len )
 {
     if (addr->sa_family != AF_UNIX || ((const struct sockaddr_un *)addr)->sun_path[0] == '/'
         || current_dir == AT_FDCWD)
         return bind( fd, addr, len );
+#ifdef __linux__
+    int proc_ret = socket_call_proc_fd( bind, current_dir, fd, addr, len );
+    if (proc_ret != -2) return proc_ret;
+#endif
     struct socket_call call = { bind, current_dir, fd, addr, len, 0, 0 };
     return socket_call_at( &call );
 }
@@ -603,6 +631,10 @@ int hitode_connect( int fd, const struct sockaddr *addr, socklen_t len )
     if (addr->sa_family != AF_UNIX || ((const struct sockaddr_un *)addr)->sun_path[0] == '/'
         || current_dir == AT_FDCWD)
         return connect( fd, addr, len );
+#ifdef __linux__
+    int proc_ret = socket_call_proc_fd( connect, current_dir, fd, addr, len );
+    if (proc_ret != -2) return proc_ret;
+#endif
     struct socket_call call = { connect, current_dir, fd, addr, len, 0, 0 };
     return socket_call_at( &call );
 }

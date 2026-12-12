@@ -2,7 +2,7 @@
 //! in Wine's `cmd.exe` with their console piped.
 //!
 //! It needs `ADV_WINE_DIST`, as the other Wine tests do.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use adv_os::nls::Codec;
 use adv_runtime::wine::session::{

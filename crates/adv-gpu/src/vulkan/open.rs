@@ -92,6 +92,8 @@ struct SelectedAdapter {
     support: QueriedSupport,
     float_image_exchange: bool,
     ordered_color: Option<&'static CStr>,
+    #[cfg(target_os = "linux")]
+    ext_swapchain: bool,
 }
 
 impl Device {
@@ -360,6 +362,17 @@ impl Device {
             #[cfg(target_os = "android")]
             if has_inst_ext(ash::khr::surface::NAME) {
                 instance_extensions.push(ash::khr::surface::NAME.as_ptr());
+            }
+            #[cfg(target_os = "linux")]
+            for ext in [
+                ash::khr::surface::NAME,
+                ash::khr::wayland_surface::NAME,
+                ash::khr::xcb_surface::NAME,
+                ash::khr::xlib_surface::NAME,
+            ] {
+                if has_inst_ext(ext) {
+                    instance_extensions.push(ext.as_ptr());
+                }
             }
             let _ = has_inst_ext;
             if options.validation {
@@ -703,6 +716,8 @@ impl Device {
                 base,
                 support,
                 float_image_exchange: atomic_float.shader_image_float32_atomics != 0,
+                #[cfg(target_os = "linux")]
+                ext_swapchain: has(ash::khr::swapchain::NAME),
                 ordered_color: ordered_color_extension.filter(|_| {
                     ordered_color.rasterization_order_color_attachment_access != 0
                         && float_controls.shader_signed_zero_inf_nan_preserve_float32 != 0
@@ -880,6 +895,16 @@ impl Device {
                         .then_some(ash::ext::shader_atomic_float::NAME),
                 )
                 .chain(ordered_color)
+                .chain({
+                    #[cfg(target_os = "linux")]
+                    {
+                        adapter.ext_swapchain.then_some(ash::khr::swapchain::NAME)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        None
+                    }
+                })
                 .map(CStr::as_ptr)
                 .collect::<Vec<_>>();
             let priorities = [1.0];
@@ -955,6 +980,10 @@ impl Device {
             };
             #[cfg(target_os = "android")]
             if present_caps.contains(FormatCaps::PRESENTABLE) || video_format.is_some() {
+                feature_bits |= Features::PRESENTABLE_BUFFERS;
+            }
+            #[cfg(target_os = "linux")]
+            {
                 feature_bits |= Features::PRESENTABLE_BUFFERS;
             }
 
@@ -1121,6 +1150,13 @@ impl Device {
                     #[cfg(target_os = "android")]
                     if f == present::FORMAT {
                         caps |= present_caps;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if f == crate::present::COLOR_FORMAT
+                        && caps.contains(FormatCaps::COLOR)
+                        && caps.contains(FormatCaps::SAMPLED)
+                    {
+                        caps |= FormatCaps::PRESENTABLE;
                     }
                     let attachment = if caps.contains(FormatCaps::COLOR) {
                         vk::ImageUsageFlags::COLOR_ATTACHMENT
@@ -1301,8 +1337,10 @@ impl Device {
                 semaphore_fd,
                 #[cfg(target_os = "android")]
                 video_format,
-                _entry: entry,
+                entry,
                 instance,
+                #[cfg(target_os = "linux")]
+                has_swapchain: adapter.ext_swapchain,
                 debug,
                 physical,
                 device,

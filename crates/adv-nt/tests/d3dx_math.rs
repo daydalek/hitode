@@ -5,7 +5,7 @@
 //! checking ULP bounds (<= 2 ULP scalar, <= 4 ULP compound), exact special
 //! values, aliasing, NULL optional pointers, strided arrays, and faults.
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 use adv_wineserver as _;
 
 use std::path::Path;

@@ -1,5 +1,5 @@
 //! A client connects to the in-process server and receives its request pipe.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 #[path = "common/handshake.rs"]
 mod common;

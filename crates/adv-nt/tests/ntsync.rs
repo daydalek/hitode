@@ -1,4 +1,4 @@
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 use adv_nt::ntsync::*;
 use adv_wineserver as _;
 use std::os::fd::{AsRawFd, FromRawFd};

@@ -1,6 +1,6 @@
 //! Periodic registry saves offload disk I/O off the execution thread without
 //! invalidating guest name caches, while flush and shutdown persist atomically.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::cell::Cell;
 use std::io::IoSliceMut;

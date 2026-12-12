@@ -1,6 +1,6 @@
 //! Hardware input enters Wine on the owning guest thread and wakes its
 //! message wait through the driver's queue fd, without a host window.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::fs::File;
 use std::io::Read;

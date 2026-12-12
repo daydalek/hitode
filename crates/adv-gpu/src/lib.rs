@@ -178,6 +178,8 @@ pub use resource::{Buffer, Image, ImageView, Sampler};
 pub use ring::{Ring, Span};
 #[cfg(feature = "backend")]
 pub use shader::Shader;
+#[cfg(all(feature = "backend", target_os = "linux"))]
+pub use vulkan::{LinuxSurface, SwapchainLayer};
 
 /// A rectangle in texels. Origin top left.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

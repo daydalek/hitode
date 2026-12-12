@@ -1417,14 +1417,14 @@ fn run(options: Options) -> Result<u8, String> {
     let Some(dist) = options.wine.clone() else {
         return Err(format!("--wine DIST is required\n{HELP}"));
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if options.headless {
             return wine::run(&options, &dist);
         }
         session::run_cli(options)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = dist;
         Err("this platform runs games in a host GameView and Session".into())

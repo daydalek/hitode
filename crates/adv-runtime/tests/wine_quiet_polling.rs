@@ -1,5 +1,5 @@
 //! Quiet Wine message/clock polling and real notification paths, without a host window.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 use adv_cpu::backend::GuestExt;
 use adv_machine::{Outcome, RunResult, SliceResult};
 use adv_runtime::wine::session::{Config, Session, Stop};

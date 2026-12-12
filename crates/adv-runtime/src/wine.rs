@@ -26,10 +26,10 @@ pub use adv_drv::codec::vorbisfile;
 mod class;
 mod dmsynth;
 mod fonts;
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 pub mod session;
 /// Codec library acceleration on the image-mapping path.
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 pub use adv_drv::codec;
 pub use adv_machine::text_records;
 mod sound;

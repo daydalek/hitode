@@ -131,7 +131,7 @@ struct Body {
     direct: Option<adv_cpu::body::Body>,
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 fn resume_input(env: &mut adv_machine::Env<'_>) -> adv_machine::Outcome {
     let tid = crate::server::current_tid(env);
     if let Ok(tid) = tid
@@ -156,7 +156,7 @@ fn resume_input(env: &mut adv_machine::Env<'_>) -> adv_machine::Outcome {
     resume_original(env)
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 fn input_queue_error(env: &mut Env<'_>, status: u32) -> Outcome {
     use adv_cpu::backend::GuestExt;
     let convert = match env
@@ -175,7 +175,7 @@ fn input_queue_error(env: &mut Env<'_>, status: u32) -> Outcome {
     })
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 fn input_bodies() -> impl Iterator<Item = Body> {
     [
         ("win32u.dll!NtUserGetAsyncKeyState", 1, input::ASYNC_STATE),
@@ -425,7 +425,7 @@ static BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
             handler: resume_original,
             direct: None,
         },
-        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
         Body {
             name: "win32u.dll!NtUserGetKeyState".into(),
             conv: Conv::Stdcall { argc: 1 },
@@ -433,7 +433,7 @@ static BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
             handler: resume_original,
             direct: Some(input::KEY_STATE),
         },
-        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
         Body {
             name: "win32u.dll!NtUserGetKeyboardState".into(),
             conv: Conv::Stdcall { argc: 1 },
@@ -445,7 +445,7 @@ static BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
     bodies.extend(crt::bodies());
     bodies.extend(nls::bodies());
     bodies.extend(services::bodies());
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
     bodies.extend(input_bodies());
     for version in 24..=43 {
         bodies.push(Body {
@@ -740,17 +740,17 @@ pub(crate) fn bind_relocated(
     relocations: &[u32],
 ) {
     sys.add_body_services(|sys, ext, services| {
-        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
         if let Some(user) = ext.try_get::<UserServices>() {
             services.user_state = std::rc::Rc::as_ptr(&user.0).cast();
         }
 
         if let Some(link) = ext.try_get::<crate::server::Link>() {
-            #[cfg(any(target_vendor = "apple", target_os = "android"))]
+            #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
             {
                 services.thread = link.known_tid(sys.current).unwrap_or(0);
             }
-            #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+            #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
             {
                 let _ = sys;
                 services.thread = 0;
@@ -792,7 +792,7 @@ pub(crate) fn bind_relocated(
     // text services keep Wine's code.
     let bodies = BODIES.iter().chain(dib::BODIES).chain(COMPAT_BODIES.iter());
     for body in bodies.chain(fonts::BODIES.iter().filter(|_| text)) {
-        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
         if input_bodies().any(|candidate| candidate.name == body.name)
             && ext.try_get::<UserServices>().is_none()
         {

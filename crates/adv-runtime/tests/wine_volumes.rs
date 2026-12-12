@@ -1,6 +1,6 @@
 //! Wine file and section semantics over the shared ISO reader and install root,
 //! and installers run from a disc.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 use adv_runtime::wine::session::{Config, Host, Image, Program, SessionOptions, Stop};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;

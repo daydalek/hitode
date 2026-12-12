@@ -1,5 +1,5 @@
 //! Whole-module admission and callback decoding through Wine's loader.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 

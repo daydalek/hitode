@@ -1,6 +1,6 @@
 //! `NtSetInformationThread(ThreadWineNativeThreadName)` validates the buffer
 //! size and records the guest thread's name on its machine context.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;

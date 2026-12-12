@@ -36,6 +36,8 @@ fn unused_attachment() -> vk::AttachmentReference {
 mod binding;
 mod encode;
 mod formats;
+#[cfg(target_os = "linux")]
+mod linux_present;
 mod open;
 mod pipeline;
 #[cfg(target_os = "android")]
@@ -79,8 +81,11 @@ pub(crate) struct Context {
     descriptor_updates: AtomicU64,
     #[cfg(feature = "counters")]
     descriptor_pushes: AtomicU64,
-    _entry: ash::Entry,
+    #[allow(dead_code)]
+    entry: ash::Entry,
     instance: ash::Instance,
+    #[cfg(target_os = "linux")]
+    has_swapchain: bool,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     physical: vk::PhysicalDevice,
     device: ash::Device,
@@ -619,12 +624,16 @@ impl Fence {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux_present::PresentBuffer;
+#[cfg(target_os = "linux")]
+pub use linux_present::{LinuxSurface, SwapchainLayer};
 #[cfg(target_os = "android")]
 pub(crate) use present::PresentBuffer;
 /// Other Vulkan targets have no presentable formats.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
 pub(crate) struct PresentBuffer;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
 impl PresentBuffer {
     pub(crate) fn new(_device: &Device, _desc: &PoolDesc) -> Result<(crate::Image, Self)> {
         unreachable!("no presentable Vulkan formats on this target")

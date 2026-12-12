@@ -729,7 +729,7 @@ mod tests {
         backend::{Guest, Prot},
     };
     use adv_machine::{Clock, Machine, layout::PARK_ADDR};
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
     use adv_wineserver as _;
 
     // spec: WINE-UNIX-4

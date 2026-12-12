@@ -1,5 +1,5 @@
 //! NT call packages through Wine's Win32 DLLs in headless sessions.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::path::Path;
 use std::time::{Duration, Instant};

@@ -1,5 +1,5 @@
 //! The server's file mappings stay data on the host.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::ffi::{c_int, c_void};
 use std::io::Write;
@@ -73,7 +73,7 @@ fn protection(address: usize) -> c_int {
     info[0]
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 fn protection(address: usize) -> c_int {
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     let line = maps

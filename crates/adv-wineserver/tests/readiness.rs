@@ -1,5 +1,5 @@
 //! The readiness watcher retains level events without polling quiet sets.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::ffi::{c_int, c_void};
 use std::os::fd::AsRawFd;
@@ -26,10 +26,10 @@ unsafe extern "C" {
         capacity: c_int,
         timeout: *const libc::timespec,
     ) -> c_int;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     fn hitode_epoll_ctl(queue: c_int, op: c_int, fd: c_int, event: *mut libc::epoll_event)
     -> c_int;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     fn hitode_epoll_wait(
         queue: c_int,
         events: *mut libc::epoll_event,
@@ -72,7 +72,7 @@ fn readiness_wakes_and_remains_reported_until_drained() {
             );
             queue
         };
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "linux"))]
         let queue = {
             let queue = libc::epoll_create1(libc::EPOLL_CLOEXEC);
             assert!(queue >= 0);
@@ -103,7 +103,7 @@ fn readiness_wakes_and_remains_reported_until_drained() {
                 }
                 count
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "linux"))]
             {
                 let mut event: libc::epoll_event = std::mem::zeroed();
                 let count = hitode_epoll_wait(queue, &mut event, 1, 0);

@@ -1,6 +1,6 @@
 //! The memory-DC probe: gdi32 and win32u.so draw into caller-owned pixels
 //! through `D3DKMTCreateDCFromMemory`.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 #[path = "../../adv-nt/tests/common/mod.rs"]
 mod common;

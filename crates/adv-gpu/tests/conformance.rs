@@ -1451,6 +1451,7 @@ fn present_pools_track_ages_and_releases() {
     );
     assert_eq!(first.age(), None);
     assert!(!first.image().desc().usage.contains(Usage::STORAGE));
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
     assert!(!matches!(first.export(), adv_gpu::present::Export::None));
     let mut encoder = gpu.queue.encoder("present");
     drop(encoder.render_pass(&pass(

@@ -1,5 +1,5 @@
 //! Wine's comparison code is the oracle, with direct bodies disabled by tracing.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 use adv_runtime::wine::session::{Config, Session, Stop};
 use std::{
     fs::File,

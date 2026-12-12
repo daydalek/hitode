@@ -44,9 +44,9 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
         let original = path.with_file_name(ORIGINALS[version]);
         let source = std::fs::canonicalize(if path.is_symlink() { &path } else { &original })
             .map_err(|e| e.to_string())?;
-        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
         super::session::link(&source, &original)?;
-        #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+        #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
         {
             if !original.exists() {
                 std::os::unix::fs::symlink(&source, &original).map_err(|e| e.to_string())?;

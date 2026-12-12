@@ -1,5 +1,5 @@
 //! A new process registers its first thread with the in-process server.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::cell::Cell;
 use std::path::PathBuf;

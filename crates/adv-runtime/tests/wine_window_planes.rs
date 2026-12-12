@@ -4,7 +4,7 @@
 //! window moves into it, a closed popup shows the main window again, a larger
 //! modal window that disables the main window still shows over its frame, and
 //! host points keep the main window's coordinates.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 #[path = "../../adv-nt/tests/common/mod.rs"]
 mod common;
 

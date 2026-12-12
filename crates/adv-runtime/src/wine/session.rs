@@ -619,6 +619,8 @@ pub const HOST_FONTS: &str = r"\??\unix\System\Library\Fonts"; // privacy: allow
 pub const HOST_FONTS: &str = r"\??\unix\System\Library\Fonts\Core;\??\unix\System\Library\Fonts\CoreAddition;\??\unix\System\Library\Fonts\LanguageSupport"; // privacy: allow system font directories
 #[cfg(target_os = "android")]
 pub const HOST_FONTS: &str = r"\??\unix\system\fonts"; // privacy: allow the system font directory
+#[cfg(target_os = "linux")]
+pub const HOST_FONTS: &str = r"\??\unix\usr\share\fonts;\??\unix\usr\local\share\fonts"; // privacy: allow system font directories
 const WINEBOOT: &str = r"C:\windows\system32\wineboot.exe";
 
 /// Run `machine` until it exits or `until` passes. While every context

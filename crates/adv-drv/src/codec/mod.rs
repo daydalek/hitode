@@ -1,7 +1,10 @@
 //! Codec libraries on Wine's image-mapping path. Admission and the library
 //! ABIs follow the built-in stack; decoding belongs to adv-device. Static
 //! kernels use redirects; whole-module exports bind through the mapped EAT.
-#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+#[cfg(all(
+    test,
+    any(target_vendor = "apple", target_os = "android", target_os = "linux")
+))]
 use adv_wineserver as _;
 use std::collections::BTreeMap;
 

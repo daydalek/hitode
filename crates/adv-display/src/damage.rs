@@ -406,7 +406,7 @@ pub(crate) fn prepare(
     Ok(())
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 pub(crate) fn layer(size: (u32, u32)) -> crate::plan::Layer {
     let whole = Rect {
         x: 0,

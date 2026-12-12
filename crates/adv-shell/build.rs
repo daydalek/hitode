@@ -4,7 +4,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(host_view)");
     println!("cargo::rustc-check-cfg=cfg(mobile)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if matches!(os.as_str(), "macos" | "android" | "ios") {
+    if matches!(os.as_str(), "macos" | "android" | "ios" | "linux") {
         println!("cargo::rustc-cfg=host_view");
     }
     if matches!(os.as_str(), "android" | "ios") {

@@ -459,7 +459,7 @@ fn read_thread(env: &mut Env<'_>) -> Outcome {
 }
 
 /// Deliver host reader and async media-open notifications onto guest threads.
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 pub(super) fn pump_reads<B: Backend>(machine: &mut Machine<B>) {
     if let Some(reads) = machine.ext.try_get::<GuestReads>() {
         let mut to_signal = Vec::new();

@@ -12,7 +12,7 @@ pub(crate) struct Queue {
 }
 pub(super) struct Shared {
     pub(super) context: Arc<Context>,
-    handle: vk::Queue,
+    pub(super) handle: vk::Queue,
     pub(super) state: Mutex<State>,
     pub(super) descriptors: Mutex<Vec<binding::DescriptorArena>>,
     pub(super) storage_window: Mutex<Option<crate::Buffer>>,

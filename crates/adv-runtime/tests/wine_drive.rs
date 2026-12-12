@@ -2,7 +2,7 @@
 //! in Documents: the session installs its host modules there.
 //!
 //! It needs `ADV_WINE_DIST`, as the probe tests do.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::time::{Duration, Instant};
 

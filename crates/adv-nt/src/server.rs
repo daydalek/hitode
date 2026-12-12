@@ -28,7 +28,7 @@ use crate::protocol::{
 };
 
 // The shim owns the table shared by all processes on this execution owner.
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 mod pipes {
     unsafe extern "C" {
         #[link_name = "hitode_pipe"]
@@ -51,7 +51,7 @@ mod pipes {
         );
     }
 }
-#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
 mod pipes {
     pub use libc::{pipe, read, recvmsg, sendmsg, write};
     pub unsafe fn hitode_channel_forget(_: libc::c_int) {}
@@ -70,7 +70,7 @@ impl Drop for PipeFd {
     }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 extern "C" fn channel_ready(owner: *mut libc::c_void, context: usize) {
     // SAFETY: the box stays live until all watched read ends close. Server steps
     // and delivery run serially on the execution owner.
@@ -246,7 +246,7 @@ impl Link {
             manual_reset: false,
             signaled: false,
         });
-        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
         // SAFETY: the read end unregisters before ready is dropped.
         unsafe {
             pipes::hitode_channel_watch(
@@ -271,7 +271,7 @@ impl Link {
         );
     }
 
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
     pub(crate) fn known_tid(&self, context: CtxId) -> Option<u32> {
         self.threads.get(&context).map(|thread| thread.tid)
     }
@@ -418,7 +418,7 @@ pub fn deliver(env: &mut Env<'_>) -> bool {
     let Some(link) = env.ext.try_get_mut::<Link>() else {
         return delivered;
     };
-    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
     link.ready.get_mut().extend(link.threads.keys().copied());
     for context in std::mem::take(link.ready.get_mut()) {
         let Some(thread) = link.threads.get_mut(&context) else {
@@ -728,7 +728,7 @@ pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::stat
     } else {
         Some(fd)
     };
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
     if reply.cacheable != 0 || reply.r#type != 1 {
         let tid = link
             .known_tid(context)
@@ -762,7 +762,7 @@ pub(crate) fn pipe_state(
     if let Some(state) = env.ext.get::<Link>().files.get(handle) {
         return Ok(Some(state));
     }
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
     {
         let tid = current_tid(env)?;
         if adv_wineserver::file_kind(tid, handle) == 6 {
@@ -778,13 +778,13 @@ pub(crate) fn pipe_state(
 
 /// Closes `handle` in the server and forgets its descriptor.
 pub fn close(env: &mut Env<'_>, handle: u32) -> Result<(), crate::status::Error> {
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
     {
         // Direct closes bypass Channel::call_raw's handle-retirement invalidation.
         crate::registry::invalidate_request(crate::protocol::CloseHandleRequest::NUMBER);
         crate::status::check(adv_wineserver::close_handle(current_tid(env)?, handle))?;
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
     {
         let mut request = crate::protocol::CloseHandleRequest {
             handle,
@@ -897,6 +897,33 @@ impl Connection {
     ) -> Result<(Connection, FirstThread), Error> {
         let socket = {
             let directory = std::fs::File::open(socket_dir)?;
+            // On Linux, `/proc/self/fd/<dir>/socket` resolves relative to
+            // `directory` without mutating cwd or requiring `unshare(CLONE_FS)`
+            // (which seccomp sandboxes block), regardless of `socket_dir`'s length.
+            #[cfg(target_os = "linux")]
+            let direct =
+                UnixStream::connect(format!("/proc/self/fd/{}/socket", directory.as_raw_fd()));
+            #[cfg(target_os = "linux")]
+            match direct {
+                Ok(stream) => stream,
+                Err(_) => std::thread::spawn(move || {
+                    // SAFETY: directory is live; unsharing gives this thread alone
+                    // the new working directory.
+                    let changed = unsafe {
+                        match libc::unshare(libc::CLONE_FS) {
+                            0 => libc::fchdir(directory.as_raw_fd()),
+                            error => error,
+                        }
+                    };
+                    if changed == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    UnixStream::connect("socket")
+                })
+                .join()
+                .expect("socket connector")?,
+            }
+            #[cfg(not(target_os = "linux"))]
             // There is no connectat; a helper thread with its own working
             // directory resolves the relative name, which fits sun_path
             // however long the directory's path is, without changing the
@@ -936,7 +963,7 @@ impl Connection {
     ) -> Result<(Self, FirstThread), Error> {
         socket.set_nonblocking(true)?;
         // SAFETY: a connected client socket is new input for the server's event set.
-        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
         unsafe {
             pipes::hitode_server_connected()
         };

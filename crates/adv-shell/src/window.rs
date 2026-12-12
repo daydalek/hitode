@@ -153,6 +153,11 @@ pub(crate) use macos::Projection;
 #[cfg(target_os = "macos")]
 pub use macos::{GameContainer, GameView, Window, initialize_dpi};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::GameView;
+
 #[cfg(mobile)]
 pub(crate) mod mobile;
 /// The guest dialog and menu data a mobile host's overlay draws and answers.

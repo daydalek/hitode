@@ -1,7 +1,7 @@
 //! Wine consumes the portable backend's discovered files and missing-family
 //! replacements, with real TrueType metadata and pixels from authored TrueType
 //! and CFF fonts.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use adv_runtime::wine::session::{Config, Host, SessionOptions, Stop};
 use std::{

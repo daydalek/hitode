@@ -109,7 +109,7 @@ impl UserServices {
     }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 mod bodies {
     use super::*;
     use adv_cpu::body::{EAX, Input, Mem, Ret, Stop};
@@ -329,5 +329,5 @@ mod bodies {
         Ok(Ret::from(1u32))
     }
 }
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 pub(super) use bodies::*;

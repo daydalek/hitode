@@ -278,12 +278,12 @@ pub(super) fn bodies() -> impl Iterator<Item = super::Body> {
         handler: super::resume_original,
         direct: Some(direct),
     });
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
     let files = files.chain(objects::bodies());
     files
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 mod objects {
     use super::*;
     use crate::ntsync;

@@ -1,5 +1,5 @@
 //! USER services use shared state and preserve the measured Windows behavior.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 #[path = "../../adv-nt/tests/common/mod.rs"]
 mod common;
 use adv_abi::Registry;

@@ -1,5 +1,5 @@
 //! Bundled OpenAL Soft streams through wineadvaudio's WASAPI path into the host mixer.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::fs::File;
 use std::io::Read;

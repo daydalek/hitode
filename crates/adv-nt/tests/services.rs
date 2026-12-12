@@ -1,4 +1,4 @@
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 //! Compare service bodies with the pinned guest implementations in isolated servers.
 mod common;
 #[allow(dead_code)]

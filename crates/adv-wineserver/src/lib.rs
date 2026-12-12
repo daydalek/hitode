@@ -16,7 +16,7 @@
 //! closing a client cache cannot reset an inherited handle's position.
 //!
 //! Apple and Android targets build the server; elsewhere the crate is empty.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -263,7 +263,7 @@ pub fn file_position(tid: u32, handle: u32) -> Option<Rc<Cell<i64>>> {
 }
 
 /// Close through the same handle table while the server is suspended.
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 pub fn close_handle(tid: u32, handle: u32) -> u32 {
     // SAFETY: the execution owner serializes clients and the in-process server.
     unsafe { hitode_server_close_handle(tid, handle) }

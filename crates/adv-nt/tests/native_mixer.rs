@@ -4,7 +4,7 @@ use adv_cpu::backend::{Guest, GuestExt, Prot};
 use adv_machine::{Clock, Machine, RunResult, layout::PARK_ADDR};
 use adv_nt::dispatch::Platform;
 use adv_pe::Pe;
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 use adv_wineserver as _;
 use std::path::{Path, PathBuf};
 #[path = "../src/native/mixer_layout.rs"]
@@ -831,7 +831,7 @@ fn classes(pe: &Pe, table: &str, inputs: u32, outputs: u32, kind: usize, ratio: 
     data
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 fn notifications(dist: &Path, pe: &Pe, image: &[u8], table: &str) {
     use adv_machine::{Env, Outcome};
     use adv_nt::server::{Connection, Link, Progress, Time};
@@ -1032,7 +1032,7 @@ fn notifications(dist: &Path, pe: &Pe, image: &[u8], table: &str) {
 }
 
 // spec: NAT-BODY-3, A64-CALL-6
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 #[test]
 fn mixer_notifications_use_machine_services() {
     let Some(dist) = dist() else { return };

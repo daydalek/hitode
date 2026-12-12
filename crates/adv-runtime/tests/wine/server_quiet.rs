@@ -86,6 +86,12 @@ fn unchanged_input_does_not_resume_server() {
             assert_eq!(libc::unshare(libc::CLONE_FS), 0);
             assert_eq!(libc::fchdir(directory.as_raw_fd()), 0);
         }
+        #[cfg(target_os = "linux")]
+        {
+            return UnixStream::connect(format!("/proc/self/fd/{}/socket", directory.as_raw_fd()))
+                .unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
         UnixStream::connect("socket").unwrap()
     })
     .join()

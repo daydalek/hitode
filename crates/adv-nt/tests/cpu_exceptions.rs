@@ -1,6 +1,6 @@
 //! CPU exceptions reach a vectored handler with the codes, addresses, saved
 //! EIPs and parameters measured on Windows 11 WoW64, on both engines.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 mod common;
 #[allow(dead_code)]

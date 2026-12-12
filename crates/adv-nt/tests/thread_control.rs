@@ -1,6 +1,6 @@
 //! The thread-control probe: a busy-wait on the tick count, and threads
 //! that are suspended, resumed and terminated by another.
-#![cfg(any(target_vendor = "apple", target_os = "android"))]
+#![cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
 
 mod common;
 
