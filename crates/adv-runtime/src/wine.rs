@@ -33,6 +33,7 @@ pub mod session;
 pub use adv_drv::codec;
 pub use adv_machine::text_records;
 mod sound;
+mod version;
 mod video;
 pub mod winmm;
 mod xaudio2;
@@ -68,6 +69,10 @@ const DDRAW_EXPORTS: [&str; 7] = [
 ];
 #[cfg(feature = "gpu")]
 const D3D9_EXPORTS: [&str; 1] = ["Direct3DCreate9"];
+/// Direct3D 8 is a dialect of the Direct3D 9 front, which owns its objects
+/// and their device contexts, so its image only exports the factory.
+#[cfg(feature = "gpu")]
+const D3D8_EXPORTS: [&str; 1] = ["Direct3DCreate8"];
 const GDI_IMPORTS: [&str; 4] = [
     "CreateCompatibleDC",
     "D3DKMTCreateDCFromMemory",
@@ -87,6 +92,7 @@ pub fn register(registry: &mut Registry) {
     class::register(registry);
     dmsynth::register(registry);
     sound::register(registry);
+    version::register(registry);
     video::register(registry);
     winmm::register(registry);
     xaudio2::register(registry);
@@ -160,6 +166,7 @@ pub fn install<B: Backend>(
     machine.ext.insert(Heap(heap));
     sound::install(machine, drive, allocator())?;
     dmsynth::install(machine, drive, allocator())?;
+    version::install(machine, drive)?;
     video::install(machine, drive)?;
     winmm::install(machine, drive)?;
     xaudio2::install(machine, drive)?;
@@ -167,6 +174,7 @@ pub fn install<B: Backend>(
     {
         adv_dx::d3d9::install(machine, d3d9_provider())?;
         install_image(machine, drive, D3D9, &D3D9_EXPORTS)?;
+        install_module(machine, drive, "d3d8.dll", &D3D8_EXPORTS, &[])?;
         install_modern_graphics(machine, drive)?;
     }
     let provider = adv_drv::Provider {
@@ -327,12 +335,21 @@ fn install_image<B: Backend>(
     image: usize,
     names: &[&str],
 ) -> Result<(), String> {
+    install_module(machine, drive, IMAGES[image], names, &[gdi_imports()])
+}
+fn install_module<B: Backend>(
+    machine: &mut Machine<B>,
+    drive: &Path,
+    module: &str,
+    names: &[&str],
+    imports: &[ImportModule],
+) -> Result<(), String> {
     let exports: Vec<_> = names
         .iter()
         .zip(1..)
         .map(|(&name, ordinal)| Export { name, ordinal })
         .collect();
-    let built = ModuleImage::build(machine, IMAGES[image], &exports, &[gdi_imports()])?;
+    let built = ModuleImage::build(machine, module, &exports, imports)?;
     adv_unix::builtin::install(drive, &built).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -467,16 +484,26 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
     adv_dx::d3d9::SurfaceProvider {
         allocator: allocator(),
         dc: memory_dc::<D3D9>(),
-        // Windowed devices only; full-screen modes come with display modes.
-        mode_changed: |_, _, _| Outcome::Return(0),
-        device_released: |_, _| {},
+        mode_changed: d3d9_window_mode,
+        device_released: |env, device| {
+            if let Some(windows) = env.ext.try_get_mut::<D3d9Fullscreen>() {
+                windows.0.remove(&device);
+            }
+        },
         display: |_| {
             let (width, height) = adv_drv::user::DESKTOP;
             (width, height, 60)
         },
         // win32u numbers monitors from 1, and the driver reports one.
         monitor: 1,
-        window: |ext, objects, hwnd| {
+        window: |ext, objects, hwnd, windowed_reset| {
+            if let Some(saved) = windowed_reset
+                .and_then(|owner| ext.try_get::<D3d9Fullscreen>()?.0.get(&owner))
+                .filter(|saved| saved.hwnd == hwnd && saved.needs_restore(ext))
+            {
+                let [left, top, right, bottom] = saved.windowed.client;
+                return Some(((right - left) as u32, (bottom - top) as u32));
+            }
             geometry(ext, objects, hwnd).map(|window| (window.width, window.height))
         },
         visible: |ext, _, hwnd, surface| {
@@ -528,6 +555,70 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             ext.try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()
                 .and_then(|vsync| vsync.phase(std::time::Instant::now()))
         },
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct D3d9Fullscreen(HashMap<u32, FullscreenWindow>);
+
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy)]
+struct FullscreenWindow {
+    hwnd: u32,
+    windowed: adv_drv::user::Window,
+    fullscreen: [i32; 4],
+}
+
+#[cfg(feature = "gpu")]
+impl FullscreenWindow {
+    fn needs_restore(self, ext: &adv_machine::Ext) -> bool {
+        // Keep any geometry the guest has already set for the window.
+        adv_drv::user::window(ext, self.hwnd).is_some_and(|window| window.outer == self.fullscreen)
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn d3d9_window_mode(
+    env: &mut Env<'_>,
+    device: u32,
+    parameters: adv_abi::types::D3DPRESENT_PARAMETERS,
+) -> Outcome {
+    let hwnd = parameters.hDeviceWindow;
+    let windowed = parameters.Windowed != 0;
+    let previous = env.ext.get_or_default::<D3d9Fullscreen>().0.remove(&device);
+    let enter = move |env: &mut Env<'_>, _| {
+        if windowed {
+            return Outcome::Return(0);
+        }
+        let Some(window) = adv_drv::user::window(env.ext, hwnd) else {
+            return Outcome::Return(0);
+        };
+        let fullscreen = window.outer_for_client([
+            0,
+            0,
+            parameters.BackBufferWidth as i32,
+            parameters.BackBufferHeight as i32,
+        ]);
+        let windowed = previous
+            .filter(|saved| saved.hwnd == hwnd)
+            .map_or(window, |saved| saved.windowed);
+        env.ext.get_mut::<D3d9Fullscreen>().0.insert(
+            device,
+            FullscreenWindow {
+                hwnd,
+                windowed,
+                fullscreen,
+            },
+        );
+        adv_drv::user::set_window_rect(env, hwnd, fullscreen, Box::new(|_, _| Outcome::Return(0)))
+    };
+    if let Some(saved) =
+        previous.filter(|saved| (windowed || saved.hwnd != hwnd) && saved.needs_restore(env.ext))
+    {
+        adv_drv::user::set_window_rect(env, saved.hwnd, saved.windowed.outer, Box::new(enter))
+    } else {
+        enter(env, adv_machine::Resume::Returned(0))
     }
 }
 

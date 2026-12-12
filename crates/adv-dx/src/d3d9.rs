@@ -31,6 +31,7 @@ mod call_tests;
 mod capabilities;
 mod creation;
 mod cursor;
+mod d3d8;
 mod dc;
 mod direct;
 mod dirty;
@@ -70,6 +71,8 @@ const IID_DEVICE: Iid = [
     0x96, 0x3b, 0x22, 0xd0, 0x7a, 0xbf, 0xfd, 0x43, 0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb,
 ];
 
+type WindowSizeQuery = fn(&Ext, &Objects, u32, Option<u32>) -> Option<(u32, u32)>;
+
 /// Thin assembly operations; no higher-layer payload is owned by this frontend.
 #[derive(Clone, Copy)]
 pub struct SurfaceProvider {
@@ -91,7 +94,8 @@ pub struct SurfaceProvider {
     pub repeat: fn(&mut Ext, u32) -> Result<u64, Error>,
     /// Shared serial includes other devices, GDI, DirectDraw and video fronts.
     pub presentation_serial: fn(&Ext) -> Option<u64>,
-    pub window: fn(&Ext, &Objects, u32) -> Option<(u32, u32)>,
+    /// Client size, or the size restored by a windowed reset of the named device.
+    pub window: WindowSizeQuery,
     pub visible: fn(&Ext, &Objects, u32, u32) -> Option<bool>,
     pub window_presented: fn(&Ext, u32),
     /// Host input policy: bypass refresh pacing while physical Ctrl is held.
@@ -110,9 +114,18 @@ pub struct SurfaceProvider {
     pub completed: fn(&mut Env<'_>, u64) -> Option<Outcome>,
 }
 
+/// The SDK generation whose interfaces a factory and its device hand out.
+/// Direct3D 8 objects are these host objects behind Direct3D 8 vtables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Dialect {
+    #[default]
+    D3D9,
+    D3D8,
+}
+
 type Id = ComIdentity<Payload>;
 enum Payload {
-    Factory,
+    Factory(Dialect),
     Device(Box<Device>),
     Resource(Resource),
     Buffer(buffers::Buffer),
@@ -123,6 +136,9 @@ enum Payload {
     Query(queries::Query),
 }
 struct Device {
+    dialect: Dialect,
+    /// Direct3D 8 shader and state block handles.
+    handles: d3d8::Handles,
     children: BTreeMap<u32, Id>,
     pointer: u32,
     factory: Id,
@@ -286,6 +302,7 @@ pub struct State {
     programs: programmable::ProgramCache,
     shader_cache: Option<std::path::PathBuf>,
     frames: FrameCounters,
+    raster_poll: pacing::RasterPoll,
     verify_frames: bool,
     shared: Rc<RefCell<SharedD3D9>>,
 }
@@ -512,6 +529,7 @@ pub fn register(registry: &mut Registry) {
     programmable::register(registry);
     swapchain::register(registry);
     queries::register(registry);
+    d3d8::register(registry);
     crate::refcounts::install(registry, "d3d9.dll");
 }
 
@@ -567,6 +585,7 @@ pub fn install<B: Backend>(
         }
         tables.insert(interface, table);
     }
+    d3d8::install(machine, &mut tables)?;
     let com = Com::new(&mut machine.sys.objects).ok_or("D3D9 COM namespace exhausted")?;
     machine.ext.insert(State {
         com,
@@ -588,6 +607,7 @@ pub fn install<B: Backend>(
         programs: programmable::ProgramCache::default(),
         shader_cache: None,
         frames: FrameCounters::default(),
+        raster_poll: pacing::RasterPoll::default(),
         verify_frames: std::env::var("ADV_VERIFY_FRAMES").as_deref() == Ok("1"),
         shared: Rc::new(RefCell::new(SharedD3D9::default())),
     });
@@ -679,12 +699,28 @@ fn child_owner(payload: &Payload) -> Option<Id> {
         _ => return None,
     })
 }
+/// The dialect an object's guest interfaces follow: its factory's or device's.
+fn dialect(env: &Env<'_>, payload: &Payload) -> Dialect {
+    match payload {
+        Payload::Factory(dialect) => *dialect,
+        Payload::Device(device) => device.dialect,
+        other => child_owner(other)
+            .and_then(
+                |owner| match com(env).get_identity(&env.sys.objects, owner) {
+                    Some(Payload::Device(device)) => Some(device.dialect),
+                    _ => None,
+                },
+            )
+            .unwrap_or_default(),
+    }
+}
 fn object(
     env: &mut Env<'_>,
     interface: &'static str,
     iid: Iid,
     payload: Payload,
 ) -> Option<(u32, Id)> {
+    let (interface, iid) = d3d8::face(dialect(env, &payload), interface, iid);
     let table = *env.ext.get::<State>().tables.get(interface)?;
     let pointer = alloc(env, 8)?;
     if env.cpu.write_u32(pointer, table).is_err() {
@@ -712,6 +748,14 @@ fn object(
         com(env).enable_guest(env, id);
     }
     Some((pointer, id))
+}
+/// Register a base interface of `id` under its dialect's IID.
+fn register_base(env: &mut Env<'_>, id: Id, iid: Iid, pointer: u32) -> bool {
+    let dialect = com(env)
+        .get_identity(&env.sys.objects, id)
+        .map_or_else(Dialect::default, |payload| dialect(env, payload));
+    let (_, iid) = d3d8::face(dialect, "", iid);
+    com(env).register_interface(&mut env.sys.objects, id, iid, pointer)
 }
 fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
     // Interfaces, not the payload's pointer field, name every registration.
@@ -757,6 +801,7 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
         if let Some(recording) = device.recording {
             shaders::stateblocks::release_snapshot(env, recording);
         }
+        d3d8::release_handles(env, device.handles);
         for binding in [texture, device.back_buffer, device.swap_chain]
             .into_iter()
             .flatten()
@@ -996,13 +1041,21 @@ fn create(env: &mut Env<'_>, version: u32) -> GuestPtr<()> {
     if !matches!(version, 31 | 32) {
         return GuestPtr::new(0);
     }
-    GuestPtr::new(object(env, "IDirect3D9", IID_FACTORY, Payload::Factory).map_or(0, |v| v.0))
+    GuestPtr::new(
+        object(
+            env,
+            "IDirect3D9",
+            IID_FACTORY,
+            Payload::Factory(Dialect::D3D9),
+        )
+        .map_or(0, |v| v.0),
+    )
 }
 #[win32(d3d9, name = "IDirect3D9::GetAdapterCount", level = implement)]
 fn adapter_count(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
     u32::from(matches!(
         com(env).get::<Payload>(&env.sys.objects, this.addr()),
-        Some(Payload::Factory)
+        Some(Payload::Factory(_))
     ))
 }
 #[win32(d3d9, name = "IDirect3DDevice9::GetDirect3D", level = implement)]
@@ -1015,7 +1068,7 @@ fn get_direct3d(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) ->
     };
     if !matches!(
         com(env).get_identity(&env.sys.objects, factory),
-        Some(Payload::Factory)
+        Some(Payload::Factory(_))
     ) {
         return INVALID;
     }
@@ -1118,6 +1171,7 @@ fn normalize(
     env: &Env<'_>,
     mut parameters: D3DPRESENT_PARAMETERS,
     focus: u32,
+    windowed_reset: Option<u32>,
 ) -> Result<D3DPRESENT_PARAMETERS, u32> {
     // COPY has one preserved back buffer and cannot use multisampling. Zero
     // count is the SDK spelling for one, normalized below for both swap effects.
@@ -1133,8 +1187,13 @@ fn normalize(
         parameters.hDeviceWindow = focus;
     }
     let provider = env.ext.get::<State>().provider;
-    let (width, height) =
-        (provider.window)(env.ext, &env.sys.objects, parameters.hDeviceWindow).ok_or(INVALID)?;
+    let (width, height) = (provider.window)(
+        env.ext,
+        &env.sys.objects,
+        parameters.hDeviceWindow,
+        windowed_reset,
+    )
+    .ok_or(INVALID)?;
     if parameters.BackBufferWidth == 0 {
         parameters.BackBufferWidth = width;
     }
@@ -1161,6 +1220,19 @@ fn create_device(
     parameters: GuestPtr<D3DPRESENT_PARAMETERS>,
     output: GuestPtr<u32>,
 ) -> Outcome {
+    let parameters = d3d8::Presentation::Nine(parameters);
+    create_device_from(env, this, adapter, kind, focus, flags, parameters, output)
+}
+fn create_device_from(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    adapter: u32,
+    kind: i32,
+    focus: Handle,
+    flags: u32,
+    parameters: d3d8::Presentation,
+    output: GuestPtr<u32>,
+) -> Outcome {
     if output.write(env.cpu, 0).is_err() {
         return Outcome::Return(INVALID);
     }
@@ -1169,7 +1241,7 @@ fn create_device(
     };
     if !matches!(
         com(env).get_identity(&env.sys.objects, factory),
-        Some(Payload::Factory)
+        Some(Payload::Factory(_))
     ) || adapter != 0
         || kind != 1
     {
@@ -1195,7 +1267,7 @@ fn create_device(
     let Ok(input) = parameters.read(env.cpu) else {
         return Outcome::Return(INVALID);
     };
-    let normalized = match normalize(env, input, focus.0) {
+    let normalized = match normalize(env, input, focus.0, None) {
         Ok(p) => p,
         Err(e) => {
             if e == UNAVAILABLE {
@@ -1206,14 +1278,7 @@ fn create_device(
             return Outcome::Return(e);
         }
     };
-    if adv_abi::guest::check_range(
-        env.cpu,
-        parameters.addr(),
-        std::mem::size_of::<D3DPRESENT_PARAMETERS>() as u32,
-        Prot::WRITE,
-    )
-    .is_err()
-    {
+    if !parameters.writable(env.cpu) {
         return Outcome::Return(INVALID);
     }
     let environment = match creation_environment(env.cpu, flags & 2 != 0) {
@@ -1272,11 +1337,20 @@ fn create_device(
             return Outcome::Return(OUT_OF_MEMORY);
         }
     };
-    let mut fixed =
-        fixed::CachedFixed::new(normalized.BackBufferWidth, normalized.BackBufferHeight);
+    let dialect = match com(env).get_identity(&env.sys.objects, factory) {
+        Some(Payload::Factory(dialect)) => *dialect,
+        _ => unreachable!("the factory was checked above"),
+    };
+    let mut fixed = fixed::CachedFixed::new(
+        dialect,
+        normalized.BackBufferWidth,
+        normalized.BackBufferHeight,
+    );
     fixed.auto_depth(normalized.EnableAutoDepthStencil != 0);
     let hot = Rc::new(RefCell::new(HotDevice::new(fixed)));
     let device = Device {
+        dialect,
+        handles: d3d8::Handles::default(),
         children: BTreeMap::new(),
         pointer: 0,
         factory,
@@ -1361,6 +1435,7 @@ fn create_device(
     if let Some(Payload::Device(device)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         device.depth_stencil = depth;
     }
+    depth::refresh_zbias(env, id);
     if let Some(environment) = environment
         && let Err(error) = env.cpu.set_fpu_environment(environment)
     {
@@ -1385,6 +1460,12 @@ fn create_device(
 fn device<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Device> {
     match com(env).get::<Payload>(&env.sys.objects, pointer)? {
         Payload::Device(d) => Some(d),
+        _ => None,
+    }
+}
+fn device_with_id<'a>(env: &'a Env<'_>, pointer: u32) -> Option<(Id, &'a Device)> {
+    match com(env).resolve_alias::<Payload>(&env.sys.objects, pointer)? {
+        (id, Payload::Device(d)) => Some((id, d)),
         _ => None,
     }
 }
@@ -1427,11 +1508,14 @@ fn reset(
     this: GuestPtr<()>,
     parameters: GuestPtr<D3DPRESENT_PARAMETERS>,
 ) -> Outcome {
+    reset_from(env, this, d3d8::Presentation::Nine(parameters))
+}
+fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentation) -> Outcome {
     if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr())
         && recording::has_work(env, id)
     {
         return recording::barrier(env, id, recording::Reason::Reset, move |env| {
-            reset(env, this, parameters)
+            reset_from(env, this, parameters)
         });
     }
     let Some(d) = device(env, this.addr()) else {
@@ -1457,29 +1541,29 @@ fn reset(
             && matches!(com.get_identity(&env.sys.objects, id),
                 Some(Payload::Resource(r)) if r.desc.Pool == 0)
     });
+    // Direct3D 8 state blocks are handles that survive Reset; a Direct3D 8
+    // Reset that cannot proceed reports the device lost, not an invalid call.
+    let dialect = d.dialect;
     if outstanding_default
         || buffers::has_outstanding_default(env, device_id)
-        || shaders::stateblocks::has_outstanding(env, device_id)
+        || dialect == Dialect::D3D9 && shaders::stateblocks::has_outstanding(env, device_id)
     {
         if let Some(Payload::Device(d)) = com.get_identity_mut(&mut env.sys.objects, device_id) {
             d.needs_reset = true;
         }
-        return Outcome::Return(INVALID);
+        return Outcome::Return(match dialect {
+            Dialect::D3D9 => INVALID,
+            Dialect::D3D8 => DEVICE_LOST,
+        });
     }
     let Ok(input) = parameters.read(env.cpu) else {
         return Outcome::Return(INVALID);
     };
-    if adv_abi::guest::check_range(
-        env.cpu,
-        parameters.addr(),
-        std::mem::size_of::<D3DPRESENT_PARAMETERS>() as u32,
-        Prot::WRITE,
-    )
-    .is_err()
-    {
+    if !parameters.writable(env.cpu) {
         return Outcome::Return(INVALID);
     }
-    let normalized = match normalize(env, input, focus) {
+    let windowed_reset = (input.Windowed != 0).then_some(this.addr());
+    let normalized = match normalize(env, input, focus, windowed_reset) {
         Ok(p) => p,
         Err(e) => return Outcome::Return(e),
     };
@@ -1563,11 +1647,15 @@ fn reset(
         d.creation.reset();
         let mut hot = d.hot.borrow_mut();
         hot.texture = None;
-        *hot.fixed =
-            fixed::state_map::defaults(normalized.BackBufferWidth, normalized.BackBufferHeight);
+        *hot.fixed = fixed::state_map::defaults(
+            d.dialect,
+            normalized.BackBufferWidth,
+            normalized.BackBufferHeight,
+        );
         hot.fixed.auto_depth(normalized.EnableAutoDepthStencil != 0);
     }
     depth::release_binding(env, old_depth);
+    depth::refresh_zbias(env, device_id);
     presentation::release(env, old_front);
     buffers::reset_bindings(env, device_id);
     shaders::reset_bindings(env, device_id);
@@ -1735,6 +1823,7 @@ fn execute_draw_clips(
 }
 fn completed(env: &mut Env<'_>, result: Completion) -> Outcome {
     if let Completion::Presented(serial, deadline) = result {
+        env.ext.get_mut::<State>().raster_poll.reset();
         let provider = env.ext.get::<State>().provider;
         if let Some(outcome) = (provider.completed)(env, serial) {
             return outcome;
@@ -2035,31 +2124,60 @@ fn present(
         return Outcome::Return(INVALID);
     }
     let surface = d.surface;
+    let visible_surface = if copy.is_some() {
+        d.front.unwrap_or(surface)
+    } else {
+        surface
+    };
     let previous = d.boundary;
     let provider = env.ext.get::<State>().provider;
-    let deadline = if (provider.guest_frame_wait)(env) {
-        None
+    let (deadline, next_boundary) = if (provider.guest_frame_wait)(env) {
+        (None, None)
     } else {
-        let occluded =
-            (provider.visible)(env.ext, &env.sys.objects, parameters.hDeviceWindow, surface)
-                .is_some_and(|visible| !visible);
-        match pacing::deadline(
-            env.sys.clock.now_us(),
-            parameters.PresentationInterval,
-            (provider.display)(env.ext).2,
-            occluded,
-            (provider.vsync)(env.ext),
-            previous,
-        ) {
-            Ok(deadline) => deadline,
-            Err(()) => return Outcome::Return(UNAVAILABLE),
+        let occluded = (provider.visible)(
+            env.ext,
+            &env.sys.objects,
+            parameters.hDeviceWindow,
+            visible_surface,
+        )
+        .is_some_and(|visible| !visible);
+        if parameters.PresentationInterval == 0x80000000 {
+            let cap_immediate = !occluded
+                && env.sys.has_frame_pacer()
+                && !env.sys.frame_pacer_input_held()
+                && !(provider.fast_forward)(env.ext);
+            if cap_immediate {
+                match pacing::immediate_slot(
+                    env.sys.clock.now_us(),
+                    (provider.display)(env.ext).2,
+                    (provider.vsync)(env.ext),
+                    previous,
+                ) {
+                    Ok(pair) => pair,
+                    Err(()) => return Outcome::Return(UNAVAILABLE),
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            match pacing::deadline(
+                env.sys.clock.now_us(),
+                parameters.PresentationInterval,
+                (provider.display)(env.ext).2,
+                occluded,
+                (provider.vsync)(env.ext),
+                previous,
+            ) {
+                Ok(deadline) => (deadline, deadline),
+                Err(()) => return Outcome::Return(UNAVAILABLE),
+            }
         }
     };
     let id = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
     if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
-        d.boundary = deadline;
+        d.boundary = next_boundary;
     }
     if device(env, this.addr()).unwrap().gpu_lost {
         return Outcome::Return(DEVICE_LOST);
@@ -2107,14 +2225,14 @@ fn swapchain_count(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
     u32::from(device(env, this.addr()).is_some())
 }
 #[win32(d3d9, name = "IDirect3DDevice9::GetRasterStatus", level = implement)]
-fn raster_status(
+pub(super) fn raster_status(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     swapchain: u32,
     output: GuestPtr<[u32; 2]>,
-) -> u32 {
+) -> Outcome {
     if device(env, this.addr()).is_none() {
-        return INVALID;
+        return Outcome::Return(INVALID);
     }
     if swapchain != 0 {
         adv_abi::warn_unavailable(
@@ -2122,7 +2240,7 @@ fn raster_status(
             "IDirect3DDevice9::GetRasterStatus",
             "only the implicit swap chain is supported",
         );
-        return UNAVAILABLE;
+        return Outcome::Return(UNAVAILABLE);
     }
     pacing::raster_status(env, output)
 }
@@ -2141,7 +2259,7 @@ fn validate_device(env: &mut Env<'_>, this: GuestPtr<()>, passes: GuestPtr<u32>)
                 )
                 .err(),
                 hot.texture.is_some()
-                    && crate::fixed::compact_stage_ops(&hot.fixed, fixed::state_map::RULES)
+                    && crate::fixed::compact_stage_ops(&hot.fixed, fixed::state_map::rules(&hot))
                         .is_none(),
             )
         } else {
@@ -2163,7 +2281,7 @@ fn validate_device(env: &mut Env<'_>, this: GuestPtr<()>, passes: GuestPtr<u32>)
     passes.write(env.cpu, 1).map_or(INVALID, |()| 0)
 }
 #[win32(d3d9, name = "IDirect3DDevice9::SetGammaRamp", level = implement)]
-fn set_gamma(
+pub(super) fn set_gamma(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     swapchain: u32,
@@ -2185,7 +2303,7 @@ fn set_gamma(
     }
 }
 #[win32(d3d9, name = "IDirect3DDevice9::GetGammaRamp", level = implement)]
-fn get_gamma(
+pub(super) fn get_gamma(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     swapchain: u32,

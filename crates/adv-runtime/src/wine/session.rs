@@ -12,6 +12,7 @@ mod files;
 mod fonts;
 mod host;
 mod installed;
+mod locale;
 mod probes;
 mod registry;
 pub mod saves;
@@ -36,7 +37,7 @@ pub use registry::{
 pub use saves::{
     AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, SaveAnchor,
     SaveEntryKind, SaveObservation, SaveTrackingContext, find_ci_child, is_known_save_dir_name,
-    is_safe_save_directory, normalize_nfc,
+    is_rollup_save_dir_name, is_safe_save_directory, normalize_nfc,
 };
 
 /// Whether the in-process Wine server has been started in this process.
@@ -102,6 +103,8 @@ pub struct SessionOptions {
     pub font_files: Vec<PathBuf>,
     pub cdroms: Vec<(char, PathBuf)>,
     pub install_dir: Option<PathBuf>,
+    /// The command line after the game executable when it starts normally.
+    pub main_arguments: String,
     /// Started instead of [`Config::exe`], on the same drives and prefix.
     pub program: Option<Program>,
     /// Host files the guest reads with these contents instead; the files
@@ -184,6 +187,7 @@ pub struct Session {
     shared: Shared,
     settings: Settings,
     fonts: fonts::Fonts,
+    regional: locale::RegionalState,
     finished: Option<u32>,
     idle: BTreeMap<i32, Option<u64>>,
     foreground: i32,
@@ -196,6 +200,12 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Err(error) = self
+            .regional
+            .restore(&self.shared, &mut self.machine.sys.clock)
+        {
+            eprintln!("{error}");
+        }
         if let Err(error) = self.fonts.restore(&mut self.machine) {
             eprintln!("{error}");
         }
@@ -272,6 +282,7 @@ struct Trace<'a, 'b> {
     parked: &'b mut BTreeMap<i32, Machine<Cpu>>,
     signals: &'b mut Vec<(i32, i32, i32)>,
     mounts: &'b adv_nt::file::volume::Mounts,
+    touched_other: bool,
 }
 impl adv_wineserver::Tracing for Trace<'_, '_> {
     fn read_file(
@@ -292,6 +303,7 @@ impl adv_wineserver::Tracing for Trace<'_, '_> {
         let cpu = if pid == self.active {
             self.cpu.as_deref_mut()
         } else {
+            self.touched_other = true;
             self.parked
                 .get_mut(&pid)
                 .map(|m| &mut m.cpu as &mut dyn Guest)
@@ -310,6 +322,7 @@ impl adv_wineserver::Tracing for Trace<'_, '_> {
         let cpu = if pid == self.active {
             self.cpu.as_deref_mut()
         } else {
+            self.touched_other = true;
             self.parked
                 .get_mut(&pid)
                 .map(|m| &mut m.cpu as &mut dyn Guest)
@@ -365,16 +378,20 @@ impl Shared {
             ..
         } = &mut *driver;
         clock.0.set(time);
-        let state = server.step_with_tracing(
-            clock,
-            &mut Trace {
-                active: self.id.get(),
-                cpu,
-                parked,
-                signals,
-                mounts,
-            },
-        );
+        let mut trace = Trace {
+            active: self.id.get(),
+            cpu,
+            parked,
+            signals,
+            mounts,
+            touched_other: false,
+        };
+        let state = server.step_with_tracing(clock, &mut trace);
+        if trace.touched_other
+            && let Some(cpu) = trace.cpu
+        {
+            let _ = cpu.attach_memory();
+        }
         *input = server.input_generation();
         *generation += 1;
         *guest_deadline = match state {
@@ -627,6 +644,16 @@ fn run(
         if now >= until || presented(machine) {
             return Stop::Paused;
         }
+        if machine
+            .ext
+            .get::<Shared>()
+            .driver
+            .borrow()
+            .server
+            .kernel_ready()
+        {
+            let _ = machine.visit_context(None, adv_nt::server::run);
+        }
         let step = Instant::now();
         let result = machine.run_slice(Duration::from_millis(10));
         if let Some(metrics) = metrics.as_deref_mut() {
@@ -833,7 +860,7 @@ impl Session {
             &audio,
         )?;
 
-        let mut fonts = host.fonts.prepare(&config, &drive, options)?;
+        let mut fonts = host.fonts.prepare(&config, &prefix, options)?;
         let config = process_config;
         let mut machine = new_machine(&config, &drive, clock, &wake, &audio)?;
         machine.ext.insert(prepared.mounts);
@@ -885,11 +912,14 @@ impl Session {
             Box::new(shared.clone()),
         )
         .map_err(|e| e.to_string())?;
+        let mut regional = locale::RegionalState::new(config.locale);
         let configured = fonts
             .install(&mut machine)
             .and_then(|_| fonts.apply(&mut machine))
+            .and_then(|_| regional.apply(&mut machine))
             .and_then(|_| super::xaudio2::activate(&mut machine, started.main));
         if let Err(error) = configured {
+            let _ = regional.restore(&shared, &mut machine.sys.clock);
             fonts.restore(&mut machine)?;
             return Err(error);
         }
@@ -928,6 +958,7 @@ impl Session {
             audio,
             metrics: ControlMetrics::default(),
             fonts,
+            regional,
             foreground: shared.id.get(),
             schedule_cursor: shared.id.get(),
             next_process: None,
@@ -1026,6 +1057,13 @@ impl Session {
                 && let Err(error) = self.spawn_children()
             {
                 return Stop::Failed(error);
+            }
+            // Kernel readiness wakes the session even while guest threads stay
+            // ready; step the server now so ready descriptors are neither
+            // delayed nor left undrained across slices (SRV-EVENT-2).
+            if self.shared.driver.borrow().server.kernel_ready() {
+                let _ = self.machine.visit_context(None, adv_nt::server::run);
+                check_delivery = true;
             }
             if std::mem::replace(&mut check_delivery, true)
                 && let Err(error) = self.deliver()
@@ -1530,6 +1568,19 @@ impl Session {
         wparam: u32,
         lparam: u32,
     ) -> Result<(), String> {
+        self.input_at_queued(pointer, message, wparam, lparam)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::input_at`], returning `true` when an input event was
+    /// actually queued into `adv_drv` for `ProcessEvents`.
+    pub fn input_at_queued(
+        &mut self,
+        pointer: crate::Pointer,
+        message: u32,
+        wparam: u32,
+        lparam: u32,
+    ) -> Result<bool, String> {
         self.machine.sys.schedule_trace.event(
             "input",
             0,
@@ -1545,13 +1596,33 @@ impl Session {
                 .machine
                 .visit_context(None, |env| adv_dx::dxgi::alt_enter(env, window))?
         {
-            return self.poke();
+            self.poke()?;
+            return Ok(false);
         }
         let restoring = matches!((message, wparam), (5, 0) | (0x201 | 0x204, _));
-        if !(restoring && project::restore(&mut self.machine.ext)) {
-            adv_drv::user::input::post(&mut self.machine.ext, pointer, message, wparam, lparam)?;
-        }
-        self.poke()
+        let queued = if !(restoring && project::restore(&mut self.machine.ext)) {
+            adv_drv::user::input::post_queued(
+                &mut self.machine.ext,
+                pointer,
+                message,
+                wparam,
+                lparam,
+            )?
+        } else {
+            false
+        };
+        self.poke()?;
+        Ok(queued)
+    }
+
+    /// Whether a queued `WM_MOUSEMOVE` has not yet been drained by `ProcessEvents`.
+    pub fn mouse_move_pending(&self) -> bool {
+        adv_drv::user::input::mouse_move_pending(&self.machine.ext)
+    }
+
+    /// Whether a queued mouse-button input has not yet been drained by `ProcessEvents`.
+    pub fn mouse_button_pending(&self) -> bool {
+        adv_drv::user::input::mouse_button_pending(&self.machine.ext)
     }
 
     /// Wake the guest for what the driver queued.
@@ -1576,6 +1647,14 @@ impl Session {
     pub fn release_input(&mut self) -> usize {
         let released = adv_drv::user::input::release(&mut self.machine.ext);
         if self.poke().is_ok() { released } else { 0 }
+    }
+
+    /// Deliver releases consumed by the host popup before answering it.
+    pub fn release_mouse_buttons(&mut self, popup: u32, pressed: u32) -> Result<(), String> {
+        if adv_drv::user::input::release_mouse_buttons(&mut self.machine.ext, popup, pressed)? {
+            self.poke()?;
+        }
+        Ok(())
     }
 
     /// Ask the presented window to close.

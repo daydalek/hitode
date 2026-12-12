@@ -2,7 +2,7 @@
 use super::*;
 use adv_abi::types::D3DDISPLAYMODE;
 
-const IID_SWAP_CHAIN: Iid = [
+pub(super) const IID_SWAP_CHAIN: Iid = [
     0xf2, 0x50, 0x49, 0x79, 0xfc, 0xad, 0x8a, 0x45, 0x90, 0x5e, 0x10, 0xa1, 0x0b, 0x0b, 0x50, 0x3b,
 ];
 
@@ -95,7 +95,7 @@ fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>)
     0
 }
 #[win32(d3d9, name = "IDirect3DDevice9::CreateAdditionalSwapChain", level = implement)]
-fn additional(
+pub(super) fn additional(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     _parameters: GuestPtr<D3DPRESENT_PARAMETERS>,
@@ -112,7 +112,7 @@ fn additional(
     UNAVAILABLE
 }
 #[win32(d3d9, name = "IDirect3DSwapChain9::Present", level = implement)]
-fn chain_present(
+pub(super) fn chain_present(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     source: GuestPtr<RECT>,
@@ -167,9 +167,9 @@ fn parameters(
     output.write(env.cpu, value).map_or(INVALID, |()| 0)
 }
 #[win32(d3d9, name = "IDirect3DSwapChain9::GetRasterStatus", level = implement)]
-fn raster(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<[u32; 2]>) -> u32 {
+fn raster(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<[u32; 2]>) -> Outcome {
     if owner(env, this.addr()).is_none() {
-        return INVALID;
+        return Outcome::Return(INVALID);
     }
     pacing::raster_status(env, output)
 }

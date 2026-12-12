@@ -7,10 +7,12 @@ use std::sync::{Arc, atomic::Ordering};
 use adv_abi::{Conv, Registry};
 use adv_cpu::backend::{Backend, GuestExt};
 use adv_device::xaudio2::{self as device, Command};
-use adv_machine::{Env, Machine, Object, Outcome, Wait};
+use adv_machine::{CtxId, Env, Machine, Object, Outcome, Wait};
 
 pub const MODULES: [&str; 3] = ["xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll"];
 const INVALID: u32 = 0x8896_0001;
+const STATE_POLL_READS: u32 = 16;
+const STATE_POLL_TICK_US: u64 = 1000;
 const IUNKNOWN: [u8; 16] = adv_abi::com::IUNKNOWN;
 const ICLASSFACTORY: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const CLASSES: [[u8; 16]; 4] = [
@@ -139,8 +141,12 @@ struct Voice {
 struct Submitted {
     token: u32,
     descriptor: [u32; 9],
-    data: Vec<u8>,
+    data: SubmittedData,
     wma: Vec<u8>,
+}
+enum SubmittedData {
+    Owned(Vec<u8>),
+    LoopingPcm(Arc<device::LoopingPcm>),
 }
 #[derive(Clone, Copy)]
 enum Effect {
@@ -161,8 +167,50 @@ struct State {
     callbacks: VecDeque<device::Callback>,
     next_buffer: u32,
     next_generation: u64,
+    next_pcm_refresh: u64,
     pending_callbacks: VecDeque<device::Callback>,
     worker_started: bool,
+    voice_state_poll: Option<VoiceStatePoll>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VoiceStateRead {
+    context: CtxId,
+    caller: u32,
+    voice: u64,
+    output: u32,
+    fields: usize,
+    words: [u32; 4],
+}
+
+struct VoiceStatePoll {
+    read: VoiceStateRead,
+    call: u64,
+    tick: u64,
+    repeats: u32,
+}
+
+// spec: WINE-XAUDIO-6
+fn voice_poll_deadline(
+    last: &mut Option<VoiceStatePoll>,
+    read: VoiceStateRead,
+    call: u64,
+    now: u64,
+) -> Option<u64> {
+    let tick = now / STATE_POLL_TICK_US;
+    let repeats = match last {
+        Some(last) if last.read == read && last.call + 1 == call && last.tick == tick => {
+            last.repeats + 1
+        }
+        _ => 1,
+    };
+    *last = Some(VoiceStatePoll {
+        read,
+        call,
+        tick,
+        repeats,
+    });
+    (repeats >= STATE_POLL_READS).then_some((tick + 1) * STATE_POLL_TICK_US)
 }
 
 pub fn register(registry: &mut Registry) {
@@ -1254,6 +1302,56 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
     )
 }
 
+fn voice_state_words(state: &device::State, fields: usize) -> [u32; 4] {
+    let count = state.queued.load(Ordering::Acquire);
+    let context = state.context.load(Ordering::Acquire);
+    let samples = if fields == 4 {
+        state.samples.load(Ordering::Acquire)
+    } else {
+        0
+    };
+    [context, count, samples as u32, (samples >> 32) as u32]
+}
+
+fn get_voice_state(env: &mut Env<'_>, this: u32, version: usize) -> Outcome {
+    let output = env.arg(1);
+    let fields = if version > 0 && env.arg(2) & 0x100 != 0 {
+        2
+    } else {
+        4
+    };
+    let voice = &env.ext.get::<State>().voices[&this];
+    let words = voice_state_words(&voice.state, fields);
+    if !env.sys.clock.is_virtual() {
+        let read = VoiceStateRead {
+            context: env.context,
+            caller: env.caller(),
+            voice: voice.generation,
+            output,
+            fields,
+            words,
+        };
+        let now = env.sys.clock.now_us();
+        let state = env.ext.get_mut::<State>();
+        if let Some(deadline) =
+            voice_poll_deadline(&mut state.voice_state_poll, read, env.sys.host_calls, now)
+        {
+            // Repeated identical reads have caught up with device time. Park just
+            // this caller and read the live state again when it resumes.
+            let shared = state.voices[&this].state.clone();
+            return Outcome::Block {
+                wait: Wait::Until(deadline),
+                then: Box::new(move |env, _| {
+                    let words = voice_state_words(&shared, fields);
+                    finish(put(env, output, &words[..fields]).map(|()| 0))
+                }),
+                allow_time_skip: false,
+            };
+        }
+    }
+    finish(put(env, output, &words[..fields]).map(|()| 0))
+}
+
 fn voice_method(env: &mut Env<'_>) -> Outcome {
     let (version, index) = data(env);
     let this = env.arg(0);
@@ -1262,6 +1360,9 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
     };
     let (engine, original) = (voice.engine, voice.original);
     let is_fallback = env.ext.get::<State>().engines[&engine].fallback;
+    if !is_fallback && index == 25 {
+        return get_voice_state(env, this, version);
+    }
     let argc = if version == 0 && index == 25 {
         2
     } else {
@@ -1342,24 +1443,6 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
                 return finish(put(env, args[4], &matrix).map(|()| 0));
             }
             21 => return submit(env, this, &args),
-            25 => {
-                let state = voice.state.clone();
-                let out = args[1];
-                let count = state.queued.load(Ordering::Acquire);
-                let context = state.context.load(Ordering::Acquire);
-                if version > 0 && args[2] & 0x100 != 0 {
-                    return finish(put(env, out, &[context, count]).map(|()| 0));
-                }
-                let samples = state.samples.load(Ordering::Acquire);
-                return finish(
-                    put(
-                        env,
-                        out,
-                        &[context, count, samples as u32, (samples >> 32) as u32],
-                    )
-                    .map(|()| 0),
-                );
-            }
             27 => {
                 let ratio = voice.ratio;
                 return finish(write(env, args[1], ratio.to_bits()).map(|()| 0));
@@ -1780,13 +1863,24 @@ fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
             loop_begin = 0;
             loop_end = end;
         }
-        let buffer = device::Buffer::new(
+        let mut buffer = device::Buffer::new(
             samples,
             descriptor[8],
             [begin, end],
             [loop_begin, loop_end, loops],
             descriptor[0] & 0x40 != 0,
         );
+        let data = if loops != 0
+            && wma.is_empty()
+            && let Some(format) = voice
+                .decoder
+                .as_ref()
+                .and_then(device::SourceDecoder::pcm_format)
+        {
+            SubmittedData::LoopingPcm(buffer.share_looping_pcm(format, voice.channels))
+        } else {
+            SubmittedData::Owned(data)
+        };
         Ok(Some((
             voice.engine,
             buffer,
@@ -1856,13 +1950,20 @@ fn replay(env: &mut Env<'_>, engine: u32, mut voices: VecDeque<u32>, then: Then)
             continue;
         };
         let prepared = (|| {
-            let data = alloc(env, record.data.len() as u32)?;
-            env.cpu
-                .write(data, &record.data)
-                .map_err(|e| e.to_string())?;
-            let desc = alloc(env, 44 + record.wma.len() as u32)?;
             let mut descriptor = record.descriptor;
-            descriptor[2] = data;
+            if let SubmittedData::Owned(bytes) = &record.data {
+                let data = alloc(env, bytes.len() as u32)?;
+                env.cpu.write(data, bytes).map_err(|e| e.to_string())?;
+                descriptor[2] = data;
+                env.ext
+                    .get_mut::<State>()
+                    .voices
+                    .get_mut(&voice)
+                    .unwrap()
+                    .fallback_allocations
+                    .push(data);
+            }
+            let desc = alloc(env, 44 + record.wma.len() as u32)?;
             put(env, desc, &descriptor)?;
             let wma = if record.wma.is_empty() {
                 0
@@ -1879,7 +1980,7 @@ fn replay(env: &mut Env<'_>, engine: u32, mut voices: VecDeque<u32>, then: Then)
                 .get_mut(&voice)
                 .unwrap()
                 .fallback_allocations
-                .extend([data, desc]);
+                .push(desc);
             Ok((desc, wma))
         })();
         let (desc, wma) = match prepared {
@@ -1970,6 +2071,29 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
             }
         }
         deadline = Some(now + 10_000);
+    }
+    let refresh = now >= state.next_pcm_refresh;
+    if refresh {
+        state.next_pcm_refresh = now + 10_000;
+    }
+    for voice in state.voices.values().filter(|voice| voice.playing) {
+        let engine = &state.engines[&voice.engine];
+        if engine.fallback || !engine.running {
+            continue;
+        }
+        if let Some(buffer) = voice.buffers.front()
+            && let SubmittedData::LoopingPcm(pcm) = &buffer.data
+        {
+            if refresh {
+                pcm.refresh(voice.rate, voice.ratio, |offset, bytes| {
+                    machine
+                        .cpu
+                        .read(buffer.descriptor[2] + offset, bytes)
+                        .is_ok()
+                });
+            }
+            deadline = Some(state.next_pcm_refresh);
+        }
     }
     let mut ready = VecDeque::new();
     let mut pending = VecDeque::new();
@@ -2168,5 +2292,66 @@ fn apply_cache(env: &mut Env<'_>, change: Command) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: WINE-XAUDIO-6
+    #[test]
+    fn identical_consecutive_state_reads_only_wait_within_the_same_tick() {
+        let read = VoiceStateRead {
+            context: 1,
+            caller: 0x1000,
+            voice: 2,
+            output: 0x2000,
+            fields: 4,
+            words: [0, 1, 320, 0],
+        };
+        let mut last = None;
+        for call in 1..u64::from(STATE_POLL_READS) {
+            assert_eq!(voice_poll_deadline(&mut last, read, call, 1020), None);
+        }
+        let call = u64::from(STATE_POLL_READS);
+        assert_eq!(voice_poll_deadline(&mut last, read, call, 1999), Some(2000));
+        assert_eq!(voice_poll_deadline(&mut last, read, call + 1, 2000), None);
+
+        for different in [
+            VoiceStateRead { context: 3, ..read },
+            VoiceStateRead {
+                caller: 0x1010,
+                ..read
+            },
+            VoiceStateRead { voice: 4, ..read },
+            VoiceStateRead {
+                output: 0x2010,
+                ..read
+            },
+            VoiceStateRead { fields: 2, ..read },
+            VoiceStateRead {
+                words: [0, 1, 321, 0],
+                ..read
+            },
+        ] {
+            last = Some(VoiceStatePoll {
+                read,
+                call,
+                tick: 1,
+                repeats: STATE_POLL_READS,
+            });
+            assert_eq!(
+                voice_poll_deadline(&mut last, different, call + 1, 1100),
+                None
+            );
+        }
+        last = Some(VoiceStatePoll {
+            read,
+            call,
+            tick: 1,
+            repeats: STATE_POLL_READS,
+        });
+        assert_eq!(voice_poll_deadline(&mut last, read, call + 2, 1100), None);
     }
 }

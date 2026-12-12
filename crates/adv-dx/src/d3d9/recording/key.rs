@@ -119,6 +119,20 @@ pub(super) struct Bindings {
     pub(super) output: [Option<Content>; 3],
     pub(super) samples: Vec<Content>,
 }
+pub(super) fn binding_matches(d: &Device) -> bool {
+    let hot = d.hot.borrow();
+    let signature = (
+        d.render_target.or(d.back_buffer),
+        d.depth_stencil,
+        hot.versions[12],
+        hot.target_version,
+    );
+    d.frame
+        .binding_cache
+        .as_ref()
+        .is_some_and(|b| b.signature == signature)
+}
+
 pub(super) fn bind(env: &mut Env<'_>, owner: Id) -> Result<(), u32> {
     #[cfg(feature = "d3d9-counters")]
     lookup(1);
@@ -370,7 +384,10 @@ fn prepare_checked(
                     .map(|n| n as u32),
                 _ => None,
             };
-            write(content(env, resources[1], level, 0), false);
+            write(
+                content(env, resources[1], level, 0),
+                format::covers(*region, &destination.image),
+            );
             reads.push(content(env, resources[0], None, 0));
             (
                 2u8,

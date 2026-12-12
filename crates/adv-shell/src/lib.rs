@@ -17,9 +17,9 @@ pub use adv_runtime::system_font_families;
 pub use adv_runtime::wine::session::{
     AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, RegistryReport,
     RegistryTree, RegistryValue, SaveAnchor, SaveEntryKind, SaveObservation, decode_codepage_text,
-    find_ci_child, is_known_save_dir_name, is_safe_save_directory, normalize_nfc,
-    notify_names_changed as wine_names_changed, server_started as wine_server_started,
-    validate_save_registry_root,
+    find_ci_child, is_known_save_dir_name, is_rollup_save_dir_name, is_safe_save_directory,
+    normalize_nfc, notify_names_changed as wine_names_changed,
+    server_started as wine_server_started, validate_save_registry_root,
 };
 #[cfg(host_view)]
 pub use execution::Execution;
@@ -247,6 +247,8 @@ pub struct Options {
     row_batching: bool,
     /// The game; none when only a program such as a disc's setup runs.
     exe: Option<PathBuf>,
+    /// The command line after the game executable when it starts normally.
+    pub main_arguments: String,
     /// Started instead of the game.
     pub program: Option<Program>,
     /// The program's console; none leaves its standard handles empty.
@@ -535,6 +537,7 @@ impl Options {
             row_workers: None,
             row_batching: true,
             exe,
+            main_arguments: String::new(),
             program: None,
             console: None,
             data_dir,

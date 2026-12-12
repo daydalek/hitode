@@ -147,7 +147,7 @@ pub(super) fn active(env: &Env<'_>, pointer: u32) -> bool {
             || fixed_core::features(
                 &hot.fixed,
                 fixed::layout(env, pointer).ok().map(|l| l.transformed),
-                fixed::state_map::RULES,
+                fixed::state_map::rules(&hot),
             ) != 0
             || !matches!(
                 fixed::second_stage(
@@ -206,30 +206,10 @@ fn inputs(env: &Env<'_>, pointer: u32, vs: &Shader) -> Result<Vec<Input>, u32> {
         };
         decl.elements.clone()
     } else {
-        let layout = fixed::Layout::from_fvf(hot.fixed.fvf).ok_or(UNAVAILABLE)?;
-        if layout.transformed {
-            return Err(INVALID);
+        if hot.fixed.fvf == 0 {
+            return Err(UNAVAILABLE);
         }
-        let mut v = vec![[
-            0,
-            0,
-            layout.position as u8,
-            (layout.position >> 8) as u8,
-            2,
-            0,
-            0,
-            0,
-        ]];
-        if let Some(o) = layout.color {
-            v.push([0, 0, o as u8, (o >> 8) as u8, 4, 0, 10, 0]);
-        }
-        for (n, coordinate) in layout.texcoords.iter().enumerate() {
-            if let Some((_, o, dimensions)) = *coordinate {
-                v.push([0, 0, o as u8, (o >> 8) as u8, dimensions - 1, 0, 5, n as u8]);
-            }
-        }
-        v.push([255, 0, 0, 0, 17, 0, 0, 0]);
-        v
+        super::declaration::fvf_elements(hot.fixed.fvf)
     };
     declaration_inputs(&elements, vs)
 }
@@ -420,7 +400,7 @@ fn prepare_checked(
         && (fixed_core::features(
             &hot.fixed,
             Some(layout.transformed),
-            fixed::state_map::RULES,
+            fixed::state_map::rules(&hot),
         ) != 0
             || layout.specular.is_some())
     {

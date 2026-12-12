@@ -5,10 +5,10 @@ use adv_device::surface::Rect;
 pub(super) const IID_RESOURCE: Iid = [
     0x5d, 0xc0, 0xee, 5, 0x7d, 0x8f, 0x62, 0x43, 0xb9, 0x99, 0xd1, 0xba, 0xf3, 0x57, 0xc7, 4,
 ];
-const IID_BASE_TEXTURE: Iid = [
+pub(super) const IID_BASE_TEXTURE: Iid = [
     0x7e, 0xa8, 0x0c, 0x58, 0x3c, 0x1d, 0x54, 0x4d, 0x99, 0x1d, 0xb7, 0xd3, 0xe3, 0xc2, 0x98, 0xce,
 ];
-const IID_TEXTURE: Iid = [
+pub(super) const IID_TEXTURE: Iid = [
     0x27, 0x12, 0xc3, 0x85, 0xe5, 0x3d, 0, 0x4f, 0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5,
 ];
 pub(super) const IID_SURFACE: Iid = [
@@ -31,6 +31,10 @@ pub(super) struct Resource {
     /// CPU access requested for a standalone render target.
     pub lockable: bool,
     pub lock: Option<Lock>,
+    /// For `default_offscreen` surfaces: full-surface CPU baseline matching the
+    /// GPU image and `self.storage`, allowing readback-free locks and tile-diff
+    /// partial uploads on unlock.
+    pub offscreen_shadow: Option<Vec<u8>>,
     /// Texture levels borrow the parent's storage and delegate public counts.
     pub container: Option<Id>,
     /// The texture owns all level storage and interface metadata. Borrowed
@@ -102,6 +106,7 @@ impl Resource {
             owns_surface: false,
             lockable: false,
             lock: None,
+            offscreen_shadow: None,
             container: None,
             levels: Vec::new(),
             level: 0,
@@ -258,6 +263,7 @@ fn texture_surface(
             owns_surface: false,
             lockable: false,
             lock: None,
+            offscreen_shadow: None,
             container: Some(container),
             levels: Vec::new(),
             level,
@@ -276,7 +282,7 @@ fn texture_surface(
         if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
             r.pointer = pointer;
         }
-        assert!(com(env).register_interface(&mut env.sys.objects, id, IID_RESOURCE, pointer));
+        assert!(register_base(env, id, IID_RESOURCE, pointer));
         if !com(env).retain_internal(&mut env.sys.objects, id) {
             if let Some(released) = com(env).release_identity(&mut env.sys.objects, id)
                 && let Some(dead) = released.destroyed
@@ -460,9 +466,9 @@ pub(super) fn make(env: &mut Env<'_>, mut r: Resource) -> Option<(u32, Id)> {
     if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         r.pointer = pointer;
     }
-    assert!(com(env).register_interface(&mut env.sys.objects, id, IID_RESOURCE, pointer));
+    assert!(register_base(env, id, IID_RESOURCE, pointer));
     if interface == "IDirect3DTexture9" {
-        assert!(com(env).register_interface(&mut env.sys.objects, id, IID_BASE_TEXTURE, pointer));
+        assert!(register_base(env, id, IID_BASE_TEXTURE, pointer));
     }
     Some((pointer, id))
 }
@@ -495,6 +501,7 @@ pub(super) fn implicit_back_buffer(
             owns_surface,
             lockable: false,
             lock: None,
+            offscreen_shadow: None,
             container: None,
             levels: Vec::new(),
             level: 0,
@@ -615,7 +622,8 @@ pub(super) fn create_texture(
         || !format::is_supported_texture(format)
         || !(0..=3).contains(&pool)
         || usage & !(1 | 0x200) != 0
-        || (pool != 0 && usage != 0)
+        || (pool != 0 && usage & 1 != 0)
+        || (pool == 1 && usage & 0x200 != 0)
         || (usage & 1 != 0 && usage & 0x200 != 0)
         || (sampled_only && usage & 1 != 0)
     {
@@ -648,6 +656,7 @@ pub(super) fn create_texture(
     };
     // SYSTEMMEM/SCRATCH are guest storage, never sampleable GPU copies. The
     // default and managed pools retain one texture with shared mip views.
+    let mut initial_targets = Vec::new();
     if pool < 2 {
         let target = match env.ext.get::<State>().gpu.as_ref() {
             Some(g) if usage & 1 != 0 => g.target_levels(width, height, levels.len() as u32),
@@ -680,6 +689,9 @@ pub(super) fn create_texture(
             } else {
                 target.mip_level(index as u32).unwrap()
             };
+            if usage & 1 != 0 {
+                initial_targets.push(view.clone());
+            }
             match (provider.insert)(env.ext, view) {
                 Ok(surface) => levels[index].surface = Some(surface),
                 Err(_) => {
@@ -724,6 +736,7 @@ pub(super) fn create_texture(
             owns_surface: pool < 2,
             lockable: false,
             lock: None,
+            offscreen_shadow: None,
             container: None,
             levels,
             level: 0,
@@ -738,7 +751,7 @@ pub(super) fn create_texture(
         release(env, pointer);
         return Outcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    targets::clear_initial(env, device, initial_targets)
 }
 /// A full 4096-square ARGB mip chain, the largest texture the caps advertise.
 const CHAIN_BYTES: u32 = 89_478_484;
@@ -1820,6 +1833,7 @@ mod tests {
                 owns_surface: false,
                 lockable: false,
                 lock: None,
+                offscreen_shadow: None,
                 container: None,
                 levels: level_layout(
                     D3DSURFACE_DESC {
@@ -1926,6 +1940,7 @@ mod tests {
                 owns_surface: false,
                 lockable: false,
                 lock: None,
+                offscreen_shadow: None,
                 container: None,
                 levels: Vec::new(),
                 level: 0,

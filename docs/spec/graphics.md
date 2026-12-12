@@ -179,6 +179,48 @@ A Flip of a chain with a recorded target presents. So does a Blt or BltFast of a
 Draw identities change with every CPU write to sampled textures and their mip levels. A frame repeating the previous one skips execution once every chain image holds it. A Flip then also skips the exchange and publication.
 Damage is unknown when a Flip frame does not begin by overwriting its whole target, or writes another chain member. It is also unknown after a CPU write to a surface with damage history or to a chain member.
 
+## Direct3D 8
+
+Direct3D 8 is a dialect of the Direct3D 9 front: the same objects answer the
+Direct3D 8 interfaces, and only the calls whose words or meaning differ have
+their own handlers.
+
+### GFX-D3D8-1 Factory, identity and slots
+
+**Rule**: `Direct3DCreate8` MUST accept SDK versions 120 and 220, and its objects MUST answer only the Direct3D 8 interface IDs. Every Direct3D 8 slot MUST have a handler, and a slot with the Direct3D 9 method's stack words and meaning MUST use that handler. Device caps MUST be the Direct3D 9 caps prefix, capped at vs.1.1, ps.1.4 and 96 vertex shader constants.
+A compressed texture's top level MUST hold whole blocks. A level's reported Size MUST be its rows at a pitch aligned to four bytes.
+**Verification**: Test
+**Basis**: d3d8.h (mingw-w64); Windows 11 d3d8.dll dialect probe
+
+### GFX-D3D8-2 Shaders and state blocks
+
+**Rule**: A vertex shader handle MUST bind a declaration, an optional shader and the declaration's constants, which load together when the handle is set. A handle with bit 0 clear MUST bind that FVF instead, and `GetVertexShader` MUST return the bound handle or FVF. Shader handles and state block tokens MUST NOT hold a device reference, and a vertex shader handle MUST survive Reset.
+Deleting a bound shader MUST leave its Get method returning 0. Applying a deleted or released state block token MUST succeed without effect.
+A fixed-function declaration MUST map registers to their FVF usages, with a FLOAT4 position as POSITIONT. Creation MUST reject a fixed-function register whose type the FVF cannot carry.
+A vs.1.0 or ps.1.0 program MUST run as 1.1. `GetVertexShaderDeclaration` and the `Get*ShaderFunction` methods MUST return the caller's tokens.
+**Verification**: Test
+**Basis**: d3d8.h; Wine d3d8 declaration tests; Windows 11 d3d8.dll dialect probe
+
+### GFX-D3D8-3 Presentation and Reset
+
+**Rule**: A windowed device MUST present immediately, and a nonzero windowed presentation interval MUST be invalid. `D3DSWAPEFFECT_COPY_VSYNC` MUST present as COPY on the next vertical blank. `Reset` MUST report `D3DERR_DEVICELOST` while default-pool resources are outstanding, and a successful Reset MUST release every state block.
+**Verification**: Test
+**Basis**: d3d8.h; Windows 11 d3d8.dll dialect probe
+
+### GFX-D3D8-4 Render and stage state
+
+**Rule**: Direct3D 8 render states without a Direct3D 9 counterpart MUST keep their values. `D3DRS_ZBIAS` MUST offset depth by one step of the bound depth format. `SetIndices` MUST carry its base vertex into indexed draws, `GetIndices` and state blocks.
+Texture stage addressing, border, filter and LOD states MUST set the stage's sampler. `D3DRS_POINTSIZE_MIN` MUST start at 0, and reading `D3DRS_DEBUGMONITORTOKEN` MUST succeed without writing.
+**Verification**: Test
+**Basis**: d3d8.h; Windows 11 d3d8.dll dialect probe
+
+### GFX-D3D8-5 CopyRects
+
+**Rule**: `CopyRects` MUST copy each source rectangle to its destination point, or to its own corner without points. A null rectangle array MUST copy the whole surface. Formats MUST match, and every rectangle MUST lie in both surfaces.
+System memory to a default surface MUST upload, and default to default MUST copy on the GPU. A default surface MUST read back into system memory whole. Copies between lockable surfaces MUST copy rows, and other pool pairs MUST be unavailable.
+**Verification**: Test
+**Basis**: d3d8.h
+
 ## Native programmable execution
 
 ### GFX-METAL-1 Apple programmable draws
@@ -198,7 +240,7 @@ Retained resources MUST keep pending clears valid after callers release their ta
 
 ### GFX-PASS-2 Optional depth and stencil
 
-**Rule**: Draw passes MUST omit unused depth/stencil attachments unless clearing them or retaining an already attached depth/stencil image.
+**Rule**: Draw passes MUST omit unused depth/stencil attachments unless clearing them or retaining an already attached depth/stencil image. When no depth attachment is bound, Metal fragment pipelines MUST omit fragment-depth output while retaining other outputs.
 Fragment-depth outputs MUST retain bound depth attachments.
 A draw requiring depth/stencil MUST reopen a color-only pass without adding a submission. Attached contents MUST retain Store actions across frames.
 The executor MUST report passes, color loads, depth loads, and clears merged into draw passes.
@@ -228,7 +270,7 @@ Flush limits are 4096 commands or 64 MiB of upload and vertex data. Readback bou
 **Rule**: Content identities MUST include every output-affecting command input, exact float bits, and sampled subresource versions. Elision MUST require unchanged predicted contents for every written resource, unchanged presentation parameters, and no intervening presentation from another front. Elided frames MUST preserve guest completion counters, return values, and pacing while issuing no GPU commands or publications.
 **Verification**: Test
 
-Full clears replace previous dependencies; partial clears, draws and copies retain them. Whole-image upload snapshots are identified by their texels and replace previous pixel dependencies. Partial uploads receive fresh identities and preserve earlier writes. A partial flush or a private presentation without the shared output prevents elision of that frame. DISCARD presentation may rotate independently reconstructible targets; destination-dependent frames preserve writable contents using an immutable GPU snapshot.
+Full clears and full copies replace previous dependencies; partial clears, partial copies and draws retain them. Whole-image upload snapshots are identified by their texels and replace previous pixel dependencies. Partial uploads receive fresh identities and preserve earlier writes. A partial flush or a private presentation without the shared output prevents elision of that frame. DISCARD presentation may rotate independently reconstructible targets; destination-dependent frames preserve writable contents using an immutable GPU snapshot.
 Clear identities MUST include only the selected value and extent of each written color, depth or stencil component. Draws MUST read only the enabled depth/stencil tests.
 Unchanged setters MUST preserve their state category generations and keys. State changes MUST advance the affected generations and maintain history-independent category identities. Fixed-state categories retain shared immutable maps and complete content keys. Identical map insertions preserve that category's key; arbitrary mutable access invalidates it.
 Fixed-state category reads MUST use dense SDK selector tables, and state-block membership and copying MUST use bounded slot bitmaps without per-member heap allocation.
@@ -251,7 +293,7 @@ On-demand counters MUST report logical commands, physical draws with and without
 **Verification**: Test
 
 At most 64 vertices supply bounds. Fixed draws read XYZRHW positions or apply world, view and projection to the position alone. Programmable draws use the scalar vertex shader interpreter with float inputs. Perspective division and viewport mapping precede one-pixel raster margins, point-size expansion, and viewport/guest-scissor intersection. Nonpositive w, nonfinite values, excessive vertices, unsupported inputs or instructions use full-target bounds. Clears, copies and uploads use their destination rectangles. Size/format changes and Reset invalidate history. Reads of targets written in the frame, including targets uploaded after an earlier read, extend their producers' execution instead (GFX-REC-5).
-Clears and copies MUST compare their written region independently of its old destination values, including partial clears of padded depth/stencil attachments. Attachment histories MUST use their own extent; execution clips MUST remain inside the logical color view. Depth and stencil changes MUST contribute to required execution and tested draws without directly enlarging published color damage. A proven attachment read MUST propagate the changes of the version it reads at the same pixel coordinates.
+Clears and copies MUST compare their written region independently of its old destination values, including partial clears of padded depth/stencil attachments. Draws bounded inside an earlier clear, copy, or upload in the same generation also compare independently of pre-frame destination values. Proven reads of regions overwritten in both generations, or of a settled target before its first write, propagate those differences. Attachment histories MUST use their own extent; execution clips MUST remain inside the logical color view. Depth and stencil changes MUST contribute to required execution and tested draws without directly enlarging published color damage. A proven attachment read MUST propagate the changes of the version it reads at the same pixel coordinates.
 Sampled writes with unchanged command inputs MAY realign past removed writes and compare their source changes, while retaining the removed writes' bounds.
 
 Intermediate color damage MUST propagate through proven axis-aligned copies and texture sampling, including scale, reversal and filter footprints; histories MUST resolve each read against the writes preceding it and accumulate allocation age separately. Local sampling proofs require constant positive homogeneous w and bound the error from axis-aligned interpolation at every vertex. Sampling uses the base level without mip filtering. Mirror addressing is proven within the base period. Fragment coordinates MUST be affine in one direct varying component, through register moves and additions or multiplications by defined or draw constants; mappings may overshoot the source by one texel. Repeat addressing includes the adjacent periods. Fixed-function writes without an alpha test do not depend on sampled color for depth or stencil. Dependent or projected reads, derivatives, control flow, centroid inputs and unsupported geometry MUST retain full consuming-draw bounds.
@@ -369,7 +411,11 @@ A Present is guest-timed when its thread armed a one-shot WinMM event since
 the previous Present and its latest message wait in that interval waited for
 either that event or mouse button messages. The compositor still presents on its
 own refresh cycle. A surface supplying the compositor's base image uses visible
-refresh pacing even when its device window is hidden.
+refresh pacing even when its device window is hidden. With a host frame clock
+attached and no input held, `D3DPRESENT_INTERVAL_IMMEDIATE` lets the first
+Present in a 60 Hz display slot return immediately and caps subsequent Presents
+in the same slot at that slot's vsync boundary, throttling uncapped render loops
+without double-pacing self-timed 60 Hz games or headless runs.
 
 ### GFX-SWAP-1 Implicit swap chain
 
@@ -381,8 +427,10 @@ retain the device; `GetDevice` adds a device reference. `GetPresentParameters`
 returns the normalized device parameters, including after Reset. `CreateDevice`
 and `Reset` accept and preserve the advisory `D3DPRESENTFLAG_VIDEO` bit.
 Both `GetRasterStatus` methods use the host display phase, or machine-clock
-refresh phase, with one modeled blanking line after the visible rows. Nonzero
-Present flags are unsupported.
+refresh phase, with one modeled blanking line after the visible rows; sustained
+busy-wait polling yields in bounded timed steps up to the vertical blank
+boundary and delivers `InVBlank` on wakeup so narrow blanking windows are not
+missed. Nonzero Present flags are unsupported.
 Front-buffer capture retains the device method's unsupported failure contract.
 Like Wine, windowed presentation accepts equal-size source and destination
 rectangles independently of swap effect.
@@ -465,6 +513,7 @@ The session delivers EnqueueSetEvent after the earlier graphics work completes.
 
 Device and context interfaces through D3D11.2 share their respective base COM
 identities. Tiled resource queries report Tier 0.
+Input layout creation accepts either a vertex shader or a standalone DXBC input signature.
 
 Modern GPU bindings compact each stage's used registers. Metal binds constant
 buffers at their ring offsets, keeps storage images at index 95 and below,

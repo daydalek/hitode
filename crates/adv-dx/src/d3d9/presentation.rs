@@ -154,7 +154,8 @@ pub(super) fn validate(
     } else {
         override_window
     };
-    let (width, height) = (provider.window)(env.ext, &env.sys.objects, window).ok_or(INVALID)?;
+    let (width, height) =
+        (provider.window)(env.ext, &env.sys.objects, window, None).ok_or(INVALID)?;
     for rectangle in [source, destination].into_iter().flatten() {
         if rectangle.right <= rectangle.left || rectangle.bottom <= rectangle.top {
             return Err(INVALID);
@@ -252,7 +253,7 @@ pub(super) fn execute(
         (front, target.clone())
     } else {
         let target = gpu
-            .target(copy.width, copy.height, false)?
+            .presentation_target(copy.width, copy.height, false)?
             .with_alpha_mode(source.image.alpha_mode());
         gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None)?;
         if let Some(old) = old_target {
@@ -315,8 +316,8 @@ pub(super) fn execute(
             )?;
         }
     }
-    // This callback snapshots, never rotates the front: future partial COPYs
-    // must retain pixels outside their destination rectangle.
+    // COPY presentation preserves pixels outside its destination rectangle via
+    // swap age-repair on the shared front surface.
     (provider.present_copy)(env.ext, front, damage, gpu)
 }
 

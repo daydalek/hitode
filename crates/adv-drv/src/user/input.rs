@@ -42,11 +42,11 @@ pub fn prepare(ext: &Ext, hwnd: u32, origin: (i32, i32)) {
 
 /// Associate a submitted front frame with its window (WINE-GFX-10).
 pub fn front_frame(ext: &Ext, hwnd: u32, source: u32) {
-    let Some(window) = window(ext, hwnd) else {
+    let Some((origin, _)) = super::client_geometry(ext, hwnd) else {
         front_released(ext, source);
         return;
     };
-    prepare(ext, hwnd, window.origin);
+    prepare(ext, hwnd, origin);
     ext.get::<Presentation>().shared_with_gdi.set(false);
     ext.get::<Presentation>()
         .front
@@ -273,6 +273,38 @@ pub fn release(ext: &mut Ext) -> usize {
         .count()
 }
 
+/// Queue releases consumed by native popup tracking at the current cursor.
+/// `pressed` is a mask of the left, right and middle virtual keys.
+pub fn release_mouse_buttons(ext: &mut Ext, popup: u32, pressed: u32) -> Result<bool, String> {
+    let Some((hwnd, target)) = window(ext, popup)
+        .map(|target| (popup, target))
+        .or_else(|| {
+            let hwnd = presented_window(ext)?;
+            Some((hwnd, window(ext, hwnd)?))
+        })
+    else {
+        return Ok(false);
+    };
+    let mut queued = false;
+    for (key, flag) in [(1, 0x0004), (2, 0x0010), (4, 0x0040)] {
+        if pressed & key != 0 || !ext.get_or_default::<Held>().0.contains(&key) {
+            continue;
+        }
+        push(
+            ext,
+            target.context,
+            Event::Input(Input {
+                hwnd,
+                mask: QS_MOUSEBUTTON,
+                words: [0, 0, 0, 0, flag, 0, 0],
+            }),
+        )?;
+        ext.get_mut::<Held>().0.remove(&key);
+        queued = true;
+    }
+    Ok(queued)
+}
+
 /// Type `text` into the presented window's thread, one UTF-16 unit per
 /// KEYEVENTF_UNICODE press. Returns how many characters were queued.
 pub fn text(ext: &mut Ext, text: &str) -> usize {
@@ -330,6 +362,20 @@ pub enum Pointer {
     Window(u32),
 }
 
+/// Whether any `WM_MOUSEMOVE` input is still waiting in a guest thread's
+/// driver queue (not yet injected into Wine by `ProcessEvents`).
+pub fn mouse_move_pending(ext: &Ext) -> bool {
+    ext.try_get::<Queues>()
+        .is_some_and(|queues| queues.0.values().any(|queue| queue.counts[1] != 0))
+}
+
+/// Whether any mouse-button input is still waiting in a guest thread's
+/// driver queue (not yet injected into Wine by `ProcessEvents`).
+pub fn mouse_button_pending(ext: &Ext) -> bool {
+    ext.try_get::<Queues>()
+        .is_some_and(|queues| queues.0.values().any(|queue| queue.counts[2] != 0))
+}
+
 /// Queue a host Win32 mouse or key message. Mouse points are relative to
 /// what `pointer` names, and become screen coordinates here.
 pub fn post(
@@ -339,8 +385,20 @@ pub fn post(
     wparam: u32,
     lparam: u32,
 ) -> Result<(), String> {
+    post_queued(ext, pointer, message, wparam, lparam).map(|_| ())
+}
+
+/// Like [`post`], returning `true` when an input event was actually queued for
+/// `ProcessEvents` on the owning guest thread.
+pub fn post_queued(
+    ext: &mut Ext,
+    pointer: Pointer,
+    message: u32,
+    wparam: u32,
+    lparam: u32,
+) -> Result<bool, String> {
     let Some((hwnd, (left, top))) = ext.get::<Presentation>().last.get() else {
-        return Ok(());
+        return Ok(false);
     };
     let held = &mut ext.get_or_default::<Held>().0;
     match message {
@@ -355,7 +413,7 @@ pub fn post(
         _ => {}
     }
     let Some(window) = window(ext, hwnd) else {
-        return Ok(());
+        return Ok(false);
     };
     let (mask, words, hwnd) = match message {
         0x100 | 0x101 | 0x104 | 0x105 => {
@@ -384,7 +442,7 @@ pub fn post(
             let (hwnd, (left, top)) = match pointer {
                 Pointer::Window(plane) => {
                     let Some(shown) = super::surface::plane(ext, plane) else {
-                        return Ok(());
+                        return Ok(false);
                     };
                     (plane, (shown[0], shown[1]))
                 }
@@ -407,13 +465,14 @@ pub fn post(
                 hwnd,
             )
         }
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     push(
         ext,
         window.context,
         Event::Input(Input { hwnd, mask, words }),
-    )
+    )?;
+    Ok(true)
 }
 
 fn process(env: &mut Env<'_>) -> Outcome {
@@ -479,6 +538,61 @@ fn next(env: &mut Env<'_>, mask: u32) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: WINE-IN-1
+    #[test]
+    fn a_child_front_maps_points_from_its_parents_current_origin() {
+        use crate::user::{Window, Windows};
+
+        let mut ext = Ext::default();
+        ext.insert(Presentation::default());
+        let (read, write) = std::io::pipe().unwrap();
+        ext.get_or_default::<Queues>().0.insert(
+            1,
+            Queue {
+                read,
+                write,
+                events: VecDeque::new(),
+                processing: false,
+                pending: Rc::new(Cell::new(0)),
+                counts: [0; 4],
+            },
+        );
+        // The child last heard its screen origin before its parent moved.
+        let windows = &mut ext.get_or_default::<Windows>().0;
+        windows.insert(
+            2,
+            Window {
+                context: 1,
+                visible: true,
+                origin: (125, 72),
+                client: [125, 72, 2045, 1152],
+                ..Default::default()
+            },
+        );
+        windows.insert(
+            3,
+            Window {
+                context: 1,
+                visible: true,
+                parent: 2,
+                origin: (3, 29),
+                client: [0, 0, 1920, 1080],
+                ..Default::default()
+            },
+        );
+        front_frame(&ext, 3, 7);
+        presented(&ext);
+        post(&mut ext, Pointer::Frame, 0x201, 1, 600 << 16 | 958).unwrap();
+        let events = &ext.get::<Queues>().0[&1].events;
+        let Some(Event::Input(input)) = events.back() else {
+            panic!("no mouse input queued: {}", events.len());
+        };
+        assert_eq!(
+            (input.hwnd, input.words[1], input.words[2]),
+            (3, 958 + 125, 600 + 72)
+        );
+    }
 
     // spec: HOST-LIFE-1
     #[test]

@@ -23,7 +23,12 @@ fn current(env: &Env<'_>, this: u32) -> Result<Id, u32> {
 }
 
 pub(super) fn draw_target(env: &Env<'_>, this: u32) -> Result<Target, u32> {
-    let id = current(env, this)?;
+    let d = device(env, this).ok_or(INVALID)?;
+    draw_target_of(env, d)
+}
+
+pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
+    let id = d.render_target.or(d.back_buffer).ok_or(INVALID)?;
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
         return Err(INVALID);
     };
@@ -68,8 +73,40 @@ pub(super) fn reset_binding(env: &mut Env<'_>, device: Id) {
     refresh_hot_id(env, device);
 }
 
+/// Direct3D 9 GPU render targets and DEFAULT offscreen surfaces start zeroed.
+/// Native GPU images begin with undefined contents (on Apple Silicon Metal,
+/// unwritten lossless-compressed render targets decode as opaque #FF00FF), so
+/// dispatch an initial clear for each newly allocated color level.
+pub(super) fn clear_initial(env: &mut Env<'_>, owner: Id, mut views: Vec<Target>) -> Outcome {
+    let Some(target) = views.pop() else {
+        return Outcome::Return(0);
+    };
+    let rectangle = adv_device::surface::Rect {
+        x: 0,
+        y: 0,
+        w: target.image.width(),
+        h: target.image.height(),
+    };
+    let outcome = dispatch_now(
+        env,
+        owner,
+        Operation::Clear {
+            target,
+            rectangle,
+            color: Some([0.0; 4]),
+            depth: None,
+            stencil: None,
+        },
+    );
+    if views.is_empty() {
+        outcome
+    } else {
+        recording::follow(env, outcome, move |env| clear_initial(env, owner, views))
+    }
+}
+
 #[win32(d3d9,name="IDirect3DDevice9::CreateRenderTarget",level=implement)]
-fn create(
+pub(super) fn create(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     width: u32,
@@ -97,13 +134,13 @@ fn create(
     }
     let target = match env.ext.get::<State>().gpu.as_ref() {
         Some(gpu) => match gpu.target(width, height, false) {
-            Ok(target) => target,
+            Ok(target) => target.with_alpha_mode(alpha_mode(format)),
             Err(error) => return gpu_error(error),
         },
         None => return Outcome::Return(UNAVAILABLE),
     };
     let provider = env.ext.get::<State>().provider;
-    let surface = match (provider.insert)(env.ext, target.with_alpha_mode(alpha_mode(format))) {
+    let surface = match (provider.insert)(env.ext, target.clone()) {
         Ok(surface) => surface,
         Err(_) => return Outcome::Return(OUT_OF_MEMORY),
     };
@@ -132,6 +169,7 @@ fn create(
             owns_surface: true,
             lockable: lockable != 0,
             lock: None,
+            offscreen_shadow: None,
             container: None,
             levels: Vec::new(),
             level: 0,
@@ -146,11 +184,11 @@ fn create(
         release(env, pointer);
         return Outcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    clear_initial(env, owner, vec![target])
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::SetRenderTarget",level=state)]
-fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: GuestPtr<()>) -> u32 {
+pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: GuestPtr<()>) -> u32 {
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
@@ -202,7 +240,7 @@ fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: GuestPtr<()>)
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::GetRenderTarget",level=implement)]
-fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
+pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
     if output.write(env.cpu, 0).is_err() || index != 0 {
         return INVALID;
     }

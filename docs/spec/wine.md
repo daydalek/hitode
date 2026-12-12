@@ -26,6 +26,7 @@ This spec covers the Wine userland stack. `adv-wineserver` runs Wine's server in
 ### WINE-SRC-4 Userland patches
 
 **Rule**: The Wine distribution MUST build from the pinned release source with only `tools/wine/patches` applied. kernel32's `VirtualProtect`, `VirtualQuery`, `FlushInstructionCache` and exception-filter thunks MUST NOT share a page with its other import thunks.
+At i386 startup, static TLS slot zero MUST hold the main image's template if it declares one. Otherwise it holds kernelbase's CRT template with its initial epoch set to `INT32_MIN`.
 **Verification**: Test
 
 ### WINE-SRC-5 Hot-patch prologue
@@ -121,6 +122,7 @@ Descriptors that remain ready MUST remain observable on later steps.
 ### WINE-SYS-3 Section views
 
 **Rule**: A read-only or read-write view of a data section MUST share the file's pages with every other mapping, the server's included. A view MUST start at the requested offset, which MUST be a multiple of 64 KiB.
+A view of an image without dynamic relocation MUST preserve the file's preferred base and unrelocated contents for the loader.
 A further view of an image at its server-assigned dynamic base MUST retain that base in its headers and fixups.
 An image that other memory displaces from that base MUST be relocated to its view's address before its code is bound.
 **Verification**: Test
@@ -278,7 +280,9 @@ NT services follow Wine 11.0's argument checks, server requests and status codes
 ### NT-SEC-4 Security stubs
 
 **Rule**: Security calls stubbed by Wine 11.0 MUST preserve its fixed statuses and output writes.
-**Verification**: Review — the call list is compared with Wine's Unix security and server implementations.
+**Verification**: Test
+
+The token integrity query returns Wine's fixed high mandatory label.
 
 ## NT registry, processes and jobs
 
@@ -359,10 +363,10 @@ BOUND out of range raises `STATUS_ARRAY_BOUNDS_EXCEEDED` at the instruction. Use
 
 ### WINE-UNIX-2 Binding
 
-**Rule**: An undefined symbol MUST bind to another loaded library first, then to ntdll.dll's export of that name, then to a host function. Unix libraries call every function as cdecl, so a stdcall export MUST bind through a trampoline.
+**Rule**: An undefined symbol MUST bind to another loaded library first, then to `ntdll.dll`'s export, then to a host function. System call imports from `ntdll.so` MUST bind directly to the host dispatcher instead of `ntdll.dll`. Unix libraries call every function as cdecl, so a stdcall export MUST bind through a trampoline.
 **Verification**: Test
 
-An ntdll.dll export with no known convention stops the load. A weak symbol nothing provides binds to zero.
+An ntdll.dll export with no known convention stops the load. A weak symbol nothing provides binds to zero. Direct binding keeps user-mode PE hooks on `ntdll.dll` from intercepting Unix libraries, matching Wine's `ntdll.so` and Windows's kernel calls.
 
 ### WINE-UNIX-3 win32k calls and callbacks
 
@@ -384,6 +388,7 @@ The host owns text services under WINE-UNIX-6.
 ### WINE-UNIX-6 Host font frontend
 
 **Rule**: Host font services MUST own font data, text layout, text composition, and DirectWrite glyphs. Wine's font module and FreeType paths MUST remain dormant. Every face MUST appear as TrueType to the guest.
+Native text drawing MUST accumulate clipped damage into the DIB driver's tracked bounds.
 **Verification**: Test
 
 Native font initialization fills win32u's ANSI, OEM and UTF-8 code page tables from the PEB, as Wine's does. It also updates `FontAssoc\Associated Charset` for the ANSI code page so DC font code pages match Windows.
@@ -467,6 +472,12 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 **Rule**: Host DLL installation MUST replace the prefix's system32 entry with a PE file carrying Wine's builtin signature. Installation MUST NOT modify the Wine distribution or follow an existing file symlink when writing.
 **Verification**: Test
 
+### WINE-DLL-5 Version handle queries
+
+**Rule**: `version.dll` MUST export `GetFileVersionInfoByHandle` alongside Wine 11's exports and retained resources. `GetFileVersionInfoByHandle` MUST resolve the handle's path and return version data allocated with `LocalAlloc`, or fail cleanly on invalid arguments.
+**Verification**: Test
+**Basis**: Win32 `GetFileVersionInfoByHandle`; Wine 11 `dlls/version/version.spec`.
+
 ## Graphics
 
 ### WINE-GFX-1 DirectDraw memory DCs
@@ -486,13 +497,17 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 
 ### WINE-GFX-4 Window surfaces
 
-**Rule**: The driver MUST give each window except the desktop a window surface over pixels it owns, wrapped by `NtGdiDdDDICreateDCFromMemory`. A flush of the base window MUST present its content in those pixels without copying them; other windows follow WINE-GFX-10.
+**Rule**: The driver MUST give each window except the desktop a window surface over pixels it owns, wrapped by `NtGdiDdDDICreateDCFromMemory`. Bound base flushes MUST present without copying, and binding a drawn replacement MUST present the whole base. When redraw is enabled, replacing a bound surface MUST invalidate the window and its children.
 **Verification**: Test
+
+Other windows follow WINE-GFX-10.
 
 ### WINE-GFX-5 In-process desktop
 
-**Rule**: When win32u starts explorer for its desktop, the process MUST NOT start. The calling thread MUST instead create the desktop and message windows as explorer does. It MUST then show the desktop over the virtual screen without activating it, so the first window the process activates receives `WM_ACTIVATEAPP`.
+**Rule**: When win32u starts explorer for its desktop, the process MUST NOT start. A new thread that skips the loader MUST instead create the desktop and message windows as explorer's desktop thread does, then dispatch their messages. The caller MUST return once the desktop is shown over the virtual screen, and showing it MUST NOT activate it.
 **Verification**: Test
+
+The desktop then answers sent messages whatever the process's own threads do, and no DLL sees its thread attach. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. If the thread ends first, the caller takes the lock back. The first window the process activates receives `WM_ACTIVATEAPP`.
 
 ### WINE-GFX-6 Direct3D 9 on Wine
 
@@ -538,6 +553,7 @@ Exclusive-mode DirectDraw frames retain non-shared base ownership and display mo
 ### WINE-IN-1 Presented window coordinates
 
 **Rule**: A host point on a plane's layer MUST reach that plane's window at the pixel shown, even when the base window is disabled. A press MUST keep its window until release. Other host points MUST reach the enabled base window, and scripted points the window under them, through the last presented content's origin (WINE-GFX-10).
+Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
 **Verification**: Test
 
 Every presenter's frames carry only that content, while the host shows caption, frame and menu bar natively.
@@ -568,7 +584,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 ### WINE-UI-2 Popup input
 
-**Rule**: Host popup choices MUST click Wine's item rectangles, opening ancestor submenus in order. Cancellation MUST end Wine's menu loop. Wine MUST retain `TPM_RETURNCMD`, `TPM_NONOTIFY`, and menu notification behavior.
+**Rule**: Host popup choices MUST deliver consumed mouse releases before clicking Wine's item rectangles in ancestor order. Cancellation MUST deliver consumed mouse releases and end Wine's menu loop. Wine MUST retain `TPM_RETURNCMD`, `TPM_NONOTIFY`, and menu notification behavior.
 **Verification**: Test
 
 ### WINE-UI-3 Frame control
@@ -700,6 +716,8 @@ The pinned Wine source carries this through `tools/wine/patches`.
 **Rule**: The Wine recipe MUST build winegstreamer's PE module with the distribution's flags, install it, strip debug information, and register its classes. Adding the module MUST NOT change other distribution binaries.
 **Verification**: Review — distribution checksums and prefix regeneration are packaging checks.
 
+The recipe installs the patched `msadp32.acm` driver. At the same sample rate, it can decode mono Microsoft ADPCM into 16-bit stereo PCM with identical left and right samples.
+
 ## Sessions
 
 ### WINE-SES-10 Sequential sessions
@@ -738,10 +756,14 @@ of the application's resident optimization and computation policy.
 Processor counts and affinity MUST describe eight guest cores in one group, independently of the execution owner's host CPU.
 **Verification**: Test
 
-### WINE-SES-5 Regional text
+### WINE-SES-5 Regional environment and text
 
-**Rule**: Session locales MUST follow the ANSI code page: ja-JP for 932, zh-CN for 936, zh-TW for 950. Text MUST use portable matching and regional replacements without overriding installed families. Font discovery MUST be shared across sessions and scan each directory once per process.
+**Rule**: Session locales MUST follow the ANSI code page: ja-JP for 932, zh-CN for 936, zh-TW for 950, with matching regional state. Text MUST use portable matching and regional replacements without overriding installed families. Font discovery MUST be shared across sessions and scan each directory once per process.
+DirectWrite MUST see the session's font files and family replacements in its system collection. Those registrations MUST be restored when the session ends.
 **Verification**: Test
+
+- Time zones and `KUSER_SHARED_DATA` bias follow the session locale (`Tokyo Standard Time`, `China Standard Time`, `Taipei Standard Time`).
+- NLS language, locale, code page, `TimeZoneInformation`, geographic identity, and keyboard layout match the active session and its children across reused prefixes.
 
 ### WINE-SES-6 Installed system subdirectories
 
@@ -921,6 +943,8 @@ Each retained media module MUST match the active Wine distribution and MUST only
 ### WINE-XAUDIO-6 Source sequencing
 
 **Rule**: Native sources MUST honor play ranges, loops, frequency ratios, start, stop, flush, discontinuity and loop exit. Operation sets MUST apply together when committed.
+Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances.
+A real-time source state query MAY wait until the next millisecond after a burst of consecutive identical reads by one caller. A parked query MUST read the live state again on resumption.
 **Verification**: Test
 
 ### WINE-XAUDIO-7 Native reverb

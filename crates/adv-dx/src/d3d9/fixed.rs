@@ -18,8 +18,13 @@ pub(super) type CapturedSpans = Vec<CapturedSpan>;
 pub(super) struct CapturedSpan {
     pub address: u32,
     pub length: usize,
+    pub raw_key: u64,
     bytes: adv_device::gpu::VertexBytes,
     repack: Option<(usize, usize)>,
+}
+
+pub(super) fn raw_hash(raw: &[u8]) -> u64 {
+    xxhash_rust::xxh3::xxh3_128(raw) as u64
 }
 
 impl CapturedSpan {
@@ -39,9 +44,9 @@ pub(super) struct CachedFixed {
     pub(super) captures: std::cell::RefCell<Option<CapturedSpans>>,
 }
 impl CachedFixed {
-    pub(super) fn new(width: u32, height: u32) -> Self {
+    pub(super) fn new(dialect: Dialect, width: u32, height: u32) -> Self {
         Self {
-            state: state_map::defaults(width, height),
+            state: state_map::defaults(dialect, width, height),
             captures: Default::default(),
         }
     }
@@ -60,21 +65,28 @@ impl CachedFixed {
             env.cpu.read(address, &mut bytes).map_err(|_| INVALID)?;
             Cow::Owned(bytes)
         };
-        let bytes = if let Some((stride, aligned)) = repack {
+        let (bytes, raw_key) = if let Some((stride, aligned)) = repack {
+            let raw_key = raw_hash(&raw);
             let mut bytes = vec![0; raw.len().div_ceil(stride) * aligned];
             for (source, packed) in raw.chunks(stride).zip(bytes.chunks_mut(aligned)) {
                 packed[..source.len()].copy_from_slice(source);
             }
-            bytes
+            (bytes, raw_key)
         } else {
-            raw.into_owned()
+            (raw.into_owned(), 0)
         };
         let key = xxhash_rust::xxh3::xxh3_128(&bytes);
+        let raw_key = if repack.is_some() {
+            raw_key
+        } else {
+            key as u64
+        };
         let bytes = adv_device::gpu::VertexBytes::captured(bytes, key);
         if let Some(captures) = self.captures.borrow_mut().as_mut() {
             captures.push(CapturedSpan {
                 address,
                 length: length as usize,
+                raw_key,
                 bytes: bytes.clone(),
                 repack,
             });
@@ -191,7 +203,7 @@ fn apply_fixed(d: &mut Device, setting: Setting, force: bool) {
     }
 }
 
-fn current<'a>(env: &'a Env<'_>, pointer: u32) -> Option<std::cell::Ref<'a, Fixed>> {
+pub(super) fn current<'a>(env: &'a Env<'_>, pointer: u32) -> Option<std::cell::Ref<'a, Fixed>> {
     Some(std::cell::Ref::map(
         device(env, pointer)?.hot.borrow(),
         |h| &*h.fixed,
@@ -265,7 +277,11 @@ pub(super) fn get_fvf(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u3
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetRenderState",level=state)]
 pub(super) fn set_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, value: u32) -> u32 {
-    update_fixed(env, this.addr(), state_map::render(state, value))
+    update_fixed(
+        env,
+        this.addr(),
+        state_map::render(Dialect::D3D9, state, value),
+    )
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetRenderState",level=implement)]
 fn get_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, output: GuestPtr<u32>) -> u32 {
@@ -286,7 +302,11 @@ pub(super) fn set_stage(
     kind: i32,
     value: u32,
 ) -> u32 {
-    update_fixed(env, this.addr(), state_map::stage(stage, kind, value))
+    update_fixed(
+        env,
+        this.addr(),
+        state_map::stage(Dialect::D3D9, stage, kind, value),
+    )
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetTextureStageState",level=implement)]
 fn get_stage(
@@ -296,7 +316,9 @@ fn get_stage(
     kind: i32,
     output: GuestPtr<u32>,
 ) -> u32 {
-    let Some(value) = current(env, this.addr()).and_then(|f| stage_value(&f, stage, kind)) else {
+    let Some(value) =
+        current(env, this.addr()).and_then(|f| stage_value(&f, Dialect::D3D9, stage, kind))
+    else {
         return INVALID;
     };
     if output.write(env.cpu, value).is_ok() {
@@ -581,7 +603,7 @@ pub(super) fn prepare_state(
         texture: image.as_ref().map(|image| (image.mip_levels(), lod)),
         stage_zero_bound: hot.texture.is_some(),
     };
-    let lowered = core_fixed::lower(f, &layout, state_map::RULES)?;
+    let lowered = core_fixed::lower(f, &layout, state_map::rules(&hot))?;
     Ok((target, image, lowered))
 }
 

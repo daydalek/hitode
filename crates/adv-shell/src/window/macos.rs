@@ -145,7 +145,9 @@ impl Hub {
             link.setPaused(true);
         }
     }
-    pub(crate) fn request_frame_clock(&self) -> bool {
+    /// Keeps the display link active for this frame and its burst tail; false
+    /// when the timer fallback is in use.
+    pub(crate) fn request_frame(&self) -> bool {
         let Some(link) = self.link.borrow().clone() else {
             return false;
         };
@@ -188,11 +190,11 @@ impl Hub {
                 width.min(65535) | height.min(65535) << 16
             },
         });
-        let was_occluded = self.occluded.replace(minimized);
+        self.occluded.set(minimized);
         if minimized {
             self.pause_frame_clock();
-        } else if was_occluded {
-            self.request_frame_clock();
+        } else {
+            self.request_frame();
         }
         self.push(Event::Repaint);
     }
@@ -205,20 +207,20 @@ impl Hub {
         }
     }
     pub(crate) fn set_occluded(&self, occluded: bool) {
-        let was_occluded = self.occluded.replace(occluded);
+        self.occluded.set(occluded);
         if occluded {
             self.pause_frame_clock();
-        } else if was_occluded {
-            self.request_frame_clock();
+        } else {
+            self.request_frame();
         }
         self.push(Event::Repaint);
     }
     pub(crate) fn sleep(&self, sleeping: bool) {
-        let was_sleeping = self.sleeping.replace(sleeping);
+        self.sleeping.set(sleeping);
         if sleeping {
             self.pause_frame_clock();
-        } else if was_sleeping {
-            self.request_frame_clock();
+        } else {
+            self.request_frame();
         }
         self.push(Event::AudioSuspended(sleeping));
         self.push(Event::Repaint);
@@ -227,7 +229,7 @@ impl Hub {
         if paused {
             self.pause_frame_clock();
         } else {
-            self.request_frame_clock();
+            self.request_frame();
         }
         self.push(Event::Paused(paused));
     }
@@ -484,7 +486,7 @@ impl Target {
             hub.set_occluded(occluded);
         } else {
             if !occluded && wake_clock {
-                hub.request_frame_clock();
+                hub.request_frame();
             }
             hub.push(Event::Repaint);
         }

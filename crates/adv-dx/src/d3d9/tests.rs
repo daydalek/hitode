@@ -39,7 +39,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         presentation_serial: |_| Some(0),
         vsync: |_| None,
         guest_frame_wait: |_| false,
-        window: |_, _, _| Some((16, 12)),
+        window: |_, _, _, _| Some((16, 12)),
         visible: |_, _, _, _| Some(false),
         window_presented: |_, _| {},
         fast_forward: |_| false,
@@ -63,6 +63,13 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
             ("IDirect3DStateBlock9", 0),
             ("IDirect3DSwapChain9", 0),
             ("IDirect3DQuery9", 0),
+            ("IDirect3D8", 0),
+            ("IDirect3DDevice8", 0),
+            ("IDirect3DTexture8", 0),
+            ("IDirect3DSurface8", 0),
+            ("IDirect3DVertexBuffer8", 0),
+            ("IDirect3DIndexBuffer8", 0),
+            ("IDirect3DSwapChain8", 0),
         ]),
         gpu: None,
         upload_admission: 0,
@@ -81,6 +88,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         programs: programmable::ProgramCache::default(),
         shader_cache: None,
         frames: FrameCounters::default(),
+        raster_poll: pacing::RasterPoll::default(),
         verify_frames: false,
         shared: Rc::new(RefCell::new(SharedD3D9::default())),
     });
@@ -128,12 +136,20 @@ fn child_frontend_inherits_host_policy_without_parent_guest_objects() {
     );
 }
 pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
-    let (_, factory) = object(env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+    let (_, factory) = object(
+        env,
+        "IDirect3D9",
+        IID_FACTORY,
+        Payload::Factory(Dialect::D3D9),
+    )
+    .unwrap();
     com(env)
         .add_ref_identity(&mut env.sys.objects, factory)
         .unwrap();
     let hot = Rc::new(RefCell::new(HotDevice::new(fixed::CachedFixed::new(
-        16, 12,
+        Dialect::D3D9,
+        16,
+        12,
     ))));
     let (device, device_id) = object(
         env,
@@ -163,6 +179,8 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             gpu_lost: false,
             boundary: None,
             misc: Misc::default(),
+            dialect: Dialect::D3D9,
+            handles: d3d8::Handles::default(),
         })),
     )
     .unwrap();
@@ -195,6 +213,7 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             owns_surface: false,
             lockable: false,
             lock: None,
+            offscreen_shadow: None,
             container: None,
             levels: Vec::new(),
             level: 0,
@@ -235,7 +254,7 @@ fn native_sdk_31_and_32_create_real_factories_with_one_initial_reference() {
         if supported {
             assert!(matches!(
                 com(&env).get::<Payload>(&env.sys.objects, pointer),
-                Some(Payload::Factory)
+                Some(Payload::Factory(_))
             ));
             assert_eq!(env.sys.objects.object_count(), count + 1);
             assert_eq!(add_ref(&mut env, pointer), Some(2));

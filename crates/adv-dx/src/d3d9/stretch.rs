@@ -39,7 +39,7 @@ fn rectangle(env: &Env<'_>, pointer: GuestPtr<RECT>, width: u32, height: u32) ->
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::StretchRect", level = implement)]
-fn stretch(
+pub(super) fn stretch(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     source: GuestPtr<()>,
@@ -197,6 +197,7 @@ fn stretch_body(
         resources::binding_owner(env, source_id),
         resources::binding_owner(env, destination_id),
     ];
+    readback::invalidate_offscreen_shadow(env, destination_id);
     dispatch(
         env,
         owner,
@@ -216,7 +217,7 @@ fn stretch_body(
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::UpdateSurface", level = implement)]
-fn update_surface(
+pub(super) fn update_surface(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     source: GuestPtr<()>,
@@ -374,6 +375,9 @@ fn update_surface_body(
     })();
     match prepared {
         Ok((owner, resource, level, shadow, operation)) => {
+            if level.is_none() {
+                readback::invalidate_offscreen_shadow(env, resource);
+            }
             let outcome = dispatch(env, owner, operation);
             surface_uploaded(env, resource, level, shadow, outcome)
         }
@@ -513,6 +517,9 @@ fn color_fill(
     }) else {
         return Outcome::Return(INVALID);
     };
+    if level.is_none() {
+        readback::invalidate_offscreen_shadow(env, resource);
+    }
     let admission = env.ext.get_mut::<State>().admit_upload();
     dispatch(
         env,

@@ -367,6 +367,8 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Rule**: A native dialog MUST project guest state without feeding its own changes back, and MUST keep the guest control identity.
 **Verification**: Test
 
+On Android and iOS, projected dialogs follow the guest's z-order, enabled state and foreground focus. A modal dialog takes precedence over its owner. The overlay captures outside presses while the presented game window is disabled. A press on an enabled dialog requests guest activation. Dragging a movable title bar previews the move and commits the new position to the guest on release.
+
 ### HOST-MENU-3 macOS placement
 
 **Rule**: Guest top-level menus MUST be inserted after the application menu and removed when the session ends. A dialog MUST be a child window of the game view's window. A dialog MUST scale down proportionally when needed to fit the owner's visible screen area.
@@ -451,7 +453,7 @@ Installer state MUST use the active stack's backing directory for the guest C dr
 
 ### HOST-SAVE-6 Tracked save profiles
 
-**Rule**: The launcher MUST persist tracked save locations per game under `<app_data_dir>/games/<id>/save-profile.json` using atomic replacement and move corrupt profiles aside. Automatic merges MUST preserve ignored rules and manual entries, holding auxiliary program writes as candidates. Overlapping auto-tracked directories on shared prefix roots across distinct games MUST split into per-game file entries.
+**Rule**: The launcher MUST persist tracked save locations per game under `<app_data_dir>/games/<id>/save-profile.json` using atomic replacement and move corrupt profiles aside. Automatic merges MUST preserve ignored rules and manual entries, holding auxiliary program writes as candidates. Overlapping auto-tracked directories on shared prefix roots across distinct games MUST narrow into disjoint subdirectories or split into per-game file entries.
 **Verification**: Test
 
 ### HOST-SAVE-7 Save sets, backups and archives
