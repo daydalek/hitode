@@ -226,8 +226,23 @@ pub fn user_service(tid: u32, op: u32, args: [u32; 4]) -> Option<[u32; 4]> {
     (complete != 0).then_some(out)
 }
 
+fn sync_fd_requires_guest(handle: u32, kind: i32) -> bool {
+    // -1 queries the requesting thread's alert object and ignores the handle.
+    // Wine's get_magic_handle() in server/handle.c otherwise uses current,
+    // which is not established by this direct in-process lookup.
+    kind != -1
+        && matches!(
+            handle,
+            0xffff_fffa | 0xffff_fffb | 0xffff_fffc | 0xffff_fffe | 0x7fff_ffff | 0xffff_ffff
+        )
+}
+
 /// Existing synchronization state, without a request or descriptor transfer.
+/// `Ok(-1)` means the caller must fall back to the guest implementation.
 pub fn sync_fd(tid: u32, handle: u32, access: u32, kind: i32) -> Result<i32, u32> {
+    if sync_fd_requires_guest(handle, kind) {
+        return Ok(-1);
+    }
     let mut status = 0;
     // SAFETY: clients run only while the server is suspended; status is writable.
     let fd = unsafe { hitode_server_sync_fd(tid, handle, access, kind, &mut status) };
@@ -575,5 +590,35 @@ extern "C" fn hitode_host_memory(
         tracing.read_memory(pid, address, unsafe {
             std::slice::from_raw_parts_mut(data, size as usize)
         })
+    }
+}
+
+#[cfg(test)]
+mod sync_fd_tests {
+    use super::{sync_fd, sync_fd_requires_guest};
+
+    #[test]
+    fn magic_handles_use_guest_for_object_lookups() {
+        for handle in [
+            0xffff_fffa,
+            0xffff_fffb,
+            0xffff_fffc,
+            0xffff_fffe,
+            0x7fff_ffff,
+            0xffff_ffff,
+        ] {
+            // No server request context exists in this test; these probes must
+            // return the fallback sentinel without entering the native lookup.
+            assert_eq!(sync_fd(0, handle, 0x10_0000, 0), Ok(-1));
+            assert_eq!(sync_fd(0, handle, 2, 2), Ok(-1));
+        }
+    }
+
+    #[test]
+    fn real_handles_and_thread_alert_keep_the_fast_path() {
+        assert!(!sync_fd_requires_guest(4, 0));
+        assert!(!sync_fd_requires_guest(0x544a_4deb, 2));
+        assert!(!sync_fd_requires_guest(0, -1));
+        assert!(!sync_fd_requires_guest(0xffff_ffff, -1));
     }
 }
