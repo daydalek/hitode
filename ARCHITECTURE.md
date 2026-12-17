@@ -222,6 +222,7 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`native`](crates/adv-nt/src/native.rs), [`identity`](crates/adv-nt/src/identity.rs) | Native bodies of distribution functions, and the code identity that admits them | Guest memory access inside bodies, which `adv-cpu-core::body` owns |
 | [`process`](crates/adv-nt/src/process.rs), [`thread`](crates/adv-nt/src/thread.rs), [`params`](crates/adv-nt/src/params.rs), [`environment`](crates/adv-nt/src/environment.rs), [`apc`](crates/adv-nt/src/apc.rs) | Process startup and exit, threads, the parameters block, the initial environment and system APCs |  |
 | [`memory`](crates/adv-nt/src/memory.rs), [`section`](crates/adv-nt/src/section.rs), [`image`](crates/adv-nt/src/image.rs) | Virtual memory services, sections and image views |  |
+| [`hotpatch`](crates/adv-nt/src/hotpatch.rs) | The hot-patch slack of Wine builtin exports: reads of it, and the copy a process starts when a hook refused it |  |
 | [`exception`](crates/adv-nt/src/exception.rs), [`context`](crates/adv-nt/src/context.rs) | CPU exceptions, delivered as Wine's i386 signal handler delivers them, and the i386 CONTEXT record |  |
 | [`server`](crates/adv-nt/src/server.rs), [`protocol`](crates/adv-nt/src/protocol.rs) | The wineserver client and its generated request layouts | The server, which `adv-wineserver` is |
 | [`file`](crates/adv-nt/src/file.rs), [`directory`](crates/adv-nt/src/directory.rs), [`path`](crates/adv-nt/src/path.rs), [`object`](crates/adv-nt/src/object.rs), [`journal`](crates/adv-nt/src/journal.rs) | File system calls, directory listings, NT names to host paths, object attributes and passive session write journaling (NT-FILE-6) | Save-path classification, which `adv-runtime` owns |
@@ -296,7 +297,7 @@ messages and block ends; error-message addresses resolve when the module binds.
 - **Graphics:** GDI, DirectDraw and Direct3D 9 share neutral surfaces and drawing services. Direct3D 9 shaders are translated within the limits in [docs/spec/graphics.md](docs/spec/graphics.md). The shader core in `adv-dx::shader` verifies and reflects SM4–5 register programs and lowers SM1–3 programs into the same register IR, so one WGSL back end and one scalar interpreter serve both. Device services follow [docs/spec/device.md](docs/spec/device.md).
 - **Audio:** one mixer resamples with rubato and decodes with Symphonia. Wine MIDI output synthesizes through OxiSynth with the bundled General MIDI bank. Shared PCM buffers are read through stable views, so a device never reads storage that the guest has freed.
 - **Video:** DirectShow, MCI and wmvcore decode through FFmpeg when built with the `media` feature. See [docs/spec/media.md](docs/spec/media.md).
-- **Fonts:** `adv-runtime::wine::fonts` owns GDI data, layout, DIB composition and DirectWrite glyph services over `adv-device::text` (fontdb, skrifa and zeno). Required native bodies serve interpreted and translated calls; Wine's font backend stays dormant. Fonts that the guest supplies take priority.
+- **Fonts:** `adv-runtime::wine::fonts` owns GDI data, layout, DIB composition and DirectWrite glyph services over `adv-device::text` (fontdb, skrifa and zeno). Required native bodies serve interpreted and translated calls; Wine's font backend stays dormant. Fonts that the guest supplies take priority: a process's resources, then the session's, then installed font files, then host fonts.
 
 ## Front ends
 
@@ -311,7 +312,8 @@ between games. Each game has its own session, machines, devices and mount source
 teardown saves the registry and releases every client before the finish callback.
 The host provisions and boots the prefix once per server, then installs game
 fonts without loading them in wineboot. System font discovery is reused between
-sessions; each session applies its own Text resources and font overrides.
+sessions; each session reads its installed font files (imported, shipped with the
+game, and in the prefix's Fonts folder and registry) and applies its own overrides.
 The execution owner blocks between games. The launcher prepares the bundled Wine
 distribution off the UI thread; native views and input keep the same shell channels.
 

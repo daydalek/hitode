@@ -176,6 +176,15 @@ Compare verifies each hypothesis pixel by pixel over its domain. A nonzero hypot
 Preparation MUST validate the compressed stream completely before publishing the installation's ready marker.
 **Verification**: Test
 
+### HOST-SES-13 Interactive scheduling
+
+**Rule**: The execution owner, the GPU owner and guest computation workers MUST request user-interactive QoS on Apple hosts, in headless runs too. On Android they MUST use nice −2, −4 and −2.
+Android MUST keep every such live thread in the performance hint session. Compilation workers MUST run below them. Apple bundles MUST declare the games category and Game Mode support.
+**Applies to**: macOS, iOS, Android
+**Verification**: Test — registration and the Apple QoS class; Android priorities also require device review.
+
+Default-class background work can otherwise occupy every performance core and leave the execution owner on an efficiency core.
+
 ### HOST-SES-2 Wakeups
 
 **Rule**: Real input MUST wake guest execution. Repaints and telemetry MUST NOT wake it. The tick deadline MUST be armed only for a pending refresh of a visible view.
@@ -208,6 +217,14 @@ Preparation MUST validate the compressed stream completely before publishing the
 **Rule**: A paused session MUST NOT run guest code, MUST freeze guest time and MUST suspend audio output until it resumes. A close request MUST resume the session first so the guest can answer. System sleep MUST still suspend only audio output.
 **Applies to**: Launcher, macOS
 **Verification**: Test
+
+### HOST-SES-14 Screenshots
+
+**Rule**: A screenshot MUST hold the game's latest frame as the game drew it, without the overlay or touch controls. It MUST work while the session is paused. It MUST be saved in that game's screenshot folder, which storage management measures, opens and deletes.
+**Applies to**: Launcher
+**Verification**: Test
+
+The folders sit in `screenshots/<game id>` of the app data directory, or `Documents/Screenshots` on iOS so the Files app shows them. Android's Files app reaches them through the provider's screenshots root. A game's files page and Settings' screenshots page open or delete screenshot folders. The storage summary counts them, and a removed game's folder is listed as unlinked. The quick radial's ↗ slot, the pause menu, a bound controller button and a controller's share button take one. On Apple devices the system's capture gesture is turned off for that button. Android reports it as `KEYCODE_MEDIA_RECORD` where the key layout maps it. A notice at the top says whether it worked.
 
 ## Desktop game library
 
@@ -384,7 +401,7 @@ On Android and iOS, projected dialogs follow the guest's z-order, enabled state 
 
 ### HOST-LIFE-1 Close and quit
 
-**Rule**: Closing the window or the first quit MUST post `WM_CLOSE` and wait for the guest without a timeout. A request before a top-level window exists MUST wait for one to become available. `applicationShouldTerminate:` MUST return `NSTerminateLater` and reply only after the session finishes.
+**Rule**: Closing the window or the first quit MUST post `WM_SYSCOMMAND` with `SC_CLOSE` and wait for the guest without a timeout. A request before a top-level window exists MUST wait for one to become available. `applicationShouldTerminate:` MUST return `NSTerminateLater` and reply only after the session finishes.
 **Applies to**: macOS
 **Verification**: Test
 
@@ -430,7 +447,7 @@ On Android and iOS, projected dialogs follow the guest's z-order, enabled state 
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
-> Note: Windows posts `WM_CLOSE` for each click on a close box. A player who declined the game's own prompt is therefore asked again, not forced. A press within the double-click interval is a double click, not a decision.
+> Note: The guest can handle `SC_CLOSE` before its default window procedure sends `WM_CLOSE`. A player who declined the game's own prompt can therefore be asked again. A press within the double-click interval counts as a double click.
 
 ## Persistence
 

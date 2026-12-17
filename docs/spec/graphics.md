@@ -179,6 +179,25 @@ A Flip of a chain with a recorded target presents. So does a Blt or BltFast of a
 Draw identities change with every CPU write to sampled textures and their mip levels. A frame repeating the previous one skips execution once every chain image holds it. A Flip then also skips the exchange and publication.
 Damage is unknown when a Flip frame does not begin by overwriting its whole target, or writes another chain member. It is also unknown after a CPU write to a surface with damage history or to a chain member.
 
+## Direct3D 9 factory
+
+### GFX-D3D9-1 SDK version and debug flag
+
+**Rule**: `Direct3DCreate9` MUST accept SDK versions 31 and 32, with or without the `D3D_DEBUG_INFO` bit `0x80000000`. It MUST reject all other values.
+**Verification**: Test
+**Basis**: Windows SDK `d3d9.h` defines debug SDK versions as 31 or 32 with bit `0x80000000` set.
+
+### GFX-D3D9-2 Flip presentation
+
+**Rule**: `CreateDevice` MUST accept FLIP and DISCARD for the implemented windowed swap chain, and COPY only when its profile is installed. A successful FLIP `Present` MUST rotate the front and back buffers while preserving back-buffer COM identities. Windowed `Present` MUST accept only the configured window as a destination override, even when both rectangles are null.
+**Verification**: Test
+**Basis**: Microsoft `D3DSWAPEFFECT` enumeration guarantees that FLIP rotates the front/back queue while preserving presented back-buffer contents.
+
+### GFX-D3D9-3 D3D9Ex factory probe
+
+**Rule**: The D3D9 image MUST export `Direct3DCreate9Ex`. Without Ex support, it MUST clear a writable output pointer and return `D3DERR_NOTAVAILABLE`. A null or unwritable output pointer MUST return `D3DERR_INVALIDCALL`.
+**Verification**: Test
+
 ## Direct3D 8
 
 Direct3D 8 is a dialect of the Direct3D 9 front: the same objects answer the
@@ -292,7 +311,7 @@ On-demand counters MUST report logical commands, physical draws with and without
 **Rule**: Each target subresource MUST accumulate recording-time differences, including sampled content and retained destination dependencies. Changed, added, or removed entries MUST damage both old and new bounds. Damage MUST be a cell region (DEV-FRAME-5) without promoting bounded damage to the whole target based on coverage alone.
 **Verification**: Test
 
-At most 64 vertices supply bounds. Fixed draws read XYZRHW positions or apply world, view and projection to the position alone. Programmable draws use the scalar vertex shader interpreter with float inputs. Perspective division and viewport mapping precede one-pixel raster margins, point-size expansion, and viewport/guest-scissor intersection. Nonpositive w, nonfinite values, excessive vertices, unsupported inputs or instructions use full-target bounds. Clears, copies and uploads use their destination rectangles. Size/format changes and Reset invalidate history. Reads of targets written in the frame, including targets uploaded after an earlier read, extend their producers' execution instead (GFX-REC-5).
+At most 64 vertices supply bounds. Fixed draws read XYZRHW positions or apply world, view and projection to the position alone. Programmable draws run only the statements their position and point size depend on, in the scalar vertex shader interpreter with float inputs. Perspective division and viewport mapping precede one-pixel raster margins, point-size expansion, and viewport/guest-scissor intersection. Nonpositive w, nonfinite values, excessive vertices, unsupported inputs or instructions use full-target bounds. Clears, copies and uploads use their destination rectangles. Size/format changes and Reset invalidate history. Reads of targets written in the frame, including targets uploaded after an earlier read, extend their producers' execution instead (GFX-REC-5).
 Clears and copies MUST compare their written region independently of its old destination values, including partial clears of padded depth/stencil attachments. Draws bounded inside an earlier clear, copy, or upload in the same generation also compare independently of pre-frame destination values. Proven reads of regions overwritten in both generations, or of a settled target before its first write, propagate those differences. Attachment histories MUST use their own extent; execution clips MUST remain inside the logical color view. Depth and stencil changes MUST contribute to required execution and tested draws without directly enlarging published color damage. A proven attachment read MUST propagate the changes of the version it reads at the same pixel coordinates.
 Sampled writes with unchanged command inputs MAY realign past removed writes and compare their source changes, while retaining the removed writes' bounds.
 
@@ -489,6 +508,15 @@ A Win32 desktop process can create a composition chain with a hardware or softwa
 The D3D11 device exposes one DXGI device face through IDXGIDevice3.
 The session delivers EnqueueSetEvent after the earlier graphics work completes.
 
+### GFX-DXGI-6 Swap chain resize references
+
+**Rule**: `ResizeBuffers` MUST first unbind the back buffers from the device's immediate context as listed below. It MUST then return `DXGI_ERROR_INVALID_CALL` while any other reference to a back buffer remains.
+**Verification**: Test
+
+- A bound render target view of a back buffer clears every render target slot.
+- Any other view of a back buffer clears only its own slot.
+- Views the caller holds, deferred context bindings and command lists remain references.
+
 ## Capabilities
 
 ### GFX-CAP-1 Honest capabilities
@@ -518,9 +546,13 @@ Input layout creation accepts either a vertex shader or a standalone DXBC input 
 Modern GPU bindings compact each stage's used registers. Metal binds constant
 buffers at their ring offsets, keeps storage images at index 95 and below,
 and places overflowing textures and buffers in a Tier 2 argument buffer.
-Vulkan uses cached sets when the heap indices exceed the push budget. Descriptor
-indexing provides the larger descriptor limits, and read-only storage buffers
+Vulkan uses cached sets when the heap indices exceed the push budget or a push
+layout exceeds `maxPushDescriptors`. Descriptor indexing provides the larger
+descriptor limits, and read-only storage buffers
 can share a packed window on devices without descriptor indexing.
+For compact shaders outside the bindless heap, Vulkan numbers descriptors
+consecutively after packing. Both stages, descriptor writes and dynamic offsets
+use the same pipeline-wide order.
 
 ### GFX-CAP-5 Direct3D 11 format capabilities
 
@@ -581,7 +613,7 @@ apply the border color per tap, and cube gathers address across face boundaries.
 | Device and parent queries | GetDevice and GetDirect3D return AddRef'd interfaces; resource type matches the concrete object. |
 | Texture levels | GetLevelCount reports the stored mip count, or one for AUTOGENMIPMAP. Managed LOD clamps to the mip range and returns its previous value; other pools return zero. |
 | Mipmap generation | The default filter is LINEAR; POINT and LINEAR round-trip. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
-| Device queries | One implicit swap chain; ValidateDevice reports one pass or the existing unsupported-stage error. |
+| Device queries | One implicit swap chain. ValidateDevice accepts stage zero combinations supported by either fixed draw path. It reports one pass or rejects an unsupported active second stage. |
 | Stored-only state | Gamma ramps, clip status, palettes, current palette, cursor visibility and cursor position belong to the device. ShowCursor returns previous visibility. |
 | Exclusions | Software rasterizer registration returns `D3DERR_NOTAVAILABLE`; P8 textures and GFX-CAP-3 exclusions remain unsupported. |
 
@@ -888,7 +920,7 @@ CPU-only surfaces and managed texture-level locks preserve pending recorded comm
 ### GFX-FIXED-2 Fog, texture factor and shading
 
 **Rule**: Fixed draws MUST implement D3D9 fog and point scaling as exceptions to GFX-INPUT-5, plus texture factor, shading, blend factors, depth bias and sRGB. Fog and specular MUST follow texture combining without changing the combined alpha. Fixed vertex stages MUST run on the shared GPU shader path and specialize on layout, lighting, fog and point-scaling inputs.
-Fixed texture stages MUST apply supported operations to both configured arguments, including when the two arguments use the same source.
+Fixed texture stages MUST apply supported operations to both configured arguments, including when the two arguments use the same source. D3D9 MUST advertise MODULATE, ADD, BLENDDIFFUSEALPHA and BLENDTEXTUREALPHA. Both stages MUST interpolate color and alpha from argument two to argument one. BLENDDIFFUSEALPHA MUST use the original diffuse alpha. BLENDTEXTUREALPHA MUST use the current stage's sampled texture alpha.
 **Verification**: Test
 **Basis**: Microsoft Direct3D 9 fog formulas, texture arguments and shading modes.
 

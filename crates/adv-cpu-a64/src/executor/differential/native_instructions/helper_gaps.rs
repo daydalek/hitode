@@ -1,5 +1,73 @@
 use super::*;
 
+/// Masked stores within one code line take one permission check and store
+/// whole leading runs of selected words; other masks and placements store
+/// each selected byte and leave the rest untouched.
+// spec: A64-MEM-5, A64-MEM-7
+#[test]
+fn masked_stores_match_the_interpreter_for_runs_placements_and_permissions() {
+    let masks: [[u8; 16]; 7] = [
+        [0x80; 16],
+        [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 0,
+        ],
+        [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+        [0xff, 0x80, 0x90, 0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [
+            0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x7f, 0x80, 0, 0, 0, 0, 0, 0x80,
+        ],
+        [0; 16],
+        [
+            0x7f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+            0x80, 0x80,
+        ],
+    ];
+    for mmx in [false, true] {
+        let mut p = fixture(|a| {
+            if mmx {
+                a.maskmovq(mm0, mm1).unwrap();
+            } else {
+                a.maskmovdqu(xmm0, xmm1).unwrap();
+            }
+            a.add(edi, 1).unwrap();
+        });
+        for mask in &masks {
+            p.state.xmm[0] = core::array::from_fn(|n| 0x10 + n as u8);
+            p.state.xmm[1] = *mask;
+            p.state.mmx[0] = u64::from_le_bytes(p.state.xmm[0][..8].try_into().unwrap());
+            p.state.mmx[1] = u64::from_le_bytes(mask[..8].try_into().unwrap());
+            p.data[..4096].fill(0xa5);
+            for offset in [0, 16, 40, 48, 49, 60, 4088, 4090] {
+                p.state.regs[7] = DATA + offset;
+                for config in configs() {
+                    for budget in [1, 100] {
+                        check(&p, config, budget, false);
+                    }
+                }
+            }
+            // A page that refuses writes faults as the interpreter does.
+            p.state.regs[7] = DATA + 16;
+            for config in configs() {
+                let mut native = executor(&p, config, false);
+                let mut oracle = executor(&p, config, true);
+                for permissions in [3, 1, 0, 3] {
+                    for cpu in [&mut native, &mut oracle] {
+                        cpu.protect(DATA, 4096, permissions).unwrap();
+                        cpu.state = p.state.clone();
+                    }
+                    assert_eq!(
+                        native.run(p.stop, 100).unwrap(),
+                        oracle.run(p.stop, 100).unwrap()
+                    );
+                    same(&native, &oracle);
+                }
+            }
+        }
+    }
+}
+
 // spec: A64-ISA-5, A64-FLAG-4, A64-MEM-5, A64-MEM-7, A64-VER-1
 #[test]
 fn cmpxchg32_preserves_aliases_flags_and_faults_with_checked_memory() {
@@ -230,6 +298,23 @@ fn check(program: &Program, config: Config, budget: u64, native_only: bool) {
                 oracle.run(program.stop, 1000).unwrap()
             );
             same(&native, &oracle);
+        }
+    }
+}
+
+// spec: A64-FLAG-1, A64-FLAG-2, A64-VER-1
+#[test]
+fn adc_consumes_the_carry_from_a_byte_add_with_live_auxiliary_flags() {
+    for input in [0x41, 0x81] {
+        let mut p = fixture(|a| {
+            a.add(al, al).unwrap();
+            a.adc(edi, edi).unwrap();
+        });
+        p.state.regs[0] = input;
+        for config in configs() {
+            for budget in [1, 2, 100] {
+                check(&p, config, budget, true);
+            }
         }
     }
 }
@@ -1638,8 +1723,6 @@ fn system_and_software_events_keep_the_core_outcomes() {
         (&[0xcd, 0x80][..], 0),       // INT 0x80
         (&[0x0f, 0x01, 0xe0][..], 0), // SMSW EAX
         (&[0x0f, 0x00, 0xc8][..], 0), // STR EAX
-        (&[0x27][..], 0),             // DAA
-        (&[0xd4, 0x0a][..], 0),       // AAM
     ] {
         let p = fixture(|a| a.db(bytes).unwrap());
         let config = (Features::default(), false, Checks::Adaptive);
@@ -1652,6 +1735,62 @@ fn system_and_software_events_keep_the_core_outcomes() {
             "{bytes:02x?}"
         );
         assert_eq!(native.native.as_ref().unwrap().diagnostics.interprets, 0);
+    }
+}
+
+// spec: A64A-FALL-4, A64-TR-4, A64-FLAG-2, A64-VER-1
+#[test]
+fn decimal_adjust_preserves_register_halves_and_flags_and_traps_on_aam_zero() {
+    use adv_cpu_core::integer::{AF, CF, PF, SF, ZF};
+    for (bytes, input, incoming, result, flags) in [
+        // AAM and AAD accept arbitrary bases. Only AAM divides.
+        (&[0xd4, 10][..], 0x4567, AF | CF, 0x0a03, AF | CF | PF),
+        (&[0xd4, 16], 0x45ff, 0, 0x0f0f, PF),
+        (&[0xd4, 1], 0x45ff, 0, 0xff00, ZF | PF),
+        (&[0xd4, 255], 0x4580, 0, 0x0080, SF),
+        (&[0xd4, 0], 0x4567, SF, 0x4567, SF),
+        (&[0xd5, 16], 0x1801, 0, 0x0081, SF | PF),
+        (&[0xd5, 10], 0x1906, 0, 0, ZF | PF),
+        (&[0xd5, 0], 0x4510, AF | CF, 0x0010, AF | CF),
+        // DAA and DAS test the original AL for the high adjustment.
+        (&[0x27], 0x459a, 0, 0x4500, AF | CF | ZF | PF),
+        (&[0x27], 0x4594, AF, 0x459a, AF | SF | PF),
+        (&[0x27], 0x4501, CF, 0x4561, CF),
+        (&[0x2f], 0x4599, 0, 0x4599, SF | PF),
+        (&[0x2f], 0x459a, 0, 0x4534, AF | CF),
+        (&[0x2f], 0x4505, AF, 0x45ff, AF | CF | SF | PF),
+        (&[0x2f], 0x4506, AF, 0x4500, AF | ZF | PF),
+        (&[0x2f], 0x4560, CF, 0x4500, CF | ZF | PF),
+        // AAA and AAS adjust the full AX before masking AL.
+        (&[0x37], 0xfffa, PF, 0x0100, AF | CF | PF),
+        (&[0x37], 0x12f9, CF, 0x1209, 0),
+        (&[0x3f], 0x0105, AF | SF, 0xff0f, AF | CF | SF),
+        (&[0x3f], 0x121a, ZF, 0x1104, AF | CF | ZF),
+    ] {
+        let mut p = fixture(|a| {
+            a.db(bytes).unwrap();
+            a.nop().unwrap();
+        });
+        p.state.regs[0] = 0x8123_0000 | input;
+        let preserved = p.state.eflags & !(AF | CF | SF | ZF | PF);
+        p.state.eflags = preserved | incoming;
+        let expected = if bytes == [0xd4, 0] {
+            RunOutcome::Trap {
+                pc: CODE,
+                vector: 0,
+            }
+        } else {
+            RunOutcome::ReachedStop
+        };
+        let mut cpu = executor(&p, (Features::default(), false, Checks::Adaptive), true);
+        assert_eq!(cpu.run(p.stop, 100).unwrap(), expected);
+        assert_eq!(cpu.state.regs[0], 0x8123_0000 | result);
+        assert_eq!(cpu.state.eflags, preserved | flags);
+        for config in configs() {
+            for budget in [1, 2, 100] {
+                check(&p, config, budget, true);
+            }
+        }
     }
 }
 
@@ -1793,6 +1932,32 @@ fn approximate_instructions_match_interpreter_across_all_buckets_and_edge_cases(
                 assert_eq!(native.stats.interpreter_entries, 0);
                 same(&native, &oracle);
             }
+        }
+    }
+}
+
+// spec: A64F-FP-7
+#[test]
+fn mmx_reads_pairs_x87_runs_leave_pending() {
+    // The run leaves R6 dirty and R5 freed as pending pairs; MMX then reads
+    // R6 as a written operand and R5 as a source.
+    let mut p = fixture(|a| {
+        a.fld1().unwrap();
+        a.fld1().unwrap();
+        a.faddp(st1, st0).unwrap();
+        a.nop().unwrap();
+        a.paddw(mm6, mm5).unwrap();
+        a.paddw(mm2, mm7).unwrap();
+        a.emms().unwrap();
+    });
+    p.state.x87.push(adv_cpu_core::X87Register::from_parts(
+        0xc000000000000000,
+        0x3fff,
+    ));
+    p.state.refresh_mmx();
+    for config in rotated(&mut 0, 4) {
+        for budget in [1, 2, 3, 4, 5, 100] {
+            check(&p, config, budget, false);
         }
     }
 }

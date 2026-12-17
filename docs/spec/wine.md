@@ -34,6 +34,13 @@ At i386 startup, static TLS slot zero MUST hold the main image's template if it 
 **Rule**: Every `WINAPI` and `WINAPIV` function of the i386 PE modules MUST start with `mov edi,edi; push ebp; mov ebp,esp`. A hook that copies an export's first five bytes MUST therefore copy whole instructions.
 **Verification**: Test
 
+### WINE-SRC-6 Hot-patch slack
+
+**Rule**: Wine builtin DLLs MUST keep the five `0xcc` bytes before an exported `mov edi,edi` unless the game needs `0x90` there. A process that crashes with slack it read still untouched MUST start a copy of itself with the same parameters before it ends. The copy, its family and later runs of the game MUST map `0x90` slack for those exports.
+**Verification**: Test
+
+Current Windows, like Clang-built Wine, fills the slack with `0xcc`. Older Windows filled it with `0x90`. Some old hooks accept nothing else: they read the slack, refuse it, and the game crashes later. A hook that accepts `0xcc` patches the slack it reads, so a crash after it starts no copy. Nor does a crash that read no slack. The first data read of a page holding untouched slack notes what it reads. A crash is an unhandled exception, or a process ending itself with an error status, and the session continues with the copy. The prefix's `.hitode-hotpatch` keeps the choice ([`hotpatch`](../../crates/adv-nt/src/hotpatch.rs)).
+
 ## Server
 
 ### WINE-SRV-1 In-process server
@@ -217,6 +224,13 @@ relinking the game drive for the next session ends them.
 
 > Note: Windows 10's low-fragmentation heap moves a block shrunk into another size class. Engines of the Windows 7 era keep using the pointer they shrank, and crash there.
 
+### WINE-SYS-17 Counted loader names
+
+**Rule**: `LdrLoadDll`, `LdrGetDllHandle`, `LdrGetDllHandleEx`, `LdrGetProcedureAddress` and `LdrAddDllDirectory` MUST bound their names by `Length` and MUST NOT read past it, so a name needs no terminator. Odd lengths, empty names, nulls within `Length` and procedures not found MUST fail or resolve with the statuses Windows 11 returns.
+**Verification**: Test
+
+> Note: Localization launchers write a module name into the game process without its terminator and load it with `LdrLoadDll`.
+
 ### NT-SOCK-1 Wine socket I/O
 
 **Rule**: The NT platform MUST transfer Winsock stream and datagram payloads between guest buffers and server-owned sockets. It MUST preserve receive addresses, byte counts, readiness and asynchronous completion.
@@ -301,10 +315,10 @@ are ignored. The supported fields restore without changing the current reserved 
 
 ### NT-PROC-4 Thread creation at capacity
 
-**Rule**: Live thread slots MUST fit inside the reserved TEB area. Exhausting those slots MUST return `STATUS_NO_MEMORY` without creating a server thread. Failed thread creation MUST release any thread resources it acquired.
+**Rule**: Live thread slots MUST fit inside the concurrent context limit, using the reserved TEB area first and guest arena blocks beyond it. Exhausting the limit MUST return `STATUS_NO_MEMORY` without creating a server thread. Failed thread creation MUST release any thread resources it acquired.
 **Verification**: Test
 
-> Note: The macOS, iOS and Android launchers raise their soft descriptor limit to cover the server's thread pipes. The target is 1024, capped by the inherited hard limit.
+> Note: The macOS (windowed and headless), iOS and Android launchers raise their soft descriptor limit to cover the server's thread pipes. The target is 8192, capped by the inherited hard limit.
 
 ### NT-PROC-3 Jobs and completions
 
@@ -428,6 +442,10 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 **Rule**: A server wakeup MUST reach a waiting thread's context after every server run. A user APC queued to an alertable waiter MUST run on that thread before its wait returns.
 **Verification**: Test
 
+A `redraw_window` wake queues painting without forcing a context switch
+(PROC-MACH-5). This lets win32u request synchronous painting while the update
+region is still pending. Invalidation alone does not wait for painting.
+
 ### WINE-THR-3 Suspension
 
 **Rule**: Suspending a thread MUST stop its context before the caller next runs. Resuming it to a zero count MUST let it run. A suspend wait MUST NOT consume or lose a concurrent server select wake-up.
@@ -511,7 +529,7 @@ The desktop then answers sent messages whatever the process's own threads do, an
 
 ### WINE-GFX-6 Direct3D 9 on Wine
 
-**Rule**: Our Direct3D 9 MUST load as a PE image in place of Wine's. Its surface DCs MUST be memory DCs that call GDI through its own IAT. A presented back buffer MUST reach the presenter.
+**Rule**: Our Direct3D 9 MUST load as a PE image in place of Wine's and export `DebugSetMute` as a no-op with no arguments. Its surface DCs MUST be memory DCs that call GDI through its own IAT. A presented back buffer MUST reach the presenter.
 Child processes MUST defer native GPU presentation to the session's consumer before drawing.
 **Verification**: Test
 
@@ -553,7 +571,7 @@ Exclusive-mode DirectDraw frames retain non-shared base ownership and display mo
 ### WINE-IN-1 Presented window coordinates
 
 **Rule**: A host point on a plane's layer MUST reach that plane's window at the pixel shown, even when the base window is disabled. A press MUST keep its window until release. Other host points MUST reach the enabled base window, and scripted points the window under them, through the last presented content's origin (WINE-GFX-10).
-Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
+Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
 **Verification**: Test
 
 Every presenter's frames carry only that content, while the host shows caption, frame and menu bar natively.
@@ -758,8 +776,14 @@ Processor counts and affinity MUST describe eight guest cores in one group, inde
 
 ### WINE-SES-5 Regional environment and text
 
-**Rule**: Session locales MUST follow the ANSI code page: ja-JP for 932, zh-CN for 936, zh-TW for 950, with matching regional state. Text MUST use portable matching and regional replacements without overriding installed families. Font discovery MUST be shared across sessions and scan each directory once per process.
-DirectWrite MUST see the session's font files and family replacements in its system collection. Those registrations MUST be restored when the session ends.
+**Rule**: Session locales MUST follow the ANSI code page: ja-JP for 932, zh-CN for 936, zh-TW for 950, with matching regional state. Text MUST use portable matching and regional replacements without overriding installed families. Font discovery MUST be shared across sessions and scan each host directory once per process.
+A session MUST read its installed font files at start, and MUST read a changed file again. DirectWrite MUST see the session's font files and family replacements in its system collection. Those registrations MUST be restored when the session ends.
+
+Installed font files come in this priority order:
+
+- the player's imported files; a missing one is left out and counted as a diagnostic warning
+- font files in the game's directory and in its subdirectories whose names contain "font"
+- the files in `C:\windows\Fonts`, and those the machine and user `Fonts` registry keys name, where the session's mounts keep them
 **Verification**: Test
 
 - Time zones and `KUSER_SHARED_DATA` bias follow the session locale (`Tokyo Standard Time`, `China Standard Time`, `Taipei Standard Time`).
@@ -777,7 +801,8 @@ DirectWrite MUST see the session's font files and family replacements in its sys
 
 ### WINE-SES-8 Host font choices
 
-**Rule**: Explicit host font choices MUST override matching font-creation requests without changing caller buffers, including when the requested family is installed. Font files, substitutions, and smoothing MUST apply before rendering and follow child processes. Session font resources, substitutions, and smoothing MUST NOT affect later sessions.
+**Rule**: Explicit host font choices MUST override matching font-creation requests without changing caller buffers, including when the requested family is installed. Font files, substitutions, and smoothing MUST apply before rendering, follow child processes, and leave later sessions unaffected. DirectWrite MUST replace a chosen family it lacks with the target GDI uses.
+A choice MUST apply once, so its target is never replaced again. A choice MUST NOT apply when an installed file holding its target also holds the requested family.
 **Verification**: Test
 
 ### WINE-SES-9 Mounted file ownership
@@ -877,7 +902,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 ### WINE-AUD-8 Native wave output
 
-**Rule**: Native PCM and float wave output MUST consume queued headers on device time through the session mixer. Pausing, restarting, resetting and breaking loops MUST preserve Wine 11's header flags, ordering and positions. The wave mapper's preferred device MUST be the one device counted.
+**Rule**: Native PCM and float wave output MUST consume headers on device time through the session mixer and retain pending samples during mixer backpressure. Pausing, restarting, resetting and breaking loops MUST preserve Wine 11's header flags, ordering and positions. The wave mapper's preferred device MUST be the one device counted.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/waveform.c`.
 
@@ -927,7 +952,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 ### WINE-XAUDIO-3 Callback delivery
 
-**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes when queued audio falls below streaming headroom. Late callbacks MUST NOT stall device consumption.
+**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes below streaming headroom, and late callbacks MUST NOT stall device consumption. At an exact unit-rate mixing pass boundary, Wine's end callback MUST allow flushing the next buffer before it starts.
 **Verification**: Test
 
 ### WINE-XAUDIO-4 Native volume meter

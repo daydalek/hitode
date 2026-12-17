@@ -161,6 +161,7 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             factory,
             surface: 0,
             front: None,
+            flip_front: None,
             parameters: D3DPRESENT_PARAMETERS::default(),
             creator: 0,
             preserve_fpu: true,
@@ -228,8 +229,9 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
     assert_eq!(com(env).references(&env.sys.objects, device_id), Some(1));
     (device, device_id, resource, id)
 }
+// spec: GFX-D3D9-1
 #[test]
-fn native_sdk_31_and_32_create_real_factories_with_one_initial_reference() {
+fn native_sdk_versions_create_real_factories_with_one_initial_reference() {
     let mut machine = machine();
     let mut env = Env {
         context: machine.sys.current,
@@ -244,8 +246,12 @@ fn native_sdk_31_and_32_create_real_factories_with_one_initial_reference() {
         (31, true),
         (32, true),
         (33, false),
-        (0x8000001f, false),
-        (0x80000020, false),
+        (0x8000001e, false),
+        (0x8000001f, true),
+        (0x80000020, true),
+        (0x80000021, false),
+        (0x40000020, false),
+        (0xc0000020, false),
         (u32::MAX, false),
     ] {
         let count = env.sys.objects.object_count();
@@ -263,6 +269,28 @@ fn native_sdk_31_and_32_create_real_factories_with_one_initial_reference() {
         }
         assert_eq!(env.sys.objects.object_count(), count);
     }
+}
+
+// spec: GFX-D3D9-3
+#[test]
+fn d3d9ex_factory_probe_clears_output_and_reports_unavailable() {
+    let mut registry = Registry::default();
+    register(&mut registry);
+    let api = registry.get("d3d9.dll", "Direct3DCreate9Ex").unwrap();
+    assert_eq!(api.conv, adv_abi::Conv::Stdcall { argc: 2 });
+    let mut m = machine();
+    let mut env = Env {
+        context: m.sys.current,
+        cpu: &mut m.cpu,
+        sys: &mut m.sys,
+        ext: &mut m.ext,
+        thunk: 0,
+    };
+    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    output.write(env.cpu, 0xaabbccdd).unwrap();
+    assert_eq!(create_ex(&mut env, 32, output), UNAVAILABLE);
+    assert_eq!(output.read(env.cpu).unwrap(), 0);
+    assert_eq!(create_ex(&mut env, 32, GuestPtr::new(0)), INVALID);
 }
 
 #[test]

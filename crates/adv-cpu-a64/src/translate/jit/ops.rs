@@ -608,7 +608,13 @@ impl Translator<'_> {
         self.load(Addr::Pop, X16);
         self.forget(esp);
         if release != 0 {
-            self.emit(add_imm(X, host(ESP), host(ESP), u32::from(release), false));
+            if release < 4096 {
+                self.emit(add_imm(W, X17, host(ESP), u32::from(release), false));
+            } else {
+                self.emit(movz(W, X17, release, 0));
+                self.emit(add(W, X17, host(ESP), X17, Lsl, 0));
+            }
+            self.emit(add_ext(X, host(ESP), WINDOW, X17, Uxtw, 0));
         }
         match inst.mode {
             Mode::Inline(expected) => {
@@ -2034,7 +2040,8 @@ impl Translator<'_> {
         // AF needs left ^ right; no site follows, so the old recipe's
         // temporaries are free.
         let mixed = self.out.any(FlagSet::AF).then(|| {
-            let mixed = loaded.map_or_else(|| self.take_temp(), |t| 1 - t);
+            // take_temp can canonicalize both live temporaries and invert ADC's carry.
+            let mixed = loaded.map_or(0, |t| 1 - t);
             self.emit(eor(W, temp(mixed), left, right, Lsl, 0));
             mixed
         });

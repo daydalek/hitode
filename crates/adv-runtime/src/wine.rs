@@ -68,7 +68,7 @@ const DDRAW_EXPORTS: [&str; 7] = [
     "DirectDrawEnumerateW",
 ];
 #[cfg(feature = "gpu")]
-const D3D9_EXPORTS: [&str; 1] = ["Direct3DCreate9"];
+const D3D9_EXPORTS: [&str; 3] = ["Direct3DCreate9", "Direct3DCreate9Ex", "DebugSetMute"];
 /// Direct3D 8 is a dialect of the Direct3D 9 front, which owns its objects
 /// and their device contexts, so its image only exports the factory.
 #[cfg(feature = "gpu")]
@@ -513,8 +513,15 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             adv_drv::user::window(ext, hwnd).map(|window| window.visible)
         },
         window_presented: |ext, hwnd| {
-            if let Some(id) = ext.get::<Surfaces<Snapshot>>().base_source() {
-                adv_drv::user::input::front_frame(ext, hwnd, id);
+            let store = ext.get::<Surfaces<Snapshot>>();
+            if let Some(id) = store.base_source() {
+                let surface = &store[id];
+                adv_drv::user::input::scaled_front_frame(
+                    ext,
+                    hwnd,
+                    id,
+                    (surface.width, surface.height),
+                );
             }
         },
         completed: frame_completed,

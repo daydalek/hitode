@@ -132,6 +132,14 @@ impl From<adv_gpu::Error> for Error {
         Self::Gpu(e)
     }
 }
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gpu(e) => e.fmt(f),
+            Self::Compositor(e) => e.fmt(f),
+        }
+    }
+}
 #[derive(Debug)]
 pub struct Failure {
     pub error: Error,
@@ -442,7 +450,7 @@ impl Display {
                 .create_query_set(adv_gpu::queue::QueryKind::Timestamp, TIMED_PASSES * 2)
             {
                 Ok(queries) => self.queries = Some(queries),
-                Err(adv_gpu::Error::OutOfMemory) => return Err(adv_gpu::Error::OutOfMemory),
+                Err(error @ adv_gpu::Error::OutOfMemory(_)) => return Err(error),
                 Err(_) => {}
             }
         }

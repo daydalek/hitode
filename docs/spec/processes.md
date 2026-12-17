@@ -73,6 +73,10 @@ CPU spin handoffs and contended thread-alert wakeups MUST return to the owner's 
 An external delivery or a due deadline MUST close computation admission, including for a single offer, and recall active jobs before normal dispatch.
 **Verification**: Test
 
+When a queued notification wakes the first competing context, the owner arms
+normal preemption without handing off the notifier's turn. The waiter keeps its
+wake preference. Explicit lock handoffs still take precedence.
+
 ### PROC-MACH-6 Audio callbacks
 
 **Rule**: The host audio callback MUST NOT run guest code, take blocking locks, allocate or perform I/O. UI and execution MUST exchange data only through bounded channels and the frame mailbox.
@@ -158,6 +162,11 @@ While time skipping is requested, ready polling contexts MUST retain PROC-CLOCK-
 ### PROC-CREATE-4 Suspend counts and thread context
 
 **Rule**: `CREATE_SUSPENDED`, `SuspendThread` and `ResumeThread` MUST keep real counts. `GetThreadContext` and `SetThreadContext` MUST act on the saved state of a suspended thread. The first real schedule MUST run initialization, then apply the latest requested integer and control state.
+**Verification**: Test
+
+### PROC-CREATE-5 Startup frame faults
+
+**Rule**: When a resumed thread's `Esp` leaves its startup frame unwritable, its whole process MUST end with `STATUS_ACCESS_VIOLATION`, as on Windows. This holds for the main thread and for any other thread. The rest of the session MUST keep running.
 **Verification**: Test
 
 ## Memory and handles

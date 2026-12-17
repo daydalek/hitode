@@ -11,6 +11,7 @@ mod debug;
 mod files;
 mod fonts;
 mod host;
+mod hotpatch;
 mod installed;
 mod locale;
 mod probes;
@@ -27,6 +28,7 @@ pub use debug::{
     RawDiagnostics, RawThreadSnapshot, current_stack_addresses, decode_fault_insn,
     guest_stack_addresses,
 };
+pub use fonts::{game_fonts, prefix_fonts};
 pub use host::Host;
 pub use installed::Installed;
 pub use probes::TextProbe;
@@ -62,7 +64,7 @@ use adv_abi::Registry;
 use adv_cpu::{Cpu, backend::Guest};
 use adv_device::surface::SurfaceStore;
 use adv_machine::{HostFn, Machine, RunResult, SliceResult, layout::PARK_ADDR};
-use adv_nt::server::{Progress, Time};
+use adv_nt::server::{Connection, Progress, Time};
 use adv_nt::{params::Startup, process};
 use adv_sync::WakeEvent;
 use adv_wineserver::{Clock, Server, State};
@@ -196,6 +198,8 @@ pub struct Session {
     delivered: u64,
     retired_debug: [u64; 8],
     retired_boundaries: adv_nt::counters::Boundaries,
+    /// The unresolved font families of processes that exited.
+    retired_fonts: std::collections::BTreeSet<String>,
 }
 
 impl Drop for Session {
@@ -226,6 +230,8 @@ struct Settings {
     jit: bool,
     ntdll: Vec<u8>,
     apisets: Vec<u8>,
+    /// The exports the family maps with NOP hot-patch slack (WINE-SRC-6).
+    hotpatch: adv_nt::hotpatch::Choice,
 }
 
 /// Wine's Unix side, then the graphics fronts and the user driver.
@@ -571,11 +577,14 @@ fn new_machine(
     clock: adv_machine::Clock,
     wake: &WakeEvent,
     audio: &adv_device::AudioControl,
+    pid: u32,
 ) -> Result<Machine<Cpu>, String> {
     let mut registry = Registry::default();
     super::register(&mut registry);
     let cpu = Cpu::new(PARK_ADDR, config.jit).map_err(|e| e.to_string())?;
     let mut machine = Machine::new(cpu, Resolver(registry), clock).map_err(|e| e.to_string())?;
+    // DirectSound partitions sources and notifications by PID at install time (PROC-DEV-2).
+    machine.sys.set_process_identity(pid)?;
     machine
         .cpu
         .set_waker(wake.clone())
@@ -595,6 +604,7 @@ fn new_machine(
         &mut machine,
         adv_device::text::Text::with_font_directories(&[]),
         config.locale,
+        Default::default(),
     );
     Ok(machine)
 }
@@ -860,9 +870,12 @@ impl Session {
             &audio,
         )?;
 
-        let mut fonts = host.fonts.prepare(&config, &prefix, options)?;
+        let mut fonts = host.fonts.prepare(&config, &prefix, &drive, options)?;
         let config = process_config;
-        let mut machine = new_machine(&config, &drive, clock, &wake, &audio)?;
+        let (connection, registered) =
+            Connection::connect(&socket, &mut shared.clone(), Time::now(&mut clock))
+                .map_err(|e| e.to_string())?;
+        let mut machine = new_machine(&config, &drive, clock, &wake, &audio, registered.pid)?;
         machine.ext.insert(prepared.mounts);
         let stub_gaps = Rc::new(RefCell::new(adv_nt::exception::StubGaps::default()));
         machine.ext.insert(stub_gaps.clone());
@@ -875,6 +888,8 @@ impl Session {
         machine.ext.insert(milestones.clone());
         machine.ext.get_mut::<SurfaceStore>().milestones = Some(milestones.clone());
         prepare(&mut machine)?;
+        let hotpatch = hotpatch::load(&prefix, prepared.host_image.as_deref());
+        machine.ext.insert(hotpatch.clone());
         // A program's output replaces the game's; its input reads what it is
         // given, or nothing.
         let output = options.program.as_ref().and_then(|program| program.output);
@@ -902,14 +917,14 @@ impl Session {
             &prefix.join("dosdevices"),
             startup.image,
         );
-        let started = process::start(
+        let started = process::start_connected(
             &mut machine,
             &ntdll,
             &apisets,
             &startup,
             &prefix,
-            &socket,
             Box::new(shared.clone()),
+            (connection, registered),
         )
         .map_err(|e| e.to_string())?;
         let mut regional = locale::RegionalState::new(config.locale);
@@ -965,6 +980,7 @@ impl Session {
             delivered: 0,
             retired_debug: [0; 8],
             retired_boundaries: Default::default(),
+            retired_fonts: Default::default(),
             shared,
             finished: None,
             idle: BTreeMap::new(),
@@ -981,6 +997,7 @@ impl Session {
                 jit: config.jit,
                 ntdll,
                 apisets,
+                hotpatch,
             },
         })
     }
@@ -1101,6 +1118,16 @@ impl Session {
             match result {
                 SliceResult::Complete(RunResult::Exited(code)) => {
                     self.machine.ext.get::<process::Children>().exited();
+                    // A process that crashed for its hot-patch slack hands
+                    // the session to its copy (WINE-SRC-6).
+                    let respawned = adv_nt::hotpatch::respawned(&self.machine.ext);
+                    if respawned
+                        && let Some(exe) = &self.settings.exe
+                        && let Err(error) =
+                            hotpatch::save(&self.settings.prefix, exe, &self.settings.hotpatch)
+                    {
+                        log::warn!("hot-patch slack: {error}");
+                    }
                     if !self.audio.remove_owner(self.machine.sys.pid) {
                         return Stop::Failed("audio command limit".into());
                     }
@@ -1112,7 +1139,7 @@ impl Session {
                         .parked
                         .values()
                         .any(|m| project::view(&m.ext).windows.iter().any(|w| w.visible));
-                    if shown && !visible {
+                    if shown && !visible && !respawned {
                         for machine in self.shared.driver.borrow().parked.values() {
                             let counts = debug::counters(machine);
                             for (total, count) in self.retired_debug.iter_mut().zip(counts) {
@@ -1121,6 +1148,7 @@ impl Session {
                             self.retired_boundaries
                                 .merge(&adv_nt::counters::Boundaries::of(&machine.ext));
                             debug::merge_api_diagnostics(machine, &mut self.stub_gaps.borrow_mut());
+                            debug::merge_unresolved_fonts(machine, &mut self.retired_fonts);
                         }
                         self.shared.driver.borrow_mut().parked.clear();
                         self.finished = Some(code);
@@ -1146,6 +1174,7 @@ impl Session {
                         self.retired_boundaries
                             .merge(&adv_nt::counters::Boundaries::of(&retired.ext));
                         debug::merge_api_diagnostics(&retired, &mut self.stub_gaps.borrow_mut());
+                        debug::merge_unresolved_fonts(&retired, &mut self.retired_fonts);
                         drop(retired);
                         self.idle.remove(&id);
                         // Closing the exited process's channels signals waiters in the server.
@@ -1385,12 +1414,20 @@ impl Session {
                 debug: &c.debug,
                 stdout: None,
             };
+            let (connection, registered) = Connection::from_socket(
+                child.socket,
+                &mut shared.clone(),
+                Time::now(&mut self.machine.sys.clock),
+            )
+            .map_err(|e| e.to_string())?;
+            shared.id.set(registered.unix_pid);
             let mut machine = new_machine(
                 &config,
                 &c.drive,
                 self.machine.sys.clock.clone(),
                 &self.wake,
                 &self.audio,
+                registered.pid,
             )?;
             self.fonts.configure(&mut machine)?;
             adv_drv::codec::install(&mut machine.ext, adv_drv::codec::mode(&self.machine.ext));
@@ -1427,14 +1464,7 @@ impl Session {
                 .set_deferred_presentation(true)?;
             machine.ext.insert(self.milestones.clone());
             machine.ext.get_mut::<SurfaceStore>().milestones = Some(self.milestones.clone());
-            let mut progress = shared.clone();
-            let (connection, registered) = adv_nt::server::Connection::from_socket(
-                child.socket,
-                &mut progress,
-                Time::now(&mut machine.sys.clock),
-            )
-            .map_err(|e| e.to_string())?;
-            shared.id.set(registered.unix_pid);
+            machine.ext.insert(c.hotpatch.clone());
             let startup = Startup {
                 image: &child.image,
                 command_line: "",

@@ -40,8 +40,6 @@ pub(super) struct Owner {
     join: Option<std::thread::JoinHandle<()>>,
     pub failure: Arc<OnceLock<String>>,
     pub wake: Option<super::stream::Waker>,
-    #[cfg(target_os = "android")]
-    tid: Arc<std::sync::atomic::AtomicI32>,
 }
 impl Owner {
     #[cfg(test)]
@@ -50,14 +48,7 @@ impl Owner {
             wake: None,
             join: None,
             failure: Arc::new(OnceLock::new()),
-            #[cfg(target_os = "android")]
-            tid: Arc::new(std::sync::atomic::AtomicI32::new(0)),
         }
-    }
-    #[cfg(target_os = "android")]
-    pub(super) fn tid(&self) -> Option<i32> {
-        let tid = self.tid.load(std::sync::atomic::Ordering::Acquire);
-        (tid > 0).then_some(tid)
     }
     pub fn start(
         queue: Queue,
@@ -68,18 +59,9 @@ impl Owner {
         let wake = Some(commands.waker());
         let failure = Arc::new(OnceLock::new());
         let owner_failure = failure.clone();
-        #[cfg(target_os = "android")]
-        let tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
-        #[cfg(target_os = "android")]
-        let owner_tid = tid.clone();
         let join = std::thread::Builder::new()
             .name("GPU owner".into())
             .spawn(move || {
-                #[cfg(target_os = "android")]
-                owner_tid.store(
-                    unsafe { libc::gettid() as i32 },
-                    std::sync::atomic::Ordering::Release,
-                );
                 if let Err(error) = run(queue, commands, presenter, Some(worker)) {
                     let _ = owner_failure.set(error.to_string());
                 }
@@ -89,8 +71,6 @@ impl Owner {
             wake,
             join: Some(join),
             failure,
-            #[cfg(target_os = "android")]
-            tid,
         })
     }
 }
@@ -108,30 +88,17 @@ impl Drop for Owner {
             .expect("GPU owner panicked");
     }
 }
-fn high_priority() -> adv_gpu::Result<()> {
-    #[cfg(target_os = "android")]
-    unsafe {
-        // PRIORITY_DISPLAY, matching HWUI; leave core placement to the scheduler.
-        if libc::setpriority(libc::PRIO_PROCESS, 0, -4) != 0 {
-            return Err(adv_gpu::Error::Unavailable(format!(
-                "GPU owner priority: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+fn high_priority() -> adv_gpu::Result<adv_sync::interactive::Interactive> {
+    // PRIORITY_DISPLAY on Android, matching HWUI (HOST-SES-13).
+    let interactive = adv_sync::interactive::enter(adv_sync::interactive::Role::Display);
+    let applied = interactive.applied();
+    if !applied.ok && cfg!(any(target_os = "android", target_vendor = "apple")) {
+        return Err(adv_gpu::Error::Unavailable(format!(
+            "GPU owner priority: {}",
+            std::io::Error::from_raw_os_error(applied.error)
+        )));
     }
-    #[cfg(target_vendor = "apple")]
-    unsafe {
-        unsafe extern "C" {
-            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
-        }
-        let status = pthread_set_qos_class_self_np(0x21, 0);
-        if status != 0 {
-            return Err(adv_gpu::Error::Unavailable(format!(
-                "GPU owner QoS: {status}"
-            )));
-        }
-    }
-    Ok(())
+    Ok(interactive)
 }
 
 #[derive(Default)]
@@ -183,7 +150,7 @@ pub(super) fn run(
     worker: Option<Arc<super::record::WorkerShared>>,
 ) -> adv_gpu::Result<()> {
     let _exit = OwnerExit(worker.clone());
-    high_priority()?;
+    let _interactive = high_priority()?;
     let mut state = State::new_with_worker(queue, presenter, commands.waker(), worker);
     let wake = commands.waker();
     state.presenter.service(&mut state.queue, Some(&wake));
@@ -2052,11 +2019,16 @@ struct Color {rgba:vec4<f32>}
         };
         let owner = std::thread::spawn(move || run(queue, consumer, Box::new(presenter), None));
         producer.push(color(&image));
-        for serial in 1..=4 {
-            producer.push(clear(rect(0, 0, 4, 4), [0., 0., serial as f64 / 4., 1.]));
+        // One more present than the pool holds images.
+        let images = u64::from(backing::SWAP_IMAGES);
+        for serial in 1..=images + 1 {
+            producer.push(clear(
+                rect(0, 0, 4, 4),
+                [0., 0., serial as f64 / (images + 1) as f64, 1.],
+            ));
             producer.push(present(&image, whole(&image), serial));
         }
-        for serial in 1..=3 {
+        for serial in 1..=images {
             assert_eq!(frames.recv_timeout(TIMEOUT).unwrap(), serial);
         }
         assert!(frames.recv_timeout(Duration::from_millis(20)).is_err());
@@ -2071,7 +2043,7 @@ struct Color {rgba:vec4<f32>}
         assert!(frames.recv_timeout(Duration::from_millis(20)).is_err());
         drop(display.frames.lock().unwrap().pop_front());
         wake.poke();
-        assert_eq!(frames.recv_timeout(TIMEOUT).unwrap(), 4);
+        assert_eq!(frames.recv_timeout(TIMEOUT).unwrap(), images + 1);
         drop(producer);
         owner.join().unwrap().unwrap();
     }
