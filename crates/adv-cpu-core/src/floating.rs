@@ -5,6 +5,7 @@ pub mod fast;
 
 pub mod packed;
 mod simd;
+pub(crate) use simd::{SseArithmetic, arithmetic_lane};
 pub mod softfloat;
 mod transcendental;
 mod x87;

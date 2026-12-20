@@ -117,6 +117,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 indirect CALL and JMP MUST read a full-width guest target before changing RIP or RSP. A CALL target read MUST use the pre-push registers. A committed transfer MUST check execute permission only when fetching the target.
 **Verification**: Test
 
+### EXEC-AMD64-10 Legacy SSE moves
+
+**Rule**: Legacy AMD64 MOVAPS MUST use 16-byte aligned guest memory operands. MOVQ to an XMM register MUST clear its upper 64 bits. A failed move MUST leave the destination and RIP unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-11 Scalar double arithmetic
+
+**Rule**: AMD64 scalar double arithmetic MUST preserve the upper 64 bits of its register destination. Rounding and exceptions MUST use MXCSR. An unmasked arithmetic exception MUST commit only its MXCSR flags, not the destination or RIP.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

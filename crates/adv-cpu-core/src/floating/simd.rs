@@ -791,7 +791,7 @@ fn comparison(a: u64, b: u64, width: usize) -> u8 {
     }
 }
 #[derive(Clone, Copy)]
-enum SseArithmetic {
+pub(crate) enum SseArithmetic {
     Add = 0,
     Sub = 1,
     Mul = 2,
@@ -812,15 +812,15 @@ impl SseArithmetic {
     }
 }
 
-struct ArithmeticLane {
-    result: u64,
-    pre: u16,
-    post: u16,
+pub(crate) struct ArithmeticLane {
+    pub(crate) result: u64,
+    pub(crate) pre: u16,
+    pub(crate) post: u16,
 }
 
 /// Evaluate one arithmetic lane without committing destination or MXCSR.
 /// Packed instructions combine the lane flags before deciding whether to trap.
-fn arithmetic_lane(
+pub(crate) fn arithmetic_lane(
     op: SseArithmetic,
     raw_a: u64,
     raw_b: u64,

@@ -1,4 +1,4 @@
-//! Bounded AMD64 scalar execution, separate from the i386 interpreter.
+//! Bounded AMD64 scalar and legacy SSE execution, separate from the i386 interpreter.
 //!
 //! Guest memory transfers use the sparse page store. This slice has no
 //! exception delivery, segment-base state, or Windows process ownership.
@@ -7,15 +7,18 @@ use iced_x86::{
 };
 
 mod memory;
+mod simd;
 pub use memory::{Access, GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions};
 
-/// AMD64 integer state for the scalar step, not an NT thread context.
+/// AMD64 state for the checked instruction step, not an NT thread context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScalarState {
     /// Encoding order: RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8 through R15.
     pub regs: [u64; 16],
     pub rip: u64,
     pub rflags: u64,
+    pub xmm: [[u8; 16]; 16],
+    pub mxcsr: u32,
 }
 
 /// A reported return has already committed RIP and popped its stack slot.
@@ -31,6 +34,8 @@ pub enum ScalarStepError {
     Read(MemoryError),
     Write(MemoryError),
     NonCanonicalTarget(u64),
+    MisalignedSimd(u64),
+    SimdException,
     Incomplete,
     InvalidEncoding,
     Unsupported(Code),
@@ -42,6 +47,8 @@ impl ScalarState {
             regs: [0; 16],
             rip,
             rflags: 2,
+            xmm: [[0; 16]; 16],
+            mxcsr: 0x1f80,
         }
     }
 
@@ -71,6 +78,11 @@ impl ScalarState {
         let unsupported = ScalarStepError::Unsupported(insn.code());
         if insn.has_lock_prefix() {
             return Err(unsupported);
+        }
+        if let Some(op) = simd::Op::decode(insn.code()) {
+            op.execute(self, insn, space)?;
+            self.rip = insn.next_ip();
+            return Ok(ScalarStep::Advanced);
         }
         if matches!(insn.mnemonic(), M::Call | M::Ret | M::Jmp | M::Je | M::Jne) {
             return self.control(insn, space);
