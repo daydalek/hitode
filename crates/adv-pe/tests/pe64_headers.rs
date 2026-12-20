@@ -274,3 +274,72 @@ fn dir64_rebase_requires_valid_bounded_disjoint_metadata() {
         assert_eq!(u64::from_le_bytes(unchanged), 0x1_4000_0530);
     }
 }
+
+fn import_headers() -> Vec<u8> {
+    let mut file = headers();
+    let dir = OH + 112 + 8 * dir::IMPORT;
+    field(&mut file, dir, 0x1080u32.to_le_bytes());
+    field(&mut file, dir + 4, 20u32.to_le_bytes());
+    field(&mut file, 0x280, 0x10e0u32.to_le_bytes());
+    field(&mut file, 0x28c, 0x1060u32.to_le_bytes());
+    field(&mut file, 0x290, 0x1100u32.to_le_bytes());
+    field(&mut file, 0x260, *b"fixture.dll\0");
+    field(&mut file, 0x240, 27u16.to_le_bytes());
+    field(&mut file, 0x242, *b"ReadThing\0");
+    for at in [0x2e0, 0x300] {
+        field(&mut file, at, 0x1040u64.to_le_bytes());
+        field(&mut file, at + 8, 0x8000_0000_0000_0056u64.to_le_bytes());
+    }
+    file
+}
+
+#[test]
+fn imports_decode_eight_byte_int_or_iat_entries() {
+    let mut file = import_headers();
+    for lookup in [0x10e0u32, 0] {
+        field(&mut file, 0x280, lookup.to_le_bytes());
+        let modules = Pe64Image::parse(&file).unwrap().imports().unwrap();
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].dll, "fixture.dll");
+        let [name, ordinal] = modules[0].imports.as_slice() else {
+            panic!("expected named and ordinal imports");
+        };
+        assert_eq!(
+            name.name,
+            adv_pe::ImportName::Name {
+                hint: 27,
+                name: "ReadThing".into()
+            }
+        );
+        assert_eq!(ordinal.name, adv_pe::ImportName::Ordinal(0x56));
+        assert_eq!((name.iat_rva, ordinal.iat_rva), (0x1100, 0x1108));
+    }
+}
+
+#[test]
+fn imports_accept_a_declared_empty_gnu_style_table() {
+    let mut file = import_headers();
+    file[0x280..0x298].fill(0);
+    field(&mut file, OH + 116 + 8 * dir::IMPORT, 24u32.to_le_bytes());
+    assert!(
+        Pe64Image::parse(&file)
+            .unwrap()
+            .imports()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn imports_reject_wide_named_rvas_reserved_ordinal_bits_and_unmapped_slots() {
+    let mut file = import_headers();
+    for value in [0x1_0000_1040u64, 0x8000_0000_0001_0056] {
+        field(&mut file, 0x2e0, value.to_le_bytes());
+        assert!(Pe64Image::parse(&file).unwrap().imports().is_err());
+    }
+    field(&mut file, 0x2e0, 0x1040u64.to_le_bytes());
+    for iat in [0x2000u32, 0x1ffc] {
+        field(&mut file, 0x290, iat.to_le_bytes());
+        assert!(Pe64Image::parse(&file).unwrap().imports().is_err());
+    }
+}

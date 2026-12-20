@@ -1,6 +1,6 @@
 use crate::{
-    CoffHeader, DataDir, PeError, Result, Section, add, dir, file_flags, le16, le32, parse_dirs,
-    reserve, scn,
+    CoffHeader, DataDir, Import, ImportModule, ImportName, PeError, Result, Section, add, dir,
+    file_flags, le16, le32, parse_dirs, reserve, scn,
 };
 
 /// AMD64 PE32+ headers. Image addresses and allocation sizes are 64-bit; all
@@ -76,6 +76,7 @@ impl Pe64Headers {
 
 const PAGE: u32 = 0x1000;
 const DIR64: u16 = 10;
+const ORDINAL64: u64 = 1 << 63;
 
 fn round_page(size: u32) -> Result<u32> {
     size.checked_next_multiple_of(PAGE)
@@ -207,6 +208,108 @@ impl<'a> Pe64Image<'a> {
         self.headers.characteristics & file_flags::DLL != 0
     }
 
+    /// Decode normal AMD64 imports without loading modules or changing the IAT.
+    pub fn imports(&self) -> Result<Vec<ImportModule>> {
+        let directory = self.headers.dirs[dir::IMPORT];
+        if directory.rva == 0 {
+            return if directory.size == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(PeError::Malformed(
+                    "PE32+ import directory has no RVA".into(),
+                ))
+            };
+        }
+
+        // Bounds on actual mapped records and the zero descriptor determine
+        // the table extent, not the optional header's advisory directory size.
+        let mut budget = 16 * 1024 * 1024;
+        let mut rva = directory.rva;
+        let mut modules = Vec::new();
+        loop {
+            let mut desc = [0; 20];
+            charge_imports(&mut budget, desc.len())?;
+            self.read(rva, &mut desc)?;
+            if desc == [0; 20] {
+                return Ok(modules);
+            }
+            let (lookup, name, iat) = (le32(&desc, 0)?, le32(&desc, 12)?, le32(&desc, 16)?);
+            if name == 0 || iat == 0 {
+                return Err(PeError::Malformed(
+                    "PE32+ import descriptor omits its name or IAT".into(),
+                ));
+            }
+            let dll = self.import_string(name, &mut budget)?;
+            let imports =
+                self.import_thunks(if lookup == 0 { iat } else { lookup }, iat, &mut budget)?;
+            reserve(&mut modules, 1)?;
+            modules.push(ImportModule { dll, imports });
+            rva = add(rva, desc.len() as u32)?;
+        }
+    }
+
+    fn import_thunks(
+        &self,
+        mut lookup: u32,
+        mut iat: u32,
+        budget: &mut usize,
+    ) -> Result<Vec<Import>> {
+        let mut imports = Vec::new();
+        loop {
+            let mut bytes = [0; 8];
+            charge_imports(budget, bytes.len())?;
+            self.read(lookup, &mut bytes)?;
+            let value = u64::from_le_bytes(bytes);
+            if value == 0 {
+                return Ok(imports);
+            }
+            self.locate(iat, bytes.len() as u32)?;
+            let name = if value & ORDINAL64 != 0 {
+                if value & !(ORDINAL64 | u64::from(u16::MAX)) != 0 {
+                    return Err(PeError::Malformed("invalid PE32+ ordinal thunk".into()));
+                }
+                ImportName::Ordinal(value as u16)
+            } else {
+                // A name thunk is a 31-bit RVA, never a truncated guest VA.
+                let rva = u32::try_from(value)
+                    .ok()
+                    .filter(|&rva| rva < 1 << 31)
+                    .ok_or_else(|| PeError::Malformed("invalid PE32+ name thunk RVA".into()))?;
+                let mut hint = [0; 2];
+                self.read(rva, &mut hint)?;
+                ImportName::Name {
+                    hint: u16::from_le_bytes(hint),
+                    name: self.import_string(add(rva, 2)?, budget)?,
+                }
+            };
+            reserve(&mut imports, 1)?;
+            imports.push(Import { name, iat_rva: iat });
+            lookup = add(lookup, bytes.len() as u32)?;
+            iat = add(iat, bytes.len() as u32)?;
+        }
+    }
+
+    fn import_string(&self, rva: u32, budget: &mut usize) -> Result<String> {
+        let (region, offset) = self.locate(rva, 1)?;
+        let data = region.data.get(offset..).unwrap_or_default();
+        let search = &data[..data.len().min(*budget)];
+        let end = if let Some(end) = search.iter().position(|&byte| byte == 0) {
+            end
+        } else if search.len() == data.len() && region.data.len() < region.virtual_size as usize {
+            // A string ending in the raw bytes may use the first zero-filled byte.
+            data.len()
+        } else {
+            return Err(PeError::Malformed(
+                "unterminated or oversized PE32+ import name".into(),
+            ));
+        };
+        if end == 0 {
+            return Err(PeError::Malformed("empty PE32+ import name".into()));
+        }
+        charge_imports(budget, end + 1)?;
+        Ok(String::from_utf8_lossy(&data[..end]).into_owned())
+    }
+
     /// Plan the DIR64 fixups and mapped ImageBase update for a different load address.
     /// The entire plan is verified before returning any writes; this image stays unchanged.
     pub fn relocations_for(&self, base: u64) -> Result<Vec<Pe64Fixup>> {
@@ -310,4 +413,13 @@ impl<'a> Pe64Image<'a> {
             .ok_or(PeError::OutOfImage { rva, len })?;
         Ok((region, (rva - region.rva) as usize))
     }
+}
+
+// Repeated descriptors can point at the same names and thunks. Count decoded
+// bytes as well as bounding each source extent, so reuse cannot multiply work.
+fn charge_imports(budget: &mut usize, bytes: usize) -> Result<()> {
+    *budget = budget
+        .checked_sub(bytes)
+        .ok_or_else(|| PeError::Malformed("PE32+ import read budget exceeded".into()))?;
+    Ok(())
 }
