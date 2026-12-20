@@ -172,6 +172,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Extended AMD64 integer arithmetic, unary, shift, rotate, extension, `BSWAP` and `XCHG` instructions MUST match architectural width and flag rules. Full `Jcc`, `SETcc`, `CMOVcc`, `TEST` and `IMUL` forms MUST check memory operands, and `INC` and `DEC` MUST preserve CF.
 **Verification**: Test
 
+### EXEC-AMD64-21 Extended AMD64 SSE moves, arithmetic, comparisons and conversions
+
+**Rule**: AMD64 `MOVUPS`, `MOVUPD`, `MOVDQU`, `MOVAPD`, `MOVDQA`, `MOVD`, `MOVSS`, `MOVSD` and 128-bit bitwise SSE ops MUST obey alignment and zeroing rules. Scalar single/double arithmetic, `MIN`/`MAX`, `SQRT`, `COMI`/`UCOMI` and 32/64-bit `CVT` forms MUST honor MXCSR and preserve upper lanes.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

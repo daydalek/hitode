@@ -1,26 +1,161 @@
-//! Legacy SSE forms needed by the scalar-double Windows x64 ABI.
+//! Legacy SSE/SSE2 forms for the AMD64 scalar execution slice.
 use super::{Gpr, GuestAddressSpace, ScalarState, ScalarStepError};
-use crate::floating::{SseArithmetic, arithmetic_lane};
+use crate::floating::{SseArithmetic, arithmetic_lane, softfloat as sf};
 use iced_x86::{Code, Instruction, OpKind, Register};
 
+#[derive(Clone, Copy)]
+pub(super) enum BitwiseOp {
+    And,
+    AndNot,
+    Or,
+    Xor,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ConvertOp {
+    Ss2Sd,
+    Sd2Ss,
+    Si2Ss,
+    Si2Sd,
+    Ss2Si { trunc: bool },
+    Sd2Si { trunc: bool },
+}
+
 pub(super) enum Op {
+    MoveDword,
     MoveQword,
+    MoveScalar { width: usize },
     MoveAligned,
-    Arithmetic(SseArithmetic),
+    MoveUnaligned,
+    Bitwise(BitwiseOp),
+    Arithmetic { op: SseArithmetic, width: usize },
+    MinMax { max: bool, width: usize },
+    Compare { signaling: bool, width: usize },
+    Convert(ConvertOp),
 }
 
 impl Op {
     pub(super) fn decode(code: Code) -> Option<Self> {
         Some(match code {
+            Code::Movd_xmm_rm32 | Code::Movd_rm32_xmm => Self::MoveDword,
             Code::Movq_xmm_rm64
             | Code::Movq_rm64_xmm
             | Code::Movq_xmm_xmmm64
             | Code::Movq_xmmm64_xmm => Self::MoveQword,
-            Code::Movaps_xmm_xmmm128 | Code::Movaps_xmmm128_xmm => Self::MoveAligned,
-            Code::Addsd_xmm_xmmm64 => Self::Arithmetic(SseArithmetic::Add),
-            Code::Subsd_xmm_xmmm64 => Self::Arithmetic(SseArithmetic::Sub),
-            Code::Mulsd_xmm_xmmm64 => Self::Arithmetic(SseArithmetic::Mul),
-            Code::Divsd_xmm_xmmm64 => Self::Arithmetic(SseArithmetic::Div),
+            Code::Movss_xmm_xmmm32 | Code::Movss_xmmm32_xmm => Self::MoveScalar { width: 4 },
+            Code::Movsd_xmm_xmmm64 | Code::Movsd_xmmm64_xmm => Self::MoveScalar { width: 8 },
+            Code::Movaps_xmm_xmmm128
+            | Code::Movaps_xmmm128_xmm
+            | Code::Movapd_xmm_xmmm128
+            | Code::Movapd_xmmm128_xmm
+            | Code::Movdqa_xmm_xmmm128
+            | Code::Movdqa_xmmm128_xmm => Self::MoveAligned,
+            Code::Movups_xmm_xmmm128
+            | Code::Movups_xmmm128_xmm
+            | Code::Movupd_xmm_xmmm128
+            | Code::Movupd_xmmm128_xmm
+            | Code::Movdqu_xmm_xmmm128
+            | Code::Movdqu_xmmm128_xmm => Self::MoveUnaligned,
+            Code::Andps_xmm_xmmm128 | Code::Andpd_xmm_xmmm128 | Code::Pand_xmm_xmmm128 => {
+                Self::Bitwise(BitwiseOp::And)
+            }
+            Code::Andnps_xmm_xmmm128 | Code::Andnpd_xmm_xmmm128 | Code::Pandn_xmm_xmmm128 => {
+                Self::Bitwise(BitwiseOp::AndNot)
+            }
+            Code::Orps_xmm_xmmm128 | Code::Orpd_xmm_xmmm128 | Code::Por_xmm_xmmm128 => {
+                Self::Bitwise(BitwiseOp::Or)
+            }
+            Code::Xorps_xmm_xmmm128 | Code::Xorpd_xmm_xmmm128 | Code::Pxor_xmm_xmmm128 => {
+                Self::Bitwise(BitwiseOp::Xor)
+            }
+            Code::Addss_xmm_xmmm32 => Self::Arithmetic {
+                op: SseArithmetic::Add,
+                width: 4,
+            },
+            Code::Subss_xmm_xmmm32 => Self::Arithmetic {
+                op: SseArithmetic::Sub,
+                width: 4,
+            },
+            Code::Mulss_xmm_xmmm32 => Self::Arithmetic {
+                op: SseArithmetic::Mul,
+                width: 4,
+            },
+            Code::Divss_xmm_xmmm32 => Self::Arithmetic {
+                op: SseArithmetic::Div,
+                width: 4,
+            },
+            Code::Sqrtss_xmm_xmmm32 => Self::Arithmetic {
+                op: SseArithmetic::Sqrt,
+                width: 4,
+            },
+            Code::Addsd_xmm_xmmm64 => Self::Arithmetic {
+                op: SseArithmetic::Add,
+                width: 8,
+            },
+            Code::Subsd_xmm_xmmm64 => Self::Arithmetic {
+                op: SseArithmetic::Sub,
+                width: 8,
+            },
+            Code::Mulsd_xmm_xmmm64 => Self::Arithmetic {
+                op: SseArithmetic::Mul,
+                width: 8,
+            },
+            Code::Divsd_xmm_xmmm64 => Self::Arithmetic {
+                op: SseArithmetic::Div,
+                width: 8,
+            },
+            Code::Sqrtsd_xmm_xmmm64 => Self::Arithmetic {
+                op: SseArithmetic::Sqrt,
+                width: 8,
+            },
+            Code::Minss_xmm_xmmm32 => Self::MinMax {
+                max: false,
+                width: 4,
+            },
+            Code::Maxss_xmm_xmmm32 => Self::MinMax {
+                max: true,
+                width: 4,
+            },
+            Code::Minsd_xmm_xmmm64 => Self::MinMax {
+                max: false,
+                width: 8,
+            },
+            Code::Maxsd_xmm_xmmm64 => Self::MinMax {
+                max: true,
+                width: 8,
+            },
+            Code::Ucomiss_xmm_xmmm32 => Self::Compare {
+                signaling: false,
+                width: 4,
+            },
+            Code::Comiss_xmm_xmmm32 => Self::Compare {
+                signaling: true,
+                width: 4,
+            },
+            Code::Ucomisd_xmm_xmmm64 => Self::Compare {
+                signaling: false,
+                width: 8,
+            },
+            Code::Comisd_xmm_xmmm64 => Self::Compare {
+                signaling: true,
+                width: 8,
+            },
+            Code::Cvtss2sd_xmm_xmmm32 => Self::Convert(ConvertOp::Ss2Sd),
+            Code::Cvtsd2ss_xmm_xmmm64 => Self::Convert(ConvertOp::Sd2Ss),
+            Code::Cvtsi2ss_xmm_rm32 | Code::Cvtsi2ss_xmm_rm64 => Self::Convert(ConvertOp::Si2Ss),
+            Code::Cvtsi2sd_xmm_rm32 | Code::Cvtsi2sd_xmm_rm64 => Self::Convert(ConvertOp::Si2Sd),
+            Code::Cvtss2si_r32_xmmm32 | Code::Cvtss2si_r64_xmmm32 => {
+                Self::Convert(ConvertOp::Ss2Si { trunc: false })
+            }
+            Code::Cvttss2si_r32_xmmm32 | Code::Cvttss2si_r64_xmmm32 => {
+                Self::Convert(ConvertOp::Ss2Si { trunc: true })
+            }
+            Code::Cvtsd2si_r32_xmmm64 | Code::Cvtsd2si_r64_xmmm64 => {
+                Self::Convert(ConvertOp::Sd2Si { trunc: false })
+            }
+            Code::Cvttsd2si_r32_xmmm64 | Code::Cvttsd2si_r64_xmmm64 => {
+                Self::Convert(ConvertOp::Sd2Si { trunc: true })
+            }
             _ => return None,
         })
     }
@@ -31,33 +166,331 @@ impl Op {
         insn: &Instruction,
         space: Option<&mut GuestAddressSpace>,
     ) -> Result<(), ScalarStepError> {
-        let width = if matches!(self, Self::MoveAligned) {
-            16
-        } else {
-            8
-        };
-        let input = read(state, insn, width, space.as_deref())?;
+        let unsupported = ScalarStepError::Unsupported(insn.code());
         match self {
-            Self::MoveQword | Self::MoveAligned => write(state, insn, width, &input, space),
-            Self::Arithmetic(op) => {
-                let index =
-                    xmm(insn.op0_register()).ok_or(ScalarStepError::Unsupported(insn.code()))?;
-                let left = low_qword(&state.xmm[index]);
-                let right = low_qword(&input);
-                let lane = arithmetic_lane(op, left, right, width, state.mxcsr);
-                let masks = (state.mxcsr >> 7) as u16 & 0x3f;
-                let flags = if lane.pre & !masks != 0 {
-                    lane.pre
-                } else {
-                    lane.pre | lane.post
-                };
-                state.mxcsr |= u32::from(flags);
-                if flags & !masks != 0 {
-                    return Err(ScalarStepError::SimdException);
+            Self::MoveDword => {
+                let input = read(state, insn, 4, false, space.as_deref())?;
+                write(state, insn, 4, false, true, &input, space)
+            }
+            Self::MoveQword => {
+                let input = read(state, insn, 8, false, space.as_deref())?;
+                write(state, insn, 8, false, true, &input, space)
+            }
+            Self::MoveScalar { width } => {
+                let input = read(state, insn, width, false, space.as_deref())?;
+                // MOVSS/MOVSD from memory clears upper XMM lanes; reg-to-reg preserves them.
+                let zero_upper = insn.op1_kind() == OpKind::Memory;
+                write(state, insn, width, false, zero_upper, &input, space)
+            }
+            Self::MoveAligned => {
+                let input = read(state, insn, 16, true, space.as_deref())?;
+                write(state, insn, 16, true, true, &input, space)
+            }
+            Self::MoveUnaligned => {
+                let input = read(state, insn, 16, false, space.as_deref())?;
+                write(state, insn, 16, false, true, &input, space)
+            }
+            Self::Bitwise(op) => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let rhs = read(state, insn, 16, true, space.as_deref())?;
+                let dst = &mut state.xmm[index];
+                for (a, b) in dst.iter_mut().zip(rhs) {
+                    *a = match op {
+                        BitwiseOp::And => *a & b,
+                        BitwiseOp::AndNot => !*a & b,
+                        BitwiseOp::Or => *a | b,
+                        BitwiseOp::Xor => *a ^ b,
+                    };
                 }
-                state.xmm[index][..8].copy_from_slice(&lane.result.to_le_bytes());
                 Ok(())
             }
+            Self::Arithmetic { op, width } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let input = read(state, insn, width, false, space.as_deref())?;
+                let left = low_lane(&state.xmm[index], width);
+                let right = low_lane(&input, width);
+                let lane = arithmetic_lane(op, left, right, width, state.mxcsr);
+                commit_mxcsr(state, lane.pre, lane.post)?;
+                state.xmm[index][..width].copy_from_slice(&lane.result.to_le_bytes()[..width]);
+                Ok(())
+            }
+            Self::MinMax { max, width } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let input = read(state, insn, width, false, space.as_deref())?;
+                let raw_a = low_lane(&state.xmm[index], width);
+                let raw_b = low_lane(&input, width);
+                let report_de = !(is_nan(raw_a, width) || is_nan(raw_b, width));
+                let (a, a_de) = input_denormal(state.mxcsr, raw_a, width, report_de);
+                let (b, b_de) = input_denormal(state.mxcsr, raw_b, width, report_de);
+                let mut pre = a_de | b_de;
+                if is_nan(a, width) || is_nan(b, width) {
+                    pre |= 1;
+                }
+                commit_mxcsr(state, pre, 0)?;
+                let cmp = compare_floats(a, b, width);
+                let chosen = if (!max && cmp == 1) || (max && cmp == 2) {
+                    a
+                } else {
+                    b
+                };
+                state.xmm[index][..width].copy_from_slice(&chosen.to_le_bytes()[..width]);
+                Ok(())
+            }
+            Self::Compare { signaling, width } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let input = read(state, insn, width, false, space.as_deref())?;
+                let raw_a = low_lane(&state.xmm[index], width);
+                let raw_b = low_lane(&input, width);
+                let report_de = !(is_nan(raw_a, width) || is_nan(raw_b, width));
+                let (a, a_de) = input_denormal(state.mxcsr, raw_a, width, report_de);
+                let (b, b_de) = input_denormal(state.mxcsr, raw_b, width, report_de);
+                let mut pre = a_de | b_de;
+                if is_snan(a, width)
+                    || is_snan(b, width)
+                    || (signaling && (is_nan(a, width) || is_nan(b, width)))
+                {
+                    pre |= 1;
+                }
+                commit_mxcsr(state, pre, 0)?;
+                let c = compare_floats(a, b, width);
+                state.rflags = (state.rflags & !0x8d5)
+                    | match c {
+                        0 => 0x40,
+                        1 => 0x01,
+                        3 => 0x45,
+                        _ => 0,
+                    };
+                Ok(())
+            }
+            Self::Convert(op) => execute_convert(state, insn, op, space.as_deref()),
+        }
+    }
+}
+
+fn commit_mxcsr(state: &mut ScalarState, pre: u16, post: u16) -> Result<(), ScalarStepError> {
+    let masks = (state.mxcsr >> 7) as u16 & 0x3f;
+    let flags = if pre & !masks != 0 { pre } else { pre | post };
+    state.mxcsr |= u32::from(flags);
+    if flags & !masks != 0 {
+        return Err(ScalarStepError::SimdException);
+    }
+    Ok(())
+}
+
+fn execute_convert(
+    state: &mut ScalarState,
+    insn: &Instruction,
+    op: ConvertOp,
+    space: Option<&GuestAddressSpace>,
+) -> Result<(), ScalarStepError> {
+    let unsupported = ScalarStepError::Unsupported(insn.code());
+    let mxcsr = state.mxcsr;
+    let rc_bits = ((mxcsr >> 13) & 3) as u8;
+    match op {
+        ConvertOp::Ss2Sd | ConvertOp::Sd2Ss => {
+            let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+            let (from, to, src_w, dst_w) = if matches!(op, ConvertOp::Ss2Sd) {
+                (0u8, 1u8, 4usize, 8usize)
+            } else {
+                (1u8, 0u8, 8usize, 4usize)
+            };
+            let input = read(state, insn, src_w, false, space)?;
+            let raw = low_lane(&input, src_w);
+            let (a, de) = input_denormal(mxcsr, raw, src_w, !is_nan(raw, src_w));
+            sf::configure_sse(mxcsr);
+            let mut result = sf::sse_convert(a, from, to, sf::rounding(u16::from(rc_bits)));
+            let mut flags = sf::flags();
+            if mxcsr & 0x8000 != 0 && is_denormal(result, dst_w) {
+                flags |= 0x30;
+                result &= if dst_w == 4 { 1 << 31 } else { 1 << 63 };
+            }
+            commit_mxcsr(state, de | (flags & 0x07), flags & 0x38)?;
+            state.xmm[index][..dst_w].copy_from_slice(&result.to_le_bytes()[..dst_w]);
+            Ok(())
+        }
+        ConvertOp::Si2Ss | ConvertOp::Si2Sd => {
+            let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+            let src_w = if insn.op1_kind() == OpKind::Memory {
+                insn.memory_size().size()
+            } else {
+                Gpr::decode(insn.op1_register()).ok_or(unsupported)?.width
+            };
+            let dst_w = if matches!(op, ConvertOp::Si2Ss) { 4 } else { 8 };
+            let input = read(state, insn, src_w, false, space)?;
+            let raw = low_lane(&input, src_w);
+            let (result, post) = if src_w == 4 {
+                sf::configure_sse(mxcsr);
+                let to = if dst_w == 4 { 0 } else { 1 };
+                let res = sf::sse_convert(raw, 2, to, sf::rounding(u16::from(rc_bits)));
+                (res, sf::flags())
+            } else {
+                i64_to_float(raw as i64, dst_w, rc_bits)
+            };
+            commit_mxcsr(state, 0, post)?;
+            state.xmm[index][..dst_w].copy_from_slice(&result.to_le_bytes()[..dst_w]);
+            Ok(())
+        }
+        ConvertOp::Ss2Si { trunc } | ConvertOp::Sd2Si { trunc } => {
+            let dst = Gpr::decode(insn.op0_register()).ok_or(unsupported)?;
+            if !matches!(dst.width, 4 | 8) {
+                return Err(unsupported);
+            }
+            let src_w = if matches!(op, ConvertOp::Ss2Si { .. }) {
+                4
+            } else {
+                8
+            };
+            let input = read(state, insn, src_w, false, space)?;
+            let mut a = low_lane(&input, src_w);
+            // Intel SDM: float-to-int flushes denormals when DAZ=1, never raises DE.
+            if is_denormal(a, src_w) && mxcsr & 0x40 != 0 {
+                a &= if src_w == 4 { 1 << 31 } else { 1 << 63 };
+            }
+            let (result, pre, post) = if dst.width == 4 {
+                sf::configure_sse(mxcsr);
+                let from = if src_w == 4 { 0 } else { 1 };
+                let rc = if trunc {
+                    1
+                } else {
+                    sf::rounding(u16::from(rc_bits))
+                };
+                let res = sf::sse_convert(a, from, 2, rc);
+                let flags = sf::flags();
+                (res, flags & 0x07, flags & 0x38)
+            } else {
+                float_to_i64(a, src_w, if trunc { 3 } else { rc_bits })
+            };
+            commit_mxcsr(state, pre, post)?;
+            dst.write(&mut state.regs, result);
+            Ok(())
+        }
+    }
+}
+
+fn i64_to_float(value: i64, dst_width: usize, rc_bits: u8) -> (u64, u16) {
+    if value == 0 {
+        return (0, 0);
+    }
+    let neg = value < 0;
+    let mag = value.unsigned_abs();
+    let msb = 63 - mag.leading_zeros();
+    let (prec, bias, total_bits): (u32, u32, u32) = if dst_width == 4 {
+        (24, 127, 32)
+    } else {
+        (53, 1023, 64)
+    };
+    let mut exp = msb;
+    let (sig, inexact) = if msb < prec {
+        (mag << (prec - 1 - msb), false)
+    } else {
+        let shift = msb - (prec - 1);
+        let mut quot = mag >> shift;
+        let rem = mag & ((1u64 << shift) - 1);
+        let inexact = rem != 0;
+        if inexact {
+            let half = 1u64 << (shift - 1);
+            let round_up = match rc_bits {
+                0 => rem > half || (rem == half && (quot & 1) != 0),
+                1 => neg,
+                2 => !neg,
+                _ => false,
+            };
+            if round_up {
+                quot += 1;
+                if quot == (1u64 << prec) {
+                    quot >>= 1;
+                    exp += 1;
+                }
+            }
+        }
+        (quot, inexact)
+    };
+    let frac_mask = (1u64 << (prec - 1)) - 1;
+    let bits = (u64::from(neg) << (total_bits - 1))
+        | (u64::from(exp + bias) << (prec - 1))
+        | (sig & frac_mask);
+    (bits, if inexact { 0x20 } else { 0 })
+}
+
+fn float_to_i64(bits: u64, src_width: usize, rc_bits: u8) -> (u64, u16, u16) {
+    const INDEFINITE: u64 = i64::MIN as u64;
+    if is_nan(bits, src_width) {
+        return (INDEFINITE, 1, 0);
+    }
+    let x = if src_width == 4 {
+        f64::from(f32::from_bits(bits as u32))
+    } else {
+        f64::from_bits(bits)
+    };
+    if !x.is_finite() {
+        return (INDEFINITE, 1, 0);
+    }
+    let rounded = match rc_bits {
+        0 => x.round_ties_even(),
+        1 => x.floor(),
+        2 => x.ceil(),
+        _ => x.trunc(),
+    };
+    const MIN_F64: f64 = -9223372036854775808.0; // -2^63, exact in f64
+    const LIMIT_F64: f64 = 9223372036854775808.0; // +2^63, exact in f64
+    if !(MIN_F64..LIMIT_F64).contains(&rounded) {
+        return (INDEFINITE, 1, 0);
+    }
+    let post = if rounded != x { 0x20 } else { 0 };
+    (rounded as i64 as u64, 0, post)
+}
+
+fn is_nan(a: u64, width: usize) -> bool {
+    if width == 4 {
+        a & 0x7f80_0000 == 0x7f80_0000 && a & 0x7fffff != 0
+    } else {
+        a & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 && a & 0x000f_ffff_ffff_ffff != 0
+    }
+}
+
+fn is_snan(a: u64, width: usize) -> bool {
+    is_nan(a, width) && a & if width == 4 { 1 << 22 } else { 1 << 51 } == 0
+}
+
+fn is_denormal(a: u64, width: usize) -> bool {
+    if width == 4 {
+        a & 0x7f80_0000 == 0 && a & 0x7fffff != 0
+    } else {
+        a & 0x7ff0_0000_0000_0000 == 0 && a & 0x000f_ffff_ffff_ffff != 0
+    }
+}
+
+fn input_denormal(mxcsr: u32, mut a: u64, width: usize, report_de: bool) -> (u64, u16) {
+    if is_denormal(a, width) {
+        if mxcsr & 0x40 != 0 {
+            a &= if width == 4 { 1 << 31 } else { 1 << 63 };
+        } else if report_de {
+            return (a, 2);
+        }
+    }
+    (a, 0)
+}
+
+fn compare_floats(a: u64, b: u64, width: usize) -> u8 {
+    if is_nan(a, width) || is_nan(b, width) {
+        3
+    } else if width == 4 {
+        let (a, b) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+        if a == b {
+            0
+        } else if a < b {
+            1
+        } else {
+            2
+        }
+    } else {
+        let (a, b) = (f64::from_bits(a), f64::from_bits(b));
+        if a == b {
+            0
+        } else if a < b {
+            1
+        } else {
+            2
         }
     }
 }
@@ -66,18 +499,20 @@ fn xmm(reg: Register) -> Option<usize> {
     (reg.is_xmm() && reg.number() < 16).then(|| reg.number())
 }
 
-fn low_qword(bytes: &[u8; 16]) -> u64 {
-    u64::from_le_bytes(bytes[..8].try_into().unwrap())
+fn low_lane(bytes: &[u8; 16], width: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[..width].copy_from_slice(&bytes[..width]);
+    u64::from_le_bytes(buf)
 }
 
 fn address(
     state: &ScalarState,
     insn: &Instruction,
     operand: u32,
-    width: usize,
+    aligned: bool,
 ) -> Result<u64, ScalarStepError> {
     let at = state.address(insn, operand, true)?;
-    if width == 16 && at & 15 != 0 {
+    if aligned && at & 15 != 0 {
         return Err(ScalarStepError::MisalignedSimd(at));
     }
     Ok(at)
@@ -87,6 +522,7 @@ fn read(
     state: &ScalarState,
     insn: &Instruction,
     width: usize,
+    aligned: bool,
     space: Option<&GuestAddressSpace>,
 ) -> Result<[u8; 16], ScalarStepError> {
     let mut bytes = [0; 16];
@@ -94,14 +530,14 @@ fn read(
     match insn.op1_kind() {
         OpKind::Memory => space
             .ok_or(unsupported)?
-            .read(address(state, insn, 1, width)?, &mut bytes[..width])
+            .read(address(state, insn, 1, aligned)?, &mut bytes[..width])
             .map_err(ScalarStepError::Read)?,
         OpKind::Register => {
             let reg = insn.op1_register();
             if let Some(index) = xmm(reg) {
                 bytes[..width].copy_from_slice(&state.xmm[index][..width]);
-            } else if let Some(gpr) = Gpr::decode(reg).filter(|reg| width == 8 && reg.width == 8) {
-                bytes[..8].copy_from_slice(&gpr.read(&state.regs).to_le_bytes());
+            } else if let Some(gpr) = Gpr::decode(reg).filter(|reg| reg.width == width) {
+                bytes[..width].copy_from_slice(&gpr.read(&state.regs).to_le_bytes()[..width]);
             } else {
                 return Err(unsupported);
             }
@@ -115,6 +551,8 @@ fn write(
     state: &mut ScalarState,
     insn: &Instruction,
     width: usize,
+    aligned: bool,
+    zero_upper: bool,
     bytes: &[u8; 16],
     space: Option<&mut GuestAddressSpace>,
 ) -> Result<(), ScalarStepError> {
@@ -122,16 +560,18 @@ fn write(
     match insn.op0_kind() {
         OpKind::Memory => space
             .ok_or(unsupported)?
-            .write(address(state, insn, 0, width)?, &bytes[..width])
+            .write(address(state, insn, 0, aligned)?, &bytes[..width])
             .map_err(ScalarStepError::Write),
         OpKind::Register => {
             let reg = insn.op0_register();
             if let Some(index) = xmm(reg) {
-                // A qword move to XMM clears the other qword; an aligned
-                // move writes the entire register.
-                state.xmm[index] = *bytes;
-            } else if let Some(gpr) = Gpr::decode(reg).filter(|reg| width == 8 && reg.width == 8) {
-                gpr.write(&mut state.regs, low_qword(bytes));
+                if zero_upper {
+                    state.xmm[index] = *bytes;
+                } else {
+                    state.xmm[index][..width].copy_from_slice(&bytes[..width]);
+                }
+            } else if let Some(gpr) = Gpr::decode(reg).filter(|reg| reg.width == width) {
+                gpr.write(&mut state.regs, low_lane(bytes, width));
             } else {
                 return Err(unsupported);
             }
@@ -217,13 +657,13 @@ mod tests {
         // Positive 2^-53 is exactly half an ulp at 1.0.
         state.xmm[6][..8].copy_from_slice(&0x3ca0_0000_0000_0000_u64.to_le_bytes());
         state.step_scalar(&add).unwrap();
-        assert_eq!(low_qword(&state.xmm[0]), 1f64.to_bits());
+        assert_eq!(low_lane(&state.xmm[0], 8), 1f64.to_bits());
         assert_eq!(state.xmm[0][8..], [0xba; 8]);
         assert_eq!(state.mxcsr, 0x1fa0);
 
         state.mxcsr = 0x5f80; // round toward +infinity
         state.step_scalar(&add).unwrap();
-        assert_eq!(low_qword(&state.xmm[0]), 1f64.to_bits() + 1);
+        assert_eq!(low_lane(&state.xmm[0], 8), 1f64.to_bits() + 1);
         assert_eq!(state.xmm[0][8..], [0xba; 8]);
         assert_eq!(state.mxcsr, 0x5fa0);
 
@@ -235,5 +675,85 @@ mod tests {
             Err(ScalarStepError::SimdException)
         );
         assert_eq!(state, expected);
+    }
+
+    // spec: EXEC-AMD64-21
+    #[test]
+    fn extended_sse_moves_bitwise_scalar_ops_comparisons_and_conversions() {
+        let code = 0x1_7000_0000_u64;
+        let data = 0x2_7000_0000_u64;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut space = GuestAddressSpace::new(2);
+        space.map_zeroed(code, page, rw).unwrap();
+        space.map_zeroed(data, page, rw).unwrap();
+        space
+            .write(
+                code,
+                &[
+                    0x0f, 0x11, 0x01, // movups [rcx], xmm0 (unaligned allowed)
+                    0x0f, 0x10, 0x09, // movups xmm1, [rcx]
+                    0x0f, 0x57, 0xc9, // xorps xmm1, xmm1
+                    0x66, 0x0f, 0x6e, 0xc8, // movd xmm1, eax
+                    0xf3, 0x0f, 0x10, 0x01, // movss xmm0, [rcx] (zeroes upper 96)
+                    0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1
+                    0xf3, 0x0f, 0x51, 0xc0, // sqrtss xmm0, xmm0
+                    0x0f, 0x2e, 0xc1, // ucomiss xmm0, xmm1
+                    0xf3, 0x0f, 0x5a, 0xd0, // cvtss2sd xmm2, xmm0
+                    0xf2, 0x48, 0x0f, 0x2c, 0xc2, // cvttsd2si rax, xmm2
+                    0xf2, 0x48, 0x0f, 0x2a, 0xd8, // cvtsi2sd xmm3, rax
+                ],
+            )
+            .unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+
+        let mut s = ScalarState::new(code);
+        s.regs[1] = data + 3; // intentionally unaligned
+        s.xmm[0] = [0xaa; 16];
+        s.xmm[0][..4].copy_from_slice(&6.0f32.to_le_bytes());
+        s.regs[0] = u64::from(3.0f32.to_bits());
+
+        s.step(&mut space).unwrap(); // movups [rcx], xmm0
+        s.step(&mut space).unwrap(); // movups xmm1, [rcx]
+        assert_eq!(s.xmm[1], s.xmm[0]);
+        s.step(&mut space).unwrap(); // xorps xmm1, xmm1
+        assert_eq!(s.xmm[1], [0; 16]);
+        s.step(&mut space).unwrap(); // movd xmm1, eax (3.0f32)
+        assert_eq!(low_lane(&s.xmm[1], 4), u64::from(3.0f32.to_bits()));
+        assert_eq!(s.xmm[1][4..], [0; 12]);
+        s.step(&mut space).unwrap(); // movss xmm0, [rcx] (6.0f32, zeroes upper 96)
+        assert_eq!(low_lane(&s.xmm[0], 4), u64::from(6.0f32.to_bits()));
+        assert_eq!(s.xmm[0][4..], [0; 12]);
+        s.xmm[0][4..].fill(0x55);
+        s.step(&mut space).unwrap(); // addss xmm0, xmm1 -> 9.0f32, preserves upper 96
+        assert_eq!(low_lane(&s.xmm[0], 4), u64::from(9.0f32.to_bits()));
+        assert_eq!(s.xmm[0][4..], [0x55; 12]);
+        s.step(&mut space).unwrap(); // sqrtss xmm0, xmm0 -> 3.0f32
+        assert_eq!(low_lane(&s.xmm[0], 4), u64::from(3.0f32.to_bits()));
+        s.step(&mut space).unwrap(); // ucomiss xmm0, xmm1 (3.0 == 3.0 -> ZF=1)
+        assert_eq!(s.rflags & 0x8d5, 0x40);
+        s.xmm[2] = [0x77; 16];
+        s.step(&mut space).unwrap(); // cvtss2sd xmm2, xmm0 -> 3.0f64, preserves upper 64
+        assert_eq!(low_lane(&s.xmm[2], 8), 3.0f64.to_bits());
+        assert_eq!(s.xmm[2][8..], [0x77; 8]);
+        s.step(&mut space).unwrap(); // cvttsd2si rax, xmm2 -> 3
+        assert_eq!(s.regs[0], 3);
+        s.regs[0] = (-1_000_000_000_000_i64) as u64;
+        s.step(&mut space).unwrap(); // cvtsi2sd xmm3, rax
+        assert_eq!(low_lane(&s.xmm[3], 8), (-1_000_000_000_000.0f64).to_bits());
     }
 }
