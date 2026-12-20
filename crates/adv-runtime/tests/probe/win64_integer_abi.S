@@ -13,8 +13,10 @@ hitode_win64_abi_entry:
     call .Lmix
     addq $40, %rsp
     cmpq .Lexpected(%rip), %rax
-    setne %al
-    movzbl %al, %eax
+    movl $0, %eax
+    je .Lexit
+    movl $73, %eax
+.Lexit:
     ret
 
 .globl hitode_win64_abi_mix
@@ -37,6 +39,10 @@ hitode_win64_abi_mix:
     ret
 
 .Lexpected:
+.ifdef ABI_RESULT_MISMATCH
+    .quad 0xa378847c74708c83
+.else
     .quad 0xa378847c74708c82
+.endif
 
 .section .note.GNU-stack,"",@progbits

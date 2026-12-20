@@ -2,6 +2,10 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#ifndef ABI_EXPECTED_STATUS
+#define ABI_EXPECTED_STATUS 0
+#endif
+
 extern __attribute__((ms_abi)) int hitode_win64_abi_entry(void);
 extern __attribute__((ms_abi)) uint64_t hitode_win64_abi_mix(
     uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -17,7 +21,7 @@ static int check(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e)
 
 int main(void)
 {
-    if (hitode_win64_abi_entry() ||
+    if (hitode_win64_abi_entry() != ABI_EXPECTED_STATUS ||
         !check(0x1201020304050607, 0x2202030405060708, 0x3203040506070809,
                0x420405060708090a, 0x5205060708090a0b) ||
         !check(UINT64_MAX, 2, 0x8765432100000000, 7, 0x12345678ffffffff)) {

@@ -115,23 +115,28 @@ emulation), build the authored probe and run its native `ms_abi` oracle:
 
 ```sh
 python3 tools/cpu/win64_abi_probe.py
+python3 tools/cpu/win64_abi_probe.py --mismatch --output target/win64_integer_abi-mismatch.exe
 ```
 
 The command writes `target/win64_integer_abi.exe`, an AMD64 PE32+ console
 fixture with preferred image base `0x140000000`. The native oracle checks
 full-width integer arguments and results, including the fifth argument on the
 stack. The same assembly checks stack alignment, uses a home slot and calls
-the probe through its PE entry, which returns zero on success. The tool
-compares the corresponding machine-code bytes in both builds. It does not run
+the probe through its PE entry, which returns zero when its result matches.
+The second image changes only the expected value read by the same machine code:
+it returns 73, not the launcher's generic failure status. The tool compares the
+corresponding machine-code bytes in both builds. It does not run
 the PE image or test unwind information, Windows APIs or Hitode's executor.
 
 To check the resulting PE itself on x64 Windows, copy the fixture without
-rebuilding it, compare its SHA-256, and require a zero process exit code:
+rebuilding it, compare its SHA-256, and check both process exit codes:
 
 ```powershell
 Get-FileHash -Algorithm SHA256 target/win64_integer_abi.exe
 $p = Start-Process -FilePath (Resolve-Path target/win64_integer_abi.exe).Path -Wait -PassThru
 if ($p.ExitCode -ne 0) { throw "Windows x64 integer ABI probe failed" }
+$p = Start-Process -FilePath (Resolve-Path target/win64_integer_abi-mismatch.exe).Path -Wait -PassThru
+if ($p.ExitCode -ne 73) { throw "Windows x64 integer ABI mismatch probe failed" }
 ```
 
 # Execution acceptance
