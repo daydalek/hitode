@@ -126,7 +126,7 @@ impl ScalarState {
             self.rip = target;
             return Ok(ScalarStep::Returned);
         }
-        if insn.op_count() != 1 || insn.op0_kind() != OpKind::NearBranch64 {
+        if insn.op_count() != 1 {
             return Err(unsupported);
         }
         let taken = match insn.mnemonic() {
@@ -136,7 +136,18 @@ impl ScalarState {
             _ => return Err(unsupported),
         };
         let target = if taken {
-            let target = insn.near_branch_target();
+            let target = match insn.op0_kind() {
+                OpKind::NearBranch64 => insn.near_branch_target(),
+                OpKind::Register | OpKind::Memory
+                    if matches!(insn.code(), Code::Call_rm64 | Code::Jmp_rm64) =>
+                {
+                    // Resolve an IAT-like operand (including an RSP-based
+                    // operand) before CALL pushes a return address.
+                    self.place(insn, 0)?
+                        .read(self, space.as_deref(), unsupported)?
+                }
+                _ => return Err(unsupported),
+            };
             check_target(target)?;
             target
         } else {
@@ -803,6 +814,102 @@ mod tests {
         assert_eq!(state.step(&mut memory), Ok(ScalarStep::Advanced));
         assert_eq!((state.regs[RSP], state.regs[RBP]), (frame + 8, parent));
         assert_eq!((state.rip, state.rflags), (code + 3, 0x246));
+    }
+
+    // spec: EXEC-AMD64-9
+    #[test]
+    fn indirect_call_and_jump_read_guest_targets_without_eager_instruction_fetch() {
+        let code = 0x1_8000_0000;
+        let page = PAGE_SIZE as u64;
+        let iat = code + page;
+        let stack = 0x2_8000_0000;
+        let library = 0x3_8000_0000_u64;
+        let three_byte_call = code + 14;
+        let rx = Permissions {
+            read: true,
+            write: false,
+            execute: true,
+        };
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut space = GuestAddressSpace::new(4);
+        space.map_zeroed(code, 2 * page, rw).unwrap();
+        space.map_zeroed(stack, page, rw).unwrap();
+        space.map_zeroed(library, page, rw).unwrap();
+        space
+            .write(
+                code,
+                &[
+                    0xff, 0x15, 0xfa, 0x0f, 0, 0, // call [rip+0xffa]
+                    0xff, 0xe0, // jmp rax
+                    0xff, 0x25, 0xf2, 0x0f, 0, 0, // jmp [rip+0xff2]
+                    0xff, 0x14, 0x24, // call [rsp]
+                ],
+            )
+            .unwrap();
+        space.write(iat, &library.to_le_bytes()).unwrap();
+        space.write(library, &[0xc3]).unwrap(); // ret
+        space.protect(code, page, rx).unwrap();
+        space.protect(iat, page, Permissions::default()).unwrap();
+
+        let mut state = ScalarState::new(code);
+        let sp = stack + page - 16;
+        state.regs[RSP] = sp;
+        let before = state.clone();
+        space.write(sp - 8, &[7; 8]).unwrap();
+        assert_eq!(
+            state.step(&mut space),
+            Err(ScalarStepError::Read(MemoryError::PermissionDenied {
+                address: iat,
+                access: Access::Read,
+            }))
+        );
+        assert_eq!(state, before);
+        assert_eq!(
+            read_qword(&space, sp - 8).unwrap(),
+            u64::from_le_bytes([7; 8])
+        );
+
+        space
+            .protect(
+                iat,
+                page,
+                Permissions {
+                    execute: false,
+                    ..rx
+                },
+            )
+            .unwrap();
+        assert_eq!(state.step(&mut space), Ok(ScalarStep::Advanced));
+        assert_eq!((state.rip, state.regs[RSP]), (library, sp - 8));
+        assert_eq!(read_qword(&space, sp - 8).unwrap(), code + 6);
+        assert_eq!(
+            state.step(&mut space),
+            Err(ScalarStepError::Fetch(MemoryError::PermissionDenied {
+                address: library,
+                access: Access::Execute,
+            }))
+        );
+        assert_eq!((state.rip, state.regs[RSP]), (library, sp - 8));
+
+        space.protect(library, page, rx).unwrap();
+        assert_eq!(state.step(&mut space), Ok(ScalarStep::Returned));
+        assert_eq!((state.rip, state.regs[RSP]), (code + 6, sp));
+        state.regs[0] = code + 8;
+        assert_eq!(state.step(&mut space), Ok(ScalarStep::Advanced));
+        assert_eq!((state.rip, state.regs[RSP]), (code + 8, sp));
+        assert_eq!(state.step(&mut space), Ok(ScalarStep::Advanced));
+        assert_eq!((state.rip, state.regs[RSP]), (library, sp));
+
+        state.rip = three_byte_call;
+        space.write(sp, &library.to_le_bytes()).unwrap();
+        assert_eq!(state.step(&mut space), Ok(ScalarStep::Advanced));
+        assert_eq!((state.rip, state.regs[RSP]), (library, sp - 8));
+        assert_eq!(read_qword(&space, sp - 8).unwrap(), three_byte_call + 3);
+        assert_eq!(read_qword(&space, sp).unwrap(), library);
     }
 
     // spec: EXEC-AMD64-2

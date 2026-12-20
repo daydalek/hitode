@@ -112,6 +112,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 register PUSH and POP and LEAVE MUST use checked 64-bit stack accesses before committing state. PUSH RSP MUST store the original RSP, and POP RSP MUST retain the popped value.
 **Verification**: Test
 
+### EXEC-AMD64-9 Indirect near transfers
+
+**Rule**: AMD64 indirect CALL and JMP MUST read a full-width guest target before changing RIP or RSP. A CALL target read MUST use the pre-push registers. A committed transfer MUST check execute permission only when fetching the target.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
