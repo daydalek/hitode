@@ -1,19 +1,24 @@
 //! Preferred-address image and initial stack geometry for an AMD64 guest.
-//! Mapping, Windows loader services and guest execution are separate steps.
+//! The bounded console entry handles no Windows services; it runs only the
+//! instructions that the AMD64 scalar engine implements.
 
-use adv_pe::{Pe64Image, scn};
+use adv_cpu::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions, ScalarState, ScalarStep};
+use adv_pe::{Pe64Image, dir, scn};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     ops::Range,
+    time::{Duration, Instant},
 };
 
-const PAGE: u64 = 0x1000;
+const PAGE: u64 = PAGE_SIZE as u64;
 const IMAGE_LIMIT: u64 = 128 << 20;
 const STACK_LIMIT: u64 = 16 << 20;
 const USER_END: u64 = 1 << 47;
 const STACK_TOP: u64 = USER_END - PAGE;
 const ENTRY_FRAME: u64 = 8 + 32; // Return address and four home slots.
+const ROOT_RETURN: u64 = USER_END - 8; // Above the stack, never mapped.
+const RETIRE_LIMIT: u64 = 1_000_000;
 
 /// Owned file bytes for a candidate AMD64 executable. The pathname is not
 /// opened again after probing; only this snapshot supplies layout and data.
@@ -27,6 +32,14 @@ pub struct ConsoleLayout<'a> {
     /// Initially committed guest stack range, with unmapped reserve below it.
     pub stack: Range<u64>,
     pub rsp: u64,
+}
+
+/// Completion of the root guest entry, not a host-side failure status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsoleExit {
+    pub code: u32,
+    pub instructions: u64,
+    pub entry: u64,
 }
 
 impl Executable {
@@ -61,11 +74,107 @@ impl Executable {
         Ok(Some(Self(bytes.into_boxed_slice())))
     }
 
+    /// Run an import-free console image at its preferred address with a
+    /// bounded private guest stack. This path implements no Wine or NT calls.
+    pub fn run_console(&self, limit: Duration) -> io::Result<ConsoleExit> {
+        let started = Instant::now();
+        let layout = self.console_layout()?;
+        let headers = layout.image.headers();
+        // Import RVAs can carry real entries even when their advisory size is
+        // zero. This mode supports only an absent or fully declared empty table.
+        let imports = headers.dirs[dir::IMPORT];
+        const CLR: usize = 14;
+        if (imports.rva == 0) != (imports.size == 0)
+            || [
+                dir::TLS,
+                dir::LOAD_CONFIG,
+                dir::BOUND_IMPORT,
+                dir::IAT,
+                dir::DELAY_IMPORT,
+                CLR,
+            ]
+            .iter()
+            .any(|&i| {
+                let directory = headers.dirs[i];
+                directory.rva != 0 || directory.size != 0
+            })
+            || !layout.image.imports().map_err(invalid_pe)?.is_empty()
+        {
+            return Err(unsupported(
+                "AMD64 console image requires Windows loader services",
+            ));
+        }
+
+        let mut memory = GuestAddressSpace::new(((IMAGE_LIMIT + STACK_LIMIT) / PAGE) as usize);
+        let map_write = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        for region in layout.image.regions() {
+            let address = headers.image_base + u64::from(region.rva);
+            let size = u64::from(region.virtual_size);
+            memory
+                .map_zeroed(address, size, map_write)
+                .map_err(runtime_error)?;
+            memory.write(address, region.data).map_err(runtime_error)?;
+            memory
+                .protect(
+                    address,
+                    size,
+                    Permissions {
+                        read: region.characteristics & scn::MEM_READ != 0,
+                        write: region.characteristics & scn::MEM_WRITE != 0,
+                        execute: region.characteristics & scn::MEM_EXECUTE != 0,
+                    },
+                )
+                .map_err(runtime_error)?;
+        }
+        memory
+            .map_zeroed(
+                layout.stack.start,
+                layout.stack.end - layout.stack.start,
+                map_write,
+            )
+            .map_err(runtime_error)?;
+        memory
+            .write(layout.rsp, &ROOT_RETURN.to_le_bytes())
+            .map_err(runtime_error)?;
+        let mut state = ScalarState::new(layout.entry);
+        const RSP: usize = 4;
+        state.regs[RSP] = layout.rsp;
+
+        for instructions in 1..=RETIRE_LIMIT {
+            if started.elapsed() >= limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "AMD64 guest reached the time limit",
+                ));
+            }
+            let step = state.step(&mut memory).map_err(runtime_error)?;
+            if state.rip == ROOT_RETURN {
+                if step != ScalarStep::Returned || state.regs[RSP] != layout.rsp + 8 {
+                    return Err(unsupported(
+                        "AMD64 guest did not return from its root entry",
+                    ));
+                }
+                return Ok(ConsoleExit {
+                    code: state.regs[0] as u32,
+                    instructions,
+                    entry: layout.entry,
+                });
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "AMD64 guest reached the instruction limit",
+        ))
+    }
+
     /// Validate layout for the bounded console startup path. The caller must
     /// separately initialize Windows services or refuse unhandled loader features.
     pub fn console_layout(&self) -> io::Result<ConsoleLayout<'_>> {
-        let image = Pe64Image::parse(&self.0)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let image = Pe64Image::parse(&self.0).map_err(invalid_pe)?;
         let h = image.headers();
         // IMAGE_FILE_EXECUTABLE_IMAGE and IMAGE_SUBSYSTEM_WINDOWS_CUI.
         if image.is_dll() || h.characteristics & 2 == 0 || h.subsystem != 3 {
@@ -124,6 +233,14 @@ fn stack_size(bytes: u64) -> io::Result<u64> {
         .checked_next_multiple_of(PAGE)
         .filter(|size| *size <= STACK_LIMIT)
         .ok_or_else(|| unsupported("AMD64 stack exceeds its limit"))
+}
+
+fn invalid_pe(error: adv_pe::PeError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+fn runtime_error(error: impl std::fmt::Debug) -> io::Error {
+    io::Error::other(format!("AMD64 guest: {error:?}"))
 }
 
 fn unsupported(message: &str) -> io::Error {
@@ -224,5 +341,72 @@ mod tests {
                 .unwrap();
             assert!(snapshot.console_layout().is_err(), "field at {offset:#x}");
         }
+    }
+
+    #[test]
+    fn console_result_is_a_completed_guest_return() {
+        let mut file = console_image();
+        put(&mut file, 0x200, &[0xb8, 0x49, 0, 0, 0, 0xc3]); // mov eax, 73; ret
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        let exit = exe.run_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            exit,
+            ConsoleExit {
+                code: 73,
+                instructions: 2,
+                entry: BASE + 0x1000
+            }
+        );
+    }
+
+    #[test]
+    fn refuses_one_sided_loader_directories() {
+        for (directory, rva, size) in [
+            (dir::TLS, 0x1100u32, 0u32),
+            (dir::TLS, 0, 40),
+            (dir::LOAD_CONFIG, 0x1100, 4),
+            (dir::DELAY_IMPORT, 0x1100, 0),
+            (14, 0x1100, 0),
+            (dir::IMPORT, 0x1100, 0),
+            (dir::IMPORT, 0, 20),
+        ] {
+            let mut file = console_image();
+            put(&mut file, OPTIONAL + 108, &16u32.to_le_bytes());
+            let at = OPTIONAL + 112 + directory * 8;
+            put(&mut file, at, &rva.to_le_bytes());
+            put(&mut file, at + 4, &size.to_le_bytes());
+            let exe = Executable::read_candidate(Cursor::new(&file))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                exe.run_console(Duration::from_secs(1)).unwrap_err().kind(),
+                io::ErrorKind::Unsupported,
+                "directory {directory}: {rva:#x}+{size:#x}",
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_a_non_root_return() {
+        let mut file = console_image();
+        put(&mut file, 0x200, &[0x48, 0xb8]); // movabs rax, ROOT_RETURN
+        put(&mut file, 0x202, &ROOT_RETURN.to_le_bytes());
+        // mov [rsp+8], rax; add rsp, 8; ret (a different stack slot)
+        put(
+            &mut file,
+            0x20a,
+            &[0x48, 0x89, 0x44, 0x24, 8, 0x48, 0x83, 0xc4, 8, 0xc3],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_console(Duration::from_secs(1))
+                .unwrap_err()
+                .to_string(),
+            "AMD64 guest did not return from its root entry",
+        );
     }
 }
