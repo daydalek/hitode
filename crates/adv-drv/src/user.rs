@@ -21,7 +21,9 @@ pub mod input;
 pub mod project;
 mod surface;
 pub use display::DESKTOP;
-pub use surface::{WindowPlane, flush_on_wait, window_planes};
+pub use surface::{
+    WindowPlane, flush_on_wait, is_base_window, prepare_base, present_plane, window_planes,
+};
 
 /// The driver's file name, the display device's `GraphicsDriver`.
 pub const MODULE: &str = "wineadv.drv";
@@ -146,12 +148,26 @@ pub(super) fn register(registry: &mut Registry) {
     );
     registry.add(MODULE, "DestroyWindow", Conv::Cdecl { argc: 1 }, |env| {
         let hwnd = env.arg(0);
+        let affected = surface::plane(env.ext, hwnd).is_some()
+            || input::presented_window(env.ext) == Some(hwnd)
+            || input::front_for(env.ext, hwnd).is_some();
         env.ext.get_or_default::<Windows>().0.remove(&hwnd);
         env.ext
             .get_or_default::<Order>()
             .0
             .retain(|&window| window != hwnd);
+        input::forget_window(env.ext, hwnd);
         project::forget(env.ext, hwnd);
+        if affected
+            && env
+                .ext
+                .try_get::<adv_device::surface::SurfaceStore>()
+                .is_some()
+            && env.ext.try_get::<crate::Provider>().is_some()
+            && let Err(error) = surface::compose(env, None)
+        {
+            return Outcome::Fail(error);
+        }
         Outcome::Return(0)
     });
     registry.add(
@@ -507,13 +523,14 @@ fn desktop_thread(env: &mut Env<'_>) -> Outcome {
         Some((
             export("CreateWindowExW")?,
             export("SetWindowPos")?,
+            export("SetCursorPos")?,
             export("GetMessageW")?,
             export("DispatchMessageW")?,
         ))
     })();
     let set_event = module_base(env.cpu, env.sys.peb, "ntdll.dll")
         .and_then(|base| module_export(env.cpu, base, "NtSetEvent"));
-    let (Some((create, position, get, dispatch)), Some(set_event), Ok(measure)) =
+    let (Some((create, position, set_cursor, get, dispatch)), Some(set_event), Ok(measure)) =
         (exports, set_event, win32u(env, "NtUserCallTwoParam"))
     else {
         return Outcome::Fail(format!(
@@ -554,15 +571,23 @@ fn desktop_thread(env: &mut Env<'_>) -> Outcome {
                         height,
                         SWP_SHOWWINDOW | SWP_NOACTIVATE,
                     ];
-                    Outcome::call(position, args, move |env, _| {
-                        if let Some((lock, owner)) = loan
-                            && let Err(error) =
-                                env.cpu.write_u32(lock + CRITICAL_SECTION_OWNER, owner)
-                        {
-                            return Outcome::Fail(format!("{MODULE}: {error}"));
-                        }
-                        Outcome::call(set_event, [event, 0], move |_, _| {
-                            dispatch_messages(scratch, get, dispatch)
+                    Outcome::call(position, args, move |_, _| {
+                        // Start the pointer at the desktop center as Windows does,
+                        // never at (0, 0) where fullscreen top-edge bars auto-open.
+                        let center = [
+                            (left + (width / 2) as i32) as u32,
+                            (top + (height / 2) as i32) as u32,
+                        ];
+                        Outcome::call(set_cursor, center, move |env, _| {
+                            if let Some((lock, owner)) = loan
+                                && let Err(error) =
+                                    env.cpu.write_u32(lock + CRITICAL_SECTION_OWNER, owner)
+                            {
+                                return Outcome::Fail(format!("{MODULE}: {error}"));
+                            }
+                            Outcome::call(set_event, [event, 0], move |_, _| {
+                                dispatch_messages(scratch, get, dispatch)
+                            })
                         })
                     })
                 },

@@ -257,7 +257,7 @@ fn texture_surface(
             device: r.device,
             kind: Kind::Surface,
             desc: selected.desc,
-            depth: None,
+            depth: r.depth.clone(),
             surface: selected.surface,
             storage: 0,
             owns_surface: false,
@@ -410,6 +410,13 @@ pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Opti
     (com(env).references(&env.sys.objects, id)? == 0).then_some(r.device)
 }
 pub(super) fn destroy(env: &mut Env<'_>, r: Resource) {
+    if r.kind == Kind::Texture && r.pointer != 0 {
+        env.ext
+            .get::<State>()
+            .shared
+            .borrow_mut()
+            .remove_texture(r.pointer);
+    }
     for level in &r.levels {
         if let Some(interface) = level.interface
             && let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, interface)
@@ -463,12 +470,23 @@ pub(super) fn make(env: &mut Env<'_>, mut r: Resource) -> Option<(u32, Id)> {
         let _ = com(env).release_identity(&mut env.sys.objects, parent);
         return None;
     };
+    let mut texture_descs = None;
     if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         r.pointer = pointer;
+        if interface == "IDirect3DTexture9" {
+            texture_descs = Some(r.levels.iter().map(|l| l.desc).collect());
+        }
     }
     assert!(register_base(env, id, IID_RESOURCE, pointer));
     if interface == "IDirect3DTexture9" {
         assert!(register_base(env, id, IID_BASE_TEXTURE, pointer));
+        if let Some(descs) = texture_descs {
+            env.ext
+                .get::<State>()
+                .shared
+                .borrow_mut()
+                .register_texture(pointer, descs);
+        }
     }
     Some((pointer, id))
 }
@@ -499,7 +517,7 @@ pub(super) fn implicit_back_buffer(
             surface: Some(surface),
             storage: 0,
             owns_surface,
-            lockable: false,
+            lockable: p.Flags & 1 != 0,
             lock: None,
             offscreen_shadow: None,
             container: None,
@@ -534,7 +552,7 @@ pub(super) fn extra_back_buffers(
             None => return Err(UNAVAILABLE),
         };
         let target = match target {
-            Ok(t) => t.with_alpha_mode(targets::alpha_mode(p.BackBufferFormat)),
+            Ok(t) => t.with_alpha_mode(format::alpha_mode(p.BackBufferFormat)),
             Err(Error::Invalid(_)) => {
                 release_extra_back_buffers(env, created);
                 return Err(INVALID);
@@ -620,7 +638,26 @@ pub(super) fn create_texture(
     // Software vertex processing does not apply to textures; the runtime
     // accepts the flag in every pool.
     let usage = usage & !0x10;
-    let sampled_only = matches!(format, 26 | 28 | format::L8) || format::is_compressed(format);
+    if usage == 2 && pool == 0 && levels == 1 && shared.is_null() {
+        let device = com(env)
+            .identity::<Payload>(&env.sys.objects, this.addr())
+            .unwrap();
+        return Outcome::Return(
+            match depth::make(env, device, width, height, format, Kind::Texture) {
+                Ok((pointer, _)) => capabilities::put(env, output, pointer),
+                Err(error) => error,
+            },
+        );
+    }
+    let gpu = env.ext.get::<State>().gpu.as_ref();
+    let role = if usage & 1 != 0 {
+        format::Usage::RenderTarget
+    } else {
+        format::Usage::Sampled
+    };
+    let backing = gpu
+        .filter(|_| pool < 2)
+        .and_then(|g| format::storage(g, format, role).map(|s| (g, s)));
     if !shared.is_null()
         || !format::is_supported_texture(format)
         || !(0..=3).contains(&pool)
@@ -628,12 +665,12 @@ pub(super) fn create_texture(
         || (pool != 0 && usage & 1 != 0)
         || (pool == 1 && usage & 0x200 != 0)
         || (usage & 1 != 0 && usage & 0x200 != 0)
-        || (sampled_only && usage & 1 != 0)
+        || (pool < 2 && backing.is_none())
     {
         let reason = if !format::is_supported_texture(format) {
             "pixel format is unsupported (supported: 21/22/23/26/28/50/DXT1-DXT5)"
-        } else if sampled_only && usage & 1 != 0 {
-            "formats 26/28/50/DXT1-DXT5 support sampled textures"
+        } else if usage & 1 != 0 && backing.is_none() {
+            "render-target format is unavailable"
         } else {
             "usage/pool or shared-handle combination is unsupported"
         };
@@ -660,19 +697,9 @@ pub(super) fn create_texture(
     // SYSTEMMEM/SCRATCH are guest storage, never sampleable GPU copies. The
     // default and managed pools retain one texture with shared mip views.
     let mut initial_targets = Vec::new();
-    if pool < 2 {
-        let target = match env.ext.get::<State>().gpu.as_ref() {
-            Some(g) if usage & 1 != 0 => g.target_levels(width, height, levels.len() as u32),
-            Some(g) => g.texture_levels(
-                width,
-                height,
-                levels.len() as u32,
-                format::texture_storage(g, format),
-            ),
-            None => return Outcome::Return(UNAVAILABLE),
-        };
-        let target = match target {
-            Ok(t) => t.with_alpha_mode(targets::alpha_mode(format)),
+    if let Some((gpu, storage)) = backing {
+        let target = match storage.allocate(gpu, width, height, levels.len() as u32) {
+            Ok(t) => t,
             Err(e) => {
                 adv_abi::warn_unavailable(
                     env,

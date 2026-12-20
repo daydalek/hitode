@@ -1,33 +1,40 @@
 //! Window composition and FLIP queue ownership for the implicit swap chain.
 use super::*;
+use adv_device::gpu::BlitMapping;
 use adv_device::surface::{Rect, Region};
+use adv_machine::text_records::Map;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Copy {
     width: u32,
     height: u32,
     transfer: Option<Transfer>,
 }
 impl Copy {
-    /// The window rectangle the copy writes and the back buffer one it reads.
-    pub(super) fn rects(self) -> Option<(Rect, Rect)> {
-        self.transfer.map(|t| {
-            let destination = Rect {
-                x: t.x,
-                y: t.y,
-                ..t.source
-            };
-            (destination, t.source)
-        })
+    pub(super) fn mapping(self, extent: [u32; 2]) -> Option<(Rect, Map)> {
+        match self.transfer? {
+            Transfer::Translate {
+                source,
+                destination,
+            } => Some((destination, crate::text::rect_map(destination, source)?)),
+            Transfer::Stretch { mapping, visible } => {
+                let (scale, offset) = mapping.sampling(adv_device::gpu::Filter::Linear, extent);
+                Some((visible, Map { scale, offset }))
+            }
+        }
+    }
+
+    fn covers_destination(self) -> bool {
+        let visible = match self.transfer {
+            Some(Transfer::Translate { destination, .. }) => destination,
+            Some(Transfer::Stretch { visible, .. }) => visible,
+            None => return false,
+        };
+        (visible.w, visible.h) == (self.width, self.height)
     }
 
     pub(super) fn key(self) -> u128 {
-        super::recording::hash((
-            self.width,
-            self.height,
-            self.transfer
-                .map(|t| (super::recording::rect(t.source), t.x, t.y)),
-        ))
+        super::recording::hash(self)
     }
 
     pub(super) fn damage(
@@ -41,30 +48,47 @@ impl Copy {
             return Region::whole(size);
         };
         let mut damage = Region::empty(size);
-        let Some(t) = self.transfer else {
-            return damage;
+        let (source, destination) = match self.transfer {
+            None => return damage,
+            Some(Transfer::Stretch { visible, .. }) => {
+                if !(comparable
+                    && previous.transfer == self.transfer
+                    && delta.is_some_and(|d| d.is_empty()))
+                {
+                    damage.add(visible.into());
+                }
+                return damage;
+            }
+            Some(Transfer::Translate {
+                source,
+                destination,
+            }) => (source, destination),
         };
         let map = |r: Rect| Rect {
-            x: t.x + (r.x - t.source.x),
-            y: t.y + (r.y - t.source.y),
+            x: destination.x + (r.x - source.x),
+            y: destination.y + (r.y - source.y),
             ..r
         };
-        let offset = |t: Transfer| {
+        let offset = |s: Rect, d: Rect| {
             (
-                i64::from(t.x) - i64::from(t.source.x),
-                i64::from(t.y) - i64::from(t.source.y),
+                i64::from(d.x) - i64::from(s.x),
+                i64::from(d.y) - i64::from(s.y),
             )
         };
-        let overlap = previous
-            .transfer
-            .filter(|p| comparable && offset(*p) == offset(t))
-            .map(|p| t.source.clipped(p.source))
-            .filter(|r| !r.empty());
-        let Some(o) = overlap else {
-            damage.add(map(t.source).into());
+        let overlap = match previous.transfer {
+            Some(Transfer::Translate {
+                source: s,
+                destination: d,
+            }) if comparable && offset(s, d) == offset(source, destination) => {
+                Some(source.clipped(s))
+            }
+            _ => None,
+        };
+        let Some(o) = overlap.filter(|r| !r.empty()) else {
+            damage.add(destination.into());
             return damage;
         };
-        let s = t.source;
+        let s = source;
         let bottom = o.y + o.h;
         let right = o.x + o.w;
         for r in [
@@ -99,11 +123,10 @@ impl Copy {
         damage
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Transfer {
-    source: Rect,
-    x: u32,
-    y: u32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Transfer {
+    Translate { source: Rect, destination: Rect },
+    Stretch { mapping: BlitMapping, visible: Rect },
 }
 
 fn dirty_region(env: &Env<'_>, dirty: GuestPtr<()>) -> Result<(), u32> {
@@ -194,38 +217,64 @@ pub(super) fn validate(
     let destination = destination.unwrap_or_else(|| bounds(width, height));
     let source_width = i64::from(source.right) - i64::from(source.left);
     let source_height = i64::from(source.bottom) - i64::from(source.top);
-    if source_width != i64::from(destination.right) - i64::from(destination.left)
-        || source_height != i64::from(destination.bottom) - i64::from(destination.top)
-    {
-        adv_abi::warn_unavailable(
-            env,
-            "IDirect3DDevice9::Present",
-            "presentation with rectangle stretching is unavailable",
-        );
-        return Err(UNAVAILABLE);
-    }
-    // Equal-size rectangles are a translation. Clip both rectangles together,
-    // retaining the original source/destination pixel correspondence.
-    let dx = i64::from(destination.left) - i64::from(source.left);
-    let dy = i64::from(destination.top) - i64::from(source.top);
-    let left = i64::from(source.left).max(0).max(-dx);
-    let top = i64::from(source.top).max(0).max(-dy);
-    let right = i64::from(source.right)
-        .min(i64::from(parameters.BackBufferWidth))
-        .min(i64::from(width) - dx);
-    let bottom = i64::from(source.bottom)
-        .min(i64::from(parameters.BackBufferHeight))
-        .min(i64::from(height) - dy);
-    let transfer = (left < right && top < bottom).then(|| Transfer {
-        source: Rect {
-            x: left as u32,
-            y: top as u32,
-            w: (right - left) as u32,
-            h: (bottom - top) as u32,
-        },
-        x: (left + dx) as u32,
-        y: (top + dy) as u32,
-    });
+    let dest_width = i64::from(destination.right) - i64::from(destination.left);
+    let dest_height = i64::from(destination.bottom) - i64::from(destination.top);
+    let transfer = if source_width == dest_width && source_height == dest_height {
+        // Equal-size rectangles are a translation. Clip both rectangles together,
+        // retaining the original source/destination pixel correspondence.
+        let dx = i64::from(destination.left) - i64::from(source.left);
+        let dy = i64::from(destination.top) - i64::from(source.top);
+        let left = i64::from(source.left).max(0).max(-dx);
+        let top = i64::from(source.top).max(0).max(-dy);
+        let right = i64::from(source.right)
+            .min(i64::from(parameters.BackBufferWidth))
+            .min(i64::from(width) - dx);
+        let bottom = i64::from(source.bottom)
+            .min(i64::from(parameters.BackBufferHeight))
+            .min(i64::from(height) - dy);
+        (left < right && top < bottom).then(|| {
+            let rect = Rect {
+                x: left as u32,
+                y: top as u32,
+                w: (right - left) as u32,
+                h: (bottom - top) as u32,
+            };
+            Transfer::Translate {
+                source: rect,
+                destination: Rect {
+                    x: (left + dx) as u32,
+                    y: (top + dy) as u32,
+                    ..rect
+                },
+            }
+        })
+    } else {
+        let edges = |r: RECT| [r.left, r.top, r.right, r.bottom];
+        let mapping = BlitMapping {
+            source: edges(source),
+            destination: edges(destination),
+        };
+        // Clip at pixel centres in destination space. Keep the original
+        // edges for sampling, even when a signed RECT spans the whole desktop.
+        let axis = |i: usize, src_max: u32, dst_max: u32| {
+            let s = i128::from(mapping.source[i]);
+            let d = i128::from(mapping.destination[i]);
+            let sw = i128::from(mapping.source[i + 2]) - s;
+            let dw = i128::from(mapping.destination[i + 2]) - d;
+            let edge = |x: i128| {
+                let numerator = (x - s) * dw;
+                let center = d + (2 * numerator + sw - 1).div_euclid(2 * sw);
+                center.clamp(0, i128::from(dst_max)) as u32
+            };
+            let lo = edge(s.max(0));
+            let hi = edge((s + sw).min(i128::from(src_max)));
+            (lo, hi.saturating_sub(lo))
+        };
+        let (x, w) = axis(0, parameters.BackBufferWidth, width);
+        let (y, h) = axis(1, parameters.BackBufferHeight, height);
+        let visible = Rect { x, y, w, h };
+        (!visible.empty()).then_some(Transfer::Stretch { mapping, visible })
+    };
     // RGNDATA is an optimization hint. D3D9 explicitly allows copying the whole
     // source rectangle instead of only the hinted pixels.
     Ok(Some(Copy {
@@ -251,7 +300,7 @@ pub(super) fn prepare_flip(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> 
         let gpu = state.gpu.as_mut().unwrap();
         let target = gpu
             .presentation_target(p.BackBufferWidth, p.BackBufferHeight, false)?
-            .with_alpha_mode(targets::alpha_mode(p.BackBufferFormat));
+            .with_alpha_mode(format::alpha_mode(p.BackBufferFormat));
         gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None)?;
         let front = insert(env.ext, target).map_err(Error::Unavailable)?;
         let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
@@ -295,91 +344,104 @@ pub(super) fn execute(
     env: &mut Env<'_>,
     gpu: &mut Gpu,
     device: Id,
+    hwnd: u32,
     back_buffer: u32,
     copy: Copy,
 ) -> Result<u64, Error> {
     let provider = env.ext.get::<State>().provider;
-    let (old_front, flip_front, damage) = match com(env).get_identity(&env.sys.objects, device) {
-        Some(Payload::Device(d)) => (d.front, d.flip_front, recording::changed(&d.frame)),
-        _ => return Err(Error::Invalid("COPY device no longer exists".into())),
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, device) else {
+        return Err(Error::Invalid("COPY device no longer exists".into()));
     };
-    let old_target = old_front
-        .or(flip_front)
-        .and_then(|surface| (provider.target)(env.ext, surface));
+    let old_front = d.front;
+    let damage = recording::changed(&d.frame);
     let source = (provider.target)(env.ext, back_buffer)
         .ok_or_else(|| Error::Invalid("COPY back buffer no longer exists".into()))?;
-    let (front, target) = if let (Some(front), Some(target)) = (old_front, old_target.as_ref())
+    let (reuse, target) = if let Some(front) = old_front
+        && let Some(target) = (provider.target)(env.ext, front)
         && (target.image.width(), target.image.height()) == (copy.width, copy.height)
     {
-        (front, target.clone())
+        (Some(front), target)
     } else {
         let target = gpu
             .presentation_target(copy.width, copy.height, false)?
             .with_alpha_mode(source.image.alpha_mode());
+        (None, target)
+    };
+    // A direct Present supersedes the private composition. A failed one
+    // can leave unpublished writes in it. Both invalidate last_copy.
+    if !copy.covers_destination() && (reuse.is_none() || d.frame.last_copy.is_none()) {
         gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None)?;
-        if let Some(old) = old_target {
+        if let Some(id) = d.frame.submitted {
+            let previous = (provider.front_image)(env.ext, id).map_err(Error::Device)?;
             gpu.copy(
-                &old.image,
+                &previous,
                 Rect {
                     x: 0,
                     y: 0,
-                    w: copy.width.min(old.image.width()),
-                    h: copy.height.min(old.image.height()),
+                    w: copy.width.min(previous.width()),
+                    h: copy.height.min(previous.height()),
                 },
                 &target.image,
                 0,
                 0,
             )?;
         }
-        let front = if let Some(front) = old_front {
-            (provider.replace)(env.ext, front, target.clone()).map_err(Error::Invalid)?;
-            front
-        } else {
-            let front = (provider.insert)(env.ext, target.clone()).map_err(Error::Unavailable)?;
-            let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device)
-            else {
-                let _ = (provider.remove)(env.ext, env.cpu, front);
-                return Err(Error::Invalid("COPY device no longer exists".into()));
-            };
-            d.front = Some(front);
-            front
-        };
-        (front, target)
-    };
-    if let Some(transfer) = copy.transfer {
-        if let Some(damage) = damage
-            .as_ref()
-            .filter(|d| !env.ext.get::<State>().verify_frames && !d.is_whole())
-        {
-            let destination = Rect {
-                x: transfer.x,
-                y: transfer.y,
-                ..transfer.source
-            };
-            for part in damage.parts(8) {
-                let part = Rect::from(part).clipped(destination);
-                if !part.empty() {
-                    let read = Rect {
-                        x: transfer.source.x + (part.x - transfer.x),
-                        y: transfer.source.y + (part.y - transfer.y),
-                        ..part
-                    };
-                    gpu.copy(&source.image, read, &target.image, part.x, part.y)?;
-                }
-            }
-        } else {
-            gpu.copy(
+    }
+    match copy.transfer {
+        None => {}
+        Some(Transfer::Stretch { mapping, visible }) => {
+            gpu.blit_mapped(
                 &source.image,
-                transfer.source,
+                mapping,
                 &target.image,
-                transfer.x,
-                transfer.y,
+                visible,
+                adv_device::gpu::Filter::Linear,
             )?;
         }
+        Some(Transfer::Translate {
+            source: from,
+            destination,
+        }) => {
+            if let Some(damage) = damage
+                .as_ref()
+                .filter(|d| !env.ext.get::<State>().verify_frames && !d.is_whole())
+            {
+                for part in damage.parts(8) {
+                    let part = Rect::from(part).clipped(destination);
+                    if !part.empty() {
+                        let read = Rect {
+                            x: from.x + (part.x - destination.x),
+                            y: from.y + (part.y - destination.y),
+                            ..part
+                        };
+                        gpu.copy(&source.image, read, &target.image, part.x, part.y)?;
+                    }
+                }
+            } else {
+                gpu.copy(
+                    &source.image,
+                    from,
+                    &target.image,
+                    destination.x,
+                    destination.y,
+                )?;
+            }
+        }
     }
-    // COPY presentation preserves pixels outside its destination rectangle via
-    // swap age-repair on the shared front surface.
-    (provider.present_copy)(env.ext, front, damage, gpu)
+    if let Some(front) = reuse {
+        return (provider.present_copy)(env, hwnd, front, damage, gpu);
+    }
+    // Replacing a surface drops its submitted image. Keep the previous front
+    // alive until the new size has actually been published.
+    let front = (provider.insert)(env.ext, target).map_err(Error::Unavailable)?;
+    let serial = (provider.present_copy)(env, hwnd, front, damage, gpu)
+        .inspect_err(|_| release(env, Some(front)))?;
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device) else {
+        unreachable!()
+    };
+    d.front = Some(front);
+    release(env, old_front);
+    Ok(serial)
 }
 
 pub(super) fn release(env: &mut Env<'_>, front: Option<u32>) {

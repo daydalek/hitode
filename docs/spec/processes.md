@@ -80,7 +80,7 @@ wake preference. Explicit lock handoffs still take precedence.
 ### PROC-MACH-6 Audio callbacks
 
 **Rule**: The host audio callback MUST NOT run guest code, take blocking locks, allocate or perform I/O. UI and execution MUST exchange data only through bounded channels and the frame mailbox.
-**Verification**: Review — the constraint covers what platform callbacks call.
+**Verification**: Test — no heap allocation inside device reads; locks, I/O and what platform callbacks call also require review.
 
 ### PROC-MACH-7 Context wait boundary
 
@@ -106,6 +106,8 @@ Held or executing computations MUST prevent idle and time skip.
 **Rule**: Clock-only polling MAY wait for the next millisecond after a streak exceeding bounded per-item loops, including two 256-key scans.
 The built-in and Wine stacks MUST share clock-poll admission and preserve their clock API results.
 Clock leaves MUST preserve guest polling observations and decline required waits before clock or poll changes.
+After a late idle wake, clock polls MAY advance the shared machine clock through elapsed ticks without sleeping again.
+A resumed poll MUST NOT report a time earlier than another context already observed on the machine clock.
 **Verification**: Test
 
 ### PROC-CLOCK-4 Frame spin

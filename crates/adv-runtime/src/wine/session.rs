@@ -4,9 +4,10 @@
 //! The prefix keeps Wine's state between runs. A new one starts from the
 //! installation's prefix template, what `wineboot --init` makes of an empty
 //! prefix. Its system32 links to the Wine installation's modules, as a prefix
-//! holds them. The program directory uses D: or the next letter free of optical
-//! mounts. A Host boots the prefix server once and keeps its volatile state
-//! between games. Game fonts are installed after wineboot has finished.
+//! holds them. Outside drive C:, the program directory appears as `Games` on
+//! D: or the next letter free of optical mounts. A Host boots the prefix server once
+//! and keeps its volatile state between games. Game fonts are installed
+//! after wineboot has finished.
 mod debug;
 mod files;
 mod fonts;
@@ -743,8 +744,10 @@ fn with_notices(machine: &Machine<Cpu>, deadline: Option<u64>) -> Option<u64> {
 }
 
 /// Take finished host work; true when it made progress, such as a
-/// completed readback or media event, that a waiting guest may observe.
+/// completed readback or media event, that a waiting guest may observe, or
+/// released a guest's wait, as an audio callback or notification does.
 fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
+    let released = machine.sys.released_waits();
     super::video::pump_reads(machine);
     let now = machine.sys.clock.now_us();
     machine
@@ -765,13 +768,14 @@ fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
     let video = adv_dx::dshow::pump_video(machine)?;
     machine.ext.insert(VideoDeadline(video));
     let media = adv_drv::media::pump(machine)?;
+    let woke = machine.sys.released_waits() != released;
     #[cfg(feature = "gpu")]
     {
         let modern = adv_dx::d3d11::pump(machine)?;
-        adv_dx::d3d9::pump(machine).map(|gpu| gpu || modern || media)
+        adv_dx::d3d9::pump(machine).map(|gpu| gpu || modern || media || woke)
     }
     #[cfg(not(feature = "gpu"))]
-    Ok(media)
+    Ok(media || woke)
 }
 
 fn any_ready(machine: &Machine<Cpu>) -> bool {
@@ -1011,7 +1015,7 @@ impl Session {
     }
 
     /// Stop the host audio callback before suspending the family's clocks and PCM.
-    pub fn set_suspended(&mut self, suspended: bool) -> bool {
+    pub fn set_suspended(&mut self, suspended: bool) {
         let set = |machine: &mut Machine<Cpu>| {
             if suspended {
                 machine.sys.clock.pause();
@@ -1023,7 +1027,7 @@ impl Session {
         for machine in self.shared.driver.borrow_mut().parked.values_mut() {
             set(machine);
         }
-        self.audio.suspend(suspended)
+        self.audio.suspend(suspended);
     }
 
     fn run_family(&mut self, until: Instant, stop_frame: bool) -> Stop {
@@ -1128,9 +1132,7 @@ impl Session {
                     {
                         log::warn!("hot-patch slack: {error}");
                     }
-                    if !self.audio.remove_owner(self.machine.sys.pid) {
-                        return Stop::Failed("audio command limit".into());
-                    }
+                    self.audio.remove_owner(self.machine.sys.pid);
                     let shown = self.foreground == id && project::view(&self.machine.ext).top != 0;
                     let visible = self
                         .shared

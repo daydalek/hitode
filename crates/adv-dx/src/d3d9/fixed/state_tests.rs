@@ -332,6 +332,7 @@ mod state_tests {
             unavailable += u64::from(expected == UNAVAILABLE);
             assert_eq!(stage(&mut env, pointer, state), previous);
         }
+        let distinct = unavailable as usize;
         for _ in 0..101 {
             assert_eq!(
                 call(&mut env, set_render_ABI, &[pointer, 8, 1]),
@@ -357,12 +358,18 @@ mod state_tests {
         }
         defaults(&mut env, pointer);
         let diagnostics = env.ext.get::<ApiDiagnostics>();
-        assert_eq!(diagnostics.warnings.len(), 5);
+        assert_eq!(diagnostics.warnings.len(), distinct);
+        assert!(
+            diagnostics
+                .warnings
+                .keys()
+                .all(|(_, reason)| reason.contains("Value="))
+        );
         assert_eq!(diagnostics.warnings.values().sum::<u64>(), unavailable);
         assert_eq!(diagnostics.stub_calls, 0);
         assert!(diagnostics.acceptance_eligible(RunMode::Strict));
         let trace = String::from_utf8(capture.0.borrow().clone()).unwrap();
-        assert_eq!(trace.lines().count(), 5);
+        assert_eq!(trace.lines().count(), distinct);
         assert!(
             trace
                 .lines()
@@ -1615,6 +1622,8 @@ mod fixed_completion {
             (173, 3),
             (175, 0.5f32.to_bits()),
             (176, 1),
+            (184, 0),
+            (15, 0xff),
             (190, 7),
             (191, 3),
             (192, 1),
@@ -1626,6 +1635,7 @@ mod fixed_completion {
             assert_eq!(get_render(&mut e, this, state, out), 0);
             assert_eq!(out.read(e.cpu).unwrap(), value);
         }
+        assert_eq!(set_render(&mut e, this, 184, 1), UNAVAILABLE);
         for state in 198..=205 {
             assert_eq!(get_render(&mut e, this, state, out), 0);
             assert_eq!(out.read(e.cpu).unwrap(), 0);

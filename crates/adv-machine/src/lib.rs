@@ -240,6 +240,8 @@ pub struct Sys {
     peer_woke: bool,
     /// This trap queued work for a peer without requesting a handoff.
     queued_wake: bool,
+    /// Waits a signal released: host work that moves it woke a guest.
+    released_waits: u64,
     /// Whether the current `cpu.run` has a periodic quantum armed.
     quantum_armed: bool,
     #[cfg(test)]
@@ -806,6 +808,11 @@ impl Sys {
         self.active_contexts().any(|c| c.is_ready())
     }
 
+    /// Waits released by a signal so far, such as host work setting an event.
+    pub fn released_waits(&self) -> u64 {
+        self.released_waits
+    }
+
     fn retire_context(&mut self, id: CtxId) {
         self.objects.context_finished(id);
         if self.wakes.retire(id) {
@@ -1157,6 +1164,7 @@ impl Sys {
                 });
                 self.release_waiter(i, reason, now, signaler);
                 self.wakes.wake_as(id, now, None, priority);
+                self.released_waits += 1;
                 if self.current != id {
                     woke_peer = true;
                 }
@@ -1502,6 +1510,24 @@ impl Sys {
         self.active_contexts()
             .filter(|c| c.is_ready())
             .all(|c| c.progress.settled())
+    }
+
+    fn begin_idle(&mut self, deadline: Option<u64>) {
+        if let Some(at) = deadline
+            && self
+                .wait_deadlines
+                .range((at, 0)..=(at, CtxId::MAX))
+                .any(|&(_, id)| {
+                    matches!(
+                        self.contexts[id as usize].waiting_on(),
+                        Some(Wait::ClockPoll(_))
+                    )
+                })
+        {
+            self.clock.idle_until_poll(at);
+        } else {
+            self.clock.begin_wait(deadline);
+        }
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -2589,6 +2615,7 @@ impl<B: Backend> Machine<B> {
             peer_handoff: false,
             peer_woke: false,
             queued_wake: false,
+            released_waits: 0,
             quantum_armed: true,
             rr_last: None,
             #[cfg(test)]
@@ -3260,7 +3287,7 @@ impl<B: Backend> Machine<B> {
                 }
                 self.sys.trace.flush();
                 let next_deadline = self.sys.next_deadline();
-                self.sys.clock.begin_wait(next_deadline);
+                self.sys.begin_idle(next_deadline);
                 return SliceResult::Complete(RunResult::Idle { next_deadline });
             };
             let id = selection.id;
@@ -3667,7 +3694,7 @@ impl<B: Backend> Machine<B> {
             SliceResult::Yielded
         } else {
             let next_deadline = self.sys.next_deadline();
-            self.sys.clock.begin_wait(next_deadline);
+            self.sys.begin_idle(next_deadline);
             SliceResult::Complete(RunResult::Idle { next_deadline })
         }
     }

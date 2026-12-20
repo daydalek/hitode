@@ -787,6 +787,31 @@ fn audio_report(session: &Session, output: &super::audio::AudioOutput) -> String
     )
 }
 
+/// The session mixer's PCM counters, shared by every process of the run.
+fn pcm_report(session: &Session) -> String {
+    let pcm = session.audio_stream().metrics();
+    format!(
+        concat!(
+            "\"pcm\": {{\"queued_blocks\": {}, \"queued_source_frames\": {}, ",
+            "\"playback_starts\": {}, \"flushes\": {}, \"ends\": {}, \"removals\": {}, ",
+            "\"max_stream_queue_us\": {}, \"missing_stream_frames\": {}, ",
+            "\"missing_output_frames\": {}, \"low_lead_events\": {}, ",
+            "\"min_lead_ratio_permille\": {}}}"
+        ),
+        pcm.queued_blocks,
+        pcm.queued_source_frames,
+        pcm.playback_starts,
+        pcm.flushes,
+        pcm.ends,
+        pcm.removals,
+        pcm.max_stream_queue_us,
+        pcm.missing_stream_frames,
+        pcm.missing_output_frames,
+        pcm.low_lead_events,
+        pcm.min_lead_ratio_permille,
+    )
+}
+
 fn report(
     options: &Options,
     session: &Session,
@@ -866,6 +891,7 @@ fn report(
         session.machine.cpu.report_fields(),
         format!("\"performance\": {}", metrics.performance.json()),
         audio_report(session, &metrics.audio),
+        pcm_report(session),
         format!("\"scene_gate\": {}", metrics.gate.json()),
         format!("\"wine_boundaries\": {}", session.boundaries().json(24)),
     ];
@@ -926,11 +952,15 @@ fn report(
             fields.push(format!(
                 concat!(
                     "\"graphics_parity\": {{\"submissions\": {}, \"upload_bytes\": {}, \"readback_bytes\": {}, ",
+                    "\"expanded_passes\": {}, \"promoted_loads\": {}, \"promoted_stores\": {}, ",
                     "\"d3d9\": {}, \"d3d11\": {}}}"
                 ),
                 traffic.submissions,
                 traffic.upload_bytes,
                 traffic.readback_bytes,
+                traffic.expanded_passes,
+                traffic.promoted_loads,
+                traffic.promoted_stores,
                 front(adv_runtime::d3d9_counters(ext)),
                 front(adv_runtime::d3d11_counters(ext))
             ));
@@ -2563,6 +2593,11 @@ mod tests {
                 "{report}"
             );
             assert!(report.contains("\"guest_exit_code\": null"), "{report}");
+            assert!(
+                report.contains("\"pcm\": {\"queued_blocks\": ")
+                    && report.contains("\"missing_output_frames\": 0,"),
+                "{report}"
+            );
             if frames {
                 assert!(report.contains("\"frames\": 1,"), "{report}");
             }
