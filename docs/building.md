@@ -56,6 +56,23 @@ output to the native run, and record the Windows build. Neither an ELF
 probe using the Microsoft calling convention nor two matching emulator
 results establishes Windows behavior.
 
+For an import-free calculation on x86-64 Linux with GCC and GNU binutils,
+the manual probe verifies the native result and that the PE contains the
+same executable code. It reports the generated PE's SHA-256:
+
+```sh
+python3 tools/cpu/win64_abi_probe.py --calculation score_sum
+python3 tools/cpu/win64_abi_probe.py --calculation score_sum --adv-run path/to/adv-run
+```
+
+`weighted_score` and `clip_coordinates` are additional calculation choices.
+Native results are 76, 18 and 13 for `score_sum`, `weighted_score` and
+`clip_coordinates`, respectively. The bounded interpreter rejects the
+memory-source MOVSXD in `weighted_score` and the CMOVLE in `clip_coordinates`.
+Passing `--adv-run` requires the exact guest result and a fresh success
+report. An unsupported instruction is a guest failure, not a passing probe.
+This optional check does not run in CI.
+
 `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` checks
 build-to-build guest outputs, not agreement with Windows. On a native
 AArch64 host `tools/cpu/arm64-check.sh REF` checks execution results with
