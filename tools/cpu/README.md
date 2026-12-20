@@ -191,3 +191,16 @@ The facade exposes the a64 engine, and its integration tests run on every
 supported host. Run the full suite on a device with
 `tools/android/run-cpu-tests.ps1 -AllTests -NoFailFast` and judge each log with
 `acceptance.py --strict` against the usual baseline.
+
+# Windows x64 app-local import probe
+
+On x86-64 Linux with GCC, host GNU binutils and the `x86_64-w64-mingw32`
+GNU assembler and linker, run `python3 tools/cpu/win64_import_probe.py`.
+This runs the native `ms_abi` version, checks the two real PE IAT calls and
+prints SHA-256 for `target/win64-imports/win64_imports.exe` and `hitodelink.dll`.
+Both PE images prefer `0x140000000`. The DLL has no entry point or runtime
+service dependency; its first return reads a relocated pointer. The EXE calls
+that export by name and a second, unnamed export by ordinal 7. Keeping the
+two files together, the expected Windows process exit code is 47 (the low
+32 bits of the native oracle's `0x123456700000002f`). The build command does
+not itself execute either PE, and there is no Wine loader acceptance claim.
