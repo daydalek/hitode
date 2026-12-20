@@ -79,6 +79,10 @@ impl ScalarState {
         if insn.has_lock_prefix() {
             return Err(unsupported);
         }
+        if matches!(insn.code(), Code::Nop_rm16 | Code::Nop_rm32) {
+            self.rip = insn.next_ip();
+            return Ok(ScalarStep::Advanced);
+        }
         if let Some(op) = simd::Op::decode(insn.code()) {
             op.execute(self, insn, space)?;
             self.rip = insn.next_ip();
@@ -837,6 +841,24 @@ mod tests {
                 (s.regs, s.rflags, s.rip),
                 (regs, expected | AF | 0x202, base + bytes.len() as u64)
             );
+        }
+    }
+
+    // spec: EXEC-AMD64-15
+    #[test]
+    fn multibyte_alignment_nops_only_advance_rip() {
+        let mut s = ScalarState::new(0x1_1234_0000);
+        s.regs[0] = 0x0000_8000_0000_0000;
+        s.rflags = 0xed7;
+        s.xmm[0] = [0x5a; 16];
+        let mut expected = s.clone();
+        for bytes in [
+            &[0x0f, 0x1f, 0x40, 0][..],                           // nopl 0(rax)
+            &[0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0], // nopw with SIB and disp32
+        ] {
+            expected.rip += bytes.len() as u64;
+            assert_eq!(s.step_scalar(bytes), Ok(ScalarStep::Advanced));
+            assert_eq!(s, expected);
         }
     }
 

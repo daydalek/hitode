@@ -142,6 +142,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Register TEST MUST set defined flags from the operand-width bitwise AND. Register TEST MUST preserve both operands and undefined flags.
 **Verification**: Test
 
+### EXEC-AMD64-15 Multibyte alignment NOPs
+
+**Rule**: AMD64 NOP r/m16 and r/m32 MUST advance RIP by their decoded length. These forms MUST NOT access the encoded operand or change other guest state.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
