@@ -413,3 +413,63 @@ fn tls_checks_template_index_and_callback_list_boundaries() {
     let image = Pe64Image::parse(&file).unwrap();
     assert!(image.tls_callbacks(&image.tls().unwrap().unwrap()).is_err());
 }
+
+fn pdata_headers() -> Vec<u8> {
+    let mut file = headers();
+    let dir = OH + 112 + 8 * dir::EXCEPTION;
+    field(&mut file, dir, 0x1180u32.to_le_bytes());
+    field(&mut file, dir + 4, 24u32.to_le_bytes());
+    for (offset, rva) in [
+        (0x380, 0x1010u32),
+        (0x384, 0x1018),
+        (0x388, 0x11c0),
+        (0x38c, 0x1020),
+        (0x390, 0x102c),
+        (0x394, 0x11e0),
+    ] {
+        field(&mut file, offset, rva.to_le_bytes());
+    }
+    file
+}
+
+#[test]
+fn runtime_function_records_are_rvas_not_host_addresses() {
+    let file = pdata_headers();
+    let image = Pe64Image::parse(&file).unwrap();
+    assert_eq!(
+        image.runtime_functions().unwrap(),
+        [
+            adv_pe::Pe64RuntimeFunction {
+                begin_rva: 0x1010,
+                end_rva: 0x1018,
+                unwind_data: 0x11c0
+            },
+            adv_pe::Pe64RuntimeFunction {
+                begin_rva: 0x1020,
+                end_rva: 0x102c,
+                unwind_data: 0x11e0
+            },
+        ]
+    );
+}
+
+#[test]
+fn runtime_function_records_require_sorted_complete_mapped_extents() {
+    let dir = OH + 112 + 8 * dir::EXCEPTION;
+    for (offset, value) in [
+        (dir + 4, 23u32), // Incomplete record.
+        (dir, 0x1ff0),    // Directory extends into unmapped memory.
+        (0x384, 0x1010),  // Empty function.
+        (0x390, 0x2010),  // Function extends outside the section.
+        (0x38c, 0x1000),  // Unsorted beginning.
+    ] {
+        let mut file = pdata_headers();
+        field(&mut file, offset, value.to_le_bytes());
+        assert!(
+            Pe64Image::parse(&file)
+                .unwrap()
+                .runtime_functions()
+                .is_err()
+        );
+    }
+}

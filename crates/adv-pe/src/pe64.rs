@@ -114,6 +114,15 @@ pub struct Pe64Tls {
     pub characteristics: u32,
 }
 
+/// AMD64 function-table record. The end RVA is exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pe64RuntimeFunction {
+    pub begin_rva: u32,
+    pub end_rva: u32,
+    /// Unwind data as stored; this reader does not interpret or follow it.
+    pub unwind_data: u32,
+}
+
 /// One 64-bit write for a rebased image, relative to the mapped base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pe64Fixup {
@@ -398,6 +407,43 @@ impl<'a> Pe64Image<'a> {
             .ok_or_else(|| PeError::Malformed(format!("VA {va:#x} outside PE32+ image")))
     }
 
+    /// Decode the sorted AMD64 exception table, without interpreting unwind data.
+    pub fn runtime_functions(&self) -> Result<Vec<Pe64RuntimeFunction>> {
+        let directory = self.headers.dirs[dir::EXCEPTION];
+        if directory.rva == 0 && directory.size == 0 {
+            return Ok(Vec::new());
+        }
+        if directory.rva == 0 || directory.size == 0 || !directory.size.is_multiple_of(12) {
+            return Err(PeError::Malformed(
+                "invalid PE32+ exception directory".into(),
+            ));
+        }
+        let table = self
+            .initialized_bytes(directory.rva, directory.size)?
+            .as_chunks::<12>()
+            .0;
+        let mut functions = Vec::new();
+        reserve(&mut functions, table.len())?;
+        let mut previous_begin = 0;
+        for record in table {
+            let begin_rva = le32(record, 0)?;
+            let end_rva = le32(record, 4)?;
+            if begin_rva < previous_begin || end_rva <= begin_rva {
+                return Err(PeError::Malformed(
+                    "unsorted or empty PE32+ runtime function".into(),
+                ));
+            }
+            self.locate(begin_rva, end_rva - begin_rva)?;
+            functions.push(Pe64RuntimeFunction {
+                begin_rva,
+                end_rva,
+                unwind_data: le32(record, 8)?,
+            });
+            previous_begin = begin_rva;
+        }
+        Ok(functions)
+    }
+
     /// Plan the DIR64 fixups and mapped ImageBase update for a different load address.
     /// The entire plan is verified before returning any writes; this image stays unchanged.
     pub fn relocations_for(&self, base: u64) -> Result<Vec<Pe64Fixup>> {
@@ -415,12 +461,7 @@ impl<'a> Pe64Image<'a> {
             ));
         }
         // Directory records are file-backed metadata, not synthesized zero fill.
-        let (region, offset) = self.locate(directory.rva, directory.size)?;
-        let end = offset + directory.size as usize;
-        let mut blocks = region.data.get(offset..end).ok_or(PeError::OutOfImage {
-            rva: directory.rva,
-            len: directory.size,
-        })?;
+        let mut blocks = self.initialized_bytes(directory.rva, directory.size)?;
 
         let delta = base.wrapping_sub(self.headers.image_base);
         let mut writes = Vec::new();
@@ -489,6 +530,14 @@ impl<'a> Pe64Image<'a> {
         out[..initialized].copy_from_slice(&data[..initialized]);
         out[initialized..].fill(0);
         Ok(())
+    }
+
+    fn initialized_bytes(&self, rva: u32, len: u32) -> Result<&[u8]> {
+        let (region, offset) = self.locate(rva, len)?;
+        region
+            .data
+            .get(offset..offset + len as usize)
+            .ok_or(PeError::OutOfImage { rva, len })
     }
 
     fn locate(&self, rva: u32, len: u32) -> Result<(&Pe64Region<'a>, usize)> {
