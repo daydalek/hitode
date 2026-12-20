@@ -12,7 +12,7 @@ pub mod write;
 
 use thiserror::Error;
 
-pub use pe64::{Pe64Headers, Pe64Image, Pe64Region};
+pub use pe64::{Pe64Fixup, Pe64Headers, Pe64Image, Pe64Region};
 pub use resource::{ResId, ResourceData, ResourceDir, ResourceEntry, ResourceLeaf, ResourceNode};
 
 #[derive(Debug, Error, PartialEq, Eq)]

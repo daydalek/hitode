@@ -204,3 +204,73 @@ fn preferred_layout_rejects_missing_raw_bytes_and_invalid_virtual_extents() {
         assert!(Pe64Image::parse(&file).is_err(), "RVA {rva:#x}");
     }
 }
+
+fn reloc_headers() -> Vec<u8> {
+    let mut file = headers();
+    let dir = OH + 112 + 8 * dir::BASERELOC;
+    field(&mut file, dir, 0x1080u32.to_le_bytes());
+    field(&mut file, dir + 4, 12u32.to_le_bytes());
+    field(&mut file, 0x280, 0x1000u32.to_le_bytes());
+    field(&mut file, 0x284, 12u32.to_le_bytes());
+    field(&mut file, 0x288, 0xa020u16.to_le_bytes());
+    field(&mut file, 0x220, 0x1_4000_0530u64.to_le_bytes());
+    file
+}
+
+#[test]
+fn dir64_rebase_plans_both_preferred_base_and_wide_pointer_updates() {
+    let file = reloc_headers();
+    let image = Pe64Image::parse(&file).unwrap();
+    assert!(image.relocations_for(0x1_4000_0000).unwrap().is_empty());
+    for base in [0x2_4000_0000, 0x0000_4000_0000] {
+        let plan = image.relocations_for(base).unwrap();
+        assert_eq!(
+            plan,
+            [
+                adv_pe::Pe64Fixup {
+                    rva: (OH + 24) as u32,
+                    value: base
+                },
+                adv_pe::Pe64Fixup {
+                    rva: 0x1020,
+                    value: base + 0x530
+                },
+            ]
+        );
+    }
+    let mut unchanged = [0; 8];
+    image.read(0x1020, &mut unchanged).unwrap();
+    assert_eq!(u64::from_le_bytes(unchanged), 0x1_4000_0530);
+}
+
+#[test]
+fn dir64_rebase_requires_valid_bounded_disjoint_metadata() {
+    let image_base = 0x2_4000_0000;
+    assert!(
+        Pe64Image::parse(&headers())
+            .unwrap()
+            .relocations_for(image_base)
+            .is_err()
+    );
+    for (offset, bytes) in [
+        (NT + 22, 0x23u16.to_le_bytes()), // RELOCS_STRIPPED
+        (0x284, 7u16.to_le_bytes()),      // undersized block
+        (0x284, 11u16.to_le_bytes()),     // incomplete entry
+        (0x284, 14u16.to_le_bytes()),     // block exceeds declared directory
+        (0x288, 0x3020u16.to_le_bytes()), // HIGHLOW is not supported on AMD64
+        (0x288, 0xafffu16.to_le_bytes()), // 8-byte target crosses image region
+        (0x28a, 0xa024u16.to_le_bytes()), // overlaps the first fixup
+    ] {
+        let mut file = reloc_headers();
+        field(&mut file, offset, bytes);
+        let image = Pe64Image::parse(&file).unwrap();
+        assert!(
+            image.relocations_for(image_base).is_err(),
+            "field {offset:#x}"
+        );
+
+        let mut unchanged = [0; 8];
+        image.read(0x1020, &mut unchanged).unwrap();
+        assert_eq!(u64::from_le_bytes(unchanged), 0x1_4000_0530);
+    }
+}

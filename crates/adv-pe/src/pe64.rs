@@ -1,5 +1,6 @@
 use crate::{
-    CoffHeader, DataDir, PeError, Result, Section, file_flags, le16, le32, parse_dirs, reserve, scn,
+    CoffHeader, DataDir, PeError, Result, Section, add, dir, file_flags, le16, le32, parse_dirs,
+    reserve, scn,
 };
 
 /// AMD64 PE32+ headers. Image addresses and allocation sizes are 64-bit; all
@@ -74,6 +75,7 @@ impl Pe64Headers {
 }
 
 const PAGE: u32 = 0x1000;
+const DIR64: u16 = 10;
 
 fn round_page(size: u32) -> Result<u32> {
     size.checked_next_multiple_of(PAGE)
@@ -88,6 +90,13 @@ pub struct Pe64Region<'a> {
     pub virtual_size: u32,
     pub characteristics: u32,
     pub data: &'a [u8],
+}
+
+/// One 64-bit write for a rebased image, relative to the mapped base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pe64Fixup {
+    pub rva: u32,
+    pub value: u64,
 }
 
 /// A checked, sparse AMD64 image layout. The only owned allocations are metadata;
@@ -198,27 +207,107 @@ impl<'a> Pe64Image<'a> {
         self.headers.characteristics & file_flags::DLL != 0
     }
 
+    /// Plan the DIR64 fixups and mapped ImageBase update for a different load address.
+    /// The entire plan is verified before returning any writes; this image stays unchanged.
+    pub fn relocations_for(&self, base: u64) -> Result<Vec<Pe64Fixup>> {
+        if base == self.headers.image_base {
+            return Ok(Vec::new());
+        }
+        base.checked_add(u64::from(self.mapped_size))
+            .ok_or_else(|| PeError::Malformed("PE32+ relocated address range overflows".into()))?;
+        let directory = self.headers.dirs[dir::BASERELOC];
+        if !directory.is_present()
+            || self.headers.characteristics & file_flags::RELOCS_STRIPPED != 0
+        {
+            return Err(PeError::Malformed(
+                "PE32+ image requires its preferred base".into(),
+            ));
+        }
+        // Directory records are file-backed metadata, not synthesized zero fill.
+        let (region, offset) = self.locate(directory.rva, directory.size)?;
+        let end = offset + directory.size as usize;
+        let mut blocks = region.data.get(offset..end).ok_or(PeError::OutOfImage {
+            rva: directory.rva,
+            len: directory.size,
+        })?;
+
+        let delta = base.wrapping_sub(self.headers.image_base);
+        let mut writes = Vec::new();
+        while !blocks.is_empty() {
+            if blocks.len() < 8 || le32(blocks, 4)? == 0 {
+                if blocks.iter().all(|&byte| byte == 0) {
+                    break;
+                }
+                return Err(PeError::Malformed(
+                    "PE32+ relocation block is truncated".into(),
+                ));
+            }
+            let page = le32(blocks, 0)?;
+            let size = le32(blocks, 4)? as usize;
+            if size < 8
+                || size > blocks.len()
+                || !size.is_multiple_of(2)
+                || !page.is_multiple_of(PAGE)
+            {
+                return Err(PeError::Malformed("invalid PE32+ relocation block".into()));
+            }
+            let (block, remaining) = blocks.split_at(size);
+            for &entry in block[8..].as_chunks::<2>().0 {
+                let entry = u16::from_le_bytes(entry);
+                match entry >> 12 {
+                    0 => (),
+                    DIR64 => {
+                        let rva = add(page, u32::from(entry & 0xfff))?;
+                        let mut old = [0; 8];
+                        self.read(rva, &mut old)?;
+                        reserve(&mut writes, 1)?;
+                        writes.push(Pe64Fixup {
+                            rva,
+                            value: u64::from_le_bytes(old).wrapping_add(delta),
+                        });
+                    }
+                    kind => {
+                        return Err(PeError::Malformed(format!(
+                            "unsupported PE32+ relocation type {kind}"
+                        )));
+                    }
+                }
+            }
+            blocks = remaining;
+        }
+        // The mapped optional header advertises the actual base, not the preferred one.
+        let rva = add(self.headers.nt_headers, 24 + 24)?;
+        self.locate(rva, 8)?;
+        reserve(&mut writes, 1)?;
+        writes.push(Pe64Fixup { rva, value: base });
+        writes.sort_unstable_by_key(|write| write.rva);
+        if writes.windows(2).any(|pair| pair[1].rva - pair[0].rva < 8) {
+            return Err(PeError::Malformed("overlapping PE32+ fixups".into()));
+        }
+        Ok(writes)
+    }
+
     /// Read a range fully contained in one image region, including its zero-filled tail.
     /// A failed read leaves the destination unchanged.
     pub fn read(&self, rva: u32, out: &mut [u8]) -> Result<()> {
-        let len = u32::try_from(out.len()).unwrap_or(u32::MAX);
-        let end = rva
-            .checked_add(len)
-            .filter(|_| len as usize == out.len())
-            .ok_or(PeError::OutOfImage { rva, len })?;
+        let len =
+            u32::try_from(out.len()).map_err(|_| PeError::OutOfImage { rva, len: u32::MAX })?;
+        let (region, offset) = self.locate(rva, len)?;
+        let data = region.data.get(offset..).unwrap_or_default();
+        let initialized = out.len().min(data.len());
+        out[..initialized].copy_from_slice(&data[..initialized]);
+        out[initialized..].fill(0);
+        Ok(())
+    }
+
+    fn locate(&self, rva: u32, len: u32) -> Result<(&Pe64Region<'a>, usize)> {
+        let end = add(rva, len)?;
         let index = self.regions.partition_point(|region| region.rva <= rva);
         let region = index
             .checked_sub(1)
             .and_then(|index| self.regions.get(index))
             .filter(|region| end <= region.rva + region.virtual_size)
             .ok_or(PeError::OutOfImage { rva, len })?;
-        let data = region
-            .data
-            .get((rva - region.rva) as usize..)
-            .unwrap_or_default();
-        let initialized = out.len().min(data.len());
-        out[..initialized].copy_from_slice(&data[..initialized]);
-        out[initialized..].fill(0);
-        Ok(())
+        Ok((region, (rva - region.rva) as usize))
     }
 }
