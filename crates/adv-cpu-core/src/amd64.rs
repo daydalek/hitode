@@ -75,6 +75,9 @@ impl ScalarState {
         if matches!(insn.mnemonic(), M::Call | M::Ret | M::Jmp | M::Je | M::Jne) {
             return self.control(insn, space);
         }
+        if matches!(insn.mnemonic(), M::Push | M::Pop | M::Leave) {
+            return self.stack(insn, space);
+        }
         if insn.op_count() != 2 {
             return Err(unsupported);
         }
@@ -114,16 +117,10 @@ impl ScalarState {
         space: Option<&mut GuestAddressSpace>,
     ) -> Result<ScalarStep, ScalarStepError> {
         use Mnemonic as M;
-        const RSP: usize = 4;
         let unsupported = ScalarStepError::Unsupported(insn.code());
         if insn.code() == Code::Retnq {
-            let mut bytes = [0; 8];
             let sp = self.regs[RSP];
-            space
-                .ok_or(unsupported)?
-                .read(sp, &mut bytes)
-                .map_err(ScalarStepError::Read)?;
-            let target = u64::from_le_bytes(bytes);
+            let target = read_qword(space.ok_or(unsupported)?, sp)?;
             check_target(target)?;
             self.regs[RSP] = sp.wrapping_add(8);
             self.rip = target;
@@ -154,6 +151,45 @@ impl ScalarState {
             self.regs[RSP] = sp;
         }
         self.rip = target;
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn stack(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let space = space.ok_or(unsupported)?;
+        match insn.code() {
+            Code::Push_r64 => {
+                let reg = Gpr::decode(insn.op0_register()).ok_or(unsupported)?;
+                let old_sp = self.regs[RSP];
+                let sp = old_sp.wrapping_sub(8);
+                // Read the register before changing RSP, including PUSH RSP.
+                let value = reg.read(&self.regs);
+                space
+                    .write(sp, &value.to_le_bytes())
+                    .map_err(ScalarStepError::Write)?;
+                self.regs[RSP] = sp;
+            }
+            Code::Pop_r64 => {
+                let reg = Gpr::decode(insn.op0_register()).ok_or(unsupported)?;
+                let sp = self.regs[RSP];
+                let value = read_qword(space, sp)?;
+                // A POP RSP destination supersedes the ordinary increment.
+                self.regs[RSP] = sp.wrapping_add(8);
+                reg.write(&mut self.regs, value);
+            }
+            Code::Leaveq => {
+                let frame = self.regs[RBP];
+                let saved = read_qword(space, frame)?;
+                self.regs[RSP] = frame.wrapping_add(8);
+                self.regs[RBP] = saved;
+            }
+            _ => return Err(unsupported),
+        }
+        self.rip = insn.next_ip();
         Ok(ScalarStep::Advanced)
     }
 
@@ -218,6 +254,17 @@ impl ScalarState {
             ),
         }
     }
+}
+
+const RSP: usize = 4;
+const RBP: usize = 5;
+
+fn read_qword(space: &GuestAddressSpace, address: u64) -> Result<u64, ScalarStepError> {
+    let mut bytes = [0; 8];
+    space
+        .read(address, &mut bytes)
+        .map_err(ScalarStepError::Read)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 fn check_target(target: u64) -> Result<(), ScalarStepError> {
@@ -701,6 +748,61 @@ mod tests {
         assert_eq!(state.rip, 0x1_2345_0008);
         assert_eq!(state.step_scalar(&[0xeb, 0xfc]), Ok(ScalarStep::Advanced));
         assert_eq!(state.rip, 0x1_2345_0006);
+    }
+
+    // spec: EXEC-AMD64-8
+    #[test]
+    fn stack_register_aliases_and_leave_commit_in_architectural_order() {
+        let code = 0x1_9012_0000;
+        let stack = 0x2_9012_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut memory = GuestAddressSpace::new(2);
+        memory.map_zeroed(code, page, rw).unwrap();
+        memory.map_zeroed(stack, page, rw).unwrap();
+        memory.write(code, &[0x54, 0x5c, 0xc9]).unwrap(); // push rsp; pop rsp; leave
+        memory
+            .protect(
+                code,
+                page,
+                Permissions {
+                    execute: true,
+                    write: false,
+                    ..rw
+                },
+            )
+            .unwrap();
+        let mut state = ScalarState::new(code);
+        state.rflags = 0x246;
+        let initial_sp = stack + page;
+        state.regs[RSP] = initial_sp;
+        assert_eq!(state.step(&mut memory), Ok(ScalarStep::Advanced));
+        let sp = initial_sp - 8;
+        assert_eq!(state.regs[RSP], sp);
+        assert_eq!(read_qword(&memory, sp).unwrap(), initial_sp);
+
+        let replacement_sp = stack + 64;
+        memory.write(sp, &replacement_sp.to_le_bytes()).unwrap();
+        assert_eq!(state.step(&mut memory), Ok(ScalarStep::Advanced));
+        assert_eq!(state.regs[RSP], replacement_sp);
+        state.regs[RBP] = stack - 8;
+        let before = state.clone();
+        assert_eq!(
+            state.step(&mut memory),
+            Err(ScalarStepError::Read(MemoryError::Unmapped(stack - 8)))
+        );
+        assert_eq!(state, before);
+        let frame = stack + 128;
+        let parent = 0x3_0000_1000_u64;
+        memory.write(frame, &parent.to_le_bytes()).unwrap();
+        state.regs[RBP] = frame;
+        assert_eq!(state.step(&mut memory), Ok(ScalarStep::Advanced));
+        assert_eq!((state.regs[RSP], state.regs[RBP]), (frame + 8, parent));
+        assert_eq!((state.rip, state.rflags), (code + 3, 0x246));
     }
 
     // spec: EXEC-AMD64-2
