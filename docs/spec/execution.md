@@ -177,6 +177,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 `MOVUPS`, `MOVUPD`, `MOVDQU`, `MOVAPD`, `MOVDQA`, `MOVD`, `MOVSS`, `MOVSD` and 128-bit bitwise SSE ops MUST obey alignment and zeroing rules. Scalar single/double arithmetic, `MIN`/`MAX`, `SQRT`, `COMI`/`UCOMI` and 32/64-bit `CVT` forms MUST honor MXCSR and preserve upper lanes.
 **Verification**: Test
 
+### EXEC-AMD64-22 GS segment base and minimal Win64 TEB/PEB
+
+**Rule**: AMD64 `GS`-prefixed memory accesses MUST add `gs_base` when nonzero and reject `GS` when zero, while `LEA` MUST ignore segment bases. The console loader MUST map a Win64 TEB and PEB, bind `gs_base` to the TEB, and update TEB StackLimit on stack growth.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

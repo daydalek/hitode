@@ -19,6 +19,8 @@ pub struct ScalarState {
     pub rflags: u64,
     pub xmm: [[u8; 16]; 16],
     pub mxcsr: u32,
+    /// Linear base for GS-prefixed memory accesses (Win64 TEB); 0 disables GS.
+    pub gs_base: u64,
 }
 
 /// A reported return has already committed RIP and popped its stack slot.
@@ -49,6 +51,7 @@ impl ScalarState {
             rflags: 2,
             xmm: [[0; 16]; 16],
             mxcsr: 0x1f80,
+            gs_base: 0,
         }
     }
 
@@ -429,13 +432,19 @@ impl ScalarState {
         dereference: bool,
     ) -> Result<u64, ScalarStepError> {
         let unsupported = ScalarStepError::Unsupported(insn.code());
-        if dereference && matches!(insn.memory_segment(), Register::FS | Register::GS) {
-            return Err(unsupported);
+        if dereference {
+            match insn.memory_segment() {
+                Register::FS => return Err(unsupported),
+                Register::GS if self.gs_base == 0 => return Err(unsupported),
+                _ => {}
+            }
         }
         // Legacy segment bases in long mode are zero. LEA ignores all segment
         // bases, even when a segment prefix is present.
         insn.virtual_address(index, 0, |reg, _, _| {
-            if reg.is_segment_register() {
+            if reg == Register::GS && dereference {
+                Some(self.gs_base)
+            } else if reg.is_segment_register() {
                 Some(0)
             } else {
                 Gpr::decode(reg).map(|gpr| gpr.read(&self.regs))
@@ -1853,5 +1862,55 @@ mod tests {
         s.regs[1] = data;
         s.step(&mut mem).unwrap();
         assert_eq!(s.regs[0], 0x1234);
+    }
+
+    // spec: EXEC-AMD64-22
+    #[test]
+    fn gs_base_applies_to_dereferences_when_nonzero_and_is_ignored_by_lea() {
+        let code = 0x1_1234_0000;
+        let teb = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(teb, page, rw).unwrap();
+        mem.write(teb + 0x30, &teb.to_le_bytes()).unwrap();
+        mem.write(
+            code,
+            &[
+                0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0, 0, 0, // mov rax, gs:[0x30]
+                0x65, 0x48, 0x8d, 0x14, 0x25, 0x30, 0, 0, 0, // lea rdx, gs:[0x30]
+            ],
+        )
+        .unwrap();
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+
+        let mut s = ScalarState::new(code);
+        // With gs_base == 0, GS dereference is rejected without committing.
+        let before = s.clone();
+        assert_eq!(
+            s.step(&mut mem),
+            Err(ScalarStepError::Unsupported(Code::Mov_r64_rm64))
+        );
+        assert_eq!(s, before);
+
+        s.gs_base = teb;
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.regs[0], teb);
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.regs[2], 0x30);
     }
 }

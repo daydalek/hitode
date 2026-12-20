@@ -149,6 +149,9 @@ impl Executable {
         validate_loader_directories(headers)?;
 
         let stack_guard = layout.stack_reserve_low - PAGE;
+        let peb_base = stack_guard - PAGE;
+        let teb_base = peb_base - PAGE;
+        let module_limit = teb_base - PAGE;
         let exe_base = headers.image_base;
         let exe_size = u64::from(layout.image.mapped_size());
         let mut occupied = Vec::new();
@@ -196,7 +199,7 @@ impl Executable {
                 .filter(|&total| total <= IMAGE_LIMIT)
                 .ok_or_else(|| unsupported("AMD64 loaded images exceed the memory limit"))?;
             let base =
-                allocate_module_base(dll_headers.image_base, dll_size, stack_guard, &occupied)?;
+                allocate_module_base(dll_headers.image_base, dll_size, module_limit, &occupied)?;
             if base != dll_headers.image_base {
                 // Verify relocations up front before mapping.
                 let _ = dll_image.relocations_for(base).map_err(invalid_pe)?;
@@ -268,10 +271,24 @@ impl Executable {
         memory
             .write(layout.rsp, &ROOT_RETURN.to_le_bytes())
             .map_err(runtime_error)?;
+        // Map minimal Win64 TEB and PEB pages below the stack guard.
+        memory
+            .map_zeroed(teb_base, 2 * PAGE, map_write)
+            .map_err(runtime_error)?;
+        let mut committed_low = layout.stack.start;
+        init_teb_peb(
+            &mut memory,
+            teb_base,
+            peb_base,
+            exe_base,
+            layout.stack.end,
+            committed_low,
+        )?;
+
         let mut state = ScalarState::new(layout.entry);
         const RSP: usize = 4;
         state.regs[RSP] = layout.rsp;
-        let mut committed_low = layout.stack.start;
+        state.gs_base = teb_base;
 
         let finish = |stop, instructions| {
             Ok(ConsoleResult {
@@ -307,6 +324,9 @@ impl Executable {
                     .map_zeroed(adjacent, PAGE, map_write)
                     .map_err(runtime_error)?;
                 committed_low = adjacent;
+                memory
+                    .write(teb_base + 0x10, &committed_low.to_le_bytes())
+                    .map_err(runtime_error)?;
             }
         }
         finish(ConsoleStop::InstructionLimit, retire_limit)
@@ -327,13 +347,13 @@ impl Executable {
             return Err(unsupported("AMD64 stack commit exceeds its reserve"));
         }
         let stack_reserve_low = STACK_TOP - reserve;
-        let stack_guard = stack_reserve_low - PAGE;
+        let module_limit = stack_reserve_low - 4 * PAGE;
         let base = h.image_base;
         let size = u64::from(image.mapped_size());
         if base < PAGE
             || !base.is_multiple_of(PAGE)
             || size > IMAGE_LIMIT
-            || base.checked_add(size).is_none_or(|end| end > stack_guard)
+            || base.checked_add(size).is_none_or(|end| end > module_limit)
         {
             return Err(unsupported("AMD64 preferred image range cannot be mapped"));
         }
@@ -568,6 +588,34 @@ fn bind_imports(
                 .map_err(runtime_error)?;
         }
     }
+    Ok(())
+}
+
+fn init_teb_peb(
+    memory: &mut GuestAddressSpace,
+    teb_base: u64,
+    peb_base: u64,
+    image_base: u64,
+    stack_base: u64,
+    stack_limit: u64,
+) -> io::Result<()> {
+    for (offset, value) in [
+        (0x00u64, u64::MAX), // NT_TIB64.ExceptionList
+        (0x08, stack_base),  // NT_TIB64.StackBase
+        (0x10, stack_limit), // NT_TIB64.StackLimit
+        (0x30, teb_base),    // NT_TIB64.Self
+        (0x40, 1),           // ClientId.UniqueProcess
+        (0x48, 1),           // ClientId.UniqueThread
+        (0x60, peb_base),    // TEB64.ProcessEnvironmentBlock
+    ] {
+        memory
+            .write(teb_base + offset, &value.to_le_bytes())
+            .map_err(runtime_error)?;
+    }
+    // PEB64.ImageBaseAddress
+    memory
+        .write(peb_base + 0x10, &image_base.to_le_bytes())
+        .map_err(runtime_error)?;
     Ok(())
 }
 

@@ -460,4 +460,69 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    // spec: EXEC-AMD64-22
+    #[test]
+    fn console_entry_exposes_win64_teb_peb_and_updates_stack_limit_on_growth() {
+        let mut exe = vec![0; 0x400];
+        put(&mut exe, 0, b"MZ");
+        put(&mut exe, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut exe, 0x80, b"PE\0\0\x64\x86\x01\0");
+        put(&mut exe, 0x94, b"\xf0\0\x22\0");
+        put(&mut exe, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 24, &BASE.to_le_bytes());
+        for (offset, value) in [(32, 0x1000u32), (36, 0x200), (56, 0x2000), (60, 0x200)] {
+            put(&mut exe, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut exe, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut exe, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        write_section(
+            &mut exe,
+            0,
+            SectionSpec {
+                name: b".text\0\0\0",
+                vsize: 0x60,
+                rva: 0x1000,
+                raw_size: 0x200,
+                raw_off: 0x200,
+                chars: MEM_READ | MEM_EXECUTE,
+            },
+        );
+        // Verify:
+        // 1. gs:[0x60] -> PEB, [PEB+0x10] == BASE
+        // 2. gs:[0x10] before stack growth minus gs:[0x10] after sub rsp, 4168 == 0x1000
+        // Returns (old_limit - new_limit) >> 8 == 16 if PEB ImageBaseAddress matches, else 1.
+        put(
+            &mut exe,
+            0x200,
+            &[
+                0x65, 0x48, 0x8b, 0x04, 0x25, 0x60, 0, 0, 0, // mov rax, gs:[0x60]
+                0x48, 0x8b, 0x40, 0x10, // mov rax, [rax+0x10]
+                0x48, 0xba, 0x00, 0x00, 0x00, 0x40, 0x01, 0, 0, 0, // movabs rdx, 0x140000000
+                0x48, 0x39, 0xd0, // cmp rax, rdx
+                0x74, 0x06, // je +6
+                0xb8, 0x01, 0, 0, 0,    // mov eax, 1
+                0xc3, // ret
+                0x65, 0x48, 0x8b, 0x0c, 0x25, 0x10, 0, 0, 0, // mov rcx, gs:[0x10]
+                0x48, 0x81, 0xec, 0x48, 0x10, 0, 0, // sub rsp, 4168
+                0x65, 0x48, 0x8b, 0x04, 0x25, 0x10, 0, 0, 0, // mov rax, gs:[0x10]
+                0x48, 0x81, 0xc4, 0x48, 0x10, 0, 0, // add rsp, 4168
+                0x48, 0x29, 0xc1, // sub rcx, rax
+                0x48, 0xc1, 0xe9, 0x08, // shr rcx, 8
+                0x48, 0x89, 0xc8, // mov rax, rcx
+                0xc3, // ret
+            ],
+        );
+
+        let dir = temp_dir("teb-peb");
+        let exe_path = dir.join("teb_check.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(16));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
