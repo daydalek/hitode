@@ -5,7 +5,7 @@
 use adv_cpu::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions, ScalarState, ScalarStep};
 use adv_pe::{Pe64Image, dir, scn};
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     io::{self, Read, Seek, SeekFrom},
     ops::Range,
     time::{Duration, Instant},
@@ -23,6 +23,31 @@ const RETIRE_LIMIT: u64 = 1_000_000;
 /// Owned file bytes for a candidate AMD64 executable. The pathname is not
 /// opened again after probing; only this snapshot supplies layout and data.
 pub struct Executable(Box<[u8]>);
+
+/// An open regular file whose machine header was classified as AMD64.
+/// Classification and snapshot errors are separate so callers can report
+/// AMD64 setup failure without claiming that an ordinary Win32 file ran.
+pub struct Amd64Source(File);
+
+impl Amd64Source {
+    pub fn probe(mut file: File) -> io::Result<Option<Self>> {
+        if !file.metadata()?.is_file() || !is_amd64(&mut file)? {
+            return Ok(None);
+        }
+        Ok(Some(Self(file)))
+    }
+
+    pub fn metadata(&self) -> io::Result<Metadata> {
+        self.0.metadata()
+    }
+
+    pub fn snapshot(self) -> io::Result<Executable> {
+        if self.metadata()?.len() > IMAGE_LIMIT {
+            return Err(unsupported("AMD64 executable exceeds the file limit"));
+        }
+        Executable::snapshot(self.0)
+    }
+}
 
 /// Preferred guest mappings and the frame a caller would create for the entry
 /// point. This is layout information, not a completed Windows process.
@@ -47,31 +72,28 @@ impl Executable {
     /// without reading their entire file. The complete owned bytes are parsed
     /// again before use, independently of the probe.
     pub fn read_amd64(file: File) -> io::Result<Option<Self>> {
-        if !file.metadata()?.is_file() {
-            return Ok(None);
-        }
-        Self::read_candidate(file)
+        Amd64Source::probe(file)?
+            .map(Amd64Source::snapshot)
+            .transpose()
     }
 
+    #[cfg(test)]
     fn read_candidate(mut file: impl Read + Seek) -> io::Result<Option<Self>> {
-        let mut dos = [0; 64];
-        if !prefix(&mut file, &mut dos)? || &dos[..2] != b"MZ" {
-            return Ok(None);
+        if is_amd64(&mut file)? {
+            Ok(Some(Self::snapshot(file)?))
+        } else {
+            Ok(None)
         }
-        let nt = u32::from_le_bytes(dos[0x3c..].try_into().unwrap());
-        file.seek(SeekFrom::Start(u64::from(nt)))?;
-        let mut coff = [0; 6];
-        if !prefix(&mut file, &mut coff)? || &coff != b"PE\0\0\x64\x86" {
-            return Ok(None);
-        }
+    }
 
+    fn snapshot(mut file: impl Read + Seek) -> io::Result<Self> {
         file.rewind()?;
         let mut bytes = Vec::new();
         file.take(IMAGE_LIMIT + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > IMAGE_LIMIT {
             return Err(unsupported("AMD64 executable exceeds the file limit"));
         }
-        Ok(Some(Self(bytes.into_boxed_slice())))
+        Ok(Self(bytes.into_boxed_slice()))
     }
 
     /// Run an import-free console image at its preferred address with a
@@ -217,6 +239,18 @@ impl Executable {
             rsp: STACK_TOP - ENTRY_FRAME,
         })
     }
+}
+
+fn is_amd64(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+    file.rewind()?;
+    let mut dos = [0; 64];
+    if !prefix(file, &mut dos)? || &dos[..2] != b"MZ" {
+        return Ok(false);
+    }
+    let nt = u32::from_le_bytes(dos[0x3c..].try_into().unwrap());
+    file.seek(SeekFrom::Start(u64::from(nt)))?;
+    let mut coff = [0; 6];
+    Ok(prefix(file, &mut coff)? && &coff == b"PE\0\0\x64\x86")
 }
 
 fn prefix(file: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {

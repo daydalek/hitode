@@ -60,6 +60,8 @@ mod text_log;
 #[cfg(host_view)]
 mod text_probes;
 
+#[cfg(unix)]
+mod win64;
 pub mod window;
 #[cfg(host_view)]
 mod wine;
@@ -316,6 +318,8 @@ pub struct Options {
     pub audio: bool,
     #[cfg(host_view)]
     codec_kernels: adv_runtime::wine::codec::Mode,
+    #[cfg(unix)]
+    win64_unsupported_option: Option<String>,
     time_skip: bool,
 }
 
@@ -496,7 +500,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --hidden                create a hidden host window for frontend tests\n\
   --gpu-software          select a software GPU adapter for diagnostics\n\
   --headless-gpu         opt in to a GPU frontend without a window\n\
-  --wine DIST             the Wine userland installed in DIST (required)\n\
+  --wine DIST             the Wine userland installed in DIST (required for Win32)\n\
   --wine-prefix PATH      the Wine prefix games share (default: beside the data dir)\n\
   --d3d9-sm3             opt in to the SM3 capability milestone (default: off)\n\
   --d3d9-shader-cache PATH opt in to a bounded local WGSL disk cache\n\
@@ -594,6 +598,8 @@ impl Options {
             audio: false,
             #[cfg(host_view)]
             codec_kernels: adv_runtime::wine::codec::Mode::Native,
+            #[cfg(unix)]
+            win64_unsupported_option: None,
             time_skip: true,
         }
     }
@@ -640,6 +646,22 @@ impl Options {
         let mut arguments = None;
         let mut options = Self::with(None, PathBuf::new());
         while let Some(arg) = args.next() {
+            #[cfg(unix)]
+            if arg.starts_with('-')
+                && !matches!(
+                    arg.as_str(),
+                    "--help"
+                        | "-h"
+                        | "--exe"
+                        | "--headless"
+                        | "--backend"
+                        | "--seconds"
+                        | "--report"
+                )
+                && options.win64_unsupported_option.is_none()
+            {
+                options.win64_unsupported_option = Some(arg.clone());
+            }
             let mut value = || args.next().ok_or_else(|| format!("{arg} requires a value"));
             match arg.as_str() {
                 "--help" | "-h" => {
@@ -1454,6 +1476,10 @@ fn write_report(path: &std::path::Path, report: &str, cpu: &impl Engine) -> Resu
 }
 
 fn run(options: Options) -> Result<u8, String> {
+    #[cfg(unix)]
+    if let Some(code) = win64::run(&options)? {
+        return Ok(code);
+    }
     if options.frame_budget && !options.headless {
         return Err("--frame-budget requires headless execution".into());
     }
