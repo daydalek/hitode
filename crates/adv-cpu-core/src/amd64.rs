@@ -1,9 +1,10 @@
 //! Bounded AMD64 scalar execution, separate from the i386 interpreter.
 //!
-//! The caller supplies bytes at RIP or fetches them from the sparse address space.
-//! LEA computes an effective offset, and MOV accepts only general registers and
-//! immediates. Instruction event delivery belongs to the eventual execution owner.
-use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, Mnemonic, OpKind, Register};
+//! Guest memory transfers use the sparse page store. This slice has no
+//! exception delivery, segment-base state, or Windows process ownership.
+use iced_x86::{
+    Code, Decoder, DecoderError, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
+};
 
 mod memory;
 pub use memory::{Access, GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions};
@@ -20,6 +21,8 @@ pub struct ScalarState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarStepError {
     Fetch(MemoryError),
+    Read(MemoryError),
+    Write(MemoryError),
     Incomplete,
     InvalidEncoding,
     Unsupported(Code),
@@ -34,63 +37,259 @@ impl ScalarState {
         }
     }
 
-    /// Step from executable guest memory, retaining RIP on a fetch fault.
-    pub fn step(&mut self, space: &GuestAddressSpace) -> Result<(), ScalarStepError> {
+    /// Step from executable guest memory, retaining RIP on failure.
+    pub fn step(&mut self, space: &mut GuestAddressSpace) -> Result<(), ScalarStepError> {
         let fetch = space.fetch(self.rip);
-        let result = self.step_scalar(fetch.bytes());
-        if result == Err(ScalarStepError::Incomplete)
-            && let Some(error) = fetch.stopped
-        {
-            return Err(ScalarStepError::Fetch(error));
-        }
-        result
+        let insn = match (decode(self.rip, fetch.bytes()), fetch.stopped) {
+            (Err(ScalarStepError::Incomplete), Some(error)) => {
+                return Err(ScalarStepError::Fetch(error));
+            }
+            (result, _) => result?,
+        };
+        self.execute(&insn, Some(space))
     }
 
-    /// Decode and commit one supported instruction, or leave all state intact.
+    /// Decode and commit one instruction with no guest memory access.
     pub fn step_scalar(&mut self, bytes: &[u8]) -> Result<(), ScalarStepError> {
-        let mut decoder = Decoder::with_ip(64, bytes, self.rip, DecoderOptions::NONE);
-        let insn = decoder.decode();
-        if insn.is_invalid() {
-            return Err(if decoder.last_error() == DecoderError::NoMoreBytes {
-                ScalarStepError::Incomplete
-            } else {
-                ScalarStepError::InvalidEncoding
-            });
-        }
+        self.execute(&decode(self.rip, bytes)?, None)
+    }
+
+    fn execute(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Result<(), ScalarStepError> {
+        use Mnemonic as M;
         let unsupported = ScalarStepError::Unsupported(insn.code());
-        if insn.op_count() != 2 || insn.op0_kind() != OpKind::Register {
+        if insn.op_count() != 2 {
             return Err(unsupported);
         }
-        let dst = Gpr::decode(insn.op0_register()).ok_or(unsupported)?;
-        let value = match (insn.mnemonic(), insn.op1_kind()) {
-            (Mnemonic::Mov, OpKind::Register) => Gpr::decode(insn.op1_register())
-                .ok_or(unsupported)?
-                .read(&self.regs),
-            (
-                Mnemonic::Mov,
-                OpKind::Immediate8
-                | OpKind::Immediate16
-                | OpKind::Immediate32
-                | OpKind::Immediate64
-                | OpKind::Immediate32to64,
-            ) => insn.immediate(1),
-            // LEA does not add the segment base. Iced resolves the displacement
-            // relative to the next RIP and applies any address-size override.
-            (Mnemonic::Lea, OpKind::Memory) => insn
-                .virtual_address(1, 0, |reg, _, _| {
-                    if reg.is_segment_register() {
-                        Some(0)
-                    } else {
-                        Gpr::decode(reg).map(|gpr| gpr.read(&self.regs))
-                    }
-                })
-                .ok_or(unsupported)?,
+        let dst = self.place(insn, 0)?;
+        let (value, flags) = match insn.mnemonic() {
+            M::Lea if matches!(dst, Place::Register(_)) && insn.op1_kind() == OpKind::Memory => {
+                (Some(self.address(insn, 1, false)?), self.rflags)
+            }
+            M::Mov => (Some(self.source(insn, 1, space.as_deref())?), self.rflags),
+            op @ (M::Add | M::Sub | M::And | M::Xor | M::Cmp | M::Rol) => {
+                let width = dst.width();
+                if op == M::Rol && width != 8 {
+                    return Err(unsupported);
+                }
+                let left = dst.read(self, space.as_deref(), unsupported)?;
+                let right = self.source(insn, 1, space.as_deref())?;
+                let (value, flags) = if op == M::Rol {
+                    rotate_left(left, right, self.rflags)
+                } else {
+                    arithmetic(op, left, right, width, self.rflags)
+                };
+                ((op != M::Cmp).then_some(value), flags)
+            }
             _ => return Err(unsupported),
         };
-        dst.write(&mut self.regs, value);
+        if let Some(value) = value {
+            dst.write(self, space, value, unsupported)?;
+        }
+        self.rflags = flags;
         self.rip = insn.next_ip();
         Ok(())
     }
+
+    fn address(
+        &self,
+        insn: &Instruction,
+        index: u32,
+        dereference: bool,
+    ) -> Result<u64, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        if dereference && matches!(insn.memory_segment(), Register::FS | Register::GS) {
+            return Err(unsupported);
+        }
+        // Legacy segment bases in long mode are zero. LEA ignores all segment
+        // bases, even when a segment prefix is present.
+        insn.virtual_address(index, 0, |reg, _, _| {
+            if reg.is_segment_register() {
+                Some(0)
+            } else {
+                Gpr::decode(reg).map(|gpr| gpr.read(&self.regs))
+            }
+        })
+        .ok_or(unsupported)
+    }
+
+    fn place(&self, insn: &Instruction, index: u32) -> Result<Place, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        match insn.op_kind(index) {
+            OpKind::Register => Gpr::decode(insn.op_register(index))
+                .map(Place::Register)
+                .ok_or(unsupported),
+            OpKind::Memory => {
+                let width = insn.memory_size().size();
+                if !matches!(width, 1 | 2 | 4 | 8) {
+                    return Err(unsupported);
+                }
+                Ok(Place::Memory(self.address(insn, index, true)?, width))
+            }
+            _ => Err(unsupported),
+        }
+    }
+
+    fn source(
+        &self,
+        insn: &Instruction,
+        index: u32,
+        space: Option<&GuestAddressSpace>,
+    ) -> Result<u64, ScalarStepError> {
+        match insn.op_kind(index) {
+            OpKind::Immediate8
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate64
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64 => Ok(insn.immediate(index)),
+            _ => self.place(insn, index)?.read(
+                self,
+                space,
+                ScalarStepError::Unsupported(insn.code()),
+            ),
+        }
+    }
+}
+
+fn decode(rip: u64, bytes: &[u8]) -> Result<Instruction, ScalarStepError> {
+    let mut decoder = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
+    let insn = decoder.decode();
+    if !insn.is_invalid() {
+        Ok(insn)
+    } else if decoder.last_error() == DecoderError::NoMoreBytes {
+        Err(ScalarStepError::Incomplete)
+    } else {
+        Err(ScalarStepError::InvalidEncoding)
+    }
+}
+
+enum Place {
+    Register(Gpr),
+    Memory(u64, usize),
+}
+
+impl Place {
+    fn width(&self) -> usize {
+        match self {
+            Self::Register(reg) => reg.width,
+            Self::Memory(_, width) => *width,
+        }
+    }
+
+    fn read(
+        &self,
+        state: &ScalarState,
+        space: Option<&GuestAddressSpace>,
+        unsupported: ScalarStepError,
+    ) -> Result<u64, ScalarStepError> {
+        match self {
+            Self::Register(reg) => Ok(reg.read(&state.regs)),
+            Self::Memory(address, width) => {
+                let mut bytes = [0; 8];
+                space
+                    .ok_or(unsupported)?
+                    .read(*address, &mut bytes[..*width])
+                    .map_err(ScalarStepError::Read)?;
+                Ok(u64::from_le_bytes(bytes))
+            }
+        }
+    }
+
+    fn write(
+        &self,
+        state: &mut ScalarState,
+        space: Option<&mut GuestAddressSpace>,
+        value: u64,
+        unsupported: ScalarStepError,
+    ) -> Result<(), ScalarStepError> {
+        match self {
+            Self::Register(reg) => reg.write(&mut state.regs, value),
+            Self::Memory(address, width) => space
+                .ok_or(unsupported)?
+                .write(*address, &value.to_le_bytes()[..*width])
+                .map_err(ScalarStepError::Write)?,
+        }
+        Ok(())
+    }
+}
+
+const CF: u64 = 1;
+const PF: u64 = 1 << 2;
+const AF: u64 = 1 << 4;
+const ZF: u64 = 1 << 6;
+const SF: u64 = 1 << 7;
+const OF: u64 = 1 << 11;
+
+fn mask(width: usize) -> u64 {
+    u64::MAX >> (64 - 8 * width)
+}
+
+fn flags_with(previous: u64, defined: u64, result: u64) -> u64 {
+    (previous & !defined) | result
+}
+
+fn flag(condition: bool, bit: u64) -> u64 {
+    if condition { bit } else { 0 }
+}
+
+fn arithmetic(op: Mnemonic, left: u64, right: u64, width: usize, flags: u64) -> (u64, u64) {
+    let mask = mask(width);
+    let sign = 1 << (8 * width - 1);
+    let left = left & mask;
+    let right = right & mask;
+    let (value, defined, extra) = match op {
+        Mnemonic::Add => {
+            let (wide, carry) = left.overflowing_add(right);
+            let value = wide & mask;
+            (
+                value,
+                CF | AF | OF,
+                flag(carry || wide > mask, CF)
+                    | flag((left ^ right ^ value) & 0x10 != 0, AF)
+                    | flag(!(left ^ right) & (left ^ value) & sign != 0, OF),
+            )
+        }
+        Mnemonic::Sub | Mnemonic::Cmp => {
+            let value = left.wrapping_sub(right) & mask;
+            (
+                value,
+                CF | AF | OF,
+                flag(left < right, CF)
+                    | flag((left ^ right ^ value) & 0x10 != 0, AF)
+                    | flag((left ^ right) & (left ^ value) & sign != 0, OF),
+            )
+        }
+        // AF is undefined for logical operations; preserve it.
+        Mnemonic::And => (left & right, CF | OF, 0),
+        Mnemonic::Xor => (left ^ right, CF | OF, 0),
+        _ => unreachable!("classified integer operation"),
+    };
+    let result = extra
+        | flag((value as u8).count_ones() & 1 == 0, PF)
+        | flag(value == 0, ZF)
+        | flag(value & sign != 0, SF);
+    (value, flags_with(flags, defined | PF | ZF | SF, result))
+}
+
+fn rotate_left(value: u64, count: u64, flags: u64) -> (u64, u64) {
+    let count = (count & 63) as u32;
+    if count == 0 {
+        return (value, flags);
+    }
+    let rotated = value.rotate_left(count);
+    let carry = rotated & 1;
+    let flags = if count == 1 {
+        flags_with(flags, CF | OF, carry | (((rotated >> 63) ^ carry) * OF))
+    } else {
+        flags_with(flags, CF, carry)
+    };
+    (rotated, flags)
 }
 
 struct Gpr {
@@ -120,16 +319,12 @@ impl Gpr {
         })
     }
 
-    fn mask(&self) -> u64 {
-        u64::MAX >> (64 - 8 * self.width)
-    }
-
     fn read(&self, regs: &[u64; 16]) -> u64 {
-        (regs[self.index] >> self.shift) & self.mask()
+        (regs[self.index] >> self.shift) & mask(self.width)
     }
 
     fn write(&self, regs: &mut [u64; 16], value: u64) {
-        let mask = self.mask();
+        let mask = mask(self.width);
         let slot = &mut regs[self.index];
         if self.width >= 4 {
             *slot = value & mask;
@@ -216,7 +411,7 @@ mod tests {
         memory.write(pc, &[0xb0, 7, 0x48]).unwrap(); // mov al, 7; incomplete REX
         let mut state = ScalarState::new(pc);
         assert_eq!(
-            state.step(&memory),
+            state.step(&mut memory),
             Err(ScalarStepError::Fetch(MemoryError::PermissionDenied {
                 address: pc,
                 access: Access::Execute,
@@ -233,15 +428,115 @@ mod tests {
                 },
             )
             .unwrap();
-        state.step(&memory).unwrap();
+        state.step(&mut memory).unwrap();
         assert_eq!(state.regs[0], 7);
         assert_eq!(state.rip, base + page - 1);
         let before = state.clone();
         assert_eq!(
-            state.step(&memory),
+            state.step(&mut memory),
             Err(ScalarStepError::Fetch(MemoryError::Unmapped(base + page)))
         );
         assert_eq!(state, before);
+    }
+
+    // spec: EXEC-AMD64-5
+    #[test]
+    fn memory_operands_use_guest_permissions_and_do_not_partially_commit() {
+        let base = 0x2_0000_0000;
+        let page = PAGE_SIZE as u64;
+        let mut memory = GuestAddressSpace::new(3);
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        memory.map_zeroed(base, 3 * page, rw).unwrap();
+        memory
+            .write(
+                base,
+                &[
+                    0x48, 0x89, 0x44, 0x24, 8, // mov [rsp+8], rax
+                    0x4c, 0x8b, 0x5c, 0x24, 8, // mov r11, [rsp+8]
+                    0x48, 0x83, 0x04, 0x24, 1, // add qword ptr [rsp], 1
+                    0x64, 0x48, 0x8b, 0x04, 0x24, // mov rax, fs:[rsp]
+                ],
+            )
+            .unwrap();
+        memory
+            .protect(
+                base,
+                page,
+                Permissions {
+                    execute: true,
+                    read: true,
+                    write: false,
+                },
+            )
+            .unwrap();
+        let mut state = ScalarState::new(base);
+        state.regs[0] = 0x1_abcd_4321;
+        state.regs[4] = base + page;
+        state.step(&mut memory).unwrap();
+        state.step(&mut memory).unwrap();
+        assert_eq!(state.regs[11], 0x1_abcd_4321);
+
+        let edge = base + 2 * page - 4;
+        state.regs[4] = edge;
+        memory.write(edge, &u64::MAX.to_le_bytes()).unwrap();
+        memory
+            .protect(base + 2 * page, page, Permissions { write: false, ..rw })
+            .unwrap();
+        let before = state.clone();
+        assert_eq!(
+            state.step(&mut memory),
+            Err(ScalarStepError::Write(MemoryError::PermissionDenied {
+                address: base + 2 * page,
+                access: Access::Write,
+            }))
+        );
+        assert_eq!(state, before);
+        let mut observed = [0; 8];
+        memory.read(edge, &mut observed).unwrap();
+        assert_eq!(observed, u64::MAX.to_le_bytes());
+
+        memory.protect(base + 2 * page, page, rw).unwrap();
+        state.step(&mut memory).unwrap();
+        memory.read(edge, &mut observed).unwrap();
+        assert_eq!(observed, [0; 8]);
+        let before = state.clone();
+        assert_eq!(
+            state.step(&mut memory),
+            Err(ScalarStepError::Unsupported(Code::Mov_r64_rm64))
+        );
+        assert_eq!(state, before);
+    }
+
+    // spec: EXEC-AMD64-6
+    #[test]
+    fn arithmetic_produces_width_specific_flags_and_preserves_undefined_bits() {
+        let mut s = ScalarState::new(0x1_1234_0000);
+        s.regs[0] = u64::MAX;
+        s.rflags = 0x202;
+        s.step_scalar(&[0x48, 0x83, 0xc0, 1]).unwrap(); // add rax, 1
+        assert_eq!((s.regs[0], s.rflags), (0, 0x257));
+        s.regs[0] = i64::MAX as u64;
+        s.step_scalar(&[0x48, 0x83, 0xc0, 1]).unwrap();
+        assert_eq!((s.regs[0], s.rflags), (1 << 63, 0xa96));
+        s.regs[0] = 0;
+        s.step_scalar(&[0x48, 0x83, 0xf8, 1]).unwrap(); // cmp rax, 1
+        assert_eq!((s.regs[0], s.rflags), (0, 0x297));
+        s.step_scalar(&[0x48, 0x83, 0xe8, 1]).unwrap(); // sub rax, 1
+        assert_eq!((s.regs[0], s.rflags), (u64::MAX, 0x297));
+        s.step_scalar(&[0x83, 0xe0, 0]).unwrap(); // and eax, 0
+        assert_eq!((s.regs[0], s.rflags), (0, 0x256));
+        s.regs[0] = u64::MAX;
+        s.step_scalar(&[0x48, 0x31, 0xc0]).unwrap(); // xor rax, rax
+        assert_eq!((s.regs[0], s.rflags), (0, 0x256));
+        s.regs[0] = 1 << 63;
+        s.step_scalar(&[0x48, 0xc1, 0xc0, 1]).unwrap(); // rol rax, 1
+        assert_eq!((s.regs[0], s.rflags), (1, 0xa57));
+        s.step_scalar(&[0x48, 0xc1, 0xc0, 64]).unwrap(); // masked count zero
+        assert_eq!((s.regs[0], s.rflags), (1, 0xa57));
     }
 
     // spec: EXEC-AMD64-2

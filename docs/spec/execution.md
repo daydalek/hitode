@@ -92,6 +92,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: The AMD64 step MUST fetch only from executable pages. A complete instruction MUST NOT fault for bytes after its end. An inaccessible required byte MUST leave all scalar state unchanged.
 **Verification**: Test
 
+### EXEC-AMD64-5 Scalar data operands
+
+**Rule**: AMD64 scalar memory instructions MUST use checked guest data permissions. An inaccessible operand MUST NOT change the guest destination, flags or RIP.
+**Verification**: Test
+
+### EXEC-AMD64-6 Scalar arithmetic flags
+
+**Rule**: AMD64 ADD, SUB, AND, XOR, CMP and 64-bit ROL MUST set defined flags at the operand width. Undefined flags MUST retain their previous values.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
