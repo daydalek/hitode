@@ -207,7 +207,7 @@ impl Fetch {
     }
 }
 
-fn canonical(address: u64) -> Result<(), MemoryError> {
+pub(super) fn canonical(address: u64) -> Result<(), MemoryError> {
     if address <= LOW_END || address >= HIGH_START {
         Ok(())
     } else {

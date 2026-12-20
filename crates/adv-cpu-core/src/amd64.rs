@@ -18,11 +18,19 @@ pub struct ScalarState {
     pub rflags: u64,
 }
 
+/// A reported return has already committed RIP and popped its stack slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarStep {
+    Advanced,
+    Returned,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarStepError {
     Fetch(MemoryError),
     Read(MemoryError),
     Write(MemoryError),
+    NonCanonicalTarget(u64),
     Incomplete,
     InvalidEncoding,
     Unsupported(Code),
@@ -38,7 +46,7 @@ impl ScalarState {
     }
 
     /// Step from executable guest memory, retaining RIP on failure.
-    pub fn step(&mut self, space: &mut GuestAddressSpace) -> Result<(), ScalarStepError> {
+    pub fn step(&mut self, space: &mut GuestAddressSpace) -> Result<ScalarStep, ScalarStepError> {
         let fetch = space.fetch(self.rip);
         let insn = match (decode(self.rip, fetch.bytes()), fetch.stopped) {
             (Err(ScalarStepError::Incomplete), Some(error)) => {
@@ -50,7 +58,7 @@ impl ScalarState {
     }
 
     /// Decode and commit one instruction with no guest memory access.
-    pub fn step_scalar(&mut self, bytes: &[u8]) -> Result<(), ScalarStepError> {
+    pub fn step_scalar(&mut self, bytes: &[u8]) -> Result<ScalarStep, ScalarStepError> {
         self.execute(&decode(self.rip, bytes)?, None)
     }
 
@@ -58,8 +66,11 @@ impl ScalarState {
         &mut self,
         insn: &Instruction,
         space: Option<&mut GuestAddressSpace>,
-    ) -> Result<(), ScalarStepError> {
+    ) -> Result<ScalarStep, ScalarStepError> {
         use Mnemonic as M;
+        if matches!(insn.mnemonic(), M::Call | M::Ret | M::Jmp | M::Je | M::Jne) {
+            return self.control(insn, space);
+        }
         let unsupported = ScalarStepError::Unsupported(insn.code());
         if insn.op_count() != 2 {
             return Err(unsupported);
@@ -91,7 +102,56 @@ impl ScalarState {
         }
         self.rflags = flags;
         self.rip = insn.next_ip();
-        Ok(())
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn control(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        use Mnemonic as M;
+        const RSP: usize = 4;
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        if insn.code() == Code::Retnq {
+            let mut bytes = [0; 8];
+            let sp = self.regs[RSP];
+            space
+                .ok_or(unsupported)?
+                .read(sp, &mut bytes)
+                .map_err(ScalarStepError::Read)?;
+            let target = u64::from_le_bytes(bytes);
+            check_target(target)?;
+            self.regs[RSP] = sp.wrapping_add(8);
+            self.rip = target;
+            return Ok(ScalarStep::Returned);
+        }
+        if insn.op_count() != 1 || insn.op0_kind() != OpKind::NearBranch64 {
+            return Err(unsupported);
+        }
+        let taken = match insn.mnemonic() {
+            M::Je => self.rflags & ZF != 0,
+            M::Jne => self.rflags & ZF == 0,
+            M::Call | M::Jmp => true,
+            _ => return Err(unsupported),
+        };
+        let target = if taken {
+            let target = insn.near_branch_target();
+            check_target(target)?;
+            target
+        } else {
+            insn.next_ip()
+        };
+        if insn.mnemonic() == M::Call {
+            let sp = self.regs[RSP].wrapping_sub(8);
+            space
+                .ok_or(unsupported)?
+                .write(sp, &insn.next_ip().to_le_bytes())
+                .map_err(ScalarStepError::Write)?;
+            self.regs[RSP] = sp;
+        }
+        self.rip = target;
+        Ok(ScalarStep::Advanced)
     }
 
     fn address(
@@ -155,6 +215,10 @@ impl ScalarState {
             ),
         }
     }
+}
+
+fn check_target(target: u64) -> Result<(), ScalarStepError> {
+    memory::canonical(target).map_err(|_| ScalarStepError::NonCanonicalTarget(target))
 }
 
 fn decode(rip: u64, bytes: &[u8]) -> Result<Instruction, ScalarStepError> {
@@ -537,6 +601,92 @@ mod tests {
         assert_eq!((s.regs[0], s.rflags), (1, 0xa57));
         s.step_scalar(&[0x48, 0xc1, 0xc0, 64]).unwrap(); // masked count zero
         assert_eq!((s.regs[0], s.rflags), (1, 0xa57));
+    }
+
+    // spec: EXEC-AMD64-7
+    #[test]
+    fn call_and_ret_commit_the_full_return_address_only_after_stack_access() {
+        let code = 0x1_2345_0000;
+        let stack = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut memory = GuestAddressSpace::new(3);
+        memory.map_zeroed(code, page, rw).unwrap();
+        memory.map_zeroed(stack, page, rw).unwrap();
+        memory
+            .write(code, &[0xe8, 3, 0, 0, 0, 0, 0, 0, 0xc3])
+            .unwrap(); // call code+8; ...; ret
+        memory
+            .protect(
+                code,
+                page,
+                Permissions {
+                    execute: true,
+                    write: false,
+                    ..rw
+                },
+            )
+            .unwrap();
+        let mut state = ScalarState::new(code);
+        state.regs[4] = stack + page + 4;
+        let slot = state.regs[4] - 8;
+        memory.write(slot, &[7; 4]).unwrap();
+        let before = state.clone();
+        assert_eq!(
+            state.step(&mut memory),
+            Err(ScalarStepError::Write(MemoryError::Unmapped(stack + page)))
+        );
+        assert_eq!(state, before);
+        let mut head = [0; 4];
+        memory.read(slot, &mut head).unwrap();
+        assert_eq!(head, [7; 4]);
+
+        memory.map_zeroed(stack + page, page, rw).unwrap();
+        assert_eq!(state.step(&mut memory), Ok(ScalarStep::Advanced));
+        assert_eq!((state.rip, state.regs[4]), (code + 8, slot));
+        let mut saved = [0; 8];
+        memory.read(slot, &mut saved).unwrap();
+        assert_eq!(u64::from_le_bytes(saved), code + 5);
+        assert_eq!(state.step(&mut memory), Ok(ScalarStep::Returned));
+        assert_eq!((state.rip, state.regs[4]), (code + 5, slot + 8));
+
+        state.rip = code + 8;
+        state.regs[4] = slot;
+        let bad = 0x8000_0000_0000_u64;
+        memory.write(slot, &bad.to_le_bytes()).unwrap();
+        let before = state.clone();
+        assert_eq!(
+            state.step(&mut memory),
+            Err(ScalarStepError::NonCanonicalTarget(bad))
+        );
+        assert_eq!(state, before);
+    }
+
+    // spec: EXEC-AMD64-7
+    #[test]
+    fn relative_conditions_check_only_a_taken_target() {
+        let mut state = ScalarState::new(0x7fff_ffff_fffc);
+        state.rflags |= ZF;
+        let before = state.clone();
+        assert_eq!(
+            state.step_scalar(&[0x74, 4]), // je crosses the canonical boundary
+            Err(ScalarStepError::NonCanonicalTarget(0x8000_0000_0002))
+        );
+        assert_eq!(state, before);
+        assert_eq!(state.step_scalar(&[0x75, 4]), Ok(ScalarStep::Advanced));
+        assert_eq!(state.rip, 0x7fff_ffff_fffe); // jne not taken
+        state.rip = 0x1_2345_0000;
+        state.rflags &= !ZF;
+        assert_eq!(state.step_scalar(&[0x75, 4]), Ok(ScalarStep::Advanced));
+        assert_eq!(state.rip, 0x1_2345_0006);
+        assert_eq!(state.step_scalar(&[0x74, 4]), Ok(ScalarStep::Advanced));
+        assert_eq!(state.rip, 0x1_2345_0008);
+        assert_eq!(state.step_scalar(&[0xeb, 0xfc]), Ok(ScalarStep::Advanced));
+        assert_eq!(state.rip, 0x1_2345_0006);
     }
 
     // spec: EXEC-AMD64-2

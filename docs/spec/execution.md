@@ -102,6 +102,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 ADD, SUB, AND, XOR, CMP and 64-bit ROL MUST set defined flags at the operand width. Undefined flags MUST retain their previous values.
 **Verification**: Test
 
+### EXEC-AMD64-7 Near scalar transfers
+
+**Rule**: AMD64 near CALL and RET MUST store or load a full 64-bit return address. A failed stack access or noncanonical taken target MUST preserve RIP and RSP. A reported return MUST distinguish a committed RET from a branch.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
