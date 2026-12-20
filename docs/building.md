@@ -34,6 +34,58 @@ FFMPEG_DIR=<ffmpeg> LIBCLANG_PATH=<libclang dir> \
 
 A dynamic media build needs the FFmpeg libraries next to the runner or on the library search path. Without `media`, video sources fail with `VFW_E_UNSUPPORTED_STREAM` and the report records the gap. `adv-run --help` lists the options.
 
+## Checking Windows guest architecture parity
+
+The existing runner is the i386 baseline. Reading an AMD64 PE32+ header, executing
+a freestanding function, or cross-compiling the launcher does not establish
+that it runs Windows x64 games. Here AMD64 describes the *guest*: it does not
+select an x86-64 host backend. Use the same runner and ordinary game-launch path
+for both guest builds; a platform Wine installation is not a substitute.
+
+When extending the guest architecture, build both versions of small
+redistributable guest probes from the same sources where possible. Compare
+guest-visible return values, file contents, exception results and callbacks,
+not internal pointer values or elapsed wall time. Use a Windows reference or a
+separately validated ABI oracle for architecture-specific expectations. Use
+`tools/cpu/test-mov16-native.ps1`, `tools/cpu/test-segment-native.ps1`
+and `tools/fixtures/build-pe-padding-native.ps1` as examples of native
+sampling. They target the old guest: the AMD64 probe must be built as a
+64-bit application and run on native Windows x64, not under WoW64. Hash
+the executable; run those exact bytes on Hitode, compare deterministic
+output to the native run, and record the Windows build. Neither an ELF
+probe using the Microsoft calling convention nor two matching emulator
+results establishes Windows behavior.
+
+`python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` checks
+build-to-build guest outputs, not agreement with Windows. On a native
+AArch64 host `tools/cpu/arm64-check.sh REF` checks execution results with
+both the plain and strict judges. Keep failures separate from untested
+guest or host combinations.
+
+| Check in order | What must be observable |
+| --- | --- |
+| Image and address space | Keep i386 parsing and 32-bit wrap semantics. Load an AMD64 image at its preferred base above 4 GiB and at a different base; resolve imports and TLS; distinguish two addresses with equal low words. Section RVAs stay 32-bit; image VAs and PE32+ thunks do not. |
+| CPU and machine | Exercise REX, register aliases, RIP-relative addressing, flags, control flow, integer and FP/SIMD state and precise faults in the interpreter; compare the AArch64 translation path to it, including page changes and arithmetic across 4 GiB. Invalid instructions or missing services cannot count as successful exits. |
+| ABI and process | Observe Windows x64 integer/vector arguments and returns, stack alignment, shadow space, stack arguments, preserved registers and callbacks. Exercise thread-local state, startup, Windows unwind tables, exceptions and thread switches without truncating pointers. |
+| Wine and device fronts | Start the paired application through the normal CLI with the corresponding Wine PE modules and Unix libraries. Exercise files/registry, threads and waits, window messages, COM calls, drawing, input, audio and media; verify data as well as exit status. Record which Wine distribution was used and whether a test skipped. |
+| Delivery and play | Test architecture selection in the distributed CLI and launcher; check coexistence of the two runtimes without changing existing i386 installations. On each supported host/front end run a reproducible scenario, then use the existing complete-chapter compatibility criterion with authorized content before claiming that title works. |
+
+For a quick pre-change baseline, install the hook and run:
+
+```sh
+cargo test --locked -p adv-pe -p adv-cpu-core
+cargo build --locked -p adv-run
+cargo run --locked -p adv-run -- --help
+```
+
+These commands do not exercise a Wine process, native AArch64 code, a GPU or
+a game. Record the commit, host architecture, toolchain, exact command, guest
+image, runtime distribution and result for each acceptance run. Missing Wine
+artifacts, unavailable device hardware (including macOS, iOS and Android),
+skipped or synthetic-only tests are **not tested**, not passes. Run the
+platform-specific commands below and the paired i386 regression scenarios
+before making a parity claim.
+
 ## Wine media distribution
 
 Wine 11.0 builds with the patches in `tools/wine/patches`; each one's header
