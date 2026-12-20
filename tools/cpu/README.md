@@ -125,8 +125,12 @@ stack. The same assembly checks stack alignment, uses a home slot and calls
 the probe through its PE entry, which returns zero when its result matches.
 The second image changes only the expected value read by the same machine code:
 it returns 73, not the launcher's generic failure status. The tool compares the
-corresponding machine-code bytes in both builds. It does not run
-the PE image or test unwind information, Windows APIs or Hitode's executor.
+corresponding machine-code bytes in both builds. It normally stops after the
+native oracle. To exercise a compatible `adv-run` build as well, add
+`--adv-run <runner>` to each command. The checker requires the full guest exit
+code and entry address in a fresh report as well as
+the expected process exit code. It does not test unwind or Windows APIs.
+For a cross-built runner, provide a QEMU wrapper that forwards every argument.
 
 To check the resulting PE itself on x64 Windows, copy the fixture without
 rebuilding it, compare its SHA-256, and check both process exit codes:

@@ -2,6 +2,7 @@
 """Verify an AMD64 integer ABI probe natively and write its PE32+ fixture."""
 
 import argparse
+import json
 from pathlib import Path
 import platform
 import struct
@@ -15,11 +16,49 @@ ORACLE = Path(__file__).resolve().with_name("win64_abi_native.c")
 IMAGE_BASE = 0x140000000
 
 
+def verify_guest(runner: Path, work: Path, entry: int, status: int) -> None:
+    report_path = work / "guest-report.json"
+    process = subprocess.run(
+        [
+            str(runner.resolve(strict=True)), "--headless", "--backend", "interpreter",
+            "--exe", str(work / "probe.exe"), "--seconds", "3", "--report", str(report_path),
+        ],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if process.returncode != status:
+        raise SystemExit(
+            f"adv-run exited {process.returncode}, expected {status}: {process.stderr.strip()}"
+        )
+    if not report_path.is_file():
+        raise SystemExit("adv-run did not create a fresh guest report")
+    report = json.loads(report_path.read_text())
+    for key, expected in {
+        "backend": "interpreter",
+        "guest_arch": "amd64",
+        "stop_reason": "guest_exit",
+        "guest_exit_code": status,
+        "guest_entry": entry,
+    }.items():
+        observed = report.get(key)
+        if type(observed) is not type(expected) or observed != expected:
+            raise SystemExit(f"adv-run guest report: {key} was {observed!r}, expected {expected!r}")
+    instructions = report.get("instructions")
+    if type(instructions) is not int or instructions <= 0:
+        raise SystemExit("adv-run did not report retired guest instructions")
+    print(f"adv-run verified guest exit {status} after {instructions} instructions at {entry:#x}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("target/win64_integer_abi.exe"))
     parser.add_argument(
         "--mismatch", action="store_true", help="build the fixture that exits 73"
+    )
+    parser.add_argument(
+        "--adv-run", type=Path, help="also verify the guest with this adv-run executable"
     )
     args = parser.parse_args()
     status = 73 if args.mismatch else 0
@@ -63,6 +102,8 @@ def main() -> None:
             or entry != code_base
         ):
             raise SystemExit("expected an AMD64 PE32+ with entry at the beginning of code")
+        if args.adv_run is not None:
+            verify_guest(args.adv_run, work, IMAGE_BASE + entry, status)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(probe)
