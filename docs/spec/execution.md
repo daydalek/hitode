@@ -162,6 +162,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: A completed step moving RSP from the committed stack into the adjacent lower reserved page MUST commit only that page. The new page MUST be zeroed, readable, writable and nonexecutable. A failed step MUST NOT grow the stack.
 **Verification**: Test
 
+### EXEC-AMD64-19 App-local AMD64 DLL binding
+
+**Rule**: The AMD64 console loader MUST resolve single-file app-local DLL imports by name and ordinal and apply DIR64 relocations when rebasing. Forwarded exports, DLL entry points and path-traversal names MUST be rejected. Final section permissions MUST apply only after relocations and IAT writes complete.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

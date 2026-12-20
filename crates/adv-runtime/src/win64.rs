@@ -1,19 +1,23 @@
-//! Preferred-address image and initial stack geometry for an AMD64 guest.
-//! The bounded console entry handles no Windows services; it runs only the
-//! instructions that the AMD64 scalar engine implements.
+//! Preferred-address image, app-local DLL binding and initial stack geometry
+//! for an AMD64 guest. The bounded console entry handles no Windows services;
+//! it runs only the instructions that the AMD64 scalar engine implements.
 
 use adv_cpu::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions, ScalarState, ScalarStep};
-use adv_pe::{Pe64Image, dir, scn};
+use adv_pe::{Export, ExportTarget, ImportName, Pe64Headers, Pe64Image, dir, scn};
 use std::{
-    fs::{File, Metadata},
+    collections::HashMap,
+    fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom},
     ops::Range,
+    path::Path,
     time::{Duration, Instant},
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
+const ALLOC_GRANULARITY: u64 = 0x10000;
 const IMAGE_LIMIT: u64 = 128 << 20;
 const STACK_LIMIT: u64 = 16 << 20;
+const MAX_MODULES: usize = 64;
 const USER_END: u64 = 1 << 47;
 const STACK_TOP: u64 = USER_END - PAGE;
 const ENTRY_FRAME: u64 = 8 + 32; // Return address and four home slots.
@@ -105,44 +109,116 @@ impl Executable {
         Ok(Self(bytes.into_boxed_slice()))
     }
 
-    /// Run an import-free console image at its preferred address with a
-    /// bounded private guest stack. This path implements no Wine or NT calls.
+    /// Run a console image at its preferred address with a bounded private
+    /// guest stack and no external DLL search directory.
     pub fn run_console(&self, limit: Duration) -> io::Result<ConsoleResult> {
-        self.run_console_with_retire_limit(limit, RETIRE_LIMIT)
+        self.run_console_in(limit, None)
     }
 
+    /// Run a console image, resolving single-file app-local AMD64 DLL imports
+    /// from `search_dir` when present. This path implements no Wine or NT calls.
+    pub fn run_console_in(
+        &self,
+        limit: Duration,
+        search_dir: Option<&Path>,
+    ) -> io::Result<ConsoleResult> {
+        self.run_console_with_loader(limit, RETIRE_LIMIT, |name| match search_dir {
+            Some(dir) => read_app_local_dll(dir, name),
+            None => Ok(None),
+        })
+    }
+
+    #[cfg(test)]
     fn run_console_with_retire_limit(
         &self,
         limit: Duration,
         retire_limit: u64,
     ) -> io::Result<ConsoleResult> {
+        self.run_console_with_loader(limit, retire_limit, |_| Ok(None))
+    }
+
+    fn run_console_with_loader(
+        &self,
+        limit: Duration,
+        retire_limit: u64,
+        mut load_dll: impl FnMut(&str) -> io::Result<Option<Executable>>,
+    ) -> io::Result<ConsoleResult> {
         let started = Instant::now();
         let layout = self.console_layout()?;
         let headers = layout.image.headers();
-        // Import RVAs can carry real entries even when their advisory size is
-        // zero. This mode supports only an absent or fully declared empty table.
-        let imports = headers.dirs[dir::IMPORT];
-        const CLR: usize = 14;
-        if (imports.rva == 0) != (imports.size == 0)
-            || [
-                dir::TLS,
-                dir::LOAD_CONFIG,
-                dir::BOUND_IMPORT,
-                dir::IAT,
-                dir::DELAY_IMPORT,
-                CLR,
-            ]
-            .iter()
-            .any(|&i| {
-                let directory = headers.dirs[i];
-                directory.rva != 0 || directory.size != 0
-            })
-            || !layout.image.imports().map_err(invalid_pe)?.is_empty()
-        {
-            return Err(unsupported(
-                "AMD64 console image requires Windows loader services",
-            ));
+        validate_loader_directories(headers)?;
+
+        let stack_guard = layout.stack_reserve_low - PAGE;
+        let exe_base = headers.image_base;
+        let exe_size = u64::from(layout.image.mapped_size());
+        let mut occupied = Vec::new();
+        occupied.push(exe_base..exe_base + exe_size);
+        let mut total_image_bytes = exe_size;
+
+        let mut dll_bytes: Vec<Executable> = Vec::new();
+        let mut dll_bases: Vec<u64> = Vec::new();
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+        let mut pending: Vec<String> = Vec::new();
+        for module in layout.image.imports().map_err(invalid_pe)? {
+            pending.push(module.dll);
         }
+
+        let mut cursor = 0;
+        while cursor < pending.len() {
+            let dll_name = pending[cursor].clone();
+            cursor += 1;
+            validate_dll_name(&dll_name)?;
+            let key = dll_name.to_ascii_lowercase();
+            if by_name.contains_key(&key) {
+                continue;
+            }
+            if by_name.len() >= MAX_MODULES {
+                return Err(unsupported("AMD64 image exceeds the module limit"));
+            }
+            let Some(dll_exe) = load_dll(&dll_name)? else {
+                return Err(unsupported(
+                    "AMD64 console image requires Windows loader services",
+                ));
+            };
+            let dll_image = Pe64Image::parse(&dll_exe.0).map_err(invalid_pe)?;
+            let dll_headers = dll_image.headers();
+            if !dll_image.is_dll() {
+                return Err(unsupported("AMD64 imported module is not a DLL"));
+            }
+            if dll_headers.entry_rva != 0 {
+                return Err(unsupported("AMD64 DLL entry points are not supported"));
+            }
+            validate_loader_directories(dll_headers)?;
+            validate_page_aligned_regions(&dll_image)?;
+            let dll_size = u64::from(dll_image.mapped_size());
+            total_image_bytes = total_image_bytes
+                .checked_add(dll_size)
+                .filter(|&total| total <= IMAGE_LIMIT)
+                .ok_or_else(|| unsupported("AMD64 loaded images exceed the memory limit"))?;
+            let base =
+                allocate_module_base(dll_headers.image_base, dll_size, stack_guard, &occupied)?;
+            if base != dll_headers.image_base {
+                // Verify relocations up front before mapping.
+                let _ = dll_image.relocations_for(base).map_err(invalid_pe)?;
+            }
+            for import_module in dll_image.imports().map_err(invalid_pe)? {
+                pending.push(import_module.dll);
+            }
+            occupied.push(base..base + dll_size);
+            let index = dll_bytes.len();
+            by_name.insert(key, index);
+            dll_bytes.push(dll_exe);
+            dll_bases.push(base);
+        }
+
+        let dll_images: Vec<Pe64Image<'_>> = dll_bytes
+            .iter()
+            .map(|exe| Pe64Image::parse(&exe.0).map_err(invalid_pe))
+            .collect::<io::Result<_>>()?;
+        let dll_exports: Vec<Vec<Export>> = dll_images
+            .iter()
+            .map(|image| image.exports().map_err(invalid_pe))
+            .collect::<io::Result<_>>()?;
 
         let mut memory = GuestAddressSpace::new(((IMAGE_LIMIT + STACK_LIMIT) / PAGE) as usize);
         let map_write = Permissions {
@@ -150,25 +226,38 @@ impl Executable {
             write: true,
             execute: false,
         };
-        for region in layout.image.regions() {
-            let address = headers.image_base + u64::from(region.rva);
-            let size = u64::from(region.virtual_size);
-            memory
-                .map_zeroed(address, size, map_write)
-                .map_err(runtime_error)?;
-            memory.write(address, region.data).map_err(runtime_error)?;
-            memory
-                .protect(
-                    address,
-                    size,
-                    Permissions {
-                        read: region.characteristics & scn::MEM_READ != 0,
-                        write: region.characteristics & scn::MEM_WRITE != 0,
-                        execute: region.characteristics & scn::MEM_EXECUTE != 0,
-                    },
-                )
-                .map_err(runtime_error)?;
+
+        // Map all modules writable first, apply DIR64 relocations, patch all
+        // IAT slots, and then apply final section permissions.
+        map_image_writable(&mut memory, &layout.image, exe_base, map_write)?;
+        for (image, &base) in dll_images.iter().zip(&dll_bases) {
+            map_image_writable(&mut memory, image, base, map_write)?;
+            if base != image.headers().image_base {
+                for fixup in image.relocations_for(base).map_err(invalid_pe)? {
+                    memory
+                        .write(base + u64::from(fixup.rva), &fixup.value.to_le_bytes())
+                        .map_err(runtime_error)?;
+                }
+            }
         }
+
+        bind_imports(
+            &mut memory,
+            &layout.image,
+            exe_base,
+            &by_name,
+            &dll_bases,
+            &dll_exports,
+        )?;
+        for (image, &base) in dll_images.iter().zip(&dll_bases) {
+            bind_imports(&mut memory, image, base, &by_name, &dll_bases, &dll_exports)?;
+        }
+
+        protect_image(&mut memory, &layout.image, exe_base)?;
+        for (image, &base) in dll_images.iter().zip(&dll_bases) {
+            protect_image(&mut memory, image, base)?;
+        }
+
         memory
             .map_zeroed(
                 layout.stack.start,
@@ -249,12 +338,7 @@ impl Executable {
             return Err(unsupported("AMD64 preferred image range cannot be mapped"));
         }
 
-        if image.regions().iter().any(|r| {
-            !u64::from(r.rva).is_multiple_of(PAGE)
-                || !u64::from(r.virtual_size).is_multiple_of(PAGE)
-        }) {
-            return Err(unsupported("AMD64 image regions must be page-aligned"));
-        }
+        validate_page_aligned_regions(&image)?;
         if !image.regions().iter().any(|r| {
             r.characteristics & scn::MEM_EXECUTE != 0
                 && h.entry_rva >= r.rva
@@ -271,6 +355,220 @@ impl Executable {
             rsp: STACK_TOP - ENTRY_FRAME,
         })
     }
+}
+
+fn validate_loader_directories(headers: &Pe64Headers) -> io::Result<()> {
+    // Import RVAs can carry real entries even when their advisory size is
+    // zero. Reject one-sided import directories and unsupported loader tables.
+    let imports = headers.dirs[dir::IMPORT];
+    const CLR: usize = 14;
+    if (imports.rva == 0) != (imports.size == 0)
+        || [
+            dir::TLS,
+            dir::LOAD_CONFIG,
+            dir::BOUND_IMPORT,
+            dir::DELAY_IMPORT,
+            CLR,
+        ]
+        .iter()
+        .any(|&i| {
+            let directory = headers.dirs[i];
+            directory.rva != 0 || directory.size != 0
+        })
+    {
+        return Err(unsupported(
+            "AMD64 console image requires Windows loader services",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_page_aligned_regions(image: &Pe64Image<'_>) -> io::Result<()> {
+    if image.regions().iter().any(|r| {
+        !u64::from(r.rva).is_multiple_of(PAGE) || !u64::from(r.virtual_size).is_multiple_of(PAGE)
+    }) {
+        return Err(unsupported("AMD64 image regions must be page-aligned"));
+    }
+    Ok(())
+}
+
+fn validate_dll_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.bytes().any(|b| matches!(b, b'/' | b'\\' | b':' | 0))
+    {
+        return Err(unsupported("AMD64 import name must be a single file name"));
+    }
+    Ok(())
+}
+
+fn read_app_local_dll(dir: &Path, name: &str) -> io::Result<Option<Executable>> {
+    validate_dll_name(name)?;
+    let exact = dir.join(name);
+    let candidate = match fs::metadata(&exact) {
+        Ok(meta) if meta.is_file() => Some(exact),
+        Ok(_) => return Err(unsupported("AMD64 imported DLL must be a regular file")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut found = None;
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                if file_name
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
+                {
+                    if !entry.metadata()?.is_file() {
+                        return Err(unsupported("AMD64 imported DLL must be a regular file"));
+                    }
+                    found = Some(entry.path());
+                    break;
+                }
+            }
+            found
+        }
+        Err(err) => return Err(err),
+    };
+    let Some(path) = candidate else {
+        return Ok(None);
+    };
+    let file = File::open(path)?;
+    let Some(source) = Amd64Source::probe(file)? else {
+        return Err(unsupported("AMD64 imported module is not an AMD64 PE"));
+    };
+    Ok(Some(source.snapshot()?))
+}
+
+fn overlaps(occupied: &[Range<u64>], range: &Range<u64>) -> bool {
+    occupied
+        .iter()
+        .any(|used| range.start < used.end && used.start < range.end)
+}
+
+fn allocate_module_base(
+    preferred: u64,
+    size: u64,
+    stack_guard: u64,
+    occupied: &[Range<u64>],
+) -> io::Result<u64> {
+    if preferred >= PAGE
+        && preferred.is_multiple_of(PAGE)
+        && preferred
+            .checked_add(size)
+            .is_some_and(|end| end <= stack_guard)
+        && !overlaps(occupied, &(preferred..preferred + size))
+    {
+        return Ok(preferred);
+    }
+    let start = preferred
+        .max(ALLOC_GRANULARITY)
+        .checked_next_multiple_of(ALLOC_GRANULARITY)
+        .unwrap_or(ALLOC_GRANULARITY);
+    for initial in [start, ALLOC_GRANULARITY] {
+        let mut candidate = initial;
+        while let Some(end) = candidate.checked_add(size) {
+            if end > stack_guard {
+                break;
+            }
+            if let Some(conflict) = occupied
+                .iter()
+                .find(|used| candidate < used.end && used.start < end)
+            {
+                let Some(next) = conflict.end.checked_next_multiple_of(ALLOC_GRANULARITY) else {
+                    break;
+                };
+                if next <= candidate {
+                    break;
+                }
+                candidate = next;
+            } else {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(unsupported("AMD64 module address space exhausted"))
+}
+
+fn map_image_writable(
+    memory: &mut GuestAddressSpace,
+    image: &Pe64Image<'_>,
+    base: u64,
+    map_write: Permissions,
+) -> io::Result<()> {
+    for region in image.regions() {
+        let address = base + u64::from(region.rva);
+        let size = u64::from(region.virtual_size);
+        memory
+            .map_zeroed(address, size, map_write)
+            .map_err(runtime_error)?;
+        memory.write(address, region.data).map_err(runtime_error)?;
+    }
+    Ok(())
+}
+
+fn protect_image(
+    memory: &mut GuestAddressSpace,
+    image: &Pe64Image<'_>,
+    base: u64,
+) -> io::Result<()> {
+    for region in image.regions() {
+        let address = base + u64::from(region.rva);
+        let size = u64::from(region.virtual_size);
+        memory
+            .protect(
+                address,
+                size,
+                Permissions {
+                    read: region.characteristics & scn::MEM_READ != 0,
+                    write: region.characteristics & scn::MEM_WRITE != 0,
+                    execute: region.characteristics & scn::MEM_EXECUTE != 0,
+                },
+            )
+            .map_err(runtime_error)?;
+    }
+    Ok(())
+}
+
+fn bind_imports(
+    memory: &mut GuestAddressSpace,
+    image: &Pe64Image<'_>,
+    module_base: u64,
+    by_name: &HashMap<String, usize>,
+    dll_bases: &[u64],
+    dll_exports: &[Vec<Export>],
+) -> io::Result<()> {
+    for import_module in image.imports().map_err(invalid_pe)? {
+        let key = import_module.dll.to_ascii_lowercase();
+        let &dll_index = by_name
+            .get(&key)
+            .ok_or_else(|| unsupported("AMD64 imported DLL not loaded"))?;
+        let dll_base = dll_bases[dll_index];
+        let exports = &dll_exports[dll_index];
+        for import in import_module.imports {
+            let export = match &import.name {
+                ImportName::Name { name, .. } => exports
+                    .iter()
+                    .find(|entry| entry.name.as_deref() == Some(name.as_str())),
+                ImportName::Ordinal(ordinal) => {
+                    exports.iter().find(|entry| entry.ordinal == *ordinal)
+                }
+            }
+            .ok_or_else(|| unsupported("AMD64 imported symbol not found"))?;
+            let target_va = match &export.target {
+                ExportTarget::Rva(rva) => dll_base + u64::from(*rva),
+                ExportTarget::Forwarder(_) => {
+                    return Err(unsupported("AMD64 forwarded exports are not supported"));
+                }
+            };
+            memory
+                .write(
+                    module_base + u64::from(import.iat_rva),
+                    &target_va.to_le_bytes(),
+                )
+                .map_err(runtime_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn is_amd64(file: &mut (impl Read + Seek)) -> io::Result<bool> {

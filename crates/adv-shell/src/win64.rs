@@ -45,7 +45,7 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
         // Clear any older guest status before a classified startup can fail.
         report.write(RUNNING).map_err(|e| e.to_string())?;
     }
-    let result = run_console(options, source);
+    let result = run_console(options, source, path.parent());
     if let Some(report) = &mut report {
         match &result {
             Ok(outcome) => report.write(&completed_report(*outcome)),
@@ -77,7 +77,11 @@ fn completed_report(outcome: ConsoleResult) -> String {
     )
 }
 
-fn run_console(options: &Options, source: Amd64Source) -> Result<ConsoleResult, String> {
+fn run_console(
+    options: &Options,
+    source: Amd64Source,
+    search_dir: Option<&Path>,
+) -> Result<ConsoleResult, String> {
     if let Some(option) = &options.win64_unsupported_option {
         return Err(format!(
             "AMD64 freestanding console does not support {option}"
@@ -93,7 +97,9 @@ fn run_console(options: &Options, source: Amd64Source) -> Result<ConsoleResult, 
         .map_err(|e| e.to_string())?
         .unwrap_or(Duration::from_secs(5));
     let image = source.snapshot().map_err(|e| e.to_string())?;
-    image.run_console(limit).map_err(|e| e.to_string())
+    image
+        .run_console_in(limit, search_dir)
+        .map_err(|e| e.to_string())
 }
 
 struct Report(File);
@@ -129,6 +135,252 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const BASE: u64 = 0x140000000;
+    const OPTIONAL: usize = 0x98;
+    const SECTION: usize = OPTIONAL + 0xf0;
+    const MEM_READ: u32 = 0x4000_0000;
+    const MEM_WRITE: u32 = 0x8000_0000;
+    const MEM_EXECUTE: u32 = 0x2000_0000;
+
+    fn put(v: &mut [u8], offset: usize, data: &[u8]) {
+        v[offset..offset + data.len()].copy_from_slice(data);
+    }
+
+    struct SectionSpec<'a> {
+        name: &'a [u8; 8],
+        vsize: u32,
+        rva: u32,
+        raw_size: u32,
+        raw_off: u32,
+        chars: u32,
+    }
+
+    fn write_section(v: &mut [u8], index: usize, spec: SectionSpec<'_>) {
+        let base = SECTION + index * 40;
+        put(v, base, spec.name);
+        for (offset, value) in [
+            (8, spec.vsize),
+            (12, spec.rva),
+            (16, spec.raw_size),
+            (20, spec.raw_off),
+            (36, spec.chars),
+        ] {
+            put(v, base + offset, &value.to_le_bytes());
+        }
+    }
+
+    fn importing_exe(dll_name: &[u8]) -> Vec<u8> {
+        let mut v = vec![0; 0x600];
+        put(&mut v, 0, b"MZ");
+        put(&mut v, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut v, 0x80, b"PE\0\0\x64\x86\x02\0");
+        put(&mut v, 0x94, b"\xf0\0\x22\0");
+        put(&mut v, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut v, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 24, &BASE.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, 0x3000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut v, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut v, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut v, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        // Import directory at RVA 0x2000 (size 40) and IAT at RVA 0x2080 (size 24).
+        put(&mut v, OPTIONAL + 112 + 8, &0x2000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12, &40u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8, &0x2080u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8 + 4, &24u32.to_le_bytes());
+        write_section(
+            &mut v,
+            0,
+            SectionSpec {
+                name: b".text\0\0\0",
+                vsize: 0x40,
+                rva: 0x1000,
+                raw_size: 0x200,
+                raw_off: 0x200,
+                chars: MEM_READ | MEM_EXECUTE,
+            },
+        );
+        write_section(
+            &mut v,
+            1,
+            SectionSpec {
+                name: b".rdata\0\0",
+                vsize: 0x100,
+                rva: 0x2000,
+                raw_size: 0x200,
+                raw_off: 0x400,
+                chars: MEM_READ,
+            },
+        );
+        // Matches crates/adv-runtime/tests/probe/win64_imports.S.
+        put(
+            &mut v,
+            0x200,
+            &[
+                0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+                0xb9, 20, 0, 0, 0, // mov ecx, 20
+                0xff, 0x15, 0x71, 0x10, 0, 0, // call [rip+0x1071] -> 0x2080
+                0x48, 0x89, 0x44, 0x24, 0x20, // mov [rsp+32], rax
+                0xb9, 5, 0, 0, 0, // mov ecx, 5
+                0xff, 0x15, 0x69, 0x10, 0, 0, // call [rip+0x1069] -> 0x2088
+                0x48, 0x03, 0x44, 0x24, 0x20, // add rax, [rsp+32]
+                0x48, 0x83, 0xc4, 0x28, // add rsp, 40
+                0xc3, // ret
+            ],
+        );
+        // .rdata raw at 0x400 -> RVA 0x2000.
+        put(&mut v, 0x400, &0x2060u32.to_le_bytes()); // OriginalFirstThunk
+        put(&mut v, 0x400 + 12, &0x2040u32.to_le_bytes()); // Name
+        put(&mut v, 0x400 + 16, &0x2080u32.to_le_bytes()); // FirstThunk (IAT)
+        put(&mut v, 0x440, dll_name);
+        let ordinal7: u64 = (1u64 << 63) | 7;
+        for table in [0x460usize, 0x480] {
+            put(&mut v, table, &0x20a0u64.to_le_bytes());
+            put(&mut v, table + 8, &ordinal7.to_le_bytes());
+        }
+        put(&mut v, 0x4a2, b"hitode_by_name\0");
+        v
+    }
+
+    fn linked_dll(entry_rva: u32, forward_name_export: bool) -> Vec<u8> {
+        let mut v = vec![0; 0xc00];
+        put(&mut v, 0, b"MZ");
+        put(&mut v, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut v, 0x80, b"PE\0\0\x64\x86\x04\0");
+        put(&mut v, 0x94, b"\xf0\0\x22\x20"); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+        put(&mut v, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut v, OPTIONAL + 16, &entry_rva.to_le_bytes());
+        put(&mut v, OPTIONAL + 24, &BASE.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, 0x5000),
+            (60, 0x400),
+            (108, 16),
+        ] {
+            put(&mut v, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut v, OPTIONAL + 68, &3u16.to_le_bytes());
+        // Export directory at RVA 0x2000 (size 0x80) and BaseReloc at RVA 0x4000 (size 12).
+        put(&mut v, OPTIONAL + 112, &0x2000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 4, &0x80u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 5 * 8, &0x4000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 5 * 8 + 4, &12u32.to_le_bytes());
+        write_section(
+            &mut v,
+            0,
+            SectionSpec {
+                name: b".text\0\0\0",
+                vsize: 0x20,
+                rva: 0x1000,
+                raw_size: 0x200,
+                raw_off: 0x400,
+                chars: MEM_READ | MEM_EXECUTE,
+            },
+        );
+        write_section(
+            &mut v,
+            1,
+            SectionSpec {
+                name: b".rdata\0\0",
+                vsize: 0x100,
+                rva: 0x2000,
+                raw_size: 0x200,
+                raw_off: 0x600,
+                chars: MEM_READ,
+            },
+        );
+        write_section(
+            &mut v,
+            2,
+            SectionSpec {
+                name: b".data\0\0\0",
+                vsize: 0x10,
+                rva: 0x3000,
+                raw_size: 0x200,
+                raw_off: 0x800,
+                chars: MEM_READ | MEM_WRITE,
+            },
+        );
+        write_section(
+            &mut v,
+            3,
+            SectionSpec {
+                name: b".reloc\0\0",
+                vsize: 0x10,
+                rva: 0x4000,
+                raw_size: 0x200,
+                raw_off: 0xa00,
+                chars: MEM_READ,
+            },
+        );
+        // .text at 0x400 -> RVA 0x1000: hitode_by_name; RVA 0x1010: hitode_by_ordinal.
+        put(
+            &mut v,
+            0x400,
+            &[
+                0x48, 0x8b, 0x05, 0xf9, 0x1f, 0, 0, // mov rax, [rip+0x1ff9] -> 0x3000
+                0x48, 0x8b, 0x00, // mov rax, [rax]
+                0x48, 0x01, 0xc8, // add rax, rcx
+                0xc3, // ret
+            ],
+        );
+        put(
+            &mut v,
+            0x410,
+            &[
+                0x48, 0x89, 0xc8, // mov rax, rcx
+                0x48, 0x83, 0xc0, 0x06, // add rax, 6
+                0xc3, // ret
+            ],
+        );
+        // .rdata at 0x600 -> RVA 0x2000: export directory + .Llinked_data at 0x2080.
+        put(&mut v, 0x600 + 16, &1u32.to_le_bytes()); // Base
+        put(&mut v, 0x600 + 20, &7u32.to_le_bytes()); // NumberOfFunctions
+        put(&mut v, 0x600 + 24, &1u32.to_le_bytes()); // NumberOfNames
+        put(&mut v, 0x600 + 28, &0x2030u32.to_le_bytes()); // AddressOfFunctions
+        put(&mut v, 0x600 + 32, &0x2050u32.to_le_bytes()); // AddressOfNames
+        put(&mut v, 0x600 + 36, &0x2054u32.to_le_bytes()); // AddressOfNameOrdinals
+        let by_name_rva = if forward_name_export {
+            0x2070u32
+        } else {
+            0x1000
+        };
+        put(&mut v, 0x630, &by_name_rva.to_le_bytes()); // ord 1
+        put(&mut v, 0x630 + 6 * 4, &0x1010u32.to_le_bytes()); // ord 7
+        put(&mut v, 0x650, &0x2060u32.to_le_bytes());
+        put(&mut v, 0x654, &0u16.to_le_bytes());
+        put(&mut v, 0x660, b"hitode_by_name\0");
+        put(&mut v, 0x670, b"OTHER.func\0");
+        put(&mut v, 0x680, &0x1234_5670_0000_0010_u64.to_le_bytes());
+        // .data at 0x800 -> RVA 0x3000: preferred VA of .Llinked_data.
+        put(&mut v, 0x800, &(BASE + 0x2080).to_le_bytes());
+        // .reloc at 0xa00 -> RVA 0x4000: DIR64 fixup at RVA 0x3000.
+        put(&mut v, 0xa00, &0x3000u32.to_le_bytes());
+        put(&mut v, 0xa04, &12u32.to_le_bytes());
+        put(&mut v, 0xa08, &(10u16 << 12).to_le_bytes());
+        v
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hitode-win64-{label}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     // spec: EXEC-AMD64-17
     #[test]
@@ -152,6 +404,60 @@ mod tests {
                     reason, instructions
                 ),
             );
+        }
+    }
+
+    // spec: EXEC-AMD64-19
+    #[test]
+    fn app_local_dll_imports_rebase_and_bind_name_and_ordinal_exports() {
+        let dir = temp_dir("imports");
+        let exe_path = dir.join("win64_imports.exe");
+        let dll_path = dir.join("hitodelink.dll");
+        let report_path = dir.join("report.json");
+        // Uppercase import name checks case-insensitive app-local resolution.
+        std::fs::write(&exe_path, importing_exe(b"HITODELINK.DLL\0")).unwrap();
+        std::fs::write(&dll_path, linked_dll(0, false)).unwrap();
+
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        options.report = Some(report_path.clone());
+        assert_eq!(run(&options).unwrap(), Some(47));
+        let report = std::fs::read_to_string(&report_path).unwrap();
+        assert!(report.contains("\"stop_reason\":\"guest_exit\""));
+        assert!(report.contains("\"guest_exit_code\":47"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-19
+    #[test]
+    fn app_local_dll_loader_rejects_traversal_entrypoints_and_forwarders() {
+        let cases = [
+            ("traversal", b"../hitodelink.dll\0".as_slice(), None),
+            ("missing", b"hitodelink.dll\0".as_slice(), None),
+            (
+                "entrypoint",
+                b"hitodelink.dll\0".as_slice(),
+                Some(linked_dll(0x1000, false)),
+            ),
+            (
+                "forwarder",
+                b"hitodelink.dll\0".as_slice(),
+                Some(linked_dll(0, true)),
+            ),
+        ];
+        for (label, import_name, dll) in cases {
+            let dir = temp_dir(label);
+            let exe_path = dir.join("win64_imports.exe");
+            std::fs::write(&exe_path, importing_exe(import_name)).unwrap();
+            if let Some(bytes) = dll {
+                std::fs::write(dir.join("hitodelink.dll"), bytes).unwrap();
+            }
+            let mut options = Options::new(exe_path, dir.clone());
+            options.headless = true;
+            options.jit = false;
+            assert!(run(&options).is_err(), "expected failure for {label}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
