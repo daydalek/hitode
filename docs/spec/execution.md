@@ -94,7 +94,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-5 Scalar data operands
 
-**Rule**: AMD64 scalar memory instructions MUST use checked guest data permissions. An inaccessible operand MUST NOT change the guest destination, flags or RIP.
+**Rule**: AMD64 scalar memory instructions MUST use checked guest data permissions. An inaccessible operand MUST NOT change the guest destination, flags or RIP. The AMD64 scalar step MUST reject LOCK-prefixed operations before accessing operands.
 **Verification**: Test
 
 ### EXEC-AMD64-6 Scalar arithmetic flags

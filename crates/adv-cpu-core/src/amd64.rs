@@ -68,10 +68,13 @@ impl ScalarState {
         space: Option<&mut GuestAddressSpace>,
     ) -> Result<ScalarStep, ScalarStepError> {
         use Mnemonic as M;
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        if insn.has_lock_prefix() {
+            return Err(unsupported);
+        }
         if matches!(insn.mnemonic(), M::Call | M::Ret | M::Jmp | M::Je | M::Jne) {
             return self.control(insn, space);
         }
-        let unsupported = ScalarStepError::Unsupported(insn.code());
         if insn.op_count() != 2 {
             return Err(unsupported);
         }
@@ -523,6 +526,7 @@ mod tests {
                     0x4c, 0x8b, 0x5c, 0x24, 8, // mov r11, [rsp+8]
                     0x48, 0x83, 0x04, 0x24, 1, // add qword ptr [rsp], 1
                     0x64, 0x48, 0x8b, 0x04, 0x24, // mov rax, fs:[rsp]
+                    0xf0, 0x48, 0x83, 0x04, 0x24, 1, // lock add qword ptr [rsp], 1
                 ],
             )
             .unwrap();
@@ -573,6 +577,16 @@ mod tests {
             Err(ScalarStepError::Unsupported(Code::Mov_r64_rm64))
         );
         assert_eq!(state, before);
+
+        state.rip += 5;
+        let before = state.clone();
+        assert_eq!(
+            state.step(&mut memory),
+            Err(ScalarStepError::Unsupported(Code::Add_rm64_imm8))
+        );
+        assert_eq!(state, before);
+        memory.read(edge, &mut observed).unwrap();
+        assert_eq!(observed, [0; 8]);
     }
 
     // spec: EXEC-AMD64-6
