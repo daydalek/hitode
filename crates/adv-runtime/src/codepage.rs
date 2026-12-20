@@ -14,6 +14,17 @@ const NAME_MARKERS: [&str; 4] = ["chs", "cn", "gb", "zhcn"];
 const MIN_CHINESE: usize = 16;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
+/// The locale whose ANSI code page is `codepage`: ja-JP for 932, zh-CN for
+/// 936, zh-TW for 950, en-US otherwise.
+pub fn locale(codepage: u32) -> u32 {
+    match codepage {
+        932 => 0x411,
+        936 => 0x804,
+        950 => 0x404,
+        _ => 0x409,
+    }
+}
+
 /// Longest header block read before the section table is known.
 const HEADERS: u64 = 64 * 1024;
 
