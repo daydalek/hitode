@@ -99,7 +99,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-6 Scalar arithmetic flags
 
-**Rule**: AMD64 ADD, SUB, AND, XOR, CMP and 64-bit ROL MUST set defined flags at the operand width. Undefined flags MUST retain their previous values.
+**Rule**: AMD64 ADD, SUB, AND, XOR, CMP and 64-bit ROL MUST set defined flags at the operand width. Two-register IMUL MUST truncate the product and set CF and OF when the signed product cannot fit the destination. Undefined flags MUST retain their previous values.
 **Verification**: Test
 
 ### EXEC-AMD64-7 Near scalar transfers

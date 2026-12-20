@@ -99,6 +99,12 @@ impl ScalarState {
                 (Some(self.address(insn, 1, false)?), self.rflags)
             }
             M::Mov => (Some(self.source(insn, 1, space.as_deref())?), self.rflags),
+            M::Imul if matches!(dst, Place::Register(_)) && insn.op1_kind() == OpKind::Register => {
+                let left = dst.read(self, None, unsupported)?;
+                let right = self.source(insn, 1, None)?;
+                let (value, flags) = signed_multiply(left, right, dst.width(), self.rflags);
+                (Some(value), flags)
+            }
             op @ (M::Add | M::Sub | M::And | M::Xor | M::Cmp | M::Rol) => {
                 let width = dst.width();
                 if op == M::Rol && width != 8 {
@@ -414,6 +420,15 @@ fn arithmetic(op: Mnemonic, left: u64, right: u64, width: usize, flags: u64) -> 
     (value, flags_with(flags, defined | PF | ZF | SF, result))
 }
 
+fn signed_multiply(left: u64, right: u64, width: usize, flags: u64) -> (u64, u64) {
+    let shift = 64 - 8 * width;
+    let sign_extend = |low: u64| i128::from(((low << shift) as i64) >> shift);
+    let product = sign_extend(left) * sign_extend(right);
+    let low = product as u64;
+    let overflow = product != sign_extend(low);
+    (low, flags_with(flags, CF | OF, flag(overflow, CF | OF)))
+}
+
 fn rotate_left(value: u64, count: u64, flags: u64) -> (u64, u64) {
     let count = (count & 63) as u32;
     if count == 0 {
@@ -685,6 +700,88 @@ mod tests {
         assert_eq!((s.regs[0], s.rflags), (1, 0xa57));
         s.step_scalar(&[0x48, 0xc1, 0xc0, 64]).unwrap(); // masked count zero
         assert_eq!((s.regs[0], s.rflags), (1, 0xa57));
+    }
+
+    // spec: EXEC-AMD64-6
+    #[test]
+    fn register_imul_truncates_and_sets_only_signed_overflow_flags() {
+        let upper = 0x8765_4321_9876_0000;
+        let cases: &[(&[u8], u64, u64, u64, bool)] = &[
+            // imul r8w/r8d/r8, r9w/r9d/r9
+            (
+                &[0x66, 0x45, 0x0f, 0xaf, 0xc1],
+                upper | 0xfffd,
+                7,
+                upper | 0xffeb,
+                false,
+            ),
+            (
+                &[0x66, 0x45, 0x0f, 0xaf, 0xc1],
+                upper | 0x8000,
+                u64::MAX,
+                upper | 0x8000,
+                true,
+            ),
+            (&[0x45, 0x0f, 0xaf, 0xc1], upper | 2, 3, 0xc962_0006, true),
+            (
+                &[0x45, 0x0f, 0xaf, 0xc1],
+                u64::MAX - 2,
+                7,
+                0xffff_ffeb,
+                false,
+            ),
+            (&[0x4d, 0x0f, 0xaf, 0xc1], 1 << 63, 1, 1 << 63, false),
+            (&[0x4d, 0x0f, 0xaf, 0xc1], 1 << 63, u64::MAX, 1 << 63, true),
+            // imul r8, r8, reading the original destination twice.
+            (&[0x4d, 0x0f, 0xaf, 0xc0], u64::MAX - 5, 0, 36, false),
+        ];
+        for &(bytes, left, right, expected, overflow) in cases {
+            let base = 0x1_1234_0000;
+            let mut s = ScalarState::new(base);
+            s.regs[8] = left;
+            s.regs[9] = right;
+            s.rflags = if overflow { 0x6d6 } else { 0xed7 };
+            s.step_scalar(bytes).unwrap();
+            assert_eq!(
+                (s.regs[8], s.regs[9], s.rip),
+                (expected, right, base + bytes.len() as u64)
+            );
+            assert_eq!(s.rflags, if overflow { 0xed7 } else { 0x6d6 });
+        }
+    }
+
+    // spec: EXEC-AMD64-2 EXEC-AMD64-6
+    #[test]
+    fn register_imul_does_not_enable_other_forms() {
+        let base = 0x1_1234_0000;
+        let page = PAGE_SIZE as u64;
+        let mut memory = GuestAddressSpace::new(1);
+        memory
+            .map_zeroed(
+                base,
+                page,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        let mut state = ScalarState::new(base);
+        state.regs[0] = base;
+        let before = state.clone();
+        for bytes in [
+            &[0x48, 0xf7, 0xe8][..],
+            &[0x48, 0x6b, 0xc0, 7],
+            &[0x48, 0x0f, 0xaf, 0x00],
+        ] {
+            memory.write(base, bytes).unwrap();
+            assert!(matches!(
+                state.step(&mut memory),
+                Err(ScalarStepError::Unsupported(_))
+            ));
+            assert_eq!(state, before);
+        }
     }
 
     // spec: EXEC-AMD64-7
