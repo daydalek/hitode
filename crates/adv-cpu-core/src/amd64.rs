@@ -38,6 +38,7 @@ pub enum ScalarStepError {
     NonCanonicalTarget(u64),
     MisalignedSimd(u64),
     SimdException,
+    DivideError,
     Incomplete,
     InvalidEncoding,
     Unsupported(Code),
@@ -75,7 +76,7 @@ impl ScalarState {
     fn execute(
         &mut self,
         insn: &Instruction,
-        space: Option<&mut GuestAddressSpace>,
+        mut space: Option<&mut GuestAddressSpace>,
     ) -> Result<ScalarStep, ScalarStepError> {
         use Mnemonic as M;
         let unsupported = ScalarStepError::Unsupported(insn.code());
@@ -89,10 +90,17 @@ impl ScalarState {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
         }
+        if self.flag_control(insn) {
+            self.rip = insn.next_ip();
+            return Ok(ScalarStep::Advanced);
+        }
         if let Some(op) = simd::Op::decode(insn.code()) {
             op.execute(self, insn, space)?;
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
+        }
+        if let Some(result) = self.execute_string(insn, space.as_deref_mut()) {
+            return result;
         }
         if matches!(insn.mnemonic(), M::Call | M::Ret | M::Jmp)
             || jcc_condition(insn.mnemonic()).is_some()
@@ -130,6 +138,12 @@ impl ScalarState {
         }
         if insn.mnemonic() == M::Xchg {
             return self.execute_xchg(insn, space);
+        }
+        if matches!(insn.mnemonic(), M::Bt | M::Bts | M::Btr | M::Btc) {
+            return self.execute_bit_test(insn, space);
+        }
+        if matches!(insn.mnemonic(), M::Bsf | M::Bsr) {
+            return self.execute_bit_scan(insn, space.as_deref());
         }
         let dst = self.place(insn, 0)?;
         let (value, flags) = match insn.mnemonic() {
@@ -250,6 +264,18 @@ impl ScalarState {
         }
     }
 
+    fn flag_control(&mut self, insn: &Instruction) -> bool {
+        match insn.code() {
+            Code::Cld => self.rflags &= !DF,
+            Code::Std => self.rflags |= DF,
+            Code::Clc => self.rflags &= !CF,
+            Code::Stc => self.rflags |= CF,
+            Code::Cmc => self.rflags ^= CF,
+            _ => return false,
+        }
+        true
+    }
+
     fn execute_unary(
         &mut self,
         insn: &Instruction,
@@ -268,6 +294,18 @@ impl ScalarState {
             return Ok(ScalarStep::Advanced);
         }
         let width = dst.width();
+        if matches!(insn.mnemonic(), M::Mul | M::Imul | M::Div | M::Idiv) {
+            let src = dst.read(self, space.as_deref(), unsupported)?;
+            match insn.mnemonic() {
+                M::Mul => self.execute_mul_unsigned(src, width),
+                M::Imul => self.execute_mul_signed(src, width),
+                M::Div => self.execute_div_unsigned(src, width)?,
+                M::Idiv => self.execute_div_signed(src, width)?,
+                _ => unreachable!(),
+            }
+            self.rip = insn.next_ip();
+            return Ok(ScalarStep::Advanced);
+        }
         let (value, flags) = match insn.mnemonic() {
             M::Inc => {
                 let left = dst.read(self, space.as_deref(), unsupported)?;
@@ -305,6 +343,413 @@ impl ScalarState {
         Ok(ScalarStep::Advanced)
     }
 
+    fn execute_mul_unsigned(&mut self, src: u64, width: usize) {
+        let overflow = match width {
+            1 => {
+                let prod = u16::from(self.regs[0] as u8) * u16::from(src as u8);
+                self.regs[0] = (self.regs[0] & !0xffff) | u64::from(prod);
+                (prod >> 8) != 0
+            }
+            2 => {
+                let prod = u32::from(self.regs[0] as u16) * u32::from(src as u16);
+                self.regs[0] = (self.regs[0] & !0xffff) | u64::from(prod as u16);
+                self.regs[2] = (self.regs[2] & !0xffff) | u64::from((prod >> 16) as u16);
+                (prod >> 16) != 0
+            }
+            4 => {
+                let prod = u64::from(self.regs[0] as u32) * u64::from(src as u32);
+                self.regs[0] = u64::from(prod as u32);
+                self.regs[2] = u64::from((prod >> 32) as u32);
+                (prod >> 32) != 0
+            }
+            8 => {
+                let prod = u128::from(self.regs[0]) * u128::from(src);
+                self.regs[0] = prod as u64;
+                self.regs[2] = (prod >> 64) as u64;
+                (prod >> 64) != 0
+            }
+            _ => unreachable!("MUL operand width"),
+        };
+        self.rflags = flags_with(self.rflags, CF | OF, flag(overflow, CF | OF));
+    }
+
+    fn execute_mul_signed(&mut self, src: u64, width: usize) {
+        let overflow = match width {
+            1 => {
+                let prod = i16::from(self.regs[0] as i8) * i16::from(src as i8);
+                self.regs[0] = (self.regs[0] & !0xffff) | u64::from(prod as u16);
+                prod != i16::from(prod as i8)
+            }
+            2 => {
+                let prod = i32::from(self.regs[0] as i16) * i32::from(src as i16);
+                self.regs[0] = (self.regs[0] & !0xffff) | u64::from(prod as u16);
+                self.regs[2] = (self.regs[2] & !0xffff) | u64::from((prod >> 16) as u16);
+                prod != i32::from(prod as i16)
+            }
+            4 => {
+                let prod = i64::from(self.regs[0] as i32) * i64::from(src as i32);
+                self.regs[0] = u64::from(prod as u32);
+                self.regs[2] = u64::from((prod >> 32) as u32);
+                prod != i64::from(prod as i32)
+            }
+            8 => {
+                let prod = i128::from(self.regs[0] as i64) * i128::from(src as i64);
+                self.regs[0] = prod as u64;
+                self.regs[2] = (prod >> 64) as u64;
+                prod != i128::from(prod as i64)
+            }
+            _ => unreachable!("IMUL operand width"),
+        };
+        self.rflags = flags_with(self.rflags, CF | OF, flag(overflow, CF | OF));
+    }
+
+    fn execute_div_unsigned(&mut self, src: u64, width: usize) -> Result<(), ScalarStepError> {
+        match width {
+            1 => {
+                let divisor = u16::from(src as u8);
+                if divisor == 0 {
+                    return Err(ScalarStepError::DivideError);
+                }
+                let dividend = self.regs[0] as u16;
+                let q = dividend / divisor;
+                let r = dividend % divisor;
+                if q > u16::from(u8::MAX) {
+                    return Err(ScalarStepError::DivideError);
+                }
+                self.regs[0] = (self.regs[0] & !0xffff) | u64::from(q) | (u64::from(r) << 8);
+            }
+            2 => {
+                let divisor = u32::from(src as u16);
+                if divisor == 0 {
+                    return Err(ScalarStepError::DivideError);
+                }
+                let dividend =
+                    (u32::from(self.regs[2] as u16) << 16) | u32::from(self.regs[0] as u16);
+                let q = dividend / divisor;
+                let r = dividend % divisor;
+                if q > u32::from(u16::MAX) {
+                    return Err(ScalarStepError::DivideError);
+                }
+                self.regs[0] = (self.regs[0] & !0xffff) | u64::from(q as u16);
+                self.regs[2] = (self.regs[2] & !0xffff) | u64::from(r as u16);
+            }
+            4 => {
+                let divisor = u64::from(src as u32);
+                if divisor == 0 {
+                    return Err(ScalarStepError::DivideError);
+                }
+                let dividend =
+                    (u64::from(self.regs[2] as u32) << 32) | u64::from(self.regs[0] as u32);
+                let q = dividend / divisor;
+                let r = dividend % divisor;
+                if q > u64::from(u32::MAX) {
+                    return Err(ScalarStepError::DivideError);
+                }
+                self.regs[0] = q;
+                self.regs[2] = r;
+            }
+            8 => {
+                let divisor = u128::from(src);
+                if divisor == 0 {
+                    return Err(ScalarStepError::DivideError);
+                }
+                let dividend = (u128::from(self.regs[2]) << 64) | u128::from(self.regs[0]);
+                let q = dividend / divisor;
+                let r = dividend % divisor;
+                if q > u128::from(u64::MAX) {
+                    return Err(ScalarStepError::DivideError);
+                }
+                self.regs[0] = q as u64;
+                self.regs[2] = r as u64;
+            }
+            _ => unreachable!("DIV operand width"),
+        }
+        Ok(())
+    }
+
+    fn execute_div_signed(&mut self, src: u64, width: usize) -> Result<(), ScalarStepError> {
+        match width {
+            1 => {
+                let divisor = i32::from(src as i8);
+                if divisor == 0 {
+                    return Err(ScalarStepError::DivideError);
+                }
+                let dividend = i32::from(self.regs[0] as i16);
+                let q = dividend / divisor;
+                let r = dividend % divisor;
+                if q < i32::from(i8::MIN) || q > i32::from(i8::MAX) {
+                    return Err(ScalarStepError::DivideError);
+                }
+                let al = u64::from((q as i8) as u8);
+                let ah = u64::from((r as i8) as u8);
+                self.regs[0] = (self.regs[0] & !0xffff) | al | (ah << 8);
+            }
+            2 => {
+                let divisor = i64::from(src as i16);
+                if divisor == 0 {
+                    return Err(ScalarStepError::DivideError);
+                }
+                let raw = (u32::from(self.regs[2] as u16) << 16) | u32::from(self.regs[0] as u16);
+                let dividend = i64::from(raw as i32);
+                let q = dividend / divisor;
+                let r = dividend % divisor;
+                if q < i64::from(i16::MIN) || q > i64::from(i16::MAX) {
+                    return Err(ScalarStepError::DivideError);
+                }
+                self.regs[0] = (self.regs[0] & !0xffff) | u64::from(q as i16 as u16);
+                self.regs[2] = (self.regs[2] & !0xffff) | u64::from(r as i16 as u16);
+            }
+            4 => {
+                let divisor = i128::from(src as i32);
+                if divisor == 0 {
+                    return Err(ScalarStepError::DivideError);
+                }
+                let raw = (u64::from(self.regs[2] as u32) << 32) | u64::from(self.regs[0] as u32);
+                let dividend = i128::from(raw as i64);
+                let q = dividend / divisor;
+                let r = dividend % divisor;
+                if q < i128::from(i32::MIN) || q > i128::from(i32::MAX) {
+                    return Err(ScalarStepError::DivideError);
+                }
+                self.regs[0] = u64::from(q as i32 as u32);
+                self.regs[2] = u64::from(r as i32 as u32);
+            }
+            8 => {
+                let divisor = i128::from(src as i64);
+                if divisor == 0 {
+                    return Err(ScalarStepError::DivideError);
+                }
+                let raw = (u128::from(self.regs[2]) << 64) | u128::from(self.regs[0]);
+                let dividend = raw as i128;
+                if dividend == i128::MIN && divisor == -1 {
+                    return Err(ScalarStepError::DivideError);
+                }
+                let q = dividend / divisor;
+                let r = dividend % divisor;
+                if q < i128::from(i64::MIN) || q > i128::from(i64::MAX) {
+                    return Err(ScalarStepError::DivideError);
+                }
+                self.regs[0] = q as i64 as u64;
+                self.regs[2] = r as i64 as u64;
+            }
+            _ => unreachable!("IDIV operand width"),
+        }
+        Ok(())
+    }
+
+    fn execute_bit_test(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        use Mnemonic as M;
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let dst = self.place(insn, 0)?;
+        let width = dst.width();
+        if width == 1 {
+            return Err(unsupported);
+        }
+        let bits = 8 * width;
+        let raw_offset = self.source(insn, 1, space.as_deref())?;
+        let is_imm = matches!(insn.op1_kind(), OpKind::Immediate8);
+        let (target_place, bit) = match dst {
+            Place::Register(reg) => (Place::Register(reg), (raw_offset as usize) % bits),
+            Place::Memory(base, w) if is_imm => {
+                (Place::Memory(base, w), (raw_offset as usize) % bits)
+            }
+            Place::Memory(base, w) => {
+                let signed_off = sign_extend_bits(raw_offset, width) as i64;
+                let word_index = signed_off.div_euclid(bits as i64);
+                let bit = signed_off.rem_euclid(bits as i64) as usize;
+                let byte_delta = i128::from(word_index) * (w as i128);
+                let addr = (base as i128).wrapping_add(byte_delta) as u64;
+                (Place::Memory(addr, w), bit)
+            }
+        };
+        let val = target_place.read(self, space.as_deref(), unsupported)?;
+        let cf = (val >> bit) & 1;
+        let next_val = match insn.mnemonic() {
+            M::Bt => None,
+            M::Bts => Some(val | (1u64 << bit)),
+            M::Btr => Some(val & !(1u64 << bit)),
+            M::Btc => Some(val ^ (1u64 << bit)),
+            _ => unreachable!(),
+        };
+        if let Some(updated) = next_val {
+            target_place.write(self, space, updated, unsupported)?;
+        }
+        self.rflags = flags_with(self.rflags, CF, cf);
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn execute_bit_scan(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let dst = self.place(insn, 0)?;
+        let width = dst.width();
+        if !matches!(dst, Place::Register(_)) || width == 1 {
+            return Err(unsupported);
+        }
+        let src = self.source(insn, 1, space)? & mask(width);
+        if src == 0 {
+            self.rflags = flags_with(self.rflags, ZF, ZF);
+        } else {
+            let idx = if insn.mnemonic() == Mnemonic::Bsf {
+                u64::from(src.trailing_zeros())
+            } else {
+                u64::from(63 - src.leading_zeros())
+            };
+            dst.write(self, None, idx, unsupported)?;
+            self.rflags = flags_with(self.rflags, ZF, 0);
+        }
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn execute_string(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Option<Result<ScalarStep, ScalarStepError>> {
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Movs,
+            Stos,
+            Cmps,
+            Scas,
+        }
+        let (kind, width) = match insn.code() {
+            Code::Movsb_m8_m8 => (Kind::Movs, 1),
+            Code::Movsw_m16_m16 => (Kind::Movs, 2),
+            Code::Movsd_m32_m32 => (Kind::Movs, 4),
+            Code::Movsq_m64_m64 => (Kind::Movs, 8),
+            Code::Stosb_m8_AL => (Kind::Stos, 1),
+            Code::Stosw_m16_AX => (Kind::Stos, 2),
+            Code::Stosd_m32_EAX => (Kind::Stos, 4),
+            Code::Stosq_m64_RAX => (Kind::Stos, 8),
+            Code::Cmpsb_m8_m8 => (Kind::Cmps, 1),
+            Code::Cmpsw_m16_m16 => (Kind::Cmps, 2),
+            Code::Cmpsd_m32_m32 => (Kind::Cmps, 4),
+            Code::Cmpsq_m64_m64 => (Kind::Cmps, 8),
+            Code::Scasb_AL_m8 => (Kind::Scas, 1),
+            Code::Scasw_AX_m16 => (Kind::Scas, 2),
+            Code::Scasd_EAX_m32 => (Kind::Scas, 4),
+            Code::Scasq_RAX_m64 => (Kind::Scas, 8),
+            _ => return None,
+        };
+        Some(self.step_string(insn, space, kind as u8, width))
+    }
+
+    fn step_string(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+        kind: u8,
+        width: usize,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let space = space.ok_or(unsupported)?;
+        let addr64 = matches!(insn.op0_kind(), OpKind::MemorySegRSI | OpKind::MemoryESRDI)
+            || matches!(insn.op1_kind(), OpKind::MemorySegRSI | OpKind::MemoryESRDI);
+        if !addr64 {
+            return Err(unsupported);
+        }
+        let repeated = insn.has_rep_prefix() || insn.has_repne_prefix();
+        if repeated && self.regs[RCX] == 0 {
+            self.rip = insn.next_ip();
+            return Ok(ScalarStep::Advanced);
+        }
+        let src_seg_base = if matches!(kind, 0 | 2) {
+            match insn.memory_segment() {
+                Register::FS => return Err(unsupported),
+                Register::GS if self.gs_base == 0 => return Err(unsupported),
+                Register::GS => self.gs_base,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let step_bytes = width as u64;
+        let delta = if self.rflags & DF != 0 {
+            step_bytes.wrapping_neg()
+        } else {
+            step_bytes
+        };
+        let rsi = self.regs[RSI];
+        let rdi = self.regs[RDI];
+        let mut next_flags = self.rflags;
+        match kind {
+            0 => {
+                // MOVS: [ES:RDI] <- [seg:RSI]
+                let mut buf = [0u8; 8];
+                space
+                    .read(rsi.wrapping_add(src_seg_base), &mut buf[..width])
+                    .map_err(ScalarStepError::Read)?;
+                space
+                    .write(rdi, &buf[..width])
+                    .map_err(ScalarStepError::Write)?;
+                self.regs[RSI] = rsi.wrapping_add(delta);
+                self.regs[RDI] = rdi.wrapping_add(delta);
+            }
+            1 => {
+                // STOS: [ES:RDI] <- RAX
+                let bytes = self.regs[0].to_le_bytes();
+                space
+                    .write(rdi, &bytes[..width])
+                    .map_err(ScalarStepError::Write)?;
+                self.regs[RDI] = rdi.wrapping_add(delta);
+            }
+            2 => {
+                // CMPS: CMP [seg:RSI], [ES:RDI]
+                let mut left_buf = [0u8; 8];
+                let mut right_buf = [0u8; 8];
+                space
+                    .read(rsi.wrapping_add(src_seg_base), &mut left_buf[..width])
+                    .map_err(ScalarStepError::Read)?;
+                space
+                    .read(rdi, &mut right_buf[..width])
+                    .map_err(ScalarStepError::Read)?;
+                let left = u64::from_le_bytes(left_buf);
+                let right = u64::from_le_bytes(right_buf);
+                let (_, flags) = arithmetic(Mnemonic::Cmp, left, right, width, self.rflags);
+                next_flags = flags;
+                self.regs[RSI] = rsi.wrapping_add(delta);
+                self.regs[RDI] = rdi.wrapping_add(delta);
+            }
+            3 => {
+                // SCAS: CMP AL/AX/EAX/RAX, [ES:RDI]
+                let mut right_buf = [0u8; 8];
+                space
+                    .read(rdi, &mut right_buf[..width])
+                    .map_err(ScalarStepError::Read)?;
+                let right = u64::from_le_bytes(right_buf);
+                let (_, flags) = arithmetic(Mnemonic::Cmp, self.regs[0], right, width, self.rflags);
+                next_flags = flags;
+                self.regs[RDI] = rdi.wrapping_add(delta);
+            }
+            _ => unreachable!(),
+        }
+        self.rflags = next_flags;
+        if repeated {
+            let remaining = self.regs[RCX].wrapping_sub(1);
+            self.regs[RCX] = remaining;
+            let stop = remaining == 0
+                || (matches!(kind, 2 | 3)
+                    && ((insn.has_rep_prefix() && (next_flags & ZF == 0))
+                        || (insn.has_repne_prefix() && (next_flags & ZF != 0))));
+            if stop {
+                self.rip = insn.next_ip();
+            }
+        } else {
+            self.rip = insn.next_ip();
+        }
+        Ok(ScalarStep::Advanced)
+    }
+
     fn execute_xchg(
         &mut self,
         insn: &Instruction,
@@ -337,11 +782,16 @@ impl ScalarState {
     ) -> Result<ScalarStep, ScalarStepError> {
         use Mnemonic as M;
         let unsupported = ScalarStepError::Unsupported(insn.code());
-        if insn.code() == Code::Retnq {
+        if matches!(insn.code(), Code::Retnq | Code::Retnq_imm16) {
             let sp = self.regs[RSP];
             let target = read_qword(space.ok_or(unsupported)?, sp)?;
             check_target(target)?;
-            self.regs[RSP] = sp.wrapping_add(8);
+            let extra = if insn.code() == Code::Retnq_imm16 {
+                u64::from(insn.immediate16())
+            } else {
+                0
+            };
+            self.regs[RSP] = sp.wrapping_add(8).wrapping_add(extra);
             self.rip = target;
             return Ok(ScalarStep::Returned);
         }
@@ -405,6 +855,14 @@ impl ScalarState {
                     .map_err(ScalarStepError::Write)?;
                 self.regs[RSP] = sp;
             }
+            Code::Pushq_imm8 | Code::Pushq_imm32 | Code::Push_rm64 => {
+                let value = self.source(insn, 0, Some(space))?;
+                let sp = self.regs[RSP].wrapping_sub(8);
+                space
+                    .write(sp, &value.to_le_bytes())
+                    .map_err(ScalarStepError::Write)?;
+                self.regs[RSP] = sp;
+            }
             Code::Pop_r64 => {
                 let reg = Gpr::decode(insn.op0_register()).ok_or(unsupported)?;
                 let sp = self.regs[RSP];
@@ -412,6 +870,20 @@ impl ScalarState {
                 // A POP RSP destination supersedes the ordinary increment.
                 self.regs[RSP] = sp.wrapping_add(8);
                 reg.write(&mut self.regs, value);
+            }
+            Code::Pop_rm64 => {
+                let old_sp = self.regs[RSP];
+                let value = read_qword(space, old_sp)?;
+                // POP m64 computes its destination address using post-increment RSP.
+                let new_sp = old_sp.wrapping_add(8);
+                self.regs[RSP] = new_sp;
+                let dst_result = self
+                    .place(insn, 0)
+                    .and_then(|dst| dst.write(self, Some(space), value, unsupported));
+                if let Err(err) = dst_result {
+                    self.regs[RSP] = old_sp;
+                    return Err(err);
+                }
             }
             Code::Leaveq => {
                 let frame = self.regs[RBP];
@@ -494,8 +966,11 @@ impl ScalarState {
     }
 }
 
+const RCX: usize = 1;
 const RSP: usize = 4;
 const RBP: usize = 5;
+const RSI: usize = 6;
+const RDI: usize = 7;
 
 fn read_qword(space: &GuestAddressSpace, address: u64) -> Result<u64, ScalarStepError> {
     let mut bytes = [0; 8];
@@ -576,6 +1051,7 @@ const PF: u64 = 1 << 2;
 const AF: u64 = 1 << 4;
 const ZF: u64 = 1 << 6;
 const SF: u64 = 1 << 7;
+const DF: u64 = 1 << 10;
 const OF: u64 = 1 << 11;
 
 #[derive(Clone, Copy)]
@@ -1351,12 +1827,11 @@ mod tests {
         state.regs[0] = base;
         let before = state.clone();
         for bytes in [
-            &[0x48, 0xf7, 0xe8][..], // 1-op imul rax
-            &[0x48, 0xf7, 0xe0],     // 1-op mul rax
-            &[0x48, 0xf7, 0xf0],     // 1-op div rax
-            &[0x63, 0xc0],           // movsxd eax, eax
-            &[0x0f, 0xa2],           // cpuid
-            &[0xf4],                 // hlt
+            &[0x63, 0xc0][..], // movsxd eax, eax
+            &[0x0f, 0xa2],     // cpuid
+            &[0x0f, 0x31],     // rdtsc
+            &[0x0f, 0x05],     // syscall
+            &[0xf4],           // hlt
         ] {
             memory.write(base, bytes).unwrap();
             assert!(matches!(
@@ -1912,5 +2387,288 @@ mod tests {
         assert_eq!(s.regs[0], teb);
         s.step(&mut mem).unwrap();
         assert_eq!(s.regs[2], 0x30);
+    }
+
+    // spec: EXEC-AMD64-23
+    #[test]
+    fn stack_immediates_memory_push_pop_and_ret_imm16_preserve_transactional_order() {
+        let code = 0x1_1234_0000;
+        let stack = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(stack, page, rw).unwrap();
+        mem.write(
+            code,
+            &[
+                0x6a, 0xfe, // push -2
+                0x68, 0x78, 0x56, 0x34, 0x80, // push -0x7fcba988 (sign-extended)
+                0xff, 0x34, 0x24, // push qword [rsp]
+                0x8f, 0x04, 0x24, // pop qword [rsp] (post-increment rsp)
+                0xc2, 0x10, 0x00, // ret 0x10
+            ],
+        )
+        .unwrap();
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+
+        let mut s = ScalarState::new(code);
+        let top = stack + page;
+        s.regs[RSP] = top;
+        s.step(&mut mem).unwrap(); // push -2
+        assert_eq!(s.regs[RSP], top - 8);
+        assert_eq!(read_qword(&mem, top - 8).unwrap(), (-2_i64) as u64);
+
+        s.step(&mut mem).unwrap(); // push imm32
+        assert_eq!(s.regs[RSP], top - 16);
+        assert_eq!(read_qword(&mem, top - 16).unwrap(), 0xffff_ffff_8034_5678);
+
+        s.step(&mut mem).unwrap(); // push qword [rsp]
+        assert_eq!(s.regs[RSP], top - 24);
+        assert_eq!(read_qword(&mem, top - 24).unwrap(), 0xffff_ffff_8034_5678);
+
+        // Overwrite top-24 with a marker and verify pop [rsp] writes to top-16 (post-increment).
+        mem.write(top - 24, &0x1122_3344_5566_7788_u64.to_le_bytes())
+            .unwrap();
+        s.step(&mut mem).unwrap(); // pop qword [rsp]
+        assert_eq!(s.regs[RSP], top - 16);
+        assert_eq!(read_qword(&mem, top - 16).unwrap(), 0x1122_3344_5566_7788);
+
+        // ret 0x10 pops return address and adds 0x10 to RSP.
+        mem.write(top - 16, &code.to_le_bytes()).unwrap();
+        assert_eq!(s.step(&mut mem), Ok(ScalarStep::Returned));
+        assert_eq!(s.rip, code);
+        assert_eq!(s.regs[RSP], top + 8);
+    }
+
+    // spec: EXEC-AMD64-23
+    #[test]
+    fn single_operand_mul_imul_div_idiv_cover_widths_and_divide_errors() {
+        let mut s = ScalarState::new(0x1_1234_0000);
+        // mul rcx (64-bit)
+        s.regs[0] = 0x1_0000_0000;
+        s.regs[1] = 0x2_0000_0000;
+        s.rflags = ZF | 0x202;
+        s.step_scalar(&[0x48, 0xf7, 0xe1]).unwrap(); // mul rcx
+        assert_eq!((s.regs[0], s.regs[2]), (0, 2));
+        assert_eq!(s.rflags, CF | OF | ZF | 0x202);
+
+        // imul cl (8-bit, preserves upper 48 bits of RAX)
+        s.regs[0] = 0xdead_beef_0000_00f6; // al = -10
+        s.regs[1] = 3;
+        s.rflags = CF | OF | 0x202;
+        s.step_scalar(&[0xf6, 0xe9]).unwrap(); // imul cl
+        assert_eq!(s.regs[0], 0xdead_beef_0000_ffe2); // -30 fits in i8 -> CF=OF=0
+        assert_eq!(s.rflags, 0x202);
+
+        // div ecx (32-bit, zero-extends RAX and RDX)
+        s.regs[0] = 0xaaaa_0000_0000_0017; // eax = 23
+        s.regs[2] = 0xbbbb_0000_0000_0000; // edx = 0
+        s.regs[1] = 5;
+        s.step_scalar(&[0xf7, 0xf1]).unwrap(); // div ecx
+        assert_eq!((s.regs[0], s.regs[2]), (4, 3));
+
+        // idiv rcx (64-bit negative dividend)
+        s.regs[0] = (-23_i64) as u64;
+        s.regs[2] = u64::MAX; // sign-extended -23
+        s.regs[1] = 5;
+        s.step_scalar(&[0x48, 0xf7, 0xf9]).unwrap(); // idiv rcx
+        assert_eq!((s.regs[0] as i64, s.regs[2] as i64), (-4, -3));
+
+        // Divide by zero and i128::MIN / -1 overflow do not commit state.
+        s.regs[1] = 0;
+        let before = s.clone();
+        assert_eq!(
+            s.step_scalar(&[0x48, 0xf7, 0xf9]),
+            Err(ScalarStepError::DivideError)
+        );
+        assert_eq!(s, before);
+
+        s.regs[0] = 0;
+        s.regs[2] = 1 << 63;
+        s.regs[1] = u64::MAX;
+        let before = s.clone();
+        assert_eq!(
+            s.step_scalar(&[0x48, 0xf7, 0xf9]),
+            Err(ScalarStepError::DivideError)
+        );
+        assert_eq!(s, before);
+    }
+
+    // spec: EXEC-AMD64-23
+    #[test]
+    fn bit_test_and_bit_scan_honor_signed_memory_offsets_and_zero_source() {
+        let code = 0x1_1234_0000;
+        let data = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(data, page, rw).unwrap();
+        mem.write(data + 8, &0x0000_0000_0000_0000_u64.to_le_bytes())
+            .unwrap();
+        mem.write(
+            code,
+            &[
+                0x48, 0x0f, 0xab,
+                0x01, // bts qword [rcx], rax (signed offset -1 -> previous qword bit 63)
+                0x48, 0x0f, 0xa3, 0x01, // bt qword [rcx], rax
+                0x48, 0x0f, 0xb3, 0x01, // btr qword [rcx], rax
+                0x48, 0x0f, 0xba, 0x39,
+                0x41, // btc qword [rcx], 65 (imm8 mod 64 = bit 1 at [rcx])
+                0x48, 0x0f, 0xbc, 0xd0, // bsf rdx, rax
+                0x48, 0x0f, 0xbd, 0xd8, // bsr rbx, rax
+            ],
+        )
+        .unwrap();
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+
+        let mut s = ScalarState::new(code);
+        s.regs[1] = data + 16; // rcx points to qword #2
+        s.regs[0] = (-1_i64) as u64; // bit -1 -> qword #1 bit 63
+        s.step(&mut mem).unwrap(); // bts
+        assert_eq!(s.rflags & CF, 0);
+        assert_eq!(read_qword(&mem, data + 8).unwrap(), 1 << 63);
+
+        s.step(&mut mem).unwrap(); // bt
+        assert_eq!(s.rflags & CF, CF);
+
+        s.step(&mut mem).unwrap(); // btr
+        assert_eq!(s.rflags & CF, CF);
+        assert_eq!(read_qword(&mem, data + 8).unwrap(), 0);
+
+        s.step(&mut mem).unwrap(); // btc qword [rcx], 65 -> bit 1 of qword #2
+        assert_eq!(s.rflags & CF, 0);
+        assert_eq!(read_qword(&mem, data + 16).unwrap(), 2);
+
+        // bsf/bsr on 0x18 (bits 3 and 4)
+        s.regs[0] = 0x18;
+        s.step(&mut mem).unwrap(); // bsf rdx, rax
+        assert_eq!((s.regs[2], s.rflags & ZF), (3, 0));
+        s.step(&mut mem).unwrap(); // bsr rbx, rax
+        assert_eq!((s.regs[3], s.rflags & ZF), (4, 0));
+
+        // bsf on zero sets ZF=1 and leaves destination unchanged
+        s.regs[0] = 0;
+        s.regs[2] = 0x1234_5678;
+        s.step_scalar(&[0x48, 0x0f, 0xbc, 0xd0]).unwrap();
+        assert_eq!((s.regs[2], s.rflags & ZF), (0x1234_5678, ZF));
+    }
+
+    // spec: EXEC-AMD64-23
+    #[test]
+    fn flag_control_and_repeated_string_ops_step_one_element_at_a_time() {
+        let code = 0x1_1234_0000;
+        let data = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(data, page, rw).unwrap();
+        mem.write(data, b"abcX").unwrap();
+        mem.write(
+            code,
+            &[
+                0xf9, // stc
+                0xf5, // cmc
+                0xf8, // clc
+                0xfd, // std
+                0xfc, // cld
+                0xf3, 0xa4, // rep movsb
+                0xf3, 0xab, // rep stosd
+                0xf2, 0xae, // repne scasb
+            ],
+        )
+        .unwrap();
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+
+        let mut s = ScalarState::new(code);
+        s.step(&mut mem).unwrap(); // stc
+        assert_eq!(s.rflags & CF, CF);
+        s.step(&mut mem).unwrap(); // cmc
+        assert_eq!(s.rflags & CF, 0);
+        s.rflags |= CF;
+        s.step(&mut mem).unwrap(); // clc
+        assert_eq!(s.rflags & CF, 0);
+        s.step(&mut mem).unwrap(); // std
+        assert_eq!(s.rflags & DF, DF);
+        s.step(&mut mem).unwrap(); // cld
+        assert_eq!(s.rflags & DF, 0);
+
+        // rep movsb 4 bytes: steps 4 times, advancing RIP only on final step.
+        s.regs[RSI] = data;
+        s.regs[RDI] = data + 0x10;
+        s.regs[RCX] = 4;
+        let rep_movsb_ip = s.rip;
+        for rem in [3, 2, 1] {
+            s.step(&mut mem).unwrap();
+            assert_eq!((s.regs[RCX], s.rip), (rem, rep_movsb_ip));
+        }
+        s.step(&mut mem).unwrap();
+        assert_eq!((s.regs[RCX], s.rip), (0, rep_movsb_ip + 2));
+        let mut copied = [0u8; 4];
+        mem.read(data + 0x10, &mut copied).unwrap();
+        assert_eq!(&copied, b"abcX");
+
+        // rep stosd with RCX = 0 advances immediately without touching memory.
+        s.regs[RDI] = data + page; // unmapped, must not be accessed when RCX == 0
+        s.regs[RCX] = 0;
+        let rep_stosd_ip = s.rip;
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.rip, rep_stosd_ip + 2);
+
+        // repne scasb scanning for 'X' in "abcX" stops on 4th byte with ZF=1.
+        s.regs[0] = u64::from(b'X');
+        s.regs[RDI] = data + 0x10;
+        s.regs[RCX] = 10;
+        let repne_scasb_ip = s.rip;
+        for _ in 0..3 {
+            s.step(&mut mem).unwrap();
+            assert_eq!(s.rip, repne_scasb_ip);
+        }
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.rip, repne_scasb_ip + 2);
+        assert_eq!(s.regs[RCX], 6);
+        assert_eq!(s.regs[RDI], data + 0x14);
+        assert_ne!(s.rflags & ZF, 0);
     }
 }

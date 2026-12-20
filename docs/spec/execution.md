@@ -182,6 +182,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 `GS`-prefixed memory accesses MUST add `gs_base` when nonzero and reject `GS` when zero, while `LEA` MUST ignore segment bases. The console loader MUST map a Win64 TEB and PEB, bind `gs_base` to the TEB, and update TEB StackLimit on stack growth.
 **Verification**: Test
 
+### EXEC-AMD64-23 Stack immediates, divide/multiply, bit ops and string ops
+
+**Rule**: AMD64 immediate/memory `PUSH`, memory `POP`, `RET imm16`, single-operand `MUL`/`IMUL`/`DIV`/`IDIV`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`, flag control and `MOVS`/`STOS`/`CMPS`/`SCAS` MUST match architectural width and flag rules. `DIV` and `IDIV` MUST report divide errors without committing state, and repeated string ops MUST advance one element per step.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
