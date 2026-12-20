@@ -79,7 +79,10 @@ impl ScalarState {
         if insn.has_lock_prefix() {
             return Err(unsupported);
         }
-        if matches!(insn.code(), Code::Nop_rm16 | Code::Nop_rm32) {
+        if matches!(
+            insn.code(),
+            Code::Nopw | Code::Nopd | Code::Nopq | Code::Nop_rm16 | Code::Nop_rm32 | Code::Nop_rm64
+        ) {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
         }
@@ -88,25 +91,42 @@ impl ScalarState {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
         }
-        if matches!(insn.mnemonic(), M::Call | M::Ret | M::Jmp | M::Je | M::Jne) {
+        if matches!(insn.mnemonic(), M::Call | M::Ret | M::Jmp)
+            || jcc_condition(insn.mnemonic()).is_some()
+        {
             return self.control(insn, space);
         }
         if matches!(insn.mnemonic(), M::Push | M::Pop | M::Leave) {
             return self.stack(insn, space);
         }
-        if insn.op_count() != 2 {
-            if insn.op0_kind() != OpKind::Register {
-                return Err(unsupported);
-            }
-            let condition = match insn.code() {
-                Code::Setl_rm8 => signed_less(self.rflags),
-                Code::Setb_rm8 => self.rflags & CF != 0,
-                _ => return Err(unsupported),
-            };
-            self.place(insn, 0)?
-                .write(self, None, u64::from(condition), unsupported)?;
+        if self.sign_extend_accumulator(insn) {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
+        }
+        if insn.op_count() == 1 {
+            return self.execute_unary(insn, space);
+        }
+        if insn.op_count() == 3 {
+            if insn.mnemonic() != M::Imul {
+                return Err(unsupported);
+            }
+            let dst = self.place(insn, 0)?;
+            if !matches!(dst, Place::Register(_)) || dst.width() == 1 {
+                return Err(unsupported);
+            }
+            let left = self.source(insn, 1, space.as_deref())?;
+            let right = self.source(insn, 2, space.as_deref())?;
+            let (value, flags) = signed_multiply(left, right, dst.width(), self.rflags);
+            dst.write(self, None, value, unsupported)?;
+            self.rflags = flags;
+            self.rip = insn.next_ip();
+            return Ok(ScalarStep::Advanced);
+        }
+        if insn.op_count() != 2 {
+            return Err(unsupported);
+        }
+        if insn.mnemonic() == M::Xchg {
+            return self.execute_xchg(insn, space);
         }
         let dst = self.place(insn, 0)?;
         let (value, flags) = match insn.mnemonic() {
@@ -114,52 +134,68 @@ impl ScalarState {
                 (Some(self.address(insn, 1, false)?), self.rflags)
             }
             M::Mov => (Some(self.source(insn, 1, space.as_deref())?), self.rflags),
+            M::Movzx if matches!(dst, Place::Register(_)) => {
+                let src = self.place(insn, 1)?;
+                if src.width() >= dst.width() {
+                    return Err(unsupported);
+                }
+                (
+                    Some(src.read(self, space.as_deref(), unsupported)?),
+                    self.rflags,
+                )
+            }
+            M::Movsx if matches!(dst, Place::Register(_)) => {
+                let src = self.place(insn, 1)?;
+                if src.width() >= dst.width() {
+                    return Err(unsupported);
+                }
+                let raw = src.read(self, space.as_deref(), unsupported)?;
+                (Some(sign_extend_bits(raw, src.width())), self.rflags)
+            }
             M::Movsxd if insn.code() == Code::Movsxd_r64_rm32 => {
                 let low = self.source(insn, 1, space.as_deref())? as i32;
                 (Some(i64::from(low) as u64), self.rflags)
             }
-            M::Cmovle | M::Cmovns
-                if matches!(insn.code(), Code::Cmovle_r32_rm32 | Code::Cmovns_r32_rm32)
-                    && insn.op1_kind() == OpKind::Register =>
-            {
-                let take = if insn.code() == Code::Cmovle_r32_rm32 {
-                    self.rflags & ZF != 0 || signed_less(self.rflags)
-                } else {
-                    self.rflags & SF == 0
-                };
-                // A false condition retains the dword but still clears the upper half.
+            op if cmov_condition(op).is_some() => {
+                if !matches!(dst, Place::Register(_)) || dst.width() == 1 {
+                    return Err(unsupported);
+                }
+                // Architectural CMOVcc checks memory operands even when the condition is false.
+                let src = self.source(insn, 1, space.as_deref())?;
+                let take = eval_condition(cmov_condition(op).unwrap(), self.rflags);
+                // For a 32-bit destination, a false condition retains the dword but still clears the upper half.
                 let value = if take {
-                    self.source(insn, 1, None)?
+                    src
                 } else {
                     dst.read(self, None, unsupported)?
                 };
                 (Some(value), self.rflags)
             }
-            M::Imul if matches!(dst, Place::Register(_)) && insn.op1_kind() == OpKind::Register => {
+            M::Imul if matches!(dst, Place::Register(_)) && dst.width() > 1 => {
                 let left = dst.read(self, None, unsupported)?;
-                let right = self.source(insn, 1, None)?;
+                let right = self.source(insn, 1, space.as_deref())?;
                 let (value, flags) = signed_multiply(left, right, dst.width(), self.rflags);
                 (Some(value), flags)
             }
-            M::Test if matches!(dst, Place::Register(_)) && insn.op1_kind() == OpKind::Register => {
-                let left = dst.read(self, None, unsupported)?;
-                let right = self.source(insn, 1, None)?;
+            M::Test => {
+                let left = dst.read(self, space.as_deref(), unsupported)?;
+                let right = self.source(insn, 1, space.as_deref())?;
                 let (_, flags) = arithmetic(M::And, left, right, dst.width(), self.rflags);
                 (None, flags)
             }
-            op @ (M::Add | M::Sub | M::And | M::Xor | M::Cmp | M::Rol) => {
+            op @ (M::Add | M::Adc | M::Sub | M::Sbb | M::And | M::Or | M::Xor | M::Cmp) => {
                 let width = dst.width();
-                if op == M::Rol && width != 8 {
-                    return Err(unsupported);
-                }
                 let left = dst.read(self, space.as_deref(), unsupported)?;
                 let right = self.source(insn, 1, space.as_deref())?;
-                let (value, flags) = if op == M::Rol {
-                    rotate_left(left, right, self.rflags)
-                } else {
-                    arithmetic(op, left, right, width, self.rflags)
-                };
+                let (value, flags) = arithmetic(op, left, right, width, self.rflags);
                 ((op != M::Cmp).then_some(value), flags)
+            }
+            op @ (M::Shl | M::Shr | M::Sar | M::Rol | M::Ror) => {
+                let width = dst.width();
+                let left = dst.read(self, space.as_deref(), unsupported)?;
+                let count = self.source(insn, 1, space.as_deref())?;
+                let (value, flags) = shift_rotate(op, left, count, width, self.rflags);
+                (Some(value), flags)
             }
             _ => return Err(unsupported),
         };
@@ -167,6 +203,126 @@ impl ScalarState {
             dst.write(self, space, value, unsupported)?;
         }
         self.rflags = flags;
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn sign_extend_accumulator(&mut self, insn: &Instruction) -> bool {
+        match insn.code() {
+            Code::Cbw => {
+                let extended = i16::from(self.regs[0] as i8) as u16 as u64;
+                self.regs[0] = (self.regs[0] & !0xffff) | extended;
+                true
+            }
+            Code::Cwde => {
+                self.regs[0] = i32::from(self.regs[0] as i16) as u32 as u64;
+                true
+            }
+            Code::Cdqe => {
+                self.regs[0] = i64::from(self.regs[0] as i32) as u64;
+                true
+            }
+            Code::Cwd => {
+                let fill = if (self.regs[0] as i16) < 0 { 0xffff } else { 0 };
+                self.regs[2] = (self.regs[2] & !0xffff) | fill;
+                true
+            }
+            Code::Cdq => {
+                self.regs[2] = if (self.regs[0] as i32) < 0 {
+                    0xffff_ffff
+                } else {
+                    0
+                };
+                true
+            }
+            Code::Cqo => {
+                self.regs[2] = if (self.regs[0] as i64) < 0 {
+                    u64::MAX
+                } else {
+                    0
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn execute_unary(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        use Mnemonic as M;
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let dst = self.place(insn, 0)?;
+        if let Some(cond) = setcc_condition(insn.mnemonic()) {
+            if dst.width() != 1 {
+                return Err(unsupported);
+            }
+            let value = u64::from(eval_condition(cond, self.rflags));
+            dst.write(self, space, value, unsupported)?;
+            self.rip = insn.next_ip();
+            return Ok(ScalarStep::Advanced);
+        }
+        let width = dst.width();
+        let (value, flags) = match insn.mnemonic() {
+            M::Inc => {
+                let left = dst.read(self, space.as_deref(), unsupported)?;
+                let (value, flags) = arithmetic(M::Add, left, 1, width, self.rflags);
+                (value, flags_with(flags, CF, self.rflags & CF))
+            }
+            M::Dec => {
+                let left = dst.read(self, space.as_deref(), unsupported)?;
+                let (value, flags) = arithmetic(M::Sub, left, 1, width, self.rflags);
+                (value, flags_with(flags, CF, self.rflags & CF))
+            }
+            M::Neg => {
+                let right = dst.read(self, space.as_deref(), unsupported)?;
+                arithmetic(M::Sub, 0, right, width, self.rflags)
+            }
+            M::Not => {
+                let left = dst.read(self, space.as_deref(), unsupported)?;
+                ((!left) & mask(width), self.rflags)
+            }
+            M::Bswap if matches!(dst, Place::Register(_)) => {
+                let left = dst.read(self, None, unsupported)?;
+                let swapped = match width {
+                    2 => 0,
+                    4 => u64::from((left as u32).swap_bytes()),
+                    8 => left.swap_bytes(),
+                    _ => return Err(unsupported),
+                };
+                (swapped, self.rflags)
+            }
+            _ => return Err(unsupported),
+        };
+        dst.write(self, space, value, unsupported)?;
+        self.rflags = flags;
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn execute_xchg(
+        &mut self,
+        insn: &Instruction,
+        mut space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let left_place = self.place(insn, 0)?;
+        let right_place = self.place(insn, 1)?;
+        if left_place.width() != right_place.width() {
+            return Err(unsupported);
+        }
+        let left_val = left_place.read(self, space.as_deref(), unsupported)?;
+        let right_val = right_place.read(self, space.as_deref(), unsupported)?;
+        // Write memory before register so a memory write fault commits no register change.
+        if matches!(right_place, Place::Memory(_, _)) {
+            right_place.write(self, space.as_deref_mut(), left_val, unsupported)?;
+            left_place.write(self, space, right_val, unsupported)?;
+        } else {
+            left_place.write(self, space.as_deref_mut(), right_val, unsupported)?;
+            right_place.write(self, space, left_val, unsupported)?;
+        }
         self.rip = insn.next_ip();
         Ok(ScalarStep::Advanced)
     }
@@ -189,11 +345,13 @@ impl ScalarState {
         if insn.op_count() != 1 {
             return Err(unsupported);
         }
-        let taken = match insn.mnemonic() {
-            M::Je => self.rflags & ZF != 0,
-            M::Jne => self.rflags & ZF == 0,
-            M::Call | M::Jmp => true,
-            _ => return Err(unsupported),
+        let taken = if let Some(cond) = jcc_condition(insn.mnemonic()) {
+            eval_condition(cond, self.rflags)
+        } else {
+            match insn.mnemonic() {
+                M::Call | M::Jmp => true,
+                _ => return Err(unsupported),
+            }
         };
         let target = if taken {
             let target = match insn.op0_kind() {
@@ -411,8 +569,123 @@ const ZF: u64 = 1 << 6;
 const SF: u64 = 1 << 7;
 const OF: u64 = 1 << 11;
 
+#[derive(Clone, Copy)]
+enum Condition {
+    O,
+    No,
+    B,
+    Ae,
+    E,
+    Ne,
+    Be,
+    A,
+    S,
+    Ns,
+    P,
+    Np,
+    L,
+    Ge,
+    Le,
+    G,
+}
+
+fn eval_condition(cond: Condition, flags: u64) -> bool {
+    match cond {
+        Condition::O => flags & OF != 0,
+        Condition::No => flags & OF == 0,
+        Condition::B => flags & CF != 0,
+        Condition::Ae => flags & CF == 0,
+        Condition::E => flags & ZF != 0,
+        Condition::Ne => flags & ZF == 0,
+        Condition::Be => flags & (CF | ZF) != 0,
+        Condition::A => flags & (CF | ZF) == 0,
+        Condition::S => flags & SF != 0,
+        Condition::Ns => flags & SF == 0,
+        Condition::P => flags & PF != 0,
+        Condition::Np => flags & PF == 0,
+        Condition::L => signed_less(flags),
+        Condition::Ge => !signed_less(flags),
+        Condition::Le => flags & ZF != 0 || signed_less(flags),
+        Condition::G => flags & ZF == 0 && !signed_less(flags),
+    }
+}
+
+fn jcc_condition(mnemonic: Mnemonic) -> Option<Condition> {
+    use Mnemonic as M;
+    Some(match mnemonic {
+        M::Jo => Condition::O,
+        M::Jno => Condition::No,
+        M::Jb => Condition::B,
+        M::Jae => Condition::Ae,
+        M::Je => Condition::E,
+        M::Jne => Condition::Ne,
+        M::Jbe => Condition::Be,
+        M::Ja => Condition::A,
+        M::Js => Condition::S,
+        M::Jns => Condition::Ns,
+        M::Jp => Condition::P,
+        M::Jnp => Condition::Np,
+        M::Jl => Condition::L,
+        M::Jge => Condition::Ge,
+        M::Jle => Condition::Le,
+        M::Jg => Condition::G,
+        _ => return None,
+    })
+}
+
+fn setcc_condition(mnemonic: Mnemonic) -> Option<Condition> {
+    use Mnemonic as M;
+    Some(match mnemonic {
+        M::Seto => Condition::O,
+        M::Setno => Condition::No,
+        M::Setb => Condition::B,
+        M::Setae => Condition::Ae,
+        M::Sete => Condition::E,
+        M::Setne => Condition::Ne,
+        M::Setbe => Condition::Be,
+        M::Seta => Condition::A,
+        M::Sets => Condition::S,
+        M::Setns => Condition::Ns,
+        M::Setp => Condition::P,
+        M::Setnp => Condition::Np,
+        M::Setl => Condition::L,
+        M::Setge => Condition::Ge,
+        M::Setle => Condition::Le,
+        M::Setg => Condition::G,
+        _ => return None,
+    })
+}
+
+fn cmov_condition(mnemonic: Mnemonic) -> Option<Condition> {
+    use Mnemonic as M;
+    Some(match mnemonic {
+        M::Cmovo => Condition::O,
+        M::Cmovno => Condition::No,
+        M::Cmovb => Condition::B,
+        M::Cmovae => Condition::Ae,
+        M::Cmove => Condition::E,
+        M::Cmovne => Condition::Ne,
+        M::Cmovbe => Condition::Be,
+        M::Cmova => Condition::A,
+        M::Cmovs => Condition::S,
+        M::Cmovns => Condition::Ns,
+        M::Cmovp => Condition::P,
+        M::Cmovnp => Condition::Np,
+        M::Cmovl => Condition::L,
+        M::Cmovge => Condition::Ge,
+        M::Cmovle => Condition::Le,
+        M::Cmovg => Condition::G,
+        _ => return None,
+    })
+}
+
 fn mask(width: usize) -> u64 {
     u64::MAX >> (64 - 8 * width)
+}
+
+fn sign_extend_bits(value: u64, width: usize) -> u64 {
+    let shift = 64 - 8 * width;
+    (((value << shift) as i64) >> shift) as u64
 }
 
 fn flags_with(previous: u64, defined: u64, result: u64) -> u64 {
@@ -433,29 +706,33 @@ fn arithmetic(op: Mnemonic, left: u64, right: u64, width: usize, flags: u64) -> 
     let left = left & mask;
     let right = right & mask;
     let (value, defined, extra) = match op {
-        Mnemonic::Add => {
-            let (wide, carry) = left.overflowing_add(right);
-            let value = wide & mask;
+        Mnemonic::Add | Mnemonic::Adc => {
+            let cf_in = u64::from(op == Mnemonic::Adc && flags & CF != 0);
+            let wide = u128::from(left) + u128::from(right) + u128::from(cf_in);
+            let value = (wide as u64) & mask;
             (
                 value,
                 CF | AF | OF,
-                flag(carry || wide > mask, CF)
+                flag(wide > u128::from(mask), CF)
                     | flag((left ^ right ^ value) & 0x10 != 0, AF)
                     | flag(!(left ^ right) & (left ^ value) & sign != 0, OF),
             )
         }
-        Mnemonic::Sub | Mnemonic::Cmp => {
-            let value = left.wrapping_sub(right) & mask;
+        Mnemonic::Sub | Mnemonic::Sbb | Mnemonic::Cmp => {
+            let cf_in = u64::from(op == Mnemonic::Sbb && flags & CF != 0);
+            let rhs = u128::from(right) + u128::from(cf_in);
+            let value = left.wrapping_sub(right).wrapping_sub(cf_in) & mask;
             (
                 value,
                 CF | AF | OF,
-                flag(left < right, CF)
+                flag(u128::from(left) < rhs, CF)
                     | flag((left ^ right ^ value) & 0x10 != 0, AF)
                     | flag((left ^ right) & (left ^ value) & sign != 0, OF),
             )
         }
         // AF is undefined for logical operations; preserve it.
         Mnemonic::And => (left & right, CF | OF, 0),
+        Mnemonic::Or => (left | right, CF | OF, 0),
         Mnemonic::Xor => (left ^ right, CF | OF, 0),
         _ => unreachable!("classified integer operation"),
     };
@@ -475,19 +752,117 @@ fn signed_multiply(left: u64, right: u64, width: usize, flags: u64) -> (u64, u64
     (low, flags_with(flags, CF | OF, flag(overflow, CF | OF)))
 }
 
-fn rotate_left(value: u64, count: u64, flags: u64) -> (u64, u64) {
-    let count = (count & 63) as u32;
+fn shift_rotate(op: Mnemonic, left: u64, count: u64, width: usize, flags: u64) -> (u64, u64) {
+    let bits = (8 * width) as u32;
+    let mask = mask(width);
+    let left = left & mask;
+    let count = (count & if width == 8 { 63 } else { 31 }) as u32;
     if count == 0 {
-        return (value, flags);
+        return (left, flags);
     }
-    let rotated = value.rotate_left(count);
-    let carry = rotated & 1;
-    let flags = if count == 1 {
-        flags_with(flags, CF | OF, carry | (((rotated >> 63) ^ carry) * OF))
-    } else {
-        flags_with(flags, CF, carry)
-    };
-    (rotated, flags)
+    match op {
+        Mnemonic::Rol => {
+            let r = count % bits;
+            let value = if r == 0 {
+                left
+            } else {
+                ((left << r) | (left >> (bits - r))) & mask
+            };
+            let carry = value & 1;
+            let next_flags = if count == 1 {
+                flags_with(
+                    flags,
+                    CF | OF,
+                    carry | (((value >> (bits - 1)) ^ carry) * OF),
+                )
+            } else {
+                flags_with(flags, CF, carry)
+            };
+            (value, next_flags)
+        }
+        Mnemonic::Ror => {
+            let r = count % bits;
+            let value = if r == 0 {
+                left
+            } else {
+                ((left >> r) | (left << (bits - r))) & mask
+            };
+            let msb = (value >> (bits - 1)) & 1;
+            let next_flags = if count == 1 {
+                let second = (value >> (bits - 2)) & 1;
+                flags_with(flags, CF | OF, msb | ((msb ^ second) * OF))
+            } else {
+                flags_with(flags, CF, msb)
+            };
+            (value, next_flags)
+        }
+        Mnemonic::Shl => {
+            let (value, carry) = if count < bits {
+                ((left << count) & mask, (left >> (bits - count)) & 1)
+            } else if count == bits {
+                (0, left & 1)
+            } else {
+                (0, 0)
+            };
+            let sign_bit = (value >> (bits - 1)) & 1;
+            let mut defined = CF | PF | ZF | SF;
+            let mut extra = carry;
+            if count == 1 {
+                defined |= OF;
+                extra |= (sign_bit ^ carry) * OF;
+            }
+            let result = extra
+                | flag((value as u8).count_ones() & 1 == 0, PF)
+                | flag(value == 0, ZF)
+                | flag(sign_bit != 0, SF);
+            (value, flags_with(flags, defined, result))
+        }
+        Mnemonic::Shr => {
+            let (value, carry) = if count < bits {
+                (left >> count, (left >> (count - 1)) & 1)
+            } else if count == bits {
+                (0, (left >> (bits - 1)) & 1)
+            } else {
+                (0, 0)
+            };
+            let sign_bit = (value >> (bits - 1)) & 1;
+            let mut defined = CF | PF | ZF | SF;
+            let mut extra = carry;
+            if count == 1 {
+                defined |= OF;
+                extra |= ((left >> (bits - 1)) & 1) * OF;
+            }
+            let result = extra
+                | flag((value as u8).count_ones() & 1 == 0, PF)
+                | flag(value == 0, ZF)
+                | flag(sign_bit != 0, SF);
+            (value, flags_with(flags, defined, result))
+        }
+        Mnemonic::Sar => {
+            let signed = sign_extend_bits(left, width) as i64;
+            let (value, carry) = if count < bits {
+                (
+                    ((signed >> count) as u64) & mask,
+                    ((signed >> (count - 1)) & 1) as u64,
+                )
+            } else if signed < 0 {
+                (mask, 1)
+            } else {
+                (0, 0)
+            };
+            let sign_bit = (value >> (bits - 1)) & 1;
+            let mut defined = CF | PF | ZF | SF;
+            if count == 1 {
+                defined |= OF;
+            }
+            let result = carry
+                | flag((value as u8).count_ones() & 1 == 0, PF)
+                | flag(value == 0, ZF)
+                | flag(sign_bit != 0, SF);
+            (value, flags_with(flags, defined, result))
+        }
+        _ => unreachable!("classified shift or rotate operation"),
+    }
 }
 
 struct Gpr {
@@ -946,9 +1321,9 @@ mod tests {
         }
     }
 
-    // spec: EXEC-AMD64-2 EXEC-AMD64-6 EXEC-AMD64-12 EXEC-AMD64-13 EXEC-AMD64-14 EXEC-AMD64-16
+    // spec: EXEC-AMD64-2 EXEC-AMD64-6 EXEC-AMD64-12
     #[test]
-    fn register_only_extensions_do_not_enable_other_forms() {
+    fn unsupported_forms_remain_rejected_without_committing() {
         let base = 0x1_1234_0000;
         let page = PAGE_SIZE as u64;
         let mut memory = GuestAddressSpace::new(1);
@@ -967,17 +1342,12 @@ mod tests {
         state.regs[0] = base;
         let before = state.clone();
         for bytes in [
-            &[0x48, 0xf7, 0xe8][..],
-            &[0x48, 0x6b, 0xc0, 7],
-            &[0x48, 0x0f, 0xaf, 0x00],
-            &[0x63, 0xc0],
-            &[0x0f, 0x9c, 0x00],
-            &[0x0f, 0x92, 0x00],
-            &[0x48, 0x85, 0x00],
-            &[0x48, 0xa9, 0x01, 0, 0, 0],
-            &[0x0f, 0x4e, 0x00],
-            &[0x0f, 0x49, 0x00],
-            &[0x48, 0x0f, 0x4e, 0xc0],
+            &[0x48, 0xf7, 0xe8][..], // 1-op imul rax
+            &[0x48, 0xf7, 0xe0],     // 1-op mul rax
+            &[0x48, 0xf7, 0xf0],     // 1-op div rax
+            &[0x63, 0xc0],           // movsxd eax, eax
+            &[0x0f, 0xa2],           // cpuid
+            &[0xf4],                 // hlt
         ] {
             memory.write(base, bytes).unwrap();
             assert!(matches!(
@@ -1247,9 +1617,241 @@ mod tests {
         );
         assert_eq!(s, before);
         assert_eq!(
-            s.step_scalar(&[0x90]),
-            Err(ScalarStepError::Unsupported(Code::Nopd))
+            s.step_scalar(&[0xf4]),
+            Err(ScalarStepError::Unsupported(Code::Hlt))
         );
         assert_eq!(s, before);
+    }
+
+    // spec: EXEC-AMD64-20
+    #[test]
+    fn extended_integer_alu_and_unary_operations_follow_architectural_flags() {
+        let mut s = ScalarState::new(0x1_1234_0000);
+        s.regs[0] = 0x0f0f;
+        s.rflags = CF | OF | AF | 0x202;
+        s.step_scalar(&[0x48, 0x83, 0xc8, 0x30]).unwrap(); // or rax, 0x30
+        assert_eq!(s.regs[0], 0x0f3f);
+        assert_eq!(s.rflags, AF | PF | 0x202);
+
+        // adc rax, rcx with CF=1 across 64-bit wrap
+        s.regs[0] = u64::MAX;
+        s.regs[1] = 0;
+        s.rflags = CF | 0x202;
+        s.step_scalar(&[0x48, 0x11, 0xc8]).unwrap(); // adc rax, rcx
+        assert_eq!(s.regs[0], 0);
+        assert_eq!(s.rflags, CF | AF | PF | ZF | 0x202);
+
+        // sbb rax, rcx with CF=1 causing signed overflow (i64::MIN - 0 - 1)
+        s.regs[0] = 1 << 63;
+        s.regs[1] = 0;
+        s.rflags = CF | 0x202;
+        s.step_scalar(&[0x48, 0x19, 0xc8]).unwrap(); // sbb rax, rcx
+        assert_eq!(s.regs[0], i64::MAX as u64);
+        assert_eq!(s.rflags, OF | AF | PF | 0x202);
+
+        // inc/dec preserve CF
+        s.regs[0] = u64::MAX;
+        s.rflags = CF | 0x202;
+        s.step_scalar(&[0x48, 0xff, 0xc0]).unwrap(); // inc rax
+        assert_eq!(s.regs[0], 0);
+        assert_eq!(s.rflags, CF | AF | PF | ZF | 0x202);
+        s.rflags = 0x202;
+        s.step_scalar(&[0x48, 0xff, 0xc8]).unwrap(); // dec rax
+        assert_eq!(s.regs[0], u64::MAX);
+        assert_eq!(s.rflags, AF | PF | SF | 0x202);
+
+        // neg 0 clears CF; neg i64::MIN sets CF and OF
+        s.regs[0] = 0;
+        s.rflags = CF | OF | 0x202;
+        s.step_scalar(&[0x48, 0xf7, 0xd8]).unwrap(); // neg rax
+        assert_eq!(s.regs[0], 0);
+        assert_eq!(s.rflags, PF | ZF | 0x202);
+        s.regs[0] = 1 << 63;
+        s.step_scalar(&[0x48, 0xf7, 0xd8]).unwrap(); // neg rax
+        assert_eq!(s.regs[0], 1 << 63);
+        assert_eq!(s.rflags, CF | OF | PF | SF | 0x202);
+
+        // not preserves all flags
+        let saved_flags = s.rflags;
+        s.step_scalar(&[0x48, 0xf7, 0xd0]).unwrap(); // not rax
+        assert_eq!(s.regs[0], i64::MAX as u64);
+        assert_eq!(s.rflags, saved_flags);
+    }
+
+    // spec: EXEC-AMD64-20
+    #[test]
+    fn shifts_and_rotates_cover_all_widths_and_count_masking() {
+        let mut s = ScalarState::new(0x1_1234_0000);
+        s.regs[0] = 0x8000_0001;
+        s.rflags = 0x202;
+        s.step_scalar(&[0xd1, 0xe0]).unwrap(); // shl eax, 1
+        assert_eq!(s.regs[0], 2);
+        assert_eq!(s.rflags, CF | OF | 0x202);
+
+        s.regs[0] = 0x8000_0001;
+        s.rflags = 0x202;
+        s.step_scalar(&[0xd1, 0xe8]).unwrap(); // shr eax, 1
+        assert_eq!(s.regs[0], 0x4000_0000);
+        assert_eq!(s.rflags, CF | OF | PF | 0x202);
+
+        s.regs[0] = 0x8000_0001;
+        s.rflags = OF | 0x202;
+        s.step_scalar(&[0xd1, 0xf8]).unwrap(); // sar eax, 1
+        assert_eq!(s.regs[0], 0xc000_0000);
+        assert_eq!(s.rflags, CF | SF | PF | 0x202);
+
+        // 8-bit rol/ror and masked count = 0 preserving flags
+        s.regs[0] = 0x81;
+        s.regs[1] = 32; // cl = 32 -> masked 0 for 8-bit
+        s.rflags = OF | ZF | 0x202;
+        s.step_scalar(&[0xd2, 0xc0]).unwrap(); // rol al, cl
+        assert_eq!((s.regs[0], s.rflags), (0x81, OF | ZF | 0x202));
+        s.step_scalar(&[0xd0, 0xc8]).unwrap(); // ror al, 1
+        assert_eq!(s.regs[0], 0xc0);
+        assert_eq!(s.rflags, CF | ZF | 0x202);
+    }
+
+    // spec: EXEC-AMD64-20 EXEC-CORE-3
+    #[test]
+    fn extension_bswap_xchg_nop_test_and_imul_cover_memory_and_immediate_forms() {
+        let code = 0x1_1234_0000;
+        let data = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(data, page, rw).unwrap();
+        mem.write(data, &0xffff_ffff_80fe_u64.to_le_bytes())
+            .unwrap();
+        mem.write(
+            code,
+            &[
+                0x0f, 0xb6, 0x01, // movzx eax, byte [rcx]
+                0x48, 0x0f, 0xbe, 0x01, // movsx rax, byte [rcx]
+                0x66, 0x98, // cbw
+                0x98, // cwde
+                0x48, 0x98, // cdqe
+                0x48, 0x99, // cqo
+                0x0f, 0xc8, // bswap eax
+                0x66, 0x0f, 0xc8, // bswap ax
+                0x48, 0x0f, 0xc8, // bswap rax
+                0x90, // nop
+                0x48, 0x6b, 0x01, 0x03, // imul rax, qword [rcx], 3
+                0x48, 0xa9, 0x02, 0x00, 0x00, 0x00, // test rax, 2
+                0x48, 0x87, 0x01, // xchg [rcx], rax
+            ],
+        )
+        .unwrap();
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+
+        let mut s = ScalarState::new(code);
+        s.regs[0] = u64::MAX;
+        s.regs[1] = data;
+        s.step(&mut mem).unwrap(); // movzx eax, byte [rcx] (0xfe)
+        assert_eq!(s.regs[0], 0xfe);
+        s.step(&mut mem).unwrap(); // movsx rax, byte [rcx] (-2)
+        assert_eq!(s.regs[0], u64::MAX - 1);
+        s.regs[0] = 0x1234_5678_0000_0080;
+        s.step(&mut mem).unwrap(); // cbw
+        assert_eq!(s.regs[0], 0x1234_5678_0000_ff80);
+        s.step(&mut mem).unwrap(); // cwde (zeroes upper 32)
+        assert_eq!(s.regs[0], 0xffff_ff80);
+        s.step(&mut mem).unwrap(); // cdqe
+        assert_eq!(s.regs[0], 0xffff_ffff_ffff_ff80);
+        s.step(&mut mem).unwrap(); // cqo
+        assert_eq!(s.regs[2], u64::MAX);
+        s.regs[0] = 0x1122_3344_5566_7788;
+        s.step(&mut mem).unwrap(); // bswap eax
+        assert_eq!(s.regs[0], 0x8877_6655);
+        s.regs[0] = 0x1122_3344_5566_7788;
+        s.step(&mut mem).unwrap(); // bswap ax
+        assert_eq!(s.regs[0], 0x1122_3344_5566_0000);
+        s.step(&mut mem).unwrap(); // bswap rax
+        assert_eq!(s.regs[0], 0x0000_6655_4433_2211);
+        s.step(&mut mem).unwrap(); // nop
+        assert_eq!(s.regs[0], 0x0000_6655_4433_2211);
+        mem.write(data, &10_u64.to_le_bytes()).unwrap();
+        s.step(&mut mem).unwrap(); // imul rax, qword [rcx], 3
+        assert_eq!(s.regs[0], 30);
+        s.step(&mut mem).unwrap(); // test rax, 2
+        assert_eq!(s.rflags & ZF, 0);
+        s.regs[0] = 99;
+        s.step(&mut mem).unwrap(); // xchg [rcx], rax
+        assert_eq!(s.regs[0], 10);
+        assert_eq!(read_qword(&mem, data).unwrap(), 99);
+    }
+
+    // spec: EXEC-AMD64-20
+    #[test]
+    fn full_condition_codes_for_jcc_setcc_and_cmovcc_check_memory_operands() {
+        let code = 0x1_1234_0000;
+        let data = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(data, page, rw).unwrap();
+        mem.write(
+            code,
+            &[
+                0x7f, 0x02, // jg +2
+                0x90, 0x90, // skipped
+                0x0f, 0x9f, 0x01, // setg byte [rcx]
+                0x48, 0x0f, 0x44, 0x01, // cmove rax, qword [rcx]
+            ],
+        )
+        .unwrap();
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+
+        let mut s = ScalarState::new(code);
+        s.regs[0] = 0x1234;
+        s.regs[1] = data;
+        s.rflags = 0x202; // ZF=0, SF=0, OF=0 -> G is true, E is false
+        s.step(&mut mem).unwrap(); // jg taken
+        assert_eq!(s.rip, code + 4);
+        s.step(&mut mem).unwrap(); // setg byte [rcx]
+        let mut b = [0u8; 1];
+        mem.read(data, &mut b).unwrap();
+        assert_eq!(b[0], 1);
+
+        // CMOVcc with false condition MUST still check memory operand
+        s.regs[1] = data + page; // unmapped
+        let before = s.clone();
+        assert_eq!(
+            s.step(&mut mem),
+            Err(ScalarStepError::Read(MemoryError::Unmapped(data + page)))
+        );
+        assert_eq!(s, before);
+
+        // When readable and false, 64-bit CMOVcc retains destination
+        s.regs[1] = data;
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.regs[0], 0x1234);
     }
 }

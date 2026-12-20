@@ -167,6 +167,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: The AMD64 console loader MUST resolve single-file app-local DLL imports by name and ordinal and apply DIR64 relocations when rebasing. Forwarded exports, DLL entry points and path-traversal names MUST be rejected. Final section permissions MUST apply only after relocations and IAT writes complete.
 **Verification**: Test
 
+### EXEC-AMD64-20 Extended AMD64 integer and condition set
+
+**Rule**: Extended AMD64 integer arithmetic, unary, shift, rotate, extension, `BSWAP` and `XCHG` instructions MUST match architectural width and flag rules. Full `Jcc`, `SETcc`, `CMOVcc`, `TEST` and `IMUL` forms MUST check memory operands, and `INC` and `DEC` MUST preserve CF.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
