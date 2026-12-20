@@ -147,6 +147,14 @@ The outputs under `NEW_WORK_DIR/components` use Wine's architecture-specific
 paths. This pair is for local loader checks, not a runnable Wine installation
 or a substitute for the i386 distribution.
 
+Use authored fixtures and license-verified open-source inputs, not proprietary
+DLLs. The pinned Wine archive carries LGPL-2.1-or-later notices in LICENSE and
+COPYING.LIB; its PE build also links Wine CRT and vendored musl and LibTomCrypt
+components with their own notices. This local recipe does not redistribute the
+outputs or its build tools. Before packaging any of the components, verify the
+actual linked inputs and preserve their matching notices and source/build
+materials as required by their licenses.
+
 ## Tests
 
 ```sh
