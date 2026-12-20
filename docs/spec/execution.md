@@ -147,6 +147,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 NOP r/m16 and r/m32 MUST advance RIP by their decoded length. These forms MUST NOT access the encoded operand or change other guest state.
 **Verification**: Test
 
+### EXEC-AMD64-16 Register dword conditional selection
+
+**Rule**: Register dword CMOVLE MUST select its source when ZF is set or SF differs from OF. Register dword CMOVNS MUST select its source when SF is clear. Both MUST preserve flags and clear the upper destination half even when retaining the destination dword.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

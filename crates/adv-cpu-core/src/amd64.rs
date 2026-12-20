@@ -99,7 +99,7 @@ impl ScalarState {
                 return Err(unsupported);
             }
             let condition = match insn.code() {
-                Code::Setl_rm8 => (self.rflags & SF != 0) != (self.rflags & OF != 0),
+                Code::Setl_rm8 => signed_less(self.rflags),
                 Code::Setb_rm8 => self.rflags & CF != 0,
                 _ => return Err(unsupported),
             };
@@ -117,6 +117,23 @@ impl ScalarState {
             M::Movsxd if insn.code() == Code::Movsxd_r64_rm32 => {
                 let low = self.source(insn, 1, space.as_deref())? as i32;
                 (Some(i64::from(low) as u64), self.rflags)
+            }
+            M::Cmovle | M::Cmovns
+                if matches!(insn.code(), Code::Cmovle_r32_rm32 | Code::Cmovns_r32_rm32)
+                    && insn.op1_kind() == OpKind::Register =>
+            {
+                let take = if insn.code() == Code::Cmovle_r32_rm32 {
+                    self.rflags & ZF != 0 || signed_less(self.rflags)
+                } else {
+                    self.rflags & SF == 0
+                };
+                // A false condition retains the dword but still clears the upper half.
+                let value = if take {
+                    self.source(insn, 1, None)?
+                } else {
+                    dst.read(self, None, unsupported)?
+                };
+                (Some(value), self.rflags)
             }
             M::Imul if matches!(dst, Place::Register(_)) && insn.op1_kind() == OpKind::Register => {
                 let left = dst.read(self, None, unsupported)?;
@@ -404,6 +421,10 @@ fn flags_with(previous: u64, defined: u64, result: u64) -> u64 {
 
 fn flag(condition: bool, bit: u64) -> u64 {
     if condition { bit } else { 0 }
+}
+
+fn signed_less(flags: u64) -> bool {
+    (flags & SF != 0) != (flags & OF != 0)
 }
 
 fn arithmetic(op: Mnemonic, left: u64, right: u64, width: usize, flags: u64) -> (u64, u64) {
@@ -898,7 +919,34 @@ mod tests {
         }
     }
 
-    // spec: EXEC-AMD64-2 EXEC-AMD64-6 EXEC-AMD64-12 EXEC-AMD64-13 EXEC-AMD64-14
+    // spec: EXEC-AMD64-16
+    #[test]
+    fn register_cmov_selects_and_clears_the_high_dword_even_when_not_taken() {
+        let base = 0x1_1234_0000;
+        let old = 0x8765_4321_dead_beef;
+        let source = 0x1234_5678_8000_0001;
+        for (flags, le, ns) in [
+            (0, false, true),
+            (ZF, true, true),
+            (SF, true, false),
+            (OF, true, true),
+            (SF | OF, false, false),
+        ] {
+            for (opcode, take) in [(0x4e, le), (0x49, ns)] {
+                let mut s = ScalarState::new(base);
+                s.regs[8] = old;
+                s.regs[9] = source;
+                s.rflags |= flags | CF | PF;
+                let mut expected = s.clone();
+                expected.regs[8] = (if take { source } else { old }) & 0xffff_ffff;
+                expected.rip += 4;
+                s.step_scalar(&[0x45, 0x0f, opcode, 0xc1]).unwrap(); // cmovle/ns r8d, r9d
+                assert_eq!(s, expected);
+            }
+        }
+    }
+
+    // spec: EXEC-AMD64-2 EXEC-AMD64-6 EXEC-AMD64-12 EXEC-AMD64-13 EXEC-AMD64-14 EXEC-AMD64-16
     #[test]
     fn register_only_extensions_do_not_enable_other_forms() {
         let base = 0x1_1234_0000;
@@ -927,6 +975,9 @@ mod tests {
             &[0x0f, 0x92, 0x00],
             &[0x48, 0x85, 0x00],
             &[0x48, 0xa9, 0x01, 0, 0, 0],
+            &[0x0f, 0x4e, 0x00],
+            &[0x0f, 0x49, 0x00],
+            &[0x48, 0x0f, 0x4e, 0xc0],
         ] {
             memory.write(base, bytes).unwrap();
             assert!(matches!(

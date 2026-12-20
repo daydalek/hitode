@@ -67,10 +67,10 @@ python3 tools/cpu/win64_abi_probe.py --calculation score_sum --adv-run path/to/a
 
 `weighted_score` and `clip_coordinates` are additional calculation choices.
 Native results are 76, 18 and 13 for `score_sum`, `weighted_score` and
-`clip_coordinates`, respectively. The bounded interpreter rejects the
-CMOVLE in `clip_coordinates`.
-Passing `--adv-run` requires the exact guest result and a fresh success
-report. An unsupported instruction is a guest failure, not a passing probe.
+`clip_coordinates`, respectively. Passing `--adv-run` requires the exact
+guest result and a fresh success report. An unsupported instruction is a
+guest failure, not a passing probe. Keep the same PE hashes when comparing
+two runner builds, since compiler output can vary by toolchain.
 This optional check does not run in CI.
 
 `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` checks
