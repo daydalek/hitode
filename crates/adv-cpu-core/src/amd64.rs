@@ -1,10 +1,12 @@
 //! Bounded AMD64 scalar execution, separate from the i386 interpreter.
 //!
-//! The caller supplies bytes at RIP. This slice performs no guest memory accesses:
+//! The caller supplies bytes at RIP or fetches them from the sparse address space.
 //! LEA computes an effective offset, and MOV accepts only general registers and
-//! immediates. Instruction fetch permissions and event delivery belong to the
-//! eventual execution owner, not this instruction step.
+//! immediates. Instruction event delivery belongs to the eventual execution owner.
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, Mnemonic, OpKind, Register};
+
+mod memory;
+pub use memory::{Access, GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions};
 
 /// AMD64 integer state for the scalar step, not an NT thread context.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +19,7 @@ pub struct ScalarState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarStepError {
+    Fetch(MemoryError),
     Incomplete,
     InvalidEncoding,
     Unsupported(Code),
@@ -29,6 +32,18 @@ impl ScalarState {
             rip,
             rflags: 2,
         }
+    }
+
+    /// Step from executable guest memory, retaining RIP on a fetch fault.
+    pub fn step(&mut self, space: &GuestAddressSpace) -> Result<(), ScalarStepError> {
+        let fetch = space.fetch(self.rip);
+        let result = self.step_scalar(fetch.bytes());
+        if result == Err(ScalarStepError::Incomplete)
+            && let Some(error) = fetch.stopped
+        {
+            return Err(ScalarStepError::Fetch(error));
+        }
+        result
     }
 
     /// Decode and commit one supported instruction, or leave all state intact.
@@ -179,6 +194,54 @@ mod tests {
         s.step_scalar(&[0x67, 0x4f, 0x8d, 0x64, 0x08, 0xf0])
             .unwrap();
         assert_eq!(s.regs[12], 0x14);
+    }
+
+    // spec: EXEC-AMD64-4
+    #[test]
+    fn executable_fetch_does_not_require_bytes_past_a_complete_instruction() {
+        let base = 0x1_1234_0000;
+        let page = PAGE_SIZE as u64;
+        let mut memory = GuestAddressSpace::new(1);
+        memory
+            .map_zeroed(
+                base,
+                page,
+                Permissions {
+                    write: true,
+                    ..Permissions::default()
+                },
+            )
+            .unwrap();
+        let pc = base + page - 3;
+        memory.write(pc, &[0xb0, 7, 0x48]).unwrap(); // mov al, 7; incomplete REX
+        let mut state = ScalarState::new(pc);
+        assert_eq!(
+            state.step(&memory),
+            Err(ScalarStepError::Fetch(MemoryError::PermissionDenied {
+                address: pc,
+                access: Access::Execute,
+            }))
+        );
+        assert_eq!(state, ScalarState::new(pc));
+        memory
+            .protect(
+                base,
+                page,
+                Permissions {
+                    execute: true,
+                    ..Permissions::default()
+                },
+            )
+            .unwrap();
+        state.step(&memory).unwrap();
+        assert_eq!(state.regs[0], 7);
+        assert_eq!(state.rip, base + page - 1);
+        let before = state.clone();
+        assert_eq!(
+            state.step(&memory),
+            Err(ScalarStepError::Fetch(MemoryError::Unmapped(base + page)))
+        );
+        assert_eq!(state, before);
     }
 
     // spec: EXEC-AMD64-2

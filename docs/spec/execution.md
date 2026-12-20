@@ -82,6 +82,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: An incomplete, invalid or unsupported AMD64 scalar instruction MUST leave registers, flags and RIP unchanged.
 **Verification**: Test
 
+### EXEC-AMD64-3 Sparse guest pages
+
+**Rule**: AMD64 page operations MUST check the complete aligned canonical range before changing mappings or permissions. Mapping MUST refuse overlap and honor its page limit. A failed read or write MUST preserve the entire destination.
+**Verification**: Test
+
+### EXEC-AMD64-4 Short executable fetch
+
+**Rule**: The AMD64 step MUST fetch only from executable pages. A complete instruction MUST NOT fault for bytes after its end. An inaccessible required byte MUST leave all scalar state unchanged.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
