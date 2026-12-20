@@ -172,7 +172,7 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`runtime`](crates/adv-cpu-a64/src/runtime.rs) | The execution thread's runtime context and generated-code ABI (A64-REG-1). Native entries return the reason, remaining countdown, shadow pointer and recall deferrals in registers. Plan events arrive in stub arguments or exit payloads (A64A-ROLE-8). |  |
 | [`cache`](crates/adv-cpu-a64/src/cache.rs) | Executable storage leased from the process code pool, never writable and executable through one mapping (A64-CTL-1, A64-CTL-2) | What code goes into it |
 | [`asm`](crates/adv-cpu-a64/src/asm.rs), [`encode`](crates/adv-cpu-a64/src/encode.rs) | An instruction buffer with labels; `const fn` AArch64 encoders checked against clang vectors | Instruction selection |
-| [`amd64_jit`](crates/adv-cpu-a64/src/amd64_jit.rs) | Explicit native scaled-index LEA step over AMD64 scalar registers (A64-ISA-7) | Guest memory or runtime dispatch |
+| [`amd64_jit`](crates/adv-cpu-a64/src/amd64_jit.rs) | Explicit native scaled-index LEA and immediate MOV steps over AMD64 scalar registers (A64-ISA-7, A64-ISA-8) | Guest memory or runtime dispatch |
 | [`jit_map`](crates/adv-cpu-a64/src/jit_map.rs) | Opt-in maps of placed units for samplers | Changing translation |
 
 ### adv-cpu-core
