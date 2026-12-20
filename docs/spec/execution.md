@@ -127,9 +127,9 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 scalar double arithmetic MUST preserve the upper 64 bits of its register destination. Rounding and exceptions MUST use MXCSR. An unmasked arithmetic exception MUST commit only its MXCSR flags, not the destination or RIP.
 **Verification**: Test
 
-### EXEC-AMD64-12 Register signed promotion
+### EXEC-AMD64-12 Signed dword promotion
 
-**Rule**: Register MOVSXD MUST sign-extend the low 32 source bits into the full 64-bit destination. Register MOVSXD MUST preserve guest flags.
+**Rule**: MOVSXD r64 MUST sign-extend the low 32 register bits or the addressed dword into its 64-bit destination. MOVSXD r64 MUST preserve guest flags.
 **Verification**: Test
 
 ### EXEC-AMD64-13 Register less-than results

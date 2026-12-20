@@ -114,10 +114,8 @@ impl ScalarState {
                 (Some(self.address(insn, 1, false)?), self.rflags)
             }
             M::Mov => (Some(self.source(insn, 1, space.as_deref())?), self.rflags),
-            M::Movsxd
-                if insn.code() == Code::Movsxd_r64_rm32 && insn.op1_kind() == OpKind::Register =>
-            {
-                let low = self.source(insn, 1, None)? as i32;
+            M::Movsxd if insn.code() == Code::Movsxd_r64_rm32 => {
+                let low = self.source(insn, 1, space.as_deref())? as i32;
                 (Some(i64::from(low) as u64), self.rflags)
             }
             M::Imul if matches!(dst, Place::Register(_)) && insn.op1_kind() == OpKind::Register => {
@@ -565,6 +563,44 @@ mod tests {
         assert_eq!((s.regs[8], s.rflags, s.rip), (0x7fff_ffff, 0xed7, base + 6));
     }
 
+    // spec: EXEC-AMD64-5 EXEC-AMD64-12
+    #[test]
+    fn memory_movsxd_reads_a_dword_and_preserves_flags() {
+        let code = 0x1_1234_0000;
+        let data = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut memory = GuestAddressSpace::new(2);
+        memory.map_zeroed(code, page, rw).unwrap();
+        memory.map_zeroed(data, page, rw).unwrap();
+        memory.write(code, &[0x4d, 0x63, 0x08]).unwrap(); // movsxd r9, dword [r8]
+        memory.write(data + page - 4, &[1, 0, 0, 0x80]).unwrap();
+        memory
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+
+        let mut s = ScalarState::new(code);
+        s.rflags = 0xed7;
+        s.regs[8] = data + page - 4;
+        let mut expected = s.clone();
+        expected.regs[9] = 0xffff_ffff_8000_0001;
+        expected.rip = code + 3;
+        assert_eq!(s.step(&mut memory), Ok(ScalarStep::Advanced));
+        assert_eq!(s, expected);
+    }
+
     // spec: EXEC-AMD64-1
     #[test]
     fn lea_uses_full_rip_and_64_or_32_bit_address_arithmetic() {
@@ -886,7 +922,6 @@ mod tests {
             &[0x48, 0xf7, 0xe8][..],
             &[0x48, 0x6b, 0xc0, 7],
             &[0x48, 0x0f, 0xaf, 0x00],
-            &[0x48, 0x63, 0x00],
             &[0x63, 0xc0],
             &[0x0f, 0x9c, 0x00],
             &[0x0f, 0x92, 0x00],
