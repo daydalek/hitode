@@ -56,6 +56,7 @@ pub struct ConsoleLayout<'a> {
     pub entry: u64,
     /// Initially committed guest stack range, with unmapped reserve below it.
     pub stack: Range<u64>,
+    stack_reserve_low: u64,
     pub rsp: u64,
 }
 
@@ -181,6 +182,7 @@ impl Executable {
         let mut state = ScalarState::new(layout.entry);
         const RSP: usize = 4;
         state.regs[RSP] = layout.rsp;
+        let mut committed_low = layout.stack.start;
 
         let finish = |stop, instructions| {
             Ok(ConsoleResult {
@@ -193,6 +195,7 @@ impl Executable {
             if started.elapsed() >= limit {
                 return finish(ConsoleStop::TimeLimit, instructions - 1);
             }
+            let previous_rsp = state.regs[RSP];
             let step = state.step(&mut memory).map_err(runtime_error)?;
             if state.rip == ROOT_RETURN {
                 if step != ScalarStep::Returned || state.regs[RSP] != layout.rsp + 8 {
@@ -201,6 +204,20 @@ impl Executable {
                     ));
                 }
                 return finish(ConsoleStop::GuestExit(state.regs[0] as u32), instructions);
+            }
+            // A completed stack-pointer decrement may open one reserved page.
+            // Existing data accesses are never retried to grow the stack.
+            let rsp = state.regs[RSP];
+            if rsp < committed_low
+                && (committed_low..layout.stack.end).contains(&previous_rsp)
+                && let Some(adjacent) = committed_low.checked_sub(PAGE)
+                && rsp >= adjacent
+                && adjacent >= layout.stack_reserve_low
+            {
+                memory
+                    .map_zeroed(adjacent, PAGE, map_write)
+                    .map_err(runtime_error)?;
+                committed_low = adjacent;
             }
         }
         finish(ConsoleStop::InstructionLimit, retire_limit)
@@ -220,7 +237,8 @@ impl Executable {
         if commit > reserve {
             return Err(unsupported("AMD64 stack commit exceeds its reserve"));
         }
-        let stack_guard = STACK_TOP - reserve - PAGE;
+        let stack_reserve_low = STACK_TOP - reserve;
+        let stack_guard = stack_reserve_low - PAGE;
         let base = h.image_base;
         let size = u64::from(image.mapped_size());
         if base < PAGE
@@ -249,6 +267,7 @@ impl Executable {
             entry: base + u64::from(h.entry_rva),
             image,
             stack: STACK_TOP - commit..STACK_TOP,
+            stack_reserve_low,
             rsp: STACK_TOP - ENTRY_FRAME,
         })
     }
@@ -436,6 +455,38 @@ mod tests {
                 },
             );
         }
+    }
+
+    // spec: EXEC-AMD64-18
+    #[test]
+    fn completed_stack_decrement_commits_one_reserved_page_for_local_values() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0x48, 0x81, 0xec, 0x48, 0x10, 0, 0, // sub rsp, 4168
+                0x48, 0xc7, 0x04, 0x24, 26, 0, 0, 0, // mov qword [rsp], 26
+                0x8b, 0x04, 0x24, // mov eax, [rsp]
+                0x48, 0x81, 0xc4, 0x48, 0x10, 0, 0,    // add rsp, 4168
+                0xc3, // ret
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.console_layout().unwrap().stack,
+            STACK_TOP - PAGE..STACK_TOP
+        );
+        assert_eq!(
+            exe.run_console(Duration::from_secs(1)).unwrap(),
+            ConsoleResult {
+                stop: ConsoleStop::GuestExit(26),
+                instructions: 5,
+                entry: BASE + 0x1000,
+            }
+        );
     }
 
     #[test]

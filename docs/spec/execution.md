@@ -157,6 +157,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: The console report MUST distinguish wall-time exhaustion from instruction exhaustion. A limit report MUST carry the number of retired guest instructions and no guest exit code. The command MUST exit nonzero on either limit.
 **Verification**: Test
 
+### EXEC-AMD64-18 Adjacent reserved stack page
+
+**Rule**: A completed step moving RSP from the committed stack into the adjacent lower reserved page MUST commit only that page. The new page MUST be zeroed, readable, writable and nonexecutable. A failed step MUST NOT grow the stack.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
