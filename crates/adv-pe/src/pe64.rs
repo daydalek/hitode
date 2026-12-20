@@ -1,4 +1,6 @@
-use crate::{CoffHeader, DataDir, PeError, Result, Section, le16, le32, parse_dirs};
+use crate::{
+    CoffHeader, DataDir, PeError, Result, Section, file_flags, le16, le32, parse_dirs, reserve, scn,
+};
 
 /// AMD64 PE32+ headers. Image addresses and allocation sizes are 64-bit; all
 /// relative virtual addresses, section sizes, and directory entries remain 32-bit.
@@ -22,6 +24,7 @@ pub struct Pe64Headers {
     pub nt_headers: u32,
     pub dirs: [DataDir; 16],
     pub sections: Vec<Section>,
+    section_table_end: usize,
 }
 
 impl Pe64Headers {
@@ -65,6 +68,157 @@ impl Pe64Headers {
             nt_headers: header.nt_headers,
             dirs: parse_dirs(&oh[FIXED_SIZE..], le32(oh, 108)?)?,
             sections: header.sections(file, opt_end)?,
+            section_table_end: header.section_table_end(opt_end)?,
         })
+    }
+}
+
+const PAGE: u32 = 0x1000;
+
+fn round_page(size: u32) -> Result<u32> {
+    size.checked_next_multiple_of(PAGE)
+        .ok_or_else(|| PeError::Malformed("PE32+ page extent overflows".into()))
+}
+
+/// One nonoverlapping virtual range. Copy the initialized data to its start and
+/// zero the remaining bytes. Guest mapping and protection belong to the loader.
+#[derive(Clone, Copy, Debug)]
+pub struct Pe64Region<'a> {
+    pub rva: u32,
+    pub virtual_size: u32,
+    pub characteristics: u32,
+    pub data: &'a [u8],
+}
+
+/// A checked, sparse AMD64 image layout. The only owned allocations are metadata;
+/// section data borrows the input, and neither BSS nor gaps allocate host buffers.
+#[derive(Debug)]
+pub struct Pe64Image<'a> {
+    headers: Pe64Headers,
+    mapped_size: u32,
+    regions: Vec<Pe64Region<'a>>,
+}
+
+impl<'a> Pe64Image<'a> {
+    /// Build the preferred-base layout, without applying fixups or resolving imports.
+    pub fn parse(file: &'a [u8]) -> Result<Self> {
+        let headers = Pe64Headers::parse(file)?;
+        let mapped_size = round_page(headers.size_of_image)?;
+        headers
+            .image_base
+            .checked_add(u64::from(mapped_size))
+            .ok_or_else(|| PeError::Malformed("PE32+ mapped address range overflows".into()))?;
+        let page_sections = headers.section_alignment >= PAGE;
+        let extent = |size| {
+            if page_sections {
+                round_page(size)
+            } else {
+                Ok(size)
+            }
+        };
+
+        let header_len = headers.size_of_headers as usize;
+        let header_data = file
+            .get(..header_len)
+            .filter(|bytes| bytes.len() >= headers.section_table_end)
+            .ok_or_else(|| PeError::Malformed("PE32+ mapped headers are truncated".into()))?;
+        let mut regions = Vec::new();
+        reserve(&mut regions, headers.sections.len() + 1)?;
+        regions.push(Pe64Region {
+            rva: 0,
+            virtual_size: extent(headers.size_of_headers)?,
+            characteristics: scn::MEM_READ,
+            data: header_data,
+        });
+        for s in &headers.sections {
+            let virtual_size = extent(s.mem_size())?;
+            if virtual_size == 0 {
+                continue;
+            }
+            if page_sections && !s.virtual_address.is_multiple_of(PAGE) {
+                return Err(PeError::Malformed(format!(
+                    "section {} is not page-aligned",
+                    s.name
+                )));
+            }
+            let data = if s.raw_size == 0 {
+                &[][..]
+            } else {
+                let start = s.raw_offset as usize;
+                let data = start
+                    .checked_add(s.raw_size as usize)
+                    .and_then(|end| file.get(start..end))
+                    .ok_or_else(|| {
+                        PeError::Malformed(format!("section {} raw data truncated", s.name))
+                    })?;
+                // Like PE32, retain raw padding in the final virtual page
+                // without allowing excess raw pages to overwrite another section.
+                &data[..data.len().min(virtual_size as usize)]
+            };
+            regions.push(Pe64Region {
+                rva: s.virtual_address,
+                virtual_size,
+                characteristics: s.characteristics,
+                data,
+            });
+        }
+
+        regions.sort_unstable_by_key(|region| region.rva);
+        let mut previous_end = 0;
+        for region in &regions {
+            let end = region
+                .rva
+                .checked_add(region.virtual_size)
+                .filter(|&end| end <= mapped_size && region.rva >= previous_end)
+                .ok_or_else(|| {
+                    PeError::Malformed("overlapping or out-of-image PE32+ region".into())
+                })?;
+            previous_end = end;
+        }
+        Ok(Self {
+            headers,
+            mapped_size,
+            regions,
+        })
+    }
+
+    pub fn headers(&self) -> &Pe64Headers {
+        &self.headers
+    }
+
+    pub fn mapped_size(&self) -> u32 {
+        self.mapped_size
+    }
+
+    pub fn regions(&self) -> &[Pe64Region<'a>] {
+        &self.regions
+    }
+
+    pub fn is_dll(&self) -> bool {
+        self.headers.characteristics & file_flags::DLL != 0
+    }
+
+    /// Read a range fully contained in one image region, including its zero-filled tail.
+    /// A failed read leaves the destination unchanged.
+    pub fn read(&self, rva: u32, out: &mut [u8]) -> Result<()> {
+        let len = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let end = rva
+            .checked_add(len)
+            .filter(|_| len as usize == out.len())
+            .ok_or(PeError::OutOfImage { rva, len })?;
+        let index = self.regions.partition_point(|region| region.rva <= rva);
+        let region = index
+            .checked_sub(1)
+            .and_then(|index| self.regions.get(index))
+            .filter(|region| end <= region.rva + region.virtual_size)
+            .ok_or(PeError::OutOfImage { rva, len })?;
+        let data = region
+            .data
+            .get((rva - region.rva) as usize..)
+            .unwrap_or_default();
+        let initialized = out.len().min(data.len());
+        out[..initialized].copy_from_slice(&data[..initialized]);
+        out[initialized..].fill(0);
+        Ok(())
     }
 }

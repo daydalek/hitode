@@ -12,7 +12,7 @@ pub mod write;
 
 use thiserror::Error;
 
-pub use pe64::Pe64Headers;
+pub use pe64::{Pe64Headers, Pe64Image, Pe64Region};
 pub use resource::{ResId, ResourceData, ResourceDir, ResourceEntry, ResourceLeaf, ResourceNode};
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -352,12 +352,15 @@ impl CoffHeader {
             .ok_or_else(|| PeError::Malformed("optional header range overflows".into()))
     }
 
-    fn sections(&self, file: &[u8], start: usize) -> Result<Vec<Section>> {
-        let end = self
-            .nsections
+    fn section_table_end(&self, start: usize) -> Result<usize> {
+        self.nsections
             .checked_mul(40)
             .and_then(|size| start.checked_add(size))
-            .ok_or_else(|| PeError::Malformed("section table range overflows".into()))?;
+            .ok_or_else(|| PeError::Malformed("section table range overflows".into()))
+    }
+
+    fn sections(&self, file: &[u8], start: usize) -> Result<Vec<Section>> {
+        let end = self.section_table_end(start)?;
         let table = if self.nsections == 0 {
             &[][..]
         } else {

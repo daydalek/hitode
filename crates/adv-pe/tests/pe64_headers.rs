@@ -1,6 +1,6 @@
 //! Authored PE32+ headers and section metadata; no third-party executable bytes.
 
-use adv_pe::{DataDir, Pe, Pe64Headers, PeError, dir, scn};
+use adv_pe::{DataDir, Pe, Pe64Headers, Pe64Image, PeError, dir, scn};
 
 const NT: usize = 0x80;
 const OH: usize = NT + 24;
@@ -151,4 +151,56 @@ fn rejects_empty_or_wrapping_image_ranges() {
     field(&mut file, OH + 24, 0x1_4000_0000u64.to_le_bytes());
     field(&mut file, OH + 56, 0u32.to_le_bytes());
     assert!(Pe64Headers::parse(&file).is_err());
+}
+
+#[test]
+fn preferred_layout_borrows_data_and_does_not_allocate_virtual_tails() {
+    let mut file = headers();
+    file[0x230] = 0x5a; // Raw padding in the final text page is preserved.
+    let bss = SECTION + 40;
+    field(&mut file, NT + 6, 2u16.to_le_bytes());
+    field(&mut file, OH + 56, 0x4010_1000u32.to_le_bytes());
+    field(&mut file, bss, *b".bss\0\0\0\0");
+    field(&mut file, bss + 8, 0x4000_0010u32.to_le_bytes());
+    field(&mut file, bss + 12, 0x10_0000u32.to_le_bytes());
+    field(
+        &mut file,
+        bss + 36,
+        (scn::MEM_READ | scn::MEM_WRITE).to_le_bytes(),
+    );
+
+    let image = Pe64Image::parse(&file).unwrap();
+    assert_eq!(image.headers().image_base, 0x1_4000_0000);
+    assert_eq!(image.mapped_size(), 0x4010_1000);
+    assert!(!image.is_dll());
+    let [head, text, zero] = image.regions() else {
+        panic!("expected headers, text, and BSS");
+    };
+    assert_eq!((head.rva, head.characteristics), (0, scn::MEM_READ));
+    assert_eq!(text.data.as_ptr(), file[0x200..].as_ptr());
+    assert_eq!(
+        (text.rva, text.virtual_size, text.data[0x30]),
+        (0x1000, 0x1000, 0x5a)
+    );
+    assert_eq!(zero.rva, 0x10_0000);
+    assert_eq!(zero.virtual_size, 0x4000_1000);
+    assert!(zero.data.is_empty());
+    let mut read = [0xff; 4];
+    image.read(0x1030, &mut read).unwrap();
+    assert_eq!(read, [0x5a, 0, 0, 0]);
+    image.read(0x4010_0ffc, &mut read).unwrap();
+    assert_eq!(read, [0; 4]);
+    assert!(image.read(0x2000, &mut read).is_err()); // Unmapped gap.
+    assert_eq!(read, [0; 4]);
+}
+
+#[test]
+fn preferred_layout_rejects_missing_raw_bytes_and_invalid_virtual_extents() {
+    let mut file = headers();
+    assert!(Pe64Image::parse(&file[..0x3ff]).is_err());
+    assert!(Pe64Image::parse(&file[..SECTION + 40]).is_err());
+    for rva in [0u32, 0x1100, 0x3000, 0xffff_f000] {
+        field(&mut file, SECTION + 12, rva.to_le_bytes());
+        assert!(Pe64Image::parse(&file).is_err(), "RVA {rva:#x}");
+    }
 }
