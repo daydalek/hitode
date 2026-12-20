@@ -1,6 +1,6 @@
 use crate::{
-    CoffHeader, DataDir, Import, ImportModule, ImportName, PeError, Result, Section, add, dir,
-    file_flags, le16, le32, parse_dirs, reserve, scn,
+    CoffHeader, DataDir, Export, ExportTarget, Import, ImportModule, ImportName, PeError, Result,
+    Section, add, dir, file_flags, le16, le32, parse_dirs, reserve, scn,
 };
 
 /// AMD64 PE32+ headers. Image addresses and allocation sizes are 64-bit; all
@@ -258,7 +258,7 @@ impl<'a> Pe64Image<'a> {
         let mut modules = Vec::new();
         loop {
             let mut desc = [0; 20];
-            charge_imports(&mut budget, desc.len())?;
+            charge_metadata(&mut budget, desc.len())?;
             self.read(rva, &mut desc)?;
             if desc == [0; 20] {
                 return Ok(modules);
@@ -269,7 +269,7 @@ impl<'a> Pe64Image<'a> {
                     "PE32+ import descriptor omits its name or IAT".into(),
                 ));
             }
-            let dll = self.import_string(name, &mut budget)?;
+            let dll = self.symbol_string(name, &mut budget)?;
             let imports =
                 self.import_thunks(if lookup == 0 { iat } else { lookup }, iat, &mut budget)?;
             reserve(&mut modules, 1)?;
@@ -287,7 +287,7 @@ impl<'a> Pe64Image<'a> {
         let mut imports = Vec::new();
         loop {
             let mut bytes = [0; 8];
-            charge_imports(budget, bytes.len())?;
+            charge_metadata(budget, bytes.len())?;
             self.read(lookup, &mut bytes)?;
             let value = u64::from_le_bytes(bytes);
             if value == 0 {
@@ -309,7 +309,7 @@ impl<'a> Pe64Image<'a> {
                 self.read(rva, &mut hint)?;
                 ImportName::Name {
                     hint: u16::from_le_bytes(hint),
-                    name: self.import_string(add(rva, 2)?, budget)?,
+                    name: self.symbol_string(add(rva, 2)?, budget)?,
                 }
             };
             reserve(&mut imports, 1)?;
@@ -319,7 +319,7 @@ impl<'a> Pe64Image<'a> {
         }
     }
 
-    fn import_string(&self, rva: u32, budget: &mut usize) -> Result<String> {
+    fn symbol_string(&self, rva: u32, budget: &mut usize) -> Result<String> {
         let (region, offset) = self.locate(rva, 1)?;
         let data = region.data.get(offset..).unwrap_or_default();
         let search = &data[..data.len().min(*budget)];
@@ -330,14 +330,113 @@ impl<'a> Pe64Image<'a> {
             data.len()
         } else {
             return Err(PeError::Malformed(
-                "unterminated or oversized PE32+ import name".into(),
+                "unterminated or oversized PE32+ symbol name".into(),
             ));
         };
         if end == 0 {
-            return Err(PeError::Malformed("empty PE32+ import name".into()));
+            return Err(PeError::Malformed("empty PE32+ symbol name".into()));
         }
-        charge_imports(budget, end + 1)?;
+        charge_metadata(budget, end + 1)?;
         Ok(String::from_utf8_lossy(&data[..end]).into_owned())
+    }
+
+    /// Decode named and ordinal-only exports. Forwarders are reported as strings,
+    /// not resolved; an RVA may name data rather than executable instructions.
+    pub fn exports(&self) -> Result<Vec<Export>> {
+        let directory = self.headers.dirs[dir::EXPORT];
+        if directory.rva == 0 && directory.size == 0 {
+            return Ok(Vec::new());
+        }
+        if directory.rva == 0 || directory.size < 40 {
+            return Err(PeError::Malformed("invalid PE32+ export directory".into()));
+        }
+        let export = self.initialized_bytes(directory.rva, directory.size)?;
+        let (base, nfuncs, nnames) = (le32(export, 16)?, le32(export, 20)?, le32(export, 24)?);
+        if nfuncs != 0 {
+            u16::try_from(add(base, nfuncs - 1)?)
+                .map_err(|_| PeError::Malformed("PE32+ export ordinal exceeds u16".into()))?;
+        }
+        let table = |rva, count: u32, width| {
+            if count == 0 {
+                return Ok(&[][..]);
+            }
+            if rva == 0 {
+                return Err(PeError::Malformed("missing PE32+ export array RVA".into()));
+            }
+            let size = count
+                .checked_mul(width)
+                .ok_or_else(|| PeError::Malformed("PE32+ export array size overflows".into()))?;
+            self.initialized_bytes(rva, size)
+        };
+        let funcs = table(le32(export, 28)?, nfuncs, 4)?.as_chunks::<4>().0;
+        let names = table(le32(export, 32)?, nnames, 4)?.as_chunks::<4>().0;
+        let ords = table(le32(export, 36)?, nnames, 2)?.as_chunks::<2>().0;
+        let mut budget = 16 * 1024 * 1024;
+        let target = |rva: u32, budget: &mut usize| {
+            if let Some(offset) = rva
+                .checked_sub(directory.rva)
+                .filter(|&offset| offset < directory.size)
+            {
+                let data = &export[offset as usize..];
+                let end = data[..data.len().min(*budget)]
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .filter(|end| *end != 0)
+                    .ok_or_else(|| {
+                        PeError::Malformed("empty or unterminated PE32+ forwarder".into())
+                    })?;
+                charge_metadata(budget, end + 1)?;
+                Ok(ExportTarget::Forwarder(
+                    String::from_utf8_lossy(&data[..end]).into_owned(),
+                ))
+            } else {
+                self.locate(rva, 1)?;
+                Ok(ExportTarget::Rva(rva))
+            }
+        };
+        let mut named = Vec::new();
+        reserve(&mut named, funcs.len())?;
+        named.resize(funcs.len(), false);
+        let mut out: Vec<Export> = Vec::new();
+        for (&name_rva, &idx) in names.iter().zip(ords) {
+            charge_metadata(&mut budget, 6)?;
+            let idx = usize::from(u16::from_le_bytes(idx));
+            let rva = funcs
+                .get(idx)
+                .copied()
+                .map(u32::from_le_bytes)
+                .filter(|&rva| rva != 0)
+                .ok_or_else(|| PeError::Malformed("PE32+ name has no export target".into()))?;
+            let name = self.symbol_string(u32::from_le_bytes(name_rva), &mut budget)?;
+            if out
+                .last()
+                .and_then(|entry| entry.name.as_ref())
+                .is_some_and(|last| last >= &name)
+            {
+                return Err(PeError::Malformed(
+                    "unsorted or duplicate PE32+ export name".into(),
+                ));
+            }
+            reserve(&mut out, 1)?;
+            out.push(Export {
+                ordinal: (base + idx as u32) as u16,
+                name: Some(name),
+                target: target(rva, &mut budget)?,
+            });
+            named[idx] = true;
+        }
+        for (idx, (&rva, was_named)) in funcs.iter().zip(named).enumerate() {
+            let rva = u32::from_le_bytes(rva);
+            if rva != 0 && !was_named {
+                reserve(&mut out, 1)?;
+                out.push(Export {
+                    ordinal: (base + idx as u32) as u16,
+                    name: None,
+                    target: target(rva, &mut budget)?,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Read static TLS metadata without installing a thread slot or running callbacks.
@@ -554,9 +653,9 @@ impl<'a> Pe64Image<'a> {
 
 // Repeated descriptors can point at the same names and thunks. Count decoded
 // bytes as well as bounding each source extent, so reuse cannot multiply work.
-fn charge_imports(budget: &mut usize, bytes: usize) -> Result<()> {
+fn charge_metadata(budget: &mut usize, bytes: usize) -> Result<()> {
     *budget = budget
         .checked_sub(bytes)
-        .ok_or_else(|| PeError::Malformed("PE32+ import read budget exceeded".into()))?;
+        .ok_or_else(|| PeError::Malformed("PE32+ symbol read budget exceeded".into()))?;
     Ok(())
 }

@@ -473,3 +473,70 @@ fn runtime_function_records_require_sorted_complete_mapped_extents() {
         );
     }
 }
+
+fn export_headers() -> Vec<u8> {
+    let mut file = headers();
+    let dir = OH + 112 + 8 * dir::EXPORT;
+    field(&mut file, dir, 0x1100u32.to_le_bytes());
+    field(&mut file, dir + 4, 0x100u32.to_le_bytes());
+    for (off, value) in [
+        (0x310, 7u32),
+        (0x314, 4),
+        (0x318, 3),
+        (0x31c, 0x1130),
+        (0x320, 0x1150),
+        (0x324, 0x1160),
+        (0x330, 0x1010),
+        (0x334, 0x1020),
+        (0x338, 0x1180),
+        (0x350, 0x11a0),
+        (0x354, 0x11b0),
+        (0x358, 0x11c0),
+    ] {
+        field(&mut file, off, value.to_le_bytes());
+    }
+    field(&mut file, 0x364, 2u16.to_le_bytes());
+    field(&mut file, 0x380, *b"other.func\0");
+    field(&mut file, 0x3a0, *b"Alias\0");
+    field(&mut file, 0x3b0, *b"Entry\0");
+    field(&mut file, 0x3c0, *b"Forwarded\0");
+    file
+}
+
+#[test]
+fn exports_preserve_aliases_holes_ordinal_only_and_forwarders() {
+    use adv_pe::ExportTarget::{Forwarder, Rva};
+
+    let file = export_headers();
+    let exports = Pe64Image::parse(&file).unwrap().exports().unwrap();
+    let labels: Vec<_> = exports
+        .iter()
+        .map(|e| (e.ordinal, e.name.as_deref()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            (7, Some("Alias")),
+            (7, Some("Entry")),
+            (9, Some("Forwarded")),
+            (8, None)
+        ]
+    );
+    assert_eq!(exports[0].target, Rva(0x1010));
+    assert_eq!(exports[1].target, Rva(0x1010));
+    assert_eq!(exports[2].target, Forwarder("other.func".into()));
+    assert_eq!(exports[3].target, Rva(0x1020));
+}
+
+#[test]
+fn exports_validate_bounds_and_do_not_confuse_forwarders_with_code() {
+    let mut file = export_headers();
+    field(&mut file, 0x364, 4u16.to_le_bytes());
+    assert!(Pe64Image::parse(&file).unwrap().exports().is_err());
+    field(&mut file, 0x364, 2u16.to_le_bytes());
+    field(&mut file, 0x330, 0x2000u32.to_le_bytes());
+    assert!(Pe64Image::parse(&file).unwrap().exports().is_err());
+    field(&mut file, 0x330, 0x1010u32.to_le_bytes());
+    field(&mut file, OH + 116 + 8 * dir::EXPORT, 0x88u32.to_le_bytes());
+    assert!(Pe64Image::parse(&file).unwrap().exports().is_err());
+}
