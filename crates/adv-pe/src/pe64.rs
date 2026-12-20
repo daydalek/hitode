@@ -44,9 +44,7 @@ impl Pe64Headers {
         if le16(oh, 0)? != 0x20b {
             return Err(PeError::Malformed("optional header is not PE32+".into()));
         }
-        // These reads are confined to the fixed prefix checked above.
-        let wide = |off: usize| u64::from_le_bytes(oh[off..off + 8].try_into().unwrap());
-        let image_base = wide(24);
+        let image_base = le64(oh, 24)?;
         let size_of_image = le32(oh, 56)?;
         if size_of_image == 0 || image_base.checked_add(u64::from(size_of_image)).is_none() {
             return Err(PeError::Malformed("invalid PE32+ image range".into()));
@@ -62,16 +60,27 @@ impl Pe64Headers {
             file_alignment: le32(oh, 36)?,
             subsystem: le16(oh, 68)?,
             dll_characteristics: le16(oh, 70)?,
-            stack_reserve: wide(72),
-            stack_commit: wide(80),
-            heap_reserve: wide(88),
-            heap_commit: wide(96),
+            stack_reserve: le64(oh, 72)?,
+            stack_commit: le64(oh, 80)?,
+            heap_reserve: le64(oh, 88)?,
+            heap_commit: le64(oh, 96)?,
             nt_headers: header.nt_headers,
             dirs: parse_dirs(&oh[FIXED_SIZE..], le32(oh, 108)?)?,
             sections: header.sections(file, opt_end)?,
             section_table_end: header.section_table_end(opt_end)?,
         })
     }
+}
+
+fn le64(bytes: &[u8], off: usize) -> Result<u64> {
+    bytes
+        .get(off..)
+        .and_then(<[u8]>::first_chunk::<8>)
+        .map(|word| u64::from_le_bytes(*word))
+        .ok_or(PeError::OutOfImage {
+            rva: off as u32,
+            len: 8,
+        })
 }
 
 const PAGE: u32 = 0x1000;
@@ -91,6 +100,18 @@ pub struct Pe64Region<'a> {
     pub virtual_size: u32,
     pub characteristics: u32,
     pub data: &'a [u8],
+}
+
+/// Static TLS metadata from an AMD64 image at its preferred base.
+/// Raw template end is exclusive. All address fields are guest VAs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pe64Tls {
+    pub raw_start_va: u64,
+    pub raw_end_va: u64,
+    pub index_va: u64,
+    pub callbacks_va: u64,
+    pub zero_fill: u32,
+    pub characteristics: u32,
 }
 
 /// One 64-bit write for a rebased image, relative to the mapped base.
@@ -308,6 +329,73 @@ impl<'a> Pe64Image<'a> {
         }
         charge_imports(budget, end + 1)?;
         Ok(String::from_utf8_lossy(&data[..end]).into_owned())
+    }
+
+    /// Read static TLS metadata without installing a thread slot or running callbacks.
+    pub fn tls(&self) -> Result<Option<Pe64Tls>> {
+        let directory = self.headers.dirs[dir::TLS];
+        if directory.rva == 0 {
+            return if directory.size == 0 {
+                Ok(None)
+            } else {
+                Err(PeError::Malformed("PE32+ TLS directory has no RVA".into()))
+            };
+        }
+        let mut raw = [0; 40];
+        self.read(directory.rva, &mut raw)?;
+        let tls = Pe64Tls {
+            raw_start_va: le64(&raw, 0)?,
+            raw_end_va: le64(&raw, 8)?,
+            index_va: le64(&raw, 16)?,
+            callbacks_va: le64(&raw, 24)?,
+            zero_fill: le32(&raw, 32)?,
+            characteristics: le32(&raw, 36)?,
+        };
+        match (tls.raw_start_va, tls.raw_end_va) {
+            (0, 0) => (),
+            (start, end) => {
+                let start = self.preferred_rva(start)?;
+                let end = self.preferred_rva(end)?;
+                let len = end
+                    .checked_sub(start)
+                    .ok_or_else(|| PeError::Malformed("reversed PE32+ TLS template".into()))?;
+                self.locate(start, len)?;
+            }
+        }
+        if tls.index_va != 0 {
+            self.locate(self.preferred_rva(tls.index_va)?, 4)?;
+        }
+        Ok(Some(tls))
+    }
+
+    /// Read the null-terminated static TLS callback addresses at the preferred base.
+    pub fn tls_callbacks(&self, tls: &Pe64Tls) -> Result<Vec<u64>> {
+        if tls.callbacks_va == 0 {
+            return Ok(Vec::new());
+        }
+        let mut rva = self.preferred_rva(tls.callbacks_va)?;
+        let mut callbacks = Vec::new();
+        loop {
+            let mut raw = [0; 8];
+            self.read(rva, &mut raw)?;
+            let callback = u64::from_le_bytes(raw);
+            if callback == 0 {
+                return Ok(callbacks);
+            }
+            if callbacks.len() == 65_536 {
+                return Err(PeError::Malformed("too many PE32+ TLS callbacks".into()));
+            }
+            self.locate(self.preferred_rva(callback)?, 1)?;
+            reserve(&mut callbacks, 1)?;
+            callbacks.push(callback);
+            rva = add(rva, raw.len() as u32)?;
+        }
+    }
+
+    fn preferred_rva(&self, va: u64) -> Result<u32> {
+        va.checked_sub(self.headers.image_base)
+            .and_then(|rva| u32::try_from(rva).ok())
+            .ok_or_else(|| PeError::Malformed(format!("VA {va:#x} outside PE32+ image")))
     }
 
     /// Plan the DIR64 fixups and mapped ImageBase update for a different load address.

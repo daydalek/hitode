@@ -343,3 +343,73 @@ fn imports_reject_wide_named_rvas_reserved_ordinal_bits_and_unmapped_slots() {
         assert!(Pe64Image::parse(&file).unwrap().imports().is_err());
     }
 }
+
+const TLS_BASE: u64 = 0x1_4000_0000;
+
+fn tls_headers() -> Vec<u8> {
+    let mut file = headers();
+    let dir = OH + 112 + 8 * dir::TLS;
+    field(&mut file, dir, 0x1180u32.to_le_bytes());
+    field(&mut file, dir + 4, 40u32.to_le_bytes());
+    field(&mut file, 0x380, (TLS_BASE + 0x1120).to_le_bytes());
+    field(&mut file, 0x388, (TLS_BASE + 0x1124).to_le_bytes());
+    field(&mut file, 0x390, (TLS_BASE + 0x1150).to_le_bytes());
+    field(&mut file, 0x398, (TLS_BASE + 0x1160).to_le_bytes());
+    field(&mut file, 0x3a0, 32u32.to_le_bytes());
+    field(&mut file, 0x3a4, 0x0050_0000u32.to_le_bytes());
+    field(&mut file, 0x360, (TLS_BASE + 0x1010).to_le_bytes());
+    field(&mut file, 0x368, (TLS_BASE + 0x1030).to_le_bytes());
+    file
+}
+
+#[test]
+fn tls_keeps_wide_addresses_and_callback_order() {
+    let file = tls_headers();
+    let image = Pe64Image::parse(&file).unwrap();
+    let tls = image.tls().unwrap().unwrap();
+    assert_eq!(
+        tls,
+        adv_pe::Pe64Tls {
+            raw_start_va: TLS_BASE + 0x1120,
+            raw_end_va: TLS_BASE + 0x1124,
+            index_va: TLS_BASE + 0x1150,
+            callbacks_va: TLS_BASE + 0x1160,
+            zero_fill: 32,
+            characteristics: 0x0050_0000,
+        }
+    );
+    assert_eq!(
+        image.tls_callbacks(&tls).unwrap(),
+        [TLS_BASE + 0x1010, TLS_BASE + 0x1030]
+    );
+
+    let mut empty = file;
+    field(&mut empty, 0x398, 0u64.to_le_bytes());
+    let image = Pe64Image::parse(&empty).unwrap();
+    assert!(
+        image
+            .tls_callbacks(&image.tls().unwrap().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn tls_checks_template_index_and_callback_list_boundaries() {
+    let mut file = tls_headers();
+    field(&mut file, 0x388, (TLS_BASE + 0x1110).to_le_bytes());
+    assert!(Pe64Image::parse(&file).unwrap().tls().is_err());
+    field(&mut file, 0x388, (TLS_BASE + 0x1124).to_le_bytes());
+    field(&mut file, 0x390, 0x4000_1150u64.to_le_bytes());
+    assert!(Pe64Image::parse(&file).unwrap().tls().is_err());
+    field(&mut file, 0x390, (TLS_BASE + 0x1150).to_le_bytes());
+
+    // A final non-null callback occupying the last eight bytes cannot read
+    // its terminator in the following unmapped gap.
+    file.resize(0x1200, 0);
+    field(&mut file, SECTION + 16, 0x1000u32.to_le_bytes());
+    field(&mut file, 0x398, (TLS_BASE + 0x1ff8).to_le_bytes());
+    field(&mut file, 0x11f8, (TLS_BASE + 0x1010).to_le_bytes());
+    let image = Pe64Image::parse(&file).unwrap();
+    assert!(image.tls_callbacks(&image.tls().unwrap().unwrap()).is_err());
+}
