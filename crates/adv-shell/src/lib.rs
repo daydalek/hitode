@@ -51,11 +51,13 @@ pub mod overlay;
 mod performance;
 mod performance_hint;
 pub mod radial;
+#[cfg(host_view)]
 mod record;
 #[cfg(host_view)]
 mod session;
 #[cfg(host_view)]
 mod text_log;
+#[cfg(host_view)]
 mod text_probes;
 
 pub mod window;
@@ -70,8 +72,10 @@ pub struct Finished {
     pub exit_code: u8,
     pub summary: adv_report::RunSummary,
     /// What a script wrote to the registry (WINE-SES-11).
+    #[cfg(host_view)]
     pub registry: Option<adv_runtime::wine::session::RegistryReport>,
     /// Portable save locations observed during the run (WINE-SES-16).
+    #[cfg(host_view)]
     pub saves: Option<adv_runtime::wine::session::SaveObservation>,
     /// Font families the game asked for that nothing installed provides,
     /// for the player to supply; never part of a report.
@@ -85,6 +89,7 @@ pub struct RunError {
     pub message: String,
     pub summary: Box<adv_report::RunSummary>,
     /// Portable save locations observed before the error stopped execution.
+    #[cfg(host_view)]
     pub saves: Option<Box<adv_runtime::wine::session::SaveObservation>>,
 }
 
@@ -93,10 +98,12 @@ impl RunError {
         Self {
             message: message.into(),
             summary: Box::new(summary),
+            #[cfg(host_view)]
             saves: None,
         }
     }
 
+    #[cfg(host_view)]
     pub fn with_saves(
         mut self,
         saves: Option<adv_runtime::wine::session::SaveObservation>,
@@ -111,6 +118,7 @@ impl RunError {
         Self {
             message,
             summary,
+            #[cfg(host_view)]
             saves: None,
         }
     }
@@ -306,6 +314,7 @@ pub struct Options {
     pub debug: bool,
     frame_budget: bool,
     pub audio: bool,
+    #[cfg(host_view)]
     codec_kernels: adv_runtime::wine::codec::Mode,
     time_skip: bool,
 }
@@ -583,6 +592,7 @@ impl Options {
             debug: false,
             frame_budget: false,
             audio: false,
+            #[cfg(host_view)]
             codec_kernels: adv_runtime::wine::codec::Mode::Native,
             time_skip: true,
         }
@@ -694,6 +704,8 @@ impl Options {
                     }
                     options.row_workers = Some(workers);
                 }
+                #[cfg(not(host_view))]
+                "--codec-kernels" => return Err("--codec-kernels requires a Wine session".into()),
                 "--no-row-batching" => options.row_batching = false,
                 "--compile" => {
                     options.compile_strategy = match value()?.as_str() {
@@ -720,6 +732,7 @@ impl Options {
                 "--frame-budget" => options.frame_budget = true,
                 "--audio" => options.audio = true,
                 "--width" => options.width = value()?.parse().map_err(|_| "invalid width")?,
+                #[cfg(host_view)]
                 "--codec-kernels" => {
                     options.codec_kernels = match value()?.as_str() {
                         "guest" => adv_runtime::wine::codec::Mode::Guest,

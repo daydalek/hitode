@@ -168,6 +168,7 @@ pub(crate) struct Debugger {
     snapshot_baseline: HashMap<(u32, u32), [u64; 3]>,
     boundary_baseline: HashMap<(u32, usize), adv_runtime::NativeBodyCount>,
     boundary_snapshot_baseline: HashMap<(u32, usize), adv_runtime::NativeBodyCount>,
+    #[cfg(any(host_view, feature = "gpu"))]
     d3d9_baseline: HashMap<u32, adv_runtime::D3d9Counters>,
     /// The longest busy gap waiting for its snapshot, and when it ended.
     stall: Option<(u64, u64)>,
@@ -232,6 +233,7 @@ impl Debugger {
             },
             boundary_baseline: HashMap::new(),
             boundary_snapshot_baseline: HashMap::new(),
+            #[cfg(any(host_view, feature = "gpu"))]
             d3d9_baseline: HashMap::new(),
             slow_baseline: HashMap::new(),
             snapshot_baseline: HashMap::new(),
@@ -390,6 +392,7 @@ impl Debugger {
                 let table = self.boundary(runtime, args.first() == Some(&"reset"));
                 Ok(self.observed(table))
             }
+            #[cfg(any(host_view, feature = "gpu"))]
             "d3d9" => Ok(self.d3d9(
                 runtime,
                 args.first() == Some(&"reset"),
@@ -496,6 +499,7 @@ impl Debugger {
 
     /// D3D9 presents since the last `d3d9 reset`: why whole surfaces changed,
     /// how many executed clipped, and the flushes that ended frames early.
+    #[cfg(any(host_view, feature = "gpu"))]
     fn d3d9(
         &mut self,
         runtime: &impl DebugTarget<Backend = Cpu>,
