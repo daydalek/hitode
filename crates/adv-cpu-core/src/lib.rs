@@ -1,7 +1,10 @@
-//! Engine-neutral x86-32 execution core: architectural state, guest memory,
+//! Engine-neutral execution core: x86-32 architectural state, guest memory,
 //! the interpreter, exact floating point and the guest CPU interface
 //! ([`backend`]) the machine layer drives. Engines build on these modules;
 //! the hidden ones are engine-facing, not part of the host contract.
+//! The independent AMD64 scalar step is not a guest launcher.
+#[doc(hidden)]
+pub mod amd64;
 #[doc(hidden)]
 pub mod architecture;
 pub mod backend;

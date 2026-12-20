@@ -70,6 +70,18 @@ This is the behavior of processors that report FDP_EXCPTN_ONLY. Translated forms
 
 A product that rounds up to the smallest normal number therefore raises underflow only when it is tiny by that measure.
 
+## AMD64 scalar step
+
+### EXEC-AMD64-1 Move and effective address
+
+**Rule**: AMD64 scalar MOV and LEA MUST preserve flags and unaffected register bits. A 32-bit destination MUST zero its upper half. RIP-relative LEA MUST use the full next RIP under 64-bit addressing.
+**Verification**: Test
+
+### EXEC-AMD64-2 Uncommitted steps
+
+**Rule**: An incomplete, invalid or unsupported AMD64 scalar instruction MUST leave registers, flags and RIP unchanged.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
