@@ -137,6 +137,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Register SETL MUST write 1 when SF and OF differ and 0 otherwise. Register SETB MUST write 1 when CF is set and 0 otherwise. Both forms MUST preserve flags and unaffected register bits.
 **Verification**: Test
 
+### EXEC-AMD64-14 Register bit test
+
+**Rule**: Register TEST MUST set defined flags from the operand-width bitwise AND. Register TEST MUST preserve both operands and undefined flags.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

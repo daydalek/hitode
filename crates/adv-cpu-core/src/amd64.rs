@@ -122,6 +122,12 @@ impl ScalarState {
                 let (value, flags) = signed_multiply(left, right, dst.width(), self.rflags);
                 (Some(value), flags)
             }
+            M::Test if matches!(dst, Place::Register(_)) && insn.op1_kind() == OpKind::Register => {
+                let left = dst.read(self, None, unsupported)?;
+                let right = self.source(insn, 1, None)?;
+                let (_, flags) = arithmetic(M::And, left, right, dst.width(), self.rflags);
+                (None, flags)
+            }
             op @ (M::Add | M::Sub | M::And | M::Xor | M::Cmp | M::Rol) => {
                 let width = dst.width();
                 if op == M::Rol && width != 8 {
@@ -809,7 +815,32 @@ mod tests {
         }
     }
 
-    // spec: EXEC-AMD64-2 EXEC-AMD64-6 EXEC-AMD64-12 EXEC-AMD64-13
+    // spec: EXEC-AMD64-14
+    #[test]
+    fn register_test_sets_width_specific_flags_without_writing_operands() {
+        let cases: &[(&[u8], u64, u64, u64)] = &[
+            // test r8b/r8w/r8d/r8, r9b/r9w/r9d/r9
+            (&[0x45, 0x84, 0xc8], 0x1_0081, 0x2_0080, SF),
+            (&[0x66, 0x45, 0x85, 0xc8], 0x10000, 0x10001, ZF | PF),
+            (&[0x45, 0x85, 0xc8], 0x1_8000_0003, 0xffff_ffff, SF | PF),
+            (&[0x4d, 0x85, 0xc8], 1 << 63, u64::MAX, SF | PF),
+        ];
+        for &(bytes, left, right, expected) in cases {
+            let base = 0x1_1234_0000;
+            let mut s = ScalarState::new(base);
+            s.regs[8] = left;
+            s.regs[9] = right;
+            s.rflags = OF | CF | ZF | PF | SF | AF | 0x202;
+            let regs = s.regs;
+            s.step_scalar(bytes).unwrap();
+            assert_eq!(
+                (s.regs, s.rflags, s.rip),
+                (regs, expected | AF | 0x202, base + bytes.len() as u64)
+            );
+        }
+    }
+
+    // spec: EXEC-AMD64-2 EXEC-AMD64-6 EXEC-AMD64-12 EXEC-AMD64-13 EXEC-AMD64-14
     #[test]
     fn register_only_extensions_do_not_enable_other_forms() {
         let base = 0x1_1234_0000;
@@ -837,6 +868,8 @@ mod tests {
             &[0x63, 0xc0],
             &[0x0f, 0x9c, 0x00],
             &[0x0f, 0x92, 0x00],
+            &[0x48, 0x85, 0x00],
+            &[0x48, 0xa9, 0x01, 0, 0, 0],
         ] {
             memory.write(base, bytes).unwrap();
             assert!(matches!(
