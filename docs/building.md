@@ -137,6 +137,16 @@ bank and mixer. The authored `tests/probe/midi.c` and `tests/probe/dmusic.c` in
 `cargo test --release -p adv-runtime --test wine_midi --test wine_dmusic` with
 `ADV_WINE_DIST` set.
 
+### Wine64 loader components
+
+On x86_64 Linux with MinGW, Flex and Bison, use
+`tools/wine/build-ntdll64.sh WINE_SOURCE_ARCHIVE NEW_WORK_DIR` to build the
+AMD64 PE and ELF ntdll pair against the same Wine 11.0 source pin. It uses a
+fresh source tree without the i386 media patches and does not fetch inputs.
+The outputs under `NEW_WORK_DIR/components` use Wine's architecture-specific
+paths. This pair is for local loader checks, not a runnable Wine installation
+or a substitute for the i386 distribution.
+
 ## Tests
 
 ```sh
