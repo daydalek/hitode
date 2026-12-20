@@ -1,6 +1,6 @@
 //! The CLI boundary for a freestanding AMD64 console image, before Wine setup.
 use super::Options;
-use adv_runtime::win64::{Amd64Source, ConsoleExit};
+use adv_runtime::win64::{Amd64Source, ConsoleResult, ConsoleStop};
 use std::{
     fs::{File, Metadata, OpenOptions},
     io::{self, Seek, Write},
@@ -48,23 +48,36 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     let result = run_console(options, source);
     if let Some(report) = &mut report {
         match &result {
-            Ok(exit) => report.write(&format!(
-                concat!(
-                    "{{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
-                    "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":{},",
-                    "\"guest_entry\":{},\"instructions\":{}}}\n"
-                ),
-                exit.code, exit.entry, exit.instructions
-            )),
+            Ok(outcome) => report.write(&completed_report(*outcome)),
             Err(_) => report.write(FAILED),
         }
         .map_err(|e| e.to_string())?;
     }
     // Keep the full guest status in the report; the CLI status is eight bits.
-    result.map(|exit| Some(exit.code as u8))
+    match result?.stop {
+        ConsoleStop::GuestExit(code) => Ok(Some(code as u8)),
+        ConsoleStop::TimeLimit => Err("AMD64 guest reached the time limit".into()),
+        ConsoleStop::InstructionLimit => Err("AMD64 guest reached the instruction limit".into()),
+    }
 }
 
-fn run_console(options: &Options, source: Amd64Source) -> Result<ConsoleExit, String> {
+fn completed_report(outcome: ConsoleResult) -> String {
+    let (reason, exit) = match outcome.stop {
+        ConsoleStop::GuestExit(code) => ("guest_exit", code.to_string()),
+        ConsoleStop::TimeLimit => ("time_limit", "null".into()),
+        ConsoleStop::InstructionLimit => ("instruction_limit", "null".into()),
+    };
+    format!(
+        concat!(
+            "{{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
+            "\"stop_reason\":\"{}\",\"guest_exit_code\":{},",
+            "\"guest_entry\":{},\"instructions\":{}}}\n"
+        ),
+        reason, exit, outcome.entry, outcome.instructions
+    )
+}
+
+fn run_console(options: &Options, source: Amd64Source) -> Result<ConsoleResult, String> {
     if let Some(option) = &options.win64_unsupported_option {
         return Err(format!(
             "AMD64 freestanding console does not support {option}"
@@ -110,5 +123,35 @@ impl Report {
         self.0.set_len(0)?;
         self.0.rewind()?;
         self.0.write_all(contents.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: EXEC-AMD64-17
+    #[test]
+    fn budget_reports_have_no_guest_exit_and_keep_retired_count() {
+        for (stop, reason, instructions) in [
+            (ConsoleStop::TimeLimit, "time_limit", 0),
+            (ConsoleStop::InstructionLimit, "instruction_limit", 3),
+        ] {
+            assert_eq!(
+                completed_report(ConsoleResult {
+                    stop,
+                    instructions,
+                    entry: 16
+                }),
+                format!(
+                    concat!(
+                        "{{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
+                        "\"stop_reason\":\"{}\",\"guest_exit_code\":null,",
+                        "\"guest_entry\":16,\"instructions\":{}}}\n"
+                    ),
+                    reason, instructions
+                ),
+            );
+        }
     }
 }

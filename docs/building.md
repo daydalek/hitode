@@ -73,6 +73,10 @@ guest failure, not a passing probe. Keep the same PE hashes when comparing
 two runner builds, since compiler output can vary by toolchain.
 This optional check does not run in CI.
 
+The freestanding AMD64 console report distinguishes `time_limit` and
+`instruction_limit`. Each reports the instructions already retired, with
+`guest_exit_code` set to `null` and a nonzero host process status.
+
 `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` checks
 build-to-build guest outputs, not agreement with Windows. On a native
 AArch64 host `tools/cpu/arm64-check.sh REF` checks execution results with

@@ -59,10 +59,18 @@ pub struct ConsoleLayout<'a> {
     pub rsp: u64,
 }
 
-/// Completion of the root guest entry, not a host-side failure status.
+/// Distinguishes a guest return from exhaustion of a host execution budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConsoleExit {
-    pub code: u32,
+pub enum ConsoleStop {
+    GuestExit(u32),
+    TimeLimit,
+    InstructionLimit,
+}
+
+/// Outcome of the bounded guest entry with the number of retired instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsoleResult {
+    pub stop: ConsoleStop,
     pub instructions: u64,
     pub entry: u64,
 }
@@ -98,7 +106,15 @@ impl Executable {
 
     /// Run an import-free console image at its preferred address with a
     /// bounded private guest stack. This path implements no Wine or NT calls.
-    pub fn run_console(&self, limit: Duration) -> io::Result<ConsoleExit> {
+    pub fn run_console(&self, limit: Duration) -> io::Result<ConsoleResult> {
+        self.run_console_with_retire_limit(limit, RETIRE_LIMIT)
+    }
+
+    fn run_console_with_retire_limit(
+        &self,
+        limit: Duration,
+        retire_limit: u64,
+    ) -> io::Result<ConsoleResult> {
         let started = Instant::now();
         let layout = self.console_layout()?;
         let headers = layout.image.headers();
@@ -166,12 +182,16 @@ impl Executable {
         const RSP: usize = 4;
         state.regs[RSP] = layout.rsp;
 
-        for instructions in 1..=RETIRE_LIMIT {
+        let finish = |stop, instructions| {
+            Ok(ConsoleResult {
+                stop,
+                instructions,
+                entry: layout.entry,
+            })
+        };
+        for instructions in 1..=retire_limit {
             if started.elapsed() >= limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "AMD64 guest reached the time limit",
-                ));
+                return finish(ConsoleStop::TimeLimit, instructions - 1);
             }
             let step = state.step(&mut memory).map_err(runtime_error)?;
             if state.rip == ROOT_RETURN {
@@ -180,17 +200,10 @@ impl Executable {
                         "AMD64 guest did not return from its root entry",
                     ));
                 }
-                return Ok(ConsoleExit {
-                    code: state.regs[0] as u32,
-                    instructions,
-                    entry: layout.entry,
-                });
+                return finish(ConsoleStop::GuestExit(state.regs[0] as u32), instructions);
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "AMD64 guest reached the instruction limit",
-        ))
+        finish(ConsoleStop::InstructionLimit, retire_limit)
     }
 
     /// Validate layout for the bounded console startup path. The caller must
@@ -384,15 +397,45 @@ mod tests {
         let exe = Executable::read_candidate(Cursor::new(&file))
             .unwrap()
             .unwrap();
-        let exit = exe.run_console(Duration::from_secs(1)).unwrap();
+        let exit = exe
+            .run_console_with_retire_limit(Duration::from_secs(1), 2)
+            .unwrap();
         assert_eq!(
             exit,
-            ConsoleExit {
-                code: 73,
+            ConsoleResult {
+                stop: ConsoleStop::GuestExit(73),
                 instructions: 2,
                 entry: BASE + 0x1000
             }
         );
+    }
+
+    // spec: EXEC-AMD64-17
+    #[test]
+    fn bounded_console_reports_only_completed_instructions_at_each_limit() {
+        let mut file = console_image();
+        // mov eax, 4; sub eax, 1; jne to sub; ret
+        put(
+            &mut file,
+            0x200,
+            &[0xb8, 4, 0, 0, 0, 0x83, 0xe8, 1, 0x75, 0xfb, 0xc3],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        for (duration, stop, instructions) in [
+            (Duration::ZERO, ConsoleStop::TimeLimit, 0),
+            (Duration::MAX, ConsoleStop::InstructionLimit, 3),
+        ] {
+            assert_eq!(
+                exe.run_console_with_retire_limit(duration, 3).unwrap(),
+                ConsoleResult {
+                    stop,
+                    instructions,
+                    entry: BASE + 0x1000
+                },
+            );
+        }
     }
 
     #[test]

@@ -152,6 +152,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Register dword CMOVLE MUST select its source when ZF is set or SF differs from OF. Register dword CMOVNS MUST select its source when SF is clear. Both MUST preserve flags and clear the upper destination half even when retaining the destination dword.
 **Verification**: Test
 
+### EXEC-AMD64-17 Freestanding console limits
+
+**Rule**: The console report MUST distinguish wall-time exhaustion from instruction exhaustion. A limit report MUST carry the number of retired guest instructions and no guest exit code. The command MUST exit nonzero on either limit.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
