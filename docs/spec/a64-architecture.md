@@ -27,6 +27,7 @@ Instruction-level contracts are in [a64.md](a64.md). The shared execution contra
 | `native::offload` | `native::store`, `native::plan`, `runtime`, `translate::opt` |
 | `native::run`, `executor` | every row above |
 | `cpu` | `executor` |
+| `amd64_jit` | `asm`, `cache`, `encode`, `translate::front` |
 
 Every module MAY use `policy` and MAY use `jit_map` behind its enable switch. Only `translate::front` MAY use `iced_x86`. Only `executor` and `native::offload` MAY use `adv_cpu_core::interpreter`.
 
@@ -72,7 +73,7 @@ Range guards over page facts use the Memory permission tables and stay outside t
 
 ### A64A-ROLE-5 Code store
 
-**Rule**: `native::store` MUST key owner code by entry EIP and fact key. It MUST be the only module that places, links, versions, watches and drops code. Resident forms and Tier-1 versions at an entry MUST share one chain.
+**Rule**: `native::store` MUST key owner code by entry EIP and fact key. It MUST be the only module that places, links, versions, watches and drops i386 translated units. Resident forms and Tier-1 versions at an entry MUST share one chain.
 **Applies to**: AArch64
 **Verification**: Test
 **Basis**: A64-OPT-11

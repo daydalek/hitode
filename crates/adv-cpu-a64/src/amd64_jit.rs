@@ -1,0 +1,112 @@
+//! Bounded native arithmetic for the separate AMD64 scalar state.
+use adv_cpu_core::{amd64::ScalarState, virtual_memory::host_page_size};
+
+use crate::{
+    asm::Asm,
+    cache::CodeCache,
+    encode::{self, Reg, Shift, Size},
+    translate::front::amd64::scaled_address,
+};
+
+/// An explicit native step for register-only AMD64 scaled LEA. It does not
+/// participate in the existing interpreter or i386 dispatch paths.
+pub struct ScaledLea {
+    cache: CodeCache,
+    entries: [Option<usize>; 4],
+}
+
+impl ScaledLea {
+    pub fn new() -> Result<Self, String> {
+        let page = host_page_size()?;
+        Ok(Self {
+            cache: CodeCache::with_limit(page, page, page)?,
+            entries: [None; 4],
+        })
+    }
+
+    /// Try the first instruction in `bytes` without fetching guest memory.
+    /// Returns `false` for every form outside this slice, leaving state unchanged.
+    pub fn step(&mut self, state: &mut ScalarState, bytes: &[u8]) -> Result<bool, String> {
+        let Some(op) = scaled_address(state.rip, bytes) else {
+            return Ok(false);
+        };
+        let address = self.entry(op.shift)?;
+        // SAFETY: the live cache owns the synchronized ADD+RET leaf emitted
+        // by entry(). It takes two u64s and returns one, touching no memory.
+        let add: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(address) };
+        let value = add(state.regs[op.base], state.regs[op.index]);
+        state.regs[op.dst] = value;
+        state.rip = op.next_rip;
+        Ok(true)
+    }
+
+    fn entry(&mut self, shift: usize) -> Result<usize, String> {
+        if let Some(address) = self.entries[shift] {
+            return Ok(address);
+        }
+        let x0 = Reg::new(0);
+        let x1 = Reg::new(1);
+        let mut asm = Asm::new();
+        asm.emit(encode::add(Size::X, x0, x0, x1, Shift::Lsl, shift as u32));
+        asm.emit(encode::ret(Reg::LR));
+        let address = self
+            .cache
+            .append(&asm.finish())
+            .ok_or("scaled LEA cache is full")?;
+        self.cache.sync();
+        self.entries[shift] = Some(address);
+        Ok(address)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: A64-ISA-7
+    #[test]
+    fn native_scaled_lea_matches_the_scalar_step_with_overlaps_and_wrapping() {
+        let mut jit = ScaledLea::new().unwrap();
+        for shift in 0..4 {
+            for dst in [0, 1, 2] {
+                // r8 (base), r9, r10 (index)
+                let bytes = [0x4f, 0x8d, 0x04 | dst << 3, 0x10 | shift << 6];
+                let mut state = ScalarState::new(0x1_1234_0000);
+                state.regs[8] = u64::MAX - 31;
+                state.regs[9] = 0x1234_5678_0123_4567;
+                state.regs[10] = 0x0102_0304_0506_0708;
+                state.rflags = 0xed7;
+                state.xmm[0] = [0x5a; 16];
+                let mut reference = state.clone();
+                reference.step_scalar(&bytes).unwrap();
+                assert!(jit.step(&mut state, &bytes).unwrap());
+                assert_eq!(state, reference);
+            }
+            let entry = jit.entries[usize::from(shift)].unwrap();
+            assert_eq!(jit.cache.word(entry + 4), encode::ret(Reg::LR));
+        }
+        assert_eq!(jit.cache.used(), 4 * 2 * 4);
+    }
+
+    // spec: A64-ISA-7
+    #[test]
+    fn other_valid_scalar_forms_leave_the_native_slice_untouched() {
+        let mut jit = ScaledLea::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_0000);
+        state.regs[0] = 41;
+        state.regs[1] = 59;
+        let before = state.clone();
+        for bytes in [
+            &[0x48, 0x89, 0xc8][..],         // mov rax, rcx
+            &[0x48, 0x8d, 0x44, 0x48, 1],    // lea rax, [rax + rcx*2 + 1]
+            &[0x48, 0x8d, 0x04, 0x4c],       // lea rax, [rsp + rcx*2]
+            &[0x67, 0x48, 0x8d, 0x04, 0x48], // lea rax, [eax + ecx*2]
+        ] {
+            let mut reference = before.clone();
+            reference.step_scalar(bytes).unwrap();
+            assert!(!jit.step(&mut state, bytes).unwrap());
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
+    }
+}
