@@ -132,6 +132,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Register MOVSXD MUST sign-extend the low 32 source bits into the full 64-bit destination. Register MOVSXD MUST preserve guest flags.
 **Verification**: Test
 
+### EXEC-AMD64-13 Register less-than results
+
+**Rule**: Register SETL MUST write 1 when SF and OF differ and 0 otherwise. Register SETB MUST write 1 when CF is set and 0 otherwise. Both forms MUST preserve flags and unaffected register bits.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

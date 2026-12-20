@@ -91,7 +91,18 @@ impl ScalarState {
             return self.stack(insn, space);
         }
         if insn.op_count() != 2 {
-            return Err(unsupported);
+            if insn.op0_kind() != OpKind::Register {
+                return Err(unsupported);
+            }
+            let condition = match insn.code() {
+                Code::Setl_rm8 => (self.rflags & SF != 0) != (self.rflags & OF != 0),
+                Code::Setb_rm8 => self.rflags & CF != 0,
+                _ => return Err(unsupported),
+            };
+            self.place(insn, 0)?
+                .write(self, None, u64::from(condition), unsupported)?;
+            self.rip = insn.next_ip();
+            return Ok(ScalarStep::Advanced);
         }
         let dst = self.place(insn, 0)?;
         let (value, flags) = match insn.mnemonic() {
@@ -772,9 +783,35 @@ mod tests {
         }
     }
 
-    // spec: EXEC-AMD64-2 EXEC-AMD64-6 EXEC-AMD64-12
+    // spec: EXEC-AMD64-13
     #[test]
-    fn register_only_arithmetic_and_promotion_do_not_enable_other_forms() {
+    fn signed_and_unsigned_set_write_the_byte_without_changing_flags() {
+        let base = 0x1_1234_0000;
+        let initial = 0x1234_5678_9abc_def0;
+        for (sign_overflow, signed) in [(0, 0), (SF, 1), (OF, 1), (SF | OF, 0)] {
+            for (carry, unsigned) in [(0, 0), (CF, 1)] {
+                let mut s = ScalarState::new(base);
+                s.rflags |= sign_overflow | carry | ZF | PF;
+                s.regs[0] = initial;
+                s.regs[9] = initial;
+                let saved = s.rflags;
+                s.step_scalar(&[0x0f, 0x9c, 0xc4]).unwrap(); // setl ah
+                assert_eq!(
+                    (s.regs[0], s.rflags, s.rip),
+                    ((initial & !0xff00) | (signed << 8), saved, base + 3)
+                );
+                s.step_scalar(&[0x41, 0x0f, 0x92, 0xc1]).unwrap(); // setb r9b
+                assert_eq!(
+                    (s.regs[9], s.rflags, s.rip),
+                    ((initial & !0xff) | unsigned, saved, base + 7)
+                );
+            }
+        }
+    }
+
+    // spec: EXEC-AMD64-2 EXEC-AMD64-6 EXEC-AMD64-12 EXEC-AMD64-13
+    #[test]
+    fn register_only_extensions_do_not_enable_other_forms() {
         let base = 0x1_1234_0000;
         let page = PAGE_SIZE as u64;
         let mut memory = GuestAddressSpace::new(1);
@@ -798,6 +835,8 @@ mod tests {
             &[0x48, 0x0f, 0xaf, 0x00],
             &[0x48, 0x63, 0x00],
             &[0x63, 0xc0],
+            &[0x0f, 0x9c, 0x00],
+            &[0x0f, 0x92, 0x00],
         ] {
             memory.write(base, bytes).unwrap();
             assert!(matches!(
