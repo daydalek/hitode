@@ -17,7 +17,7 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -177,10 +177,15 @@ impl Executable {
         limit: Duration,
         search_dir: Option<&Path>,
     ) -> io::Result<ConsoleResult> {
-        self.run_console_with_loader(limit, RETIRE_LIMIT, |name| match search_dir {
-            Some(dir) => read_app_local_dll(dir, name),
-            None => Ok(None),
-        })
+        self.run_console_with_loader(
+            limit,
+            RETIRE_LIMIT,
+            search_dir.map(Path::to_path_buf),
+            |name| match search_dir {
+                Some(dir) => read_app_local_dll(dir, name),
+                None => Ok(None),
+            },
+        )
     }
 
     #[cfg(test)]
@@ -189,13 +194,14 @@ impl Executable {
         limit: Duration,
         retire_limit: u64,
     ) -> io::Result<ConsoleResult> {
-        self.run_console_with_loader(limit, retire_limit, |_| Ok(None))
+        self.run_console_with_loader(limit, retire_limit, None, |_| Ok(None))
     }
 
     fn run_console_with_loader(
         &self,
         limit: Duration,
         retire_limit: u64,
+        app_dir: Option<PathBuf>,
         mut load_dll: impl FnMut(&str) -> io::Result<Option<Executable>>,
     ) -> io::Result<ConsoleResult> {
         let started = Instant::now();
@@ -415,6 +421,7 @@ impl Executable {
             exe_base,
             teb_base,
             module_limit,
+            app_dir,
             loaded_modules,
             occupied,
             total_image_bytes,

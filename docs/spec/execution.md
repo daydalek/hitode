@@ -237,6 +237,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 `LOCK`-prefixed memory ALU, unary, bit-modify, `XCHG`, `XADD`, `CMPXCHG`, `CMPXCHG8B` and `CMPXCHG16B` instructions MUST check read and write permissions before committing state. `CMPXCHG16B` MUST require 16-byte alignment, and `PAUSE`, `MFENCE`, `LFENCE` and `SFENCE` MUST advance RIP without modifying operands or flags.
 **Verification**: Test
 
+### EXEC-AMD64-34 Win64 app-local file and path thunks
+
+**Rule**: Builtin `kernel32.dll` thunks MUST implement `CreateFileA`, `CreateFileW`, `SetFilePointerEx`, `GetFileSizeEx`, `SetEndOfFile`, `DeleteFileA`, `DeleteFileW` and `GetFileAttributesA`, `GetFileAttributesW` scoped to the app directory. `ReadFile`, `WriteFile`, `FlushFileBuffers`, `GetFileType` and `CloseHandle` MUST support open disk handles. `GetCurrentDirectoryA`, `GetCurrentDirectoryW`, `SetCurrentDirectoryA`, `SetCurrentDirectoryW`, `CreateDirectoryA`, `CreateDirectoryW`, `GetFullPathNameA` and `GetFullPathNameW` MUST normalize paths within `C:\` and reject traversal outside it.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

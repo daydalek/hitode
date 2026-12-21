@@ -1920,4 +1920,280 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(73));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-34
+    #[test]
+    fn app_local_file_lifecycle_read_write_seek_truncate_and_delete() {
+        let emit_lea_rcx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let emit_lea_rdx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x15]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+
+        let symbols = [
+            "CreateFileA",
+            "GetFileType",
+            "WriteFile",
+            "FlushFileBuffers",
+            "SetFilePointerEx",
+            "GetFileSizeEx",
+            "ReadFile",
+            "SetEndOfFile",
+            "CloseHandle",
+            "DeleteFileA",
+            "GetLastError",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x78]); // sub rsp, 0x78
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. CreateFileA("hello.txt", GENERIC_READ|GENERIC_WRITE, 0, 0, CREATE_ALWAYS=2, 0x80, 0)
+        emit_lea_rcx(&mut code, 0x2300);
+        code.extend_from_slice(&[0xba, 0x00, 0x00, 0x00, 0xc0]); // mov edx, 0xc0000000
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]); // xor r8d, r8d
+        code.extend_from_slice(&[0x45, 0x31, 0xc9]); // xor r9d, r9d
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 2, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0x80, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // [rsp+0x40] = hFile
+
+        // 2. GetFileType(hFile) == FILE_TYPE_DISK (1) (+10)
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x83, 0xf8, 1]); // cmp eax, 1
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 3. WriteFile(hFile, "ABCDEFGH", 8, &written, 0) -> written == 8 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        emit_lea_rdx(&mut code, 0x2310);
+        code.extend_from_slice(&[0x41, 0xb8, 8, 0, 0, 0]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x48]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x83, 0x7c, 0x24, 0x48, 8]);
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 4. FlushFileBuffers(hFile) -> 1 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x85, 0xc0]);
+        code.extend_from_slice(&[0x74, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 5. GetFileSizeEx(hFile, &size) -> size == 8 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x50]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x48, 0x83, 0x7c, 0x24, 0x50, 8]);
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 6. SetFilePointerEx(hFile, -1, &pos, FILE_BEGIN=0) -> 0, LastError == 131 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        code.extend_from_slice(&[0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff]); // mov rdx, -1
+        code.extend_from_slice(&[0x4c, 0x8d, 0x44, 0x24, 0x50]);
+        code.extend_from_slice(&[0x45, 0x31, 0xc9]); // xor r9d, r9d
+        emit_call_iat(&mut code, 4);
+        emit_call_iat(&mut code, 10); // GetLastError
+        code.extend_from_slice(&[0x3d, 131, 0, 0, 0]); // cmp eax, 131
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 7. SetFilePointerEx(hFile, 2, &pos, FILE_BEGIN=0) + ReadFile(4) -> 'C' (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        code.extend_from_slice(&[0xba, 2, 0, 0, 0]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x44, 0x24, 0x50]);
+        code.extend_from_slice(&[0x45, 0x31, 0xc9]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x60]);
+        code.extend_from_slice(&[0x41, 0xb8, 4, 0, 0, 0]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x48]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 6);
+        code.extend_from_slice(&[0x80, 0x7c, 0x24, 0x60, b'C']);
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 8. SetFilePointerEx(hFile, -3, &pos, FILE_END=2) + SetEndOfFile + GetFileSizeEx == 5 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        code.extend_from_slice(&[0x48, 0xc7, 0xc2, 0xfd, 0xff, 0xff, 0xff]); // mov rdx, -3
+        code.extend_from_slice(&[0x4c, 0x8d, 0x44, 0x24, 0x50]);
+        code.extend_from_slice(&[0x41, 0xb9, 2, 0, 0, 0]); // FILE_END
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 7); // SetEndOfFile
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x50]);
+        emit_call_iat(&mut code, 5); // GetFileSizeEx
+        code.extend_from_slice(&[0x48, 0x83, 0x7c, 0x24, 0x50, 5]);
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 9. CloseHandle(hFile) -> 1 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 8);
+        code.extend_from_slice(&[0x85, 0xc0]);
+        code.extend_from_slice(&[0x74, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 10. DeleteFileA("hello.txt") -> 1 (+10)
+        emit_lea_rcx(&mut code, 0x2300);
+        emit_call_iat(&mut code, 9);
+        code.extend_from_slice(&[0x85, 0xc0]);
+        code.extend_from_slice(&[0x74, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x78]);
+        code.push(0xc3);
+        assert!(code.len() <= 0x200);
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        put(&mut exe, 0x700, b"hello.txt\0");
+        put(&mut exe, 0x710, b"ABCDEFGH\0");
+
+        let dir = temp_dir("file-lifecycle");
+        let exe_path = dir.join("file_lifecycle.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(90));
+        assert!(!dir.join("hello.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-34
+    #[test]
+    fn app_local_directory_attributes_cwd_fullpath_and_traversal_rejection() {
+        let emit_lea_rcx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+
+        let symbols = [
+            "CreateDirectoryW",
+            "GetFileAttributesW",
+            "SetCurrentDirectoryW",
+            "GetCurrentDirectoryA",
+            "GetFullPathNameA",
+            "CreateFileW",
+            "CloseHandle",
+            "GetFileAttributesA",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00]); // sub rsp, 0xc8
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. CreateDirectoryW(L"sub", 0) -> 1 (+10)
+        emit_lea_rcx(&mut code, 0x2300);
+        code.extend_from_slice(&[0x31, 0xd2]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x85, 0xc0]);
+        code.extend_from_slice(&[0x74, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 2. GetFileAttributesW(L"sub") == 0x10 (FILE_ATTRIBUTE_DIRECTORY) (+10)
+        emit_lea_rcx(&mut code, 0x2300);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x83, 0xf8, 0x10]);
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 3. SetCurrentDirectoryW(L"sub") -> 1 (+10)
+        emit_lea_rcx(&mut code, 0x2300);
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x85, 0xc0]);
+        code.extend_from_slice(&[0x74, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 4. GetCurrentDirectoryA(64, rsp+0x50) -> 6 ("C:\\sub") (+10)
+        code.extend_from_slice(&[0xb9, 64, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x50]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x83, 0xf8, 6]);
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 5. CreateFileW(L"note.txt", GENERIC_WRITE, 0, 0, CREATE_NEW=1, 0x80, 0) + CloseHandle (+10)
+        emit_lea_rcx(&mut code, 0x2310);
+        code.extend_from_slice(&[0xba, 0x00, 0x00, 0x00, 0x40]); // GENERIC_WRITE
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]);
+        code.extend_from_slice(&[0x45, 0x31, 0xc9]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 1, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0x80, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]);
+        emit_call_iat(&mut code, 6);
+        code.extend_from_slice(&[0x85, 0xc0]);
+        code.extend_from_slice(&[0x74, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 6. GetFileAttributesA("note.txt") == 0x20 (FILE_ATTRIBUTE_ARCHIVE) (+10)
+        emit_lea_rcx(&mut code, 0x2330);
+        emit_call_iat(&mut code, 7);
+        code.extend_from_slice(&[0x83, 0xf8, 0x20]);
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 7. GetFullPathNameA("note.txt", 64, rsp+0x50, rsp+0x40) -> 15, *file_part == 'n' (+10)
+        emit_lea_rcx(&mut code, 0x2330);
+        code.extend_from_slice(&[0xba, 64, 0, 0, 0]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x44, 0x24, 0x50]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x83, 0xf8, 15]);
+        code.extend_from_slice(&[0x75, 0x0d]); // jne +13
+        code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x40]); // mov rax, [rsp+0x40] (5)
+        code.extend_from_slice(&[0x80, 0x38, b'n']); // cmp byte [rax], 'n' (3)
+        code.extend_from_slice(&[0x75, 0x03]); // jne +3 (2)
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // add ebx, 10 (3)
+
+        // 8. GetFullPathNameA("..\\..\\escape.txt", 64, rsp+0x50, rsp+0x40) -> 0 (+10)
+        emit_lea_rcx(&mut code, 0x2340);
+        code.extend_from_slice(&[0xba, 64, 0, 0, 0]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x44, 0x24, 0x50]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x85, 0xc0]);
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+        code.extend_from_slice(&[0x48, 0x81, 0xc4, 0xc8, 0x00, 0x00, 0x00]);
+        code.push(0xc3);
+        assert!(code.len() <= 0x200);
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        let sub_w: Vec<u8> = "sub\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let note_w: Vec<u8> = "note.txt\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        put(&mut exe, 0x700, &sub_w);
+        put(&mut exe, 0x710, &note_w);
+        put(&mut exe, 0x730, b"note.txt\0");
+        put(&mut exe, 0x740, b"..\\..\\escape.txt\0");
+
+        let dir = temp_dir("dir-path-sandbox");
+        let exe_path = dir.join("dir_path_sandbox.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(80));
+        assert!(dir.join("sub").join("note.txt").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
