@@ -84,8 +84,7 @@ On supported AArch64 hosts, the import-free headless console accepts an
 explicit `--backend jit` for 32-bit or 64-bit register-immediate MOV, canonical nonstack 32-bit or
 64-bit register MOV, scaled LEA,
 byte-to-dword register MOVZX,
-canonical register ADD, SUB, CMP, TEST or XOR at 32 or 64 bits,
-64-bit register AND or OR,
+canonical register ADD, SUB, CMP, TEST, XOR, AND or OR at 32 or 64 bits,
 64-bit register CMOVE or CMOVNE, low-byte register SETE, SETNE, SETB or SETAE,
 direct JE, JNE or JMP with 8-bit or 32-bit displacements,
 short JB or JAE, legacy register MOVSS, PXOR, XORPS, XORPD, PAND, ANDPS, ANDPD, POR, ORPS, ORPD, PANDN, ANDNPS or ANDNPD,
