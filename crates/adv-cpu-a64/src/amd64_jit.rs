@@ -8,7 +8,9 @@ use crate::{
     asm::Asm,
     cache::CodeCache,
     encode::{self, Cond, Reg, Shift, Size},
-    translate::front::amd64::{DecodedStep, RegisterArithmetic, RegisterOperand, decode_step},
+    translate::front::amd64::{
+        DecodedStep, RegisterArithmetic, RegisterLogic, RegisterOperand, decode_step,
+    },
 };
 
 /// An explicit native step for a small AMD64 instruction slice. It does not
@@ -17,6 +19,7 @@ pub struct RegisterJit {
     cache: CodeCache,
     add_entries: [Option<usize>; 4],
     sub_entry: Option<usize>,
+    logic_entries: [Option<usize>; 2],
     zero_condition_entry: Option<usize>,
     select_entry: Option<usize>,
     move_single_entry: Option<usize>,
@@ -55,6 +58,7 @@ impl RegisterJit {
             cache: CodeCache::with_limit(page, page, page)?,
             add_entries: [None; 4],
             sub_entry: None,
+            logic_entries: [None; 2],
             zero_condition_entry: None,
             select_entry: None,
             move_single_entry: None,
@@ -148,6 +152,13 @@ impl RegisterJit {
                 let bit = self.zero_condition(state.rflags, invert)?;
                 Some(self.select(state.regs[op.dst], state.regs[source], bit)?)
             }
+            RegisterOperand::Logic(operation, source) => {
+                // spec: A64-ISA-17
+                let address = self.logic_entry(operation)?;
+                let result = self.call_leaf(address, state.regs[op.dst], state.regs[source]);
+                state.rflags = logic_flags(state.rflags, result);
+                matches!(operation, RegisterLogic::Xor).then_some(result)
+            }
             RegisterOperand::Arithmetic(operation, source) => {
                 let lhs = state.regs[op.dst];
                 let rhs = state.regs[source];
@@ -189,6 +200,23 @@ impl RegisterJit {
         asm.emit(encode::sub(Size::X, x0, x0, Reg::new(1), Shift::Lsl, 0));
         let address = self.publish_leaf(asm)?;
         self.sub_entry = Some(address);
+        Ok(address)
+    }
+
+    fn logic_entry(&mut self, operation: RegisterLogic) -> Result<usize, String> {
+        let slot = operation as usize;
+        if let Some(address) = self.logic_entries[slot] {
+            return Ok(address);
+        }
+        let x0 = Reg::new(0);
+        let x1 = Reg::new(1);
+        let mut asm = Asm::new();
+        asm.emit(match operation {
+            RegisterLogic::Test => encode::and(Size::X, x0, x0, x1, Shift::Lsl, 0),
+            RegisterLogic::Xor => encode::eor(Size::X, x0, x0, x1, Shift::Lsl, 0),
+        });
+        let address = self.publish_leaf(asm)?;
+        self.logic_entries[slot] = Some(address);
         Ok(address)
     }
 
@@ -301,6 +329,16 @@ fn arithmetic_flags(
         | bit(result == 0, 6)
         | bit(result >> 63 != 0, 7)
         | bit(overflow >> 63 != 0, 11)
+}
+
+// spec: A64-ISA-17
+fn logic_flags(previous: u64, result: u64) -> u64 {
+    // CF/OF clear; AF is undefined and kept, as in the interpreter.
+    const LOGIC_FLAGS: u64 = 0x8c5; // OF, SF, ZF, PF and CF.
+    (previous & !LOGIC_FLAGS)
+        | (u64::from((result as u8).count_ones() % 2 == 0) << 2)
+        | (u64::from(result == 0) << 6)
+        | (u64::from(result >> 63 != 0) << 7)
 }
 
 #[cfg(test)]
@@ -637,6 +675,77 @@ mod tests {
             }
         }
         assert_eq!(jit.cache.used(), 6 * 4);
+    }
+
+    // spec: A64-ISA-17
+    #[test]
+    fn native_test_and_xor_match_scalar_flags_and_writeback() {
+        let mut jit = RegisterJit::new().unwrap();
+        let inputs = [
+            (0, 0),
+            (0x8000_0000_0000_0003, u64::MAX),
+            (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+            (0x8000_0000_0000_0000, 0x4000_0000_0000_0000),
+            (0x0000_0001_0000_0002, 0x0000_0001_0000_0003),
+            (0x1234_5678_9abc_de00, 0x1234_5678_9abc_de01),
+        ];
+        for opcode in [0x85, 0x31] {
+            for (dst, src, rex, modrm) in
+                [(0, 1, 0x48, 0xc8), (9, 10, 0x4d, 0xd1), (0, 0, 0x48, 0xc0)]
+            {
+                let bytes = [rex, opcode, modrm];
+                for (lhs, rhs) in inputs {
+                    for previous in [0x0e83, 0x0ed7] {
+                        let mut state = ScalarState::new(0x1_2345_6000);
+                        state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_dd00 + i as u64);
+                        state.regs[dst] = lhs;
+                        state.regs[src] = rhs;
+                        let old_dst = state.regs[dst];
+                        state.rflags = previous;
+                        state.xmm[0] = [0x5a; 16];
+                        let mut scalar = state.clone();
+                        scalar.step_scalar(&bytes).unwrap();
+                        assert!(jit.step(&mut state, &bytes).unwrap());
+                        assert_eq!(state, scalar);
+                        assert_eq!(state.rflags & 0x10, previous & 0x10);
+                        if opcode == 0x85 {
+                            assert_eq!(state.regs[dst], old_dst);
+                        } else if dst == src {
+                            assert_eq!(state.regs[dst], 0);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(jit.cache.used(), 16); // two generated operation+RET leaves
+    }
+
+    // spec: A64-ISA-17
+    #[test]
+    fn native_logic_declines_unadmitted_widths_memory_and_stack_registers() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_6000);
+        state.regs[0] = 0x8123_4567_89ab_cdef;
+        state.rflags = 0x8d7;
+        let before = state.clone();
+        for bytes in [
+            &[0x48, 0x85, 0x01][..],   // test [rcx], rax
+            &[0x48, 0x31, 0x01],       // xor [rcx], rax
+            &[0x85, 0xc8],             // test eax, ecx
+            &[0x31, 0xc8],             // xor eax, ecx
+            &[0x48, 0x85, 0xe0],       // test rax, rsp
+            &[0x48, 0x31, 0xc4],       // xor rsp, rax
+            &[0x48, 0x33, 0xc1],       // alternate encoding xor rax, rcx
+            &[0x4a, 0x85, 0xc8],       // redundant REX.X
+            &[0x48, 0xa9, 1, 0, 0, 0], // test rax, 1
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
     }
 
     // spec: A64-ISA-16

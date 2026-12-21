@@ -8,6 +8,12 @@ pub(crate) enum RegisterArithmetic {
     Cmp,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RegisterLogic {
+    Test,
+    Xor,
+}
+
 pub(crate) enum RegisterOperand {
     ScaledAddress {
         base: usize,
@@ -16,6 +22,7 @@ pub(crate) enum RegisterOperand {
     },
     Immediate(u64),
     Arithmetic(RegisterArithmetic, usize),
+    Logic(RegisterLogic, usize),
     SetZero {
         invert: bool,
     },
@@ -104,6 +111,17 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         }
         Code::Cmp_rm64_r64 if insn.len() == 3 => {
             RegisterOperand::Arithmetic(RegisterArithmetic::Cmp, gpr_index(insn.op1_register())?)
+        }
+        Code::Test_rm64_r64 | Code::Xor_rm64_r64
+            if insn.len() == 3
+                && matches!(bytes.first().copied(), Some(0x48 | 0x49 | 0x4c | 0x4d)) =>
+        {
+            let logic = if insn.code() == Code::Test_rm64_r64 {
+                RegisterLogic::Test
+            } else {
+                RegisterLogic::Xor
+            };
+            RegisterOperand::Logic(logic, gpr_index(insn.op1_register())?)
         }
         Code::Cmove_r64_rm64 | Code::Cmovne_r64_rm64
             if insn.len() == 4
