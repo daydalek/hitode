@@ -225,13 +225,13 @@ impl PendingRead {
             QwordReadResume::Multiply { dst, width, resume } => {
                 let left = mask_width(state.regs[dst], width);
                 let right = mask_width(value, width);
-                let product = if width == 8 {
-                    left.wrapping_mul(right)
-                } else {
-                    u64::from((left as u32).wrapping_mul(right as u32))
+                let product = match width {
+                    8 => left.wrapping_mul(right),
+                    4 => u64::from((left as u32).wrapping_mul(right as u32)),
+                    _ => u64::from((left as u16).wrapping_mul(right as u16)),
                 };
-                state.rflags = multiply_flags(width != 8, state.rflags, left, right);
-                state.regs[dst] = merge_width(state.regs[dst], product, width.max(4));
+                state.rflags = multiply_flags_width(width, state.rflags, left, right);
+                state.regs[dst] = merge_width(state.regs[dst], product, width);
                 resume.commit(state);
             }
             QwordReadResume::Jump => {
@@ -2035,6 +2035,16 @@ fn narrow_shift(
             (result, (previous & !defined) | flags)
         }
     }
+}
+
+fn multiply_flags_width(width: usize, previous: u64, left: u64, right: u64) -> u64 {
+    if width == 2 {
+        let product = i32::from(left as u16 as i16) * i32::from(right as u16 as i16);
+        let overflow = product != i32::from(product as i16);
+        let bits = u64::from(overflow);
+        return (previous & !0x801) | bits | (bits << 11);
+    }
+    multiply_flags(width != 8, previous, left, right)
 }
 
 fn multiply_flags(dword: bool, previous: u64, left: u64, right: u64) -> u64 {
@@ -4591,6 +4601,10 @@ mod tests {
             &[0x48, 0x87, 0x08],                         // xchg [rax], rcx
             &[0x0f, 0xaf, 0x08],                         // imul ecx, [rax]
             &[0x48, 0x0f, 0xaf, 0x08],                   // imul rcx, [rax]
+            &[0x66, 0x0f, 0xaf, 0x08],                   // imul cx, [rax]
+            &[0x40, 0x8a, 0x30],                         // mov sil, [rax]
+            &[0x40, 0x88, 0x30],                         // mov [rax], sil
+            &[0x40, 0x00, 0x30],                         // add [rax], sil
             &[0x0f, 0xbc, 0x08],                         // bsf ecx, [rax]
             &[0x48, 0x0f, 0xbd, 0x08],                   // bsr rcx, [rax]
             &[0xd0, 0x20],                               // shl byte [rax], 1
@@ -4939,6 +4953,8 @@ mod tests {
             &[0xb4, 0x01][..],
             &[0x88, 0xe0],
             &[0xf3, 0x0f, 0xbc, 0xc1],
+            &[0x40, 0x8a, 0x00],
+            &[0x8a, 0x20],
             &[0xf0, 0x0f, 0xba, 0x28, 0x01],
             &[0x67, 0xff, 0x20],
             &[0x66, 0xff, 0xe0],

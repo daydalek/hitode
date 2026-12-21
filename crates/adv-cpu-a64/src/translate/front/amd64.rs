@@ -552,7 +552,8 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             } else {
                 dword_gpr_index(insn.op0_register())?
             };
-            let address = decode_guest_address(&insn, bytes.get(..insn.len())?, wide, Some(dst))?;
+            let address =
+                decode_guest_address(&insn, bytes.get(..insn.len())?, wide, Some(dst), false)?;
             return Some(DecodedStep::Register(RegisterStep {
                 dst,
                 operand: RegisterOperand::Lea { address, wide },
@@ -1402,6 +1403,7 @@ fn decode_guest_address(
     raw: &[u8],
     wide: bool,
     reg: Option<usize>,
+    byte_operand: bool,
 ) -> Option<GuestAddress> {
     if raw.len() != insn.len() || insn.op_count() == 0 {
         return None;
@@ -1480,9 +1482,11 @@ fn decode_guest_address(
     {
         need |= 0x01;
     }
+    // SPL, BPL, SIL and DIL need a REX prefix even when no REX bit is otherwise set.
+    let byte_needs_rex = byte_operand && reg.is_some_and(|value| (4..=7).contains(&value));
     match rex {
-        None if need == 0x40 => {}
-        Some(byte) if byte == need && need != 0x40 => {}
+        None if need == 0x40 && !byte_needs_rex => {}
+        Some(byte) if byte == need && (need != 0x40 || byte_needs_rex) => {}
         _ => return None,
     }
     Some(GuestAddress {
@@ -1501,13 +1505,6 @@ fn decode_memory_step(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<Memory
     let wide = width == 8
         || insn.op0_register().is_gpr64()
         || (insn.op_count() > 1 && insn.op1_register().is_gpr64());
-    let _reg_index = |register: Register| {
-        if wide {
-            any_gpr64(register)
-        } else {
-            any_gpr32(register)
-        }
-    };
     let (op, reg) = match insn.code() {
         Code::Mov_r8_rm8 | Code::Mov_r16_rm16 | Code::Mov_r32_rm32 | Code::Mov_r64_rm64 => {
             let dst = memory_reg_index(insn.op0_register(), width)?;
@@ -1731,7 +1728,9 @@ fn decode_memory_step(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<Memory
             )?;
             (MemoryOp::Exchange { reg }, Some(reg))
         }
-        Code::Imul_r32_rm32 | Code::Imul_r64_rm64 if insn.op1_kind() == OpKind::Memory => {
+        Code::Imul_r16_rm16 | Code::Imul_r32_rm32 | Code::Imul_r64_rm64
+            if insn.op1_kind() == OpKind::Memory =>
+        {
             let dst = memory_reg_index(insn.op0_register(), width)?;
             (MemoryOp::Multiply { dst }, Some(dst))
         }
@@ -1792,7 +1791,7 @@ fn decode_memory_step(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<Memory
     };
     // Near jumps are 64-bit without REX.W, unlike other 64-bit memory operands.
     let wide = wide && !matches!(op, MemoryOp::Jump);
-    let address = decode_guest_address(insn, raw, wide, reg)?;
+    let address = decode_guest_address(insn, raw, wide, reg, width == 1 && reg.is_some())?;
     Some(MemoryStep {
         address,
         width: width as u8,
