@@ -665,6 +665,16 @@ impl GuestExec<'_> {
                             return Ok(CallOutcome::Stopped(stop));
                         }
                     }
+                    ThunkOutcome::CallFlsCallback { callback, value } => {
+                        let sub_rsp =
+                            ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+                        if let CallOutcome::Stopped(stop) =
+                            self.call_at(callback, [value, 0, 0, 0], sub_rsp)?
+                        {
+                            return Ok(CallOutcome::Stopped(stop));
+                        }
+                        state.regs[0] = 1;
+                    }
                 }
                 continue;
             }

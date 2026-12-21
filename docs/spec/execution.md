@@ -222,6 +222,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin `LoadLibraryA`, `LoadLibraryW`, `LoadLibraryExA` and `LoadLibraryExW` MUST load app-local DLLs, apply relocations, bind imports, and run `DllMain` with `DLL_PROCESS_ATTACH`. `GetModuleHandleA`, `GetModuleHandleW`, `LoadLibraryA`, `LoadLibraryW` and `GetProcAddress` MUST resolve builtin `kernel32.dll` and `ntdll.dll` thunks and loaded DLL exports. `FreeLibrary` MUST decrement dynamic reference counts and run `DllMain` with `DLL_PROCESS_DETACH` on zero.
 **Verification**: Test
 
+### EXEC-AMD64-31 Win64 CRT startup, environment and synchronization thunks
+
+**Rule**: Builtin `kernel32.dll` thunks MUST expose command-line, environment, startup-info, module-filename, pointer-encoding and time queries for Win64 CRT startup. Critical-section thunks MUST track lock and recursion counts in `RTL_CRITICAL_SECTION`. `FlsAlloc`, `FlsGetValue`, `FlsSetValue` and `FlsFree` MUST manage FLS slots and invoke non-null callbacks with non-null values on free.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

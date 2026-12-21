@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     io::{self, Write},
     ops::Range,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 const RCX: usize = 1;
@@ -34,9 +34,14 @@ const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 pub(super) const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub(super) const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub(super) const ERROR_MOD_NOT_FOUND: u32 = 126;
 pub(super) const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
+const POINTER_COOKIE: u64 = 0x5A3C_96E1_7B2D_48F5;
+const FILETIME_UNIX_EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
+const FILE_TYPE_CHAR: u64 = 2;
+const DEFAULT_EXE_PATH: &str = "C:\\app.exe";
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
@@ -85,6 +90,36 @@ pub(super) enum Thunk {
     TlsGetValue,
     TlsSetValue,
     TlsFree,
+    FlsAlloc,
+    FlsGetValue,
+    FlsSetValue,
+    FlsFree,
+    InitializeCriticalSection,
+    InitializeCriticalSectionAndSpinCount,
+    InitializeCriticalSectionEx,
+    EnterCriticalSection,
+    TryEnterCriticalSection,
+    LeaveCriticalSection,
+    DeleteCriticalSection,
+    GetCommandLineA,
+    GetCommandLineW,
+    GetEnvironmentStrings,
+    GetEnvironmentStringsW,
+    FreeEnvironmentStringsA,
+    FreeEnvironmentStringsW,
+    GetModuleFileNameA,
+    GetModuleFileNameW,
+    GetStartupInfoA,
+    GetStartupInfoW,
+    EncodePointer,
+    DecodePointer,
+    GetSystemTimeAsFileTime,
+    GetTickCount,
+    GetTickCount64,
+    IsDebuggerPresent,
+    GetACP,
+    GetFileType,
+    CloseHandle,
     QueryPerformanceFrequency,
     QueryPerformanceCounter,
     IsProcessorFeaturePresent,
@@ -123,6 +158,10 @@ pub(super) enum ThunkOutcome {
     },
     FreeLibrary {
         handle: u64,
+    },
+    CallFlsCallback {
+        callback: u64,
+        value: u64,
     },
 }
 
@@ -181,6 +220,36 @@ impl Thunk {
             "TlsGetValue" => Self::TlsGetValue,
             "TlsSetValue" => Self::TlsSetValue,
             "TlsFree" => Self::TlsFree,
+            "FlsAlloc" => Self::FlsAlloc,
+            "FlsGetValue" => Self::FlsGetValue,
+            "FlsSetValue" => Self::FlsSetValue,
+            "FlsFree" => Self::FlsFree,
+            "InitializeCriticalSection" => Self::InitializeCriticalSection,
+            "InitializeCriticalSectionAndSpinCount" => Self::InitializeCriticalSectionAndSpinCount,
+            "InitializeCriticalSectionEx" => Self::InitializeCriticalSectionEx,
+            "EnterCriticalSection" => Self::EnterCriticalSection,
+            "TryEnterCriticalSection" => Self::TryEnterCriticalSection,
+            "LeaveCriticalSection" => Self::LeaveCriticalSection,
+            "DeleteCriticalSection" => Self::DeleteCriticalSection,
+            "GetCommandLineA" => Self::GetCommandLineA,
+            "GetCommandLineW" => Self::GetCommandLineW,
+            "GetEnvironmentStrings" | "GetEnvironmentStringsA" => Self::GetEnvironmentStrings,
+            "GetEnvironmentStringsW" => Self::GetEnvironmentStringsW,
+            "FreeEnvironmentStringsA" => Self::FreeEnvironmentStringsA,
+            "FreeEnvironmentStringsW" => Self::FreeEnvironmentStringsW,
+            "GetModuleFileNameA" => Self::GetModuleFileNameA,
+            "GetModuleFileNameW" => Self::GetModuleFileNameW,
+            "GetStartupInfoA" => Self::GetStartupInfoA,
+            "GetStartupInfoW" => Self::GetStartupInfoW,
+            "EncodePointer" => Self::EncodePointer,
+            "DecodePointer" => Self::DecodePointer,
+            "GetSystemTimeAsFileTime" => Self::GetSystemTimeAsFileTime,
+            "GetTickCount" => Self::GetTickCount,
+            "GetTickCount64" => Self::GetTickCount64,
+            "IsDebuggerPresent" => Self::IsDebuggerPresent,
+            "GetACP" => Self::GetACP,
+            "GetFileType" => Self::GetFileType,
+            "CloseHandle" => Self::CloseHandle,
             "QueryPerformanceFrequency" => Self::QueryPerformanceFrequency,
             "QueryPerformanceCounter" => Self::QueryPerformanceCounter,
             "IsProcessorFeaturePresent" => Self::IsProcessorFeaturePresent,
@@ -245,10 +314,18 @@ pub(super) struct Kernel32Host {
     heap_cursor: u64,
     heap_end: u64,
     tls_slots: [Option<u64>; 64],
+    fls_slots: [Option<FlsSlot>; 128],
+    crt_strings_page: u64,
     started: Instant,
     pub(super) pdata: FunctionTableRegistry,
     pub(super) unhandled_filter: u64,
     pub(super) exception_scratch: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FlsSlot {
+    value: u64,
+    callback: u64,
 }
 
 impl Kernel32Host {
@@ -275,6 +352,8 @@ impl Kernel32Host {
             heap_cursor: 0,
             heap_end: 0,
             tls_slots: [None; 64],
+            fls_slots: [None; 128],
+            crt_strings_page: 0,
             started,
             pdata,
             unhandled_filter: 0,
@@ -387,6 +466,99 @@ impl Kernel32Host {
             Thunk::TlsGetValue => self.tls_get(memory, a1 as u32)?,
             Thunk::TlsSetValue => self.tls_set(memory, a1 as u32, a2)?,
             Thunk::TlsFree => self.tls_free(memory, a1 as u32)?,
+            Thunk::FlsAlloc => self.fls_alloc(memory, a1)?,
+            Thunk::FlsGetValue => self.fls_get(memory, a1 as u32)?,
+            Thunk::FlsSetValue => self.fls_set(memory, a1 as u32, a2)?,
+            Thunk::FlsFree => {
+                if let Some((callback, value)) = self.fls_free(memory, a1 as u32)? {
+                    if callback != 0 && value != 0 {
+                        state.regs[RSP] = old_rsp.wrapping_add(8);
+                        state.rip = ret_addr;
+                        return Ok(ThunkOutcome::CallFlsCallback { callback, value });
+                    }
+                    1
+                } else {
+                    0
+                }
+            }
+            Thunk::InitializeCriticalSection => {
+                self.init_critical_section(memory, a1, 0)?;
+                0
+            }
+            Thunk::InitializeCriticalSectionAndSpinCount | Thunk::InitializeCriticalSectionEx => {
+                self.init_critical_section(memory, a1, a2 as u32)?
+            }
+            Thunk::EnterCriticalSection => {
+                self.enter_critical_section(memory, a1)?;
+                0
+            }
+            Thunk::TryEnterCriticalSection => self.enter_critical_section(memory, a1)?,
+            Thunk::LeaveCriticalSection => {
+                self.leave_critical_section(memory, a1)?;
+                0
+            }
+            Thunk::DeleteCriticalSection => {
+                self.delete_critical_section(memory, a1)?;
+                0
+            }
+            Thunk::GetCommandLineA => self.ensure_crt_strings(memory)?,
+            Thunk::GetCommandLineW => self.ensure_crt_strings(memory)? + 0x100,
+            Thunk::GetEnvironmentStrings => self.ensure_crt_strings(memory)? + 0x300,
+            Thunk::GetEnvironmentStringsW => self.ensure_crt_strings(memory)? + 0x310,
+            Thunk::FreeEnvironmentStringsA | Thunk::FreeEnvironmentStringsW => {
+                if a1 == 0 {
+                    self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                    0
+                } else {
+                    1
+                }
+            }
+            Thunk::GetModuleFileNameA => {
+                self.get_module_file_name(memory, a1, a2, a3 as u32, false)?
+            }
+            Thunk::GetModuleFileNameW => {
+                self.get_module_file_name(memory, a1, a2, a3 as u32, true)?
+            }
+            Thunk::GetStartupInfoA | Thunk::GetStartupInfoW => {
+                if a1 != 0 {
+                    let mut buf = [0u8; 104];
+                    buf[..4].copy_from_slice(&104u32.to_le_bytes());
+                    memory.write(a1, &buf).map_err(runtime_error)?;
+                }
+                0
+            }
+            Thunk::EncodePointer | Thunk::DecodePointer => a1 ^ POINTER_COOKIE,
+            Thunk::GetSystemTimeAsFileTime => {
+                if a1 != 0 {
+                    let nanos = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos();
+                    let filetime = FILETIME_UNIX_EPOCH_OFFSET.saturating_add((nanos / 100) as u64);
+                    write_u64(memory, a1, filetime)?;
+                }
+                0
+            }
+            Thunk::GetTickCount => u64::from(self.started.elapsed().as_millis() as u32),
+            Thunk::GetTickCount64 => self.started.elapsed().as_millis() as u64,
+            Thunk::IsDebuggerPresent => 0,
+            Thunk::GetACP => 65001,
+            Thunk::GetFileType => {
+                if matches!(a1, HANDLE_STDIN | HANDLE_STDOUT | HANDLE_STDERR) {
+                    FILE_TYPE_CHAR
+                } else {
+                    self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                    0
+                }
+            }
+            Thunk::CloseHandle => {
+                if matches!(a1, HANDLE_STDIN | HANDLE_STDOUT | HANDLE_STDERR) {
+                    1
+                } else {
+                    self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                    0
+                }
+            }
             Thunk::QueryPerformanceFrequency => {
                 if a1 == 0 {
                     write_u32(memory, self.teb_base + 0x68, ERROR_INVALID_PARAMETER)?;
@@ -896,6 +1068,205 @@ impl Kernel32Host {
         } else {
             write_u32(memory, self.teb_base + 0x68, ERROR_INVALID_PARAMETER)?;
             Ok(0)
+        }
+    }
+
+    fn fls_alloc(&mut self, memory: &mut GuestAddressSpace, callback: u64) -> io::Result<u64> {
+        for (i, slot) in self.fls_slots.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(FlsSlot { value: 0, callback });
+                return Ok(i as u64);
+            }
+        }
+        self.set_last_error(memory, ERROR_NO_MORE_ITEMS)?;
+        Ok(u64::from(u32::MAX))
+    }
+
+    fn fls_get(&mut self, memory: &mut GuestAddressSpace, index: u32) -> io::Result<u64> {
+        if let Some(Some(slot)) = self.fls_slots.get(index as usize) {
+            self.set_last_error(memory, 0)?;
+            Ok(slot.value)
+        } else {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            Ok(0)
+        }
+    }
+
+    fn fls_set(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        index: u32,
+        value: u64,
+    ) -> io::Result<u64> {
+        if let Some(Some(slot)) = self.fls_slots.get_mut(index as usize) {
+            slot.value = value;
+            Ok(1)
+        } else {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            Ok(0)
+        }
+    }
+
+    fn fls_free(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        index: u32,
+    ) -> io::Result<Option<(u64, u64)>> {
+        if let Some(slot) = self.fls_slots.get_mut(index as usize)
+            && let Some(taken) = slot.take()
+        {
+            return Ok(Some((taken.callback, taken.value)));
+        }
+        self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+        Ok(None)
+    }
+
+    fn init_critical_section(
+        &self,
+        memory: &mut GuestAddressSpace,
+        cs_ptr: u64,
+        spin_count: u32,
+    ) -> io::Result<u64> {
+        if cs_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let mut cs = [0u8; 40];
+        cs[0x08..0x0c].copy_from_slice(&(-1i32).to_le_bytes());
+        cs[0x20..0x28].copy_from_slice(&u64::from(spin_count & 0x00ff_ffff).to_le_bytes());
+        memory.write(cs_ptr, &cs).map_err(runtime_error)?;
+        Ok(1)
+    }
+
+    fn enter_critical_section(
+        &self,
+        memory: &mut GuestAddressSpace,
+        cs_ptr: u64,
+    ) -> io::Result<u64> {
+        if cs_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let lock_count = (read_u32(memory, cs_ptr + 0x08)? as i32).wrapping_add(1);
+        let rec_count = (read_u32(memory, cs_ptr + 0x0c)? as i32).wrapping_add(1);
+        write_u32(memory, cs_ptr + 0x08, lock_count as u32)?;
+        write_u32(memory, cs_ptr + 0x0c, rec_count as u32)?;
+        write_u64(memory, cs_ptr + 0x10, 1)?;
+        Ok(1)
+    }
+
+    fn leave_critical_section(
+        &self,
+        memory: &mut GuestAddressSpace,
+        cs_ptr: u64,
+    ) -> io::Result<()> {
+        if cs_ptr == 0 {
+            return Ok(());
+        }
+        let lock_count = (read_u32(memory, cs_ptr + 0x08)? as i32).wrapping_sub(1);
+        let rec_count = (read_u32(memory, cs_ptr + 0x0c)? as i32)
+            .saturating_sub(1)
+            .max(0);
+        write_u32(memory, cs_ptr + 0x08, lock_count as u32)?;
+        write_u32(memory, cs_ptr + 0x0c, rec_count as u32)?;
+        if rec_count == 0 {
+            write_u64(memory, cs_ptr + 0x10, 0)?;
+        }
+        Ok(())
+    }
+
+    fn delete_critical_section(
+        &self,
+        memory: &mut GuestAddressSpace,
+        cs_ptr: u64,
+    ) -> io::Result<()> {
+        if cs_ptr != 0 {
+            memory.write(cs_ptr, &[0u8; 40]).map_err(runtime_error)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_crt_strings(&mut self, memory: &mut GuestAddressSpace) -> io::Result<u64> {
+        if self.crt_strings_page != 0 {
+            return Ok(self.crt_strings_page);
+        }
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let base = self
+            .alloc_pages(memory, ALLOC_GRANULARITY, PAGE, rw)?
+            .ok_or_else(|| runtime_error("AMD64 CRT strings allocation failed"))?;
+        // +0x000: GetCommandLineA, +0x100: GetCommandLineW,
+        // +0x300: GetEnvironmentStringsA (double NUL), +0x310: GetEnvironmentStringsW (double NUL).
+        memory
+            .write(base, DEFAULT_EXE_PATH.as_bytes())
+            .map_err(runtime_error)?;
+        let wide: Vec<u8> = DEFAULT_EXE_PATH
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        memory.write(base + 0x100, &wide).map_err(runtime_error)?;
+        self.crt_strings_page = base;
+        Ok(base)
+    }
+
+    fn get_module_file_name(
+        &self,
+        memory: &mut GuestAddressSpace,
+        hmodule: u64,
+        buf_ptr: u64,
+        size: u32,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if buf_ptr == 0 || size == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let path = if hmodule == 0 || hmodule == self.exe_base {
+            DEFAULT_EXE_PATH.to_string()
+        } else if let Some(builtin) = builtin_dll_for_handle(hmodule) {
+            format!("C:\\Windows\\System32\\{builtin}")
+        } else if let Some(m) = self.modules.iter().find(|m| m.base == hmodule) {
+            format!("C:\\{}", m.name)
+        } else {
+            self.set_last_error(memory, ERROR_MOD_NOT_FOUND)?;
+            return Ok(0);
+        };
+        let cap = size as usize;
+        if wide {
+            let units: Vec<u16> = path.encode_utf16().collect();
+            let truncated = units.len() >= cap;
+            let copy_len = units.len().min(cap - 1);
+            let mut out = Vec::with_capacity((copy_len + 1) * 2);
+            for &u in &units[..copy_len] {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out.extend_from_slice(&0u16.to_le_bytes());
+            memory.write(buf_ptr, &out).map_err(runtime_error)?;
+            if truncated {
+                self.set_last_error(memory, ERROR_INSUFFICIENT_BUFFER)?;
+                Ok(u64::from(size))
+            } else {
+                self.set_last_error(memory, 0)?;
+                Ok(copy_len as u64)
+            }
+        } else {
+            let bytes = path.as_bytes();
+            let truncated = bytes.len() >= cap;
+            let copy_len = bytes.len().min(cap - 1);
+            let mut out = Vec::with_capacity(copy_len + 1);
+            out.extend_from_slice(&bytes[..copy_len]);
+            out.push(0);
+            memory.write(buf_ptr, &out).map_err(runtime_error)?;
+            if truncated {
+                self.set_last_error(memory, ERROR_INSUFFICIENT_BUFFER)?;
+                Ok(u64::from(size))
+            } else {
+                self.set_last_error(memory, 0)?;
+                Ok(copy_len as u64)
+            }
         }
     }
 }

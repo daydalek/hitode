@@ -1492,4 +1492,170 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(129));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-31
+    #[test]
+    fn crt_startup_env_module_filename_and_pointer_encoding_thunks() {
+        let symbols = [
+            "GetCommandLineA",
+            "GetCommandLineW",
+            "GetEnvironmentStringsW",
+            "FreeEnvironmentStringsW",
+            "GetModuleFileNameA",
+            "GetStartupInfoW",
+            "EncodePointer",
+            "DecodePointer",
+            "GetSystemTimeAsFileTime",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00]); // sub rsp, 0xc8
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. GetCommandLineA -> first byte 'C' (+10)
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x80, 0x38, b'C']); // cmp byte [rax], 'C'
+        code.extend_from_slice(&[0x75, 0x03]); // jne +3
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // add ebx, 10
+
+        // 2. GetCommandLineW -> first u16 'C' (+10)
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x66, 0x83, 0x38, b'C']); // cmp word [rax], 'C'
+        code.extend_from_slice(&[0x75, 0x03]); // jne +3
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // add ebx, 10
+
+        // 3. GetEnvironmentStringsW -> empty u16 0, FreeEnvironmentStringsW -> 1 (+10)
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x66, 0x83, 0x38, 0x00]); // cmp word [rax], 0
+        code.extend_from_slice(&[0x75, 0x0c]); // jne +12
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax (3)
+        emit_call_iat(&mut code, 3); // FreeEnvironmentStringsW (6)
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // add ebx, 10 (3)
+
+        // 4. GetModuleFileNameA(0, rsp+0x20, 32) -> len == 10 ("C:\\app.exe") (+10)
+        code.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x20]); // lea rdx, [rsp+0x20]
+        code.extend_from_slice(&[0x41, 0xb8, 32, 0, 0, 0]); // mov r8d, 32
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (+10)
+
+        // 5. GetStartupInfoW(rsp+0x40) -> cb == 104 (+10)
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x40]); // lea rcx, [rsp+0x40]
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x83, 0x7c, 0x24, 0x40, 104]); // cmp dword [rsp+0x40], 104
+        code.extend_from_slice(&[0x75, 0x03]); // jne +3
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // add ebx, 10
+
+        // 6. EncodePointer(0x1234) != 0x1234 && DecodePointer(rax) == 0x1234 (+10)
+        code.extend_from_slice(&[0xb9, 0x34, 0x12, 0x00, 0x00]); // mov ecx, 0x1234
+        emit_call_iat(&mut code, 6);
+        code.extend_from_slice(&[0x48, 0x3d, 0x34, 0x12, 0x00, 0x00]); // cmp rax, 0x1234
+        code.extend_from_slice(&[0x74, 0x14]); // je +20
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax (3)
+        emit_call_iat(&mut code, 7); // DecodePointer (6)
+        code.extend_from_slice(&[0x48, 0x3d, 0x34, 0x12, 0x00, 0x00]); // cmp rax, 0x1234 (6)
+        code.extend_from_slice(&[0x75, 0x03]); // jne +3 (2)
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // add ebx, 10 (3)
+
+        // 7. GetSystemTimeAsFileTime(rsp+0x20) -> non-zero (+10)
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]); // lea rcx, [rsp+0x20]
+        emit_call_iat(&mut code, 8);
+        code.extend_from_slice(&[0x48, 0x83, 0x7c, 0x24, 0x20, 0x00]); // cmp qword [rsp+0x20], 0
+        code.extend_from_slice(&[0x74, 0x03]); // je +3
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // add ebx, 10
+
+        code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+        code.extend_from_slice(&[0x48, 0x81, 0xc4, 0xc8, 0x00, 0x00, 0x00]); // add rsp, 0xc8
+        code.push(0xc3); // ret
+
+        let dir = temp_dir("crt-startup");
+        let exe_path = dir.join("crt_startup.exe");
+        std::fs::write(&exe_path, kernel32_exe(&symbols, &code)).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(70));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-31
+    #[test]
+    fn critical_section_and_fls_callback_lifecycle() {
+        let symbols = [
+            "InitializeCriticalSectionAndSpinCount",
+            "EnterCriticalSection",
+            "TryEnterCriticalSection",
+            "LeaveCriticalSection",
+            "DeleteCriticalSection",
+            "FlsAlloc",
+            "FlsSetValue",
+            "FlsGetValue",
+            "FlsFree",
+            "GetLastError",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x68]); // sub rsp, 0x68
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // InitializeCriticalSectionAndSpinCount(&cs, 4000) -> 1
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]); // lea rcx, [rsp+0x20]
+        code.extend_from_slice(&[0xba, 0xa0, 0x0f, 0x00, 0x00]); // mov edx, 4000
+        emit_call_iat(&mut code, 0);
+        // Enter + TryEnter -> RecursionCount == 2
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 2);
+        // Read RecursionCount at cs+0x0c -> 2; add 20 if equal.
+        code.extend_from_slice(&[0x83, 0x7c, 0x24, 0x2c, 2]); // cmp dword [rsp+0x2c], 2
+        code.extend_from_slice(&[0x75, 0x03]); // jne +3
+        code.extend_from_slice(&[0x83, 0xc3, 20]); // add ebx, 20
+        // Leave twice + Delete
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 4);
+
+        // FlsAlloc(callback at RVA 0x1100)
+        let cb_rva = 0x1100i32;
+        let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+        code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+        code.extend_from_slice(&(cb_rva - next_rip).to_le_bytes());
+        emit_call_iat(&mut code, 5); // FlsAlloc -> slot
+        code.extend_from_slice(&[0x89, 0x44, 0x24, 0x50]); // mov [rsp+0x50], eax
+        code.extend_from_slice(&[0x89, 0xc1]); // mov ecx, eax
+        code.extend_from_slice(&[0xba, 33, 0, 0, 0]); // mov edx, 33
+        emit_call_iat(&mut code, 6); // FlsSetValue(slot, 33)
+        code.extend_from_slice(&[0x8b, 0x4c, 0x24, 0x50]); // mov ecx, [rsp+0x50]
+        emit_call_iat(&mut code, 7); // FlsGetValue(slot) -> 33
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (53)
+        code.extend_from_slice(&[0x8b, 0x4c, 0x24, 0x50]); // mov ecx, [rsp+0x50]
+        emit_call_iat(&mut code, 8); // FlsFree(slot) -> invokes cb(33) -> LastError=33, returns 1
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (54)
+        emit_call_iat(&mut code, 9); // GetLastError -> 33
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (87)
+
+        code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x68]); // add rsp, 0x68
+        code.push(0xc3); // ret
+        assert!(code.len() <= 0x100);
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        // FLS callback at RVA 0x1100 (raw 0x300): mov dword gs:[0x68], ecx; ret
+        put(
+            &mut exe,
+            0x300,
+            &[0x65, 0x89, 0x0c, 0x25, 0x68, 0, 0, 0, 0xc3],
+        );
+
+        let dir = temp_dir("cs-fls");
+        let exe_path = dir.join("cs_fls.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(87));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
