@@ -104,6 +104,11 @@ Add `--adv-run path/to/adv-run` to require a JIT-capable AArch64
 runner or its local wrapper. The `jit_index` and `jit_add` cases must
 report guest exit 78 and 27 respectively; each retires four guest
 instructions, three native.
+The `jit_packed` case must report guest exit 88, with 14 retired guest
+instructions and 13 native. The fixture writes only volatile XMM0-XMM5
+and uses higher registers only as sources. Guest XMM registers start
+at zero, so this checks dispatch and retirement, not vector values.
+The seeded packed CPU test checks full vectors, including high destinations.
 
 `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` checks
 build-to-build guest outputs, not agreement with Windows. On a native

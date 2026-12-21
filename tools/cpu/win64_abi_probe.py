@@ -18,7 +18,12 @@ ORACLE = Path(__file__).resolve().with_name("win64_abi_native.c")
 CALCULATION_ORACLE = ORACLE.with_name("win64_calculation_native.c")
 CALCULATIONS = {
     "score_sum": 76, "weighted_score": 18, "clip_coordinates": 13, "jit_index": 0x10000004e,
-    "jit_add": 0x10000001b,
+    "jit_add": 0x10000001b, "jit_packed": 0x100000058,
+}
+JIT_COUNTS = {
+    "jit_index": (4, 3),
+    "jit_add": (4, 3),
+    "jit_packed": (14, 13),
 }
 IMAGE_BASE = 0x140000000
 
@@ -80,7 +85,8 @@ def main() -> None:
     )
     args = parser.parse_args()
     calculation = args.calculation
-    jit_calculation = calculation in ("jit_index", "jit_add")
+    jit_counts = JIT_COUNTS.get(calculation)
+    jit_calculation = jit_counts is not None
     native_result = CALCULATIONS[calculation] if calculation else (73 if args.mismatch else 0)
     status = native_result & 0xffffffff
     output = args.output or Path("target") / f"win64_{calculation or 'integer_abi'}.exe"
@@ -155,7 +161,7 @@ def main() -> None:
             result = f"{native_result:#x}" if jit_calculation else str(native_result)
             print(f"Native {calculation} returned {result}; PE SHA-256 {sha256(probe).hexdigest()}", flush=True)
         if args.adv_run is not None:
-            verify_guest(args.adv_run, work, IMAGE_BASE + entry, status, jit_counts=(4, 3) if jit_calculation else None)
+            verify_guest(args.adv_run, work, IMAGE_BASE + entry, status, jit_counts=jit_counts)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(probe)
