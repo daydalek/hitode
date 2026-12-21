@@ -35,7 +35,7 @@ pub struct RegisterJit {
     carry_entries: [Option<usize>; 4],
     unary_entries: [Option<usize>; 4],
     shift_entries: [Option<usize>; 8],
-    extend_entries: [Option<usize>; 8],
+    extend_entries: [Option<usize>; 9],
     multiply_entries: [Option<usize>; 2],
     swap_entries: [Option<usize>; 2],
     convert_entries: [Option<usize>; 4],
@@ -141,7 +141,7 @@ impl RegisterJit {
             carry_entries: [None; 4],
             unary_entries: [None; 4],
             shift_entries: [None; 8],
-            extend_entries: [None; 8],
+            extend_entries: [None; 9],
             multiply_entries: [None; 2],
             swap_entries: [None; 2],
             convert_entries: [None; 4],
@@ -802,7 +802,8 @@ impl RegisterJit {
             (ExtendOp::Sign8, true) => 4,
             (ExtendOp::Sign8, false) => 5,
             (ExtendOp::Sign16, true) => 6,
-            (ExtendOp::Sign16 | ExtendOp::Sign32, false) => 7,
+            (ExtendOp::Sign16, false) => 7,
+            (ExtendOp::Sign32, false) => 8,
             (ExtendOp::Sign32, true) => return Err("32-bit MOVSXD is not admitted".into()),
         };
         let address = if let Some(address) = self.extend_entries[slot] {
@@ -3352,6 +3353,8 @@ mod tests {
             &[0xd1, 0xe0],                               // shl eax, 1
             &[0x41, 0xd1, 0xe0],                         // shl r8d, 1
             &[0x49, 0xd1, 0xe0],                         // shl r8, 1
+            &[0x41, 0x83, 0xc0, 1],                      // add r8d, 1
+            &[0x49, 0x83, 0xc0, 1],                      // add r8, 1
             &[0x48, 0xd1, 0xe8],                         // shr rax, 1
             &[0xc1, 0xf8, 4],                            // sar eax, 4
             &[0x48, 0xc1, 0xc0, 7],                      // rol rax, 7
@@ -3400,6 +3403,22 @@ mod tests {
                 assert_eq!(state, scalar, "mismatch {bytes:02x?} flags {flags:#x}");
             }
         }
+        // The low word is negative while the low dword is positive.
+        for bytes in [
+            &[0x48, 0x0f, 0xbf, 0xc1][..], // movsx rax, cx
+            &[0x48, 0x63, 0xc1],           // movsxd rax, ecx
+        ] {
+            let mut state = ScalarState::new(0x1_2345_6000);
+            state.regs[1] = 0x0000_0000_0000_8000;
+            let mut scalar = state.clone();
+            scalar.step_scalar(bytes).unwrap();
+            assert!(jit.step(&mut state, bytes).unwrap());
+            assert_eq!(state, scalar, "mismatch {bytes:02x?}");
+        }
+        assert_ne!(
+            jit.extend_entries[7].unwrap(),
+            jit.extend_entries[8].unwrap()
+        );
         let mut state = ScalarState::new(0x1_2345_6000);
         state.regs[0] = 0x1234_5678_9abc_def0;
         let before = state.clone();

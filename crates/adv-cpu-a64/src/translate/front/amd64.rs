@@ -848,7 +848,7 @@ fn immediate_group(
     } else {
         dword_gpr_index(insn.op0_register())?
     };
-    if dst != usize::from(rm) {
+    if dst & 7 != usize::from(rm & 7) {
         return None;
     }
     Some(match (group, wide) {
