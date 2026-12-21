@@ -291,6 +291,15 @@ impl RegisterJit {
                             self.flag_condition(ConditionFlag::Overflow, state.rflags, false)? != 0;
                         (sign != overflow) ^ invert
                     }
+                    JumpPredicate::Greater { invert } => {
+                        let zero =
+                            self.flag_condition(ConditionFlag::Zero, state.rflags, false)? != 0;
+                        let sign =
+                            self.flag_condition(ConditionFlag::Sign, state.rflags, false)? != 0;
+                        let overflow =
+                            self.flag_condition(ConditionFlag::Overflow, state.rflags, false)? != 0;
+                        (!zero && sign == overflow) ^ invert
+                    }
                 };
                 let next = if taken {
                     check_target(target).map_err(|error| format!("{error:?}"))?;
@@ -1167,6 +1176,12 @@ mod tests {
             &[0x66, 0x0f, 0x8d, 0, 0, 0, 0], // operand-size JGE rel32
             &[0x7c],                         // incomplete JL rel8
             &[0x0f, 0x8d, 0, 0, 0],          // incomplete JGE rel32
+            &[0x40, 0x7f, 0],                // prefixed JG rel8
+            &[0x66, 0x7e, 0],                // operand-size JLE rel8
+            &[0x40, 0x0f, 0x8f, 0, 0, 0, 0], // prefixed JG rel32
+            &[0x66, 0x0f, 0x8e, 0, 0, 0, 0], // operand-size JLE rel32
+            &[0x7f],                         // incomplete JG rel8
+            &[0x0f, 0x8e, 0, 0, 0],          // incomplete JLE rel32
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap());
             assert_eq!(state, before);
@@ -1386,6 +1401,68 @@ mod tests {
                 state.mxcsr = 0x2041;
                 let less = (flags & 0x80 == 0) != (flags & 0x800 == 0);
                 let taken = less ^ invert;
+                let expect_error = taken && noncanonical_target;
+                let mut scalar = state.clone();
+                let reference = scalar.step_scalar(&bytes);
+                let generated = jit.step(&mut state, &bytes);
+                assert_eq!(reference.is_err(), expect_error);
+                assert_eq!(generated.is_err(), expect_error);
+                match reference {
+                    Ok(_) => {
+                        assert!(generated.unwrap());
+                        let relative = if taken { delta } else { 0 };
+                        assert_eq!(state.rip, next_rip.wrapping_add_signed(relative));
+                    }
+                    Err(error) => {
+                        assert_eq!(generated.unwrap_err(), format!("{error:?}"));
+                        assert_eq!(state.rip, rip);
+                    }
+                }
+                assert_eq!(state, scalar);
+            }
+        }
+        assert_eq!(jit.cache.used(), published);
+    }
+
+    // spec: A64-ISA-13
+    #[test]
+    fn native_signed_greater_jumps_match_scalar_state_and_taken_target_errors() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut warm = ScalarState::new(0x1_2345_1000);
+        assert!(jit.step(&mut warm, &[0x7f, 0]).unwrap());
+        let published = jit.cache.used();
+        assert!(published > 0);
+        for (rip, opcode, displacement, noncanonical_target) in [
+            (0x1_2345_1000, &[0x7f][..], &[13][..], false),
+            (0x1_2345_1000, &[0x7e], &[0xef], false), // -17
+            (0x1_2345_1000, &[0x0f, 0x8f], &i32::MIN.to_le_bytes(), false),
+            (0x1_2345_1000, &[0x0f, 0x8e], &i32::MAX.to_le_bytes(), false),
+            (u64::MAX - 8, &[0x0f, 0x8f], &0x4567i32.to_le_bytes(), false),
+            (0x7fff_ffff_fffb, &[0x7f], &[4], true),
+            (
+                0x7fff_ffff_fff7,
+                &[0x0f, 0x8e],
+                &0x4567i32.to_le_bytes(),
+                true,
+            ),
+        ] {
+            let mut bytes = opcode.to_vec();
+            bytes.extend_from_slice(displacement);
+            let next_rip = rip.wrapping_add(bytes.len() as u64);
+            let invert = matches!(opcode, [0x7e] | [0x0f, 0x8e]);
+            let delta = if displacement.len() == 1 {
+                i64::from(displacement[0] as i8)
+            } else {
+                i64::from(i32::from_le_bytes(displacement.try_into().unwrap()))
+            };
+            for flags in [0, 0x40, 0x80, 0x800, 0xc0, 0x840, 0x880, 0x8c0, 0x01, 0x881] {
+                let mut state = ScalarState::new(rip);
+                state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64);
+                state.rflags = (0x893 & !0x8c1) | flags;
+                state.xmm[0] = [0x5a; 16];
+                state.mxcsr = 0x2041;
+                let greater = flags & 0x40 == 0 && (flags & 0x80 == 0) == (flags & 0x800 == 0);
+                let taken = greater ^ invert;
                 let expect_error = taken && noncanonical_target;
                 let mut scalar = state.clone();
                 let reference = scalar.step_scalar(&bytes);
