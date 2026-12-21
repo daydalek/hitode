@@ -500,6 +500,7 @@ impl Executable {
             retire_limit,
             retired: 0,
             exception_depth: 0,
+            tsc: adv_cpu::timestamp::Counter::new(),
         };
 
         const DLL_PROCESS_ATTACH: u64 = 1;
@@ -610,6 +611,7 @@ struct GuestExec<'a> {
     retire_limit: u64,
     retired: u64,
     exception_depth: u32,
+    tsc: adv_cpu::timestamp::Counter,
 }
 
 impl GuestExec<'_> {
@@ -639,14 +641,19 @@ impl GuestExec<'_> {
         state.regs[R8] = args[2];
         state.regs[R9] = args[3];
         state.gs_base = self.teb_base;
+        state.tsc = self.tsc.clone();
 
         while self.retired < self.retire_limit {
             if self.started.elapsed() >= self.limit {
                 return Ok(CallOutcome::Stopped(ConsoleStop::TimeLimit));
             }
             let previous_rsp = state.regs[RSP];
+            state.tsc = self.tsc.clone();
             let step = match state.step(self.memory) {
-                Ok(step) => step,
+                Ok(step) => {
+                    self.tsc = state.tsc.clone();
+                    step
+                }
                 Err(err) => {
                     if let Some((code, params)) = fault_to_exception(&err) {
                         let fault_rip = state.rip;
@@ -2140,6 +2147,42 @@ mod tests {
                 instructions: 2,
                 entry: BASE + 0x1000
             }
+        );
+    }
+
+    // spec: EXEC-AMD64-54
+    #[test]
+    fn console_cpuid_and_rdtsc_return_the_profile_and_advance_the_timestamp() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0x31, 0xc0, // xor eax, eax
+                0x0f, 0xa2, // cpuid
+                0x83, 0xf8, 0x01, // cmp eax, 1
+                0x75, 0x1f, // jne fail
+                0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+                0x0f, 0xa2, // cpuid
+                0xf7, 0xc2, 0x00, 0x00, 0x00, 0x04, // test edx, 1 << 26
+                0x74, 0x10, // jz fail
+                0x0f, 0x31, // rdtsc
+                0x89, 0xc3, // mov ebx, eax
+                0x0f, 0x31, // rdtsc
+                0x39, 0xd8, // cmp eax, ebx
+                0x76, 0x06, // jbe fail
+                0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax, 42
+                0xc3, // ret
+                0x31, 0xc0, // xor eax, eax
+                0xc3, // ret
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_console(Duration::from_secs(1)).unwrap().stop,
+            ConsoleStop::GuestExit(42)
         );
     }
 
