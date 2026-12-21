@@ -16,6 +16,9 @@ pub(crate) enum RegisterOperand {
     },
     Immediate(u64),
     Arithmetic(RegisterArithmetic, usize),
+    SetZero {
+        invert: bool,
+    },
 }
 
 pub(crate) struct RegisterStep {
@@ -50,13 +53,42 @@ pub(crate) fn register_step(rip: u64, bytes: &[u8]) -> Option<RegisterStep> {
         Code::Cmp_rm64_r64 if insn.len() == 3 => {
             RegisterOperand::Arithmetic(RegisterArithmetic::Cmp, gpr_index(insn.op1_register())?)
         }
+        Code::Sete_rm8 | Code::Setne_rm8 if canonical_setcc(bytes.get(..insn.len())?) => {
+            RegisterOperand::SetZero {
+                invert: insn.code() == Code::Setne_rm8,
+            }
+        }
         _ => return None,
     };
+    let dst = match &operand {
+        RegisterOperand::SetZero { .. } => low_gpr_index(insn.op0_register())?,
+        _ => gpr_index(insn.op0_register())?,
+    };
     Some(RegisterStep {
-        dst: gpr_index(insn.op0_register())?,
+        dst,
         operand,
         next_rip: insn.next_ip(),
     })
+}
+
+fn canonical_setcc(bytes: &[u8]) -> bool {
+    // Register ModRM /0, with only the REX bit(s) required by the byte register.
+    matches!(
+        bytes,
+        [0x0f, _, 0xc0..=0xc7] | [0x40, 0x0f, _, 0xc4..=0xc7] | [0x41, 0x0f, _, 0xc0..=0xc7]
+    )
+}
+
+fn low_gpr_index(register: Register) -> Option<usize> {
+    if !register.is_gpr8()
+        || matches!(
+            register,
+            Register::AH | Register::CH | Register::DH | Register::BH
+        )
+    {
+        return None;
+    }
+    gpr_index(register.full_register())
 }
 
 fn gpr_index(register: Register) -> Option<usize> {

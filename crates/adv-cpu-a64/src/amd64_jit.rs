@@ -14,6 +14,7 @@ pub struct RegisterJit {
     cache: CodeCache,
     add_entries: [Option<usize>; 4],
     sub_entry: Option<usize>,
+    zero_condition_entry: Option<usize>,
 }
 
 impl RegisterJit {
@@ -23,6 +24,7 @@ impl RegisterJit {
             cache: CodeCache::with_limit(page, page, page)?,
             add_entries: [None; 4],
             sub_entry: None,
+            zero_condition_entry: None,
         })
     }
 
@@ -38,6 +40,11 @@ impl RegisterJit {
                 Some(self.call_leaf(address, state.regs[base], state.regs[index]))
             }
             RegisterOperand::Immediate(value) => Some(self.immediate(value)?),
+            RegisterOperand::SetZero { invert } => {
+                let address = self.zero_condition_entry()?;
+                let bit = self.call_leaf(address, state.rflags, u64::from(invert));
+                Some((state.regs[op.dst] & !0xff) | bit)
+            }
             RegisterOperand::Arithmetic(operation, source) => {
                 let lhs = state.regs[op.dst];
                 let rhs = state.regs[source];
@@ -79,6 +86,20 @@ impl RegisterJit {
         asm.emit(encode::sub(Size::X, x0, x0, Reg::new(1), Shift::Lsl, 0));
         let address = self.publish_leaf(asm)?;
         self.sub_entry = Some(address);
+        Ok(address)
+    }
+
+    // spec: A64-ISA-12
+    fn zero_condition_entry(&mut self) -> Result<usize, String> {
+        if let Some(address) = self.zero_condition_entry {
+            return Ok(address);
+        }
+        let x0 = Reg::new(0);
+        let mut asm = Asm::new();
+        asm.emit(encode::ubfx(Size::X, x0, x0, 6, 1)); // guest ZF
+        asm.emit(encode::eor(Size::X, x0, x0, Reg::new(1), Shift::Lsl, 0));
+        let address = self.publish_leaf(asm)?;
+        self.zero_condition_entry = Some(address);
         Ok(address)
     }
 
@@ -323,7 +344,35 @@ mod tests {
         assert_eq!(jit.cache.used(), 2 * 4);
     }
 
-    // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10 A64-ISA-11
+    // spec: A64-ISA-12
+    #[test]
+    fn native_zero_conditions_write_only_the_decoded_low_byte_and_keep_flags() {
+        let mut jit = RegisterJit::new().unwrap();
+        for (dst, invert, bytes) in [
+            (0, false, &[0x0f, 0x94, 0xc0][..]),   // sete al
+            (0, true, &[0x0f, 0x95, 0xc0][..]),    // setne al
+            (5, false, &[0x40, 0x0f, 0x94, 0xc5]), // sete bpl
+            (7, true, &[0x40, 0x0f, 0x95, 0xc7]),  // setne dil
+            (9, false, &[0x41, 0x0f, 0x94, 0xc1]), // sete r9b
+            (15, true, &[0x41, 0x0f, 0x95, 0xc7]), // setne r15b
+        ] {
+            for zero in [false, true] {
+                let mut state = ScalarState::new(0x1_2345_0000);
+                state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_dea0 + i as u64);
+                state.rflags = (0x8d7 & !0x40) | (u64::from(zero) << 6);
+                state.xmm[0] = [0x5a; 16];
+                let prior = state.regs[dst];
+                let mut reference = state.clone();
+                reference.step_scalar(bytes).unwrap();
+                assert!(jit.step(&mut state, bytes).unwrap());
+                assert_eq!(state, reference);
+                assert_eq!(state.regs[dst], (prior & !0xff) | u64::from(zero ^ invert));
+            }
+        }
+        assert_eq!(jit.cache.used(), 3 * 4);
+    }
+
+    // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-12
     #[test]
     fn other_valid_scalar_forms_leave_the_native_slice_untouched() {
         let mut jit = RegisterJit::new().unwrap();
@@ -353,6 +402,11 @@ mod tests {
             &[0x48, 0x39, 0xcc],                   // cmp rsp, rcx
             &[0x48, 0x39, 0xe0],                   // cmp rax, rsp
             &[0x66, 0x48, 0x39, 0xc8],             // redundant prefix on cmp rax, rcx
+            &[0x0f, 0x94, 0xc4],                   // sete ah (not spl)
+            &[0x0f, 0x95, 0xc7],                   // setne bh (not dil)
+            &[0x40, 0x0f, 0x94, 0xc4],             // sete spl (not ah)
+            &[0x66, 0x0f, 0x94, 0xc0],             // redundant prefix on sete al
+            &[0x0f, 0x9c, 0xc0],                   // setl al
         ] {
             let mut reference = before.clone();
             reference.step_scalar(bytes).unwrap();
@@ -362,6 +416,7 @@ mod tests {
         assert!(!jit.step(&mut state, &[0x48, 0x01, 0x08]).unwrap()); // add [rax], rcx
         assert!(!jit.step(&mut state, &[0x48, 0x29, 0x08]).unwrap()); // sub [rax], rcx
         assert!(!jit.step(&mut state, &[0x48, 0x39, 0x08]).unwrap()); // cmp [rax], rcx
+        assert!(!jit.step(&mut state, &[0x0f, 0x94, 0x00]).unwrap()); // sete [rax]
         assert_eq!(state, before);
         assert_eq!(jit.cache.used(), 0);
     }
