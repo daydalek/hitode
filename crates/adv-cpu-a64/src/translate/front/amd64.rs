@@ -97,6 +97,18 @@ pub(crate) enum QwordTransfer {
     Write(usize),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum JumpPredicate {
+    Flag {
+        flag: ConditionFlag,
+        invert: bool,
+    },
+    /// JA when `invert` is false, and JBE when it is true.
+    Above {
+        invert: bool,
+    },
+}
+
 pub(crate) enum DecodedStep {
     Register(RegisterStep),
     MoveSingle {
@@ -130,8 +142,7 @@ pub(crate) enum DecodedStep {
         next_rip: u64,
     },
     JumpCondition {
-        flag: ConditionFlag,
-        invert: bool,
+        predicate: JumpPredicate,
         target: u64,
         next_rip: u64,
     },
@@ -389,17 +400,34 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         | Code::Jb_rel8_64
         | Code::Jae_rel8_64
         | Code::Jb_rel32_64
-        | Code::Jae_rel32_64 => {
-            let (flag, invert) = match bytes.get(..insn.len())? {
-                [0x74, _] | [0x0f, 0x84, _, _, _, _] => (ConditionFlag::Zero, false),
-                [0x75, _] | [0x0f, 0x85, _, _, _, _] => (ConditionFlag::Zero, true),
-                [0x72, _] | [0x0f, 0x82, _, _, _, _] => (ConditionFlag::Carry, false),
-                [0x73, _] | [0x0f, 0x83, _, _, _, _] => (ConditionFlag::Carry, true),
+        | Code::Jae_rel32_64
+        | Code::Ja_rel8_64
+        | Code::Jbe_rel8_64
+        | Code::Ja_rel32_64
+        | Code::Jbe_rel32_64 => {
+            let predicate = match bytes.get(..insn.len())? {
+                [0x74, _] | [0x0f, 0x84, _, _, _, _] => JumpPredicate::Flag {
+                    flag: ConditionFlag::Zero,
+                    invert: false,
+                },
+                [0x75, _] | [0x0f, 0x85, _, _, _, _] => JumpPredicate::Flag {
+                    flag: ConditionFlag::Zero,
+                    invert: true,
+                },
+                [0x72, _] | [0x0f, 0x82, _, _, _, _] => JumpPredicate::Flag {
+                    flag: ConditionFlag::Carry,
+                    invert: false,
+                },
+                [0x73, _] | [0x0f, 0x83, _, _, _, _] => JumpPredicate::Flag {
+                    flag: ConditionFlag::Carry,
+                    invert: true,
+                },
+                [0x77, _] | [0x0f, 0x87, _, _, _, _] => JumpPredicate::Above { invert: false },
+                [0x76, _] | [0x0f, 0x86, _, _, _, _] => JumpPredicate::Above { invert: true },
                 _ => return None,
             };
             return Some(DecodedStep::JumpCondition {
-                flag,
-                invert,
+                predicate,
                 target: insn.near_branch_target(),
                 next_rip: insn.next_ip(),
             });
