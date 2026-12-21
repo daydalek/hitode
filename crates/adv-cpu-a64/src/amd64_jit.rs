@@ -182,6 +182,7 @@ impl RegisterJit {
                 let entry = self.logic_entry(match operation {
                     PackedLogic::Xor => RegisterLogic::Xor,
                     PackedLogic::And => RegisterLogic::And,
+                    PackedLogic::Or => RegisterLogic::Or,
                 })?;
                 let mut result = state.xmm[dst];
                 let source = state.xmm[source];
@@ -1669,6 +1670,9 @@ mod tests {
                     (true, 0xdb, PackedLogic::And),
                     (false, 0x54, PackedLogic::And),
                     (true, 0x54, PackedLogic::And),
+                    (true, 0xeb, PackedLogic::Or),
+                    (false, 0x56, PackedLogic::Or),
+                    (true, 0x56, PackedLogic::Or),
                 ] {
                     let extended = [0x66, 0x40 | rex as u8, 0x0f, opcode, modrm];
                     let unextended = [0x66, 0x0f, opcode, modrm];
@@ -1696,6 +1700,7 @@ mod tests {
                         expected.xmm[dst] = std::array::from_fn(|i| match operation {
                             PackedLogic::Xor => state.xmm[dst][i] ^ state.xmm[source][i],
                             PackedLogic::And => state.xmm[dst][i] & state.xmm[source][i],
+                            PackedLogic::Or => state.xmm[dst][i] | state.xmm[source][i],
                         });
                         expected.rip += bytes.len() as u64;
                         let mut reference = state.clone();
@@ -1732,7 +1737,20 @@ mod tests {
                 0
             )
         );
-        assert_eq!(jit.cache.used(), 16); // one EOR + RET and one shared AND + RET
+        let or_leaf = jit.logic_entries[RegisterLogic::Or as usize].unwrap();
+        assert_eq!(jit.logic_entry(RegisterLogic::Or).unwrap(), or_leaf);
+        assert_eq!(
+            jit.cache.word(or_leaf),
+            encode::orr(
+                Size::X,
+                Reg::new(0),
+                Reg::new(0),
+                Reg::new(1),
+                Shift::Lsl,
+                0
+            )
+        );
+        assert_eq!(jit.cache.used(), 24); // one existing EOR, AND and ORR leaf each
     }
 
     // spec: A64-ISA-22
@@ -1776,6 +1794,20 @@ mod tests {
             &[0x66, 0x48, 0x0f, 0xdb, 0xc1], // unnecessary REX.W on PAND
             &[0x65, 0x66, 0x0f, 0xdb, 0xc1], // segment prefix
             &[0x66, 0x0f, 0xdb],             // truncated
+            &[0x66, 0x0f, 0xeb, 0x01],       // POR memory source
+            &[0x0f, 0xeb, 0xc1],             // MMX POR
+            &[0x0f, 0x56, 0x01],             // ORPS memory source
+            &[0x66, 0x0f, 0x56, 0x01],       // ORPD memory source
+            &[0xc5, 0xf1, 0xeb, 0xc2],       // VEX VPOR
+            &[0xc5, 0xf0, 0x56, 0xc2],       // VEX VORPS
+            &[0xc5, 0xf1, 0x56, 0xc2],       // VEX VORPD
+            // EVEX VORPS
+            &[0x62, 0xf1, 0x74, 0x08, 0x56, 0xc2],
+            &[0x40, 0x0f, 0x56, 0xc1],       // redundant REX on ORPS
+            &[0x66, 0x42, 0x0f, 0x56, 0xc1], // redundant REX.X on ORPD
+            &[0x66, 0x48, 0x0f, 0xeb, 0xc1], // unnecessary REX.W on POR
+            &[0x65, 0x66, 0x0f, 0xeb, 0xc1], // segment prefix
+            &[0x66, 0x0f, 0xeb],             // truncated
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
