@@ -4,6 +4,7 @@ use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
 #[derive(Clone, Copy)]
 pub(crate) enum RegisterArithmetic {
     Add,
+    Add32,
     Sub,
     Cmp,
 }
@@ -106,6 +107,17 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 next_rip: insn.next_ip(),
             });
         }
+        Code::Add_rm32_r32
+            if matches!(
+                bytes.get(..insn.len())?,
+                [0x01, 0xc0..=0xff] | [0x41 | 0x44 | 0x45, 0x01, 0xc0..=0xff]
+            ) =>
+        {
+            RegisterOperand::Arithmetic(
+                RegisterArithmetic::Add32,
+                dword_gpr_index(insn.op1_register())?,
+            )
+        }
         // One REX.W, opcode and register ModRM; no redundant legacy prefixes.
         Code::Add_rm64_r64 if insn.len() == 3 => {
             RegisterOperand::Arithmetic(RegisterArithmetic::Add, gpr_index(insn.op1_register())?)
@@ -161,6 +173,9 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
     };
     let dst = match &operand {
         RegisterOperand::SetZero { .. } => low_gpr_index(insn.op0_register())?,
+        RegisterOperand::Arithmetic(RegisterArithmetic::Add32, _) => {
+            dword_gpr_index(insn.op0_register())?
+        }
         _ => gpr_index(insn.op0_register())?,
     };
     Some(DecodedStep::Register(RegisterStep {
@@ -194,6 +209,13 @@ fn xmm_index(register: Register) -> Option<usize> {
     (Register::XMM0..=Register::XMM15)
         .contains(&register)
         .then(|| register.number())
+}
+
+fn dword_gpr_index(register: Register) -> Option<usize> {
+    if !register.is_gpr32() {
+        return None;
+    }
+    gpr_index(register.full_register())
 }
 
 fn gpr_index(register: Register) -> Option<usize> {

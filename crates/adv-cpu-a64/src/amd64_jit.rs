@@ -18,6 +18,7 @@ use crate::{
 pub struct RegisterJit {
     cache: CodeCache,
     add_entries: [Option<usize>; 4],
+    add32_entry: Option<usize>,
     sub_entry: Option<usize>,
     logic_entries: [Option<usize>; 2],
     zero_condition_entry: Option<usize>,
@@ -57,6 +58,7 @@ impl RegisterJit {
         Ok(Self {
             cache: CodeCache::with_limit(page, page, page)?,
             add_entries: [None; 4],
+            add32_entry: None,
             sub_entry: None,
             logic_entries: [None; 2],
             zero_condition_entry: None,
@@ -175,6 +177,7 @@ impl RegisterJit {
                 let rhs = state.regs[source];
                 let address = match operation {
                     RegisterArithmetic::Add => self.add_entry(0)?,
+                    RegisterArithmetic::Add32 => self.add32_entry()?,
                     RegisterArithmetic::Sub | RegisterArithmetic::Cmp => self.sub_entry()?,
                 };
                 let result = self.call_leaf(address, lhs, rhs);
@@ -193,13 +196,27 @@ impl RegisterJit {
         if let Some(address) = self.add_entries[shift] {
             return Ok(address);
         }
+        let address = self.emit_add_leaf(Size::X, shift as u32)?;
+        self.add_entries[shift] = Some(address);
+        Ok(address)
+    }
+
+    // spec: A64-ISA-19
+    fn add32_entry(&mut self) -> Result<usize, String> {
+        if let Some(address) = self.add32_entry {
+            return Ok(address);
+        }
+        let address = self.emit_add_leaf(Size::W, 0)?;
+        self.add32_entry = Some(address);
+        Ok(address)
+    }
+
+    fn emit_add_leaf(&mut self, size: Size, shift: u32) -> Result<usize, String> {
         let x0 = Reg::new(0);
         let x1 = Reg::new(1);
         let mut asm = Asm::new();
-        asm.emit(encode::add(Size::X, x0, x0, x1, Shift::Lsl, shift as u32));
-        let address = self.publish_leaf(asm)?;
-        self.add_entries[shift] = Some(address);
-        Ok(address)
+        asm.emit(encode::add(size, x0, x0, x1, Shift::Lsl, shift));
+        self.publish_leaf(asm)
     }
 
     fn sub_entry(&mut self) -> Result<usize, String> {
@@ -317,7 +334,7 @@ impl RegisterJit {
     }
 }
 
-// spec: A64-ISA-9 A64-ISA-10 A64-ISA-11
+// spec: A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-19
 fn arithmetic_flags(
     operation: RegisterArithmetic,
     previous: u64,
@@ -327,8 +344,15 @@ fn arithmetic_flags(
 ) -> u64 {
     const ARITHMETIC_FLAGS: u64 = 0x8d5; // OF, SF, ZF, AF, PF and CF.
     let bit = |set, pos| u64::from(set) << pos;
+    let (lhs, rhs, sign) = if matches!(operation, RegisterArithmetic::Add32) {
+        (u64::from(lhs as u32), u64::from(rhs as u32), 1 << 31)
+    } else {
+        (lhs, rhs, 1 << 63)
+    };
     let (carry, overflow) = match operation {
-        RegisterArithmetic::Add => (result < lhs, (lhs ^ result) & (rhs ^ result)),
+        RegisterArithmetic::Add | RegisterArithmetic::Add32 => {
+            (result < lhs, (lhs ^ result) & (rhs ^ result))
+        }
         RegisterArithmetic::Sub | RegisterArithmetic::Cmp => {
             (lhs < rhs, (lhs ^ result) & (lhs ^ rhs))
         }
@@ -338,8 +362,8 @@ fn arithmetic_flags(
         | bit((result as u8).count_ones() % 2 == 0, 2)
         | bit((lhs ^ rhs ^ result) & 0x10 != 0, 4)
         | bit(result == 0, 6)
-        | bit(result >> 63 != 0, 7)
-        | bit(overflow >> 63 != 0, 11)
+        | bit(result & sign != 0, 7)
+        | bit(overflow & sign != 0, 11)
 }
 
 // spec: A64-ISA-17
@@ -739,6 +763,84 @@ mod tests {
         assert_eq!(jit.cache.used(), 6 * 4);
     }
 
+    // spec: A64-ISA-19
+    #[test]
+    fn native_add32_uses_full_low_width_flags_and_zero_extends() {
+        let mut jit = RegisterJit::new().unwrap();
+        let values = [
+            (0, 0),
+            (u32::MAX, 1),
+            (0x7fff_ffff, 1),
+            (0x8000_0000, u32::MAX),
+            (0x8000_0000, 0x8000_0000),
+            (0xf, 1),
+            (0x200, 1),
+            (0x200, 3),
+        ];
+        for (dst, source, bytes) in [
+            (0, 1, &[0x01, 0xc8][..]),    // add eax, ecx
+            (9, 2, &[0x41, 0x01, 0xd1]),  // add r9d, edx
+            (3, 10, &[0x44, 0x01, 0xd3]), // add ebx, r10d
+            (9, 10, &[0x45, 0x01, 0xd1]), // add r9d, r10d
+            (0, 0, &[0x01, 0xc0]),        // add eax, eax
+        ] {
+            for (lhs, rhs) in values {
+                let mut state = ScalarState::new(0x1_2345_6000);
+                state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_dd00 + i as u64);
+                state.regs[dst] = 0xfedc_ba98_0000_0000 | u64::from(lhs);
+                state.regs[source] = 0x9876_5432_0000_0000 | u64::from(rhs);
+                state.rflags = 0xed7;
+                state.xmm[0] = [0x5a; 16];
+                let want = (state.regs[dst] as u32).wrapping_add(state.regs[source] as u32);
+                let mut scalar = state.clone();
+                scalar.step_scalar(bytes).unwrap();
+                assert!(jit.step(&mut state, bytes).unwrap());
+                assert_eq!(state.regs[dst], u64::from(want));
+                assert_eq!(state, scalar);
+            }
+        }
+        let entry = jit.add32_entry.unwrap();
+        assert_eq!(
+            jit.cache.word(entry),
+            encode::add(
+                Size::W,
+                Reg::new(0),
+                Reg::new(0),
+                Reg::new(1),
+                Shift::Lsl,
+                0
+            )
+        );
+        assert_eq!(jit.cache.used(), 8);
+    }
+
+    // spec: A64-ISA-19
+    #[test]
+    fn native_add32_declines_other_widths_and_operand_forms() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_6000);
+        state.regs[0] = 0x1234_5678_9abc_def0;
+        let before = state.clone();
+        for bytes in [
+            &[0x00, 0xc8][..],   // add al, cl
+            &[0x66, 0x01, 0xc8], // add ax, cx
+            &[0x01, 0x08],       // add [rax], ecx
+            &[0x01, 0xe0],       // add eax, esp
+            &[0x01, 0xc4],       // add esp, eax
+            &[0x03, 0xc1],       // alternate add eax, ecx
+            &[0x83, 0xc0, 1],    // add eax, 1
+            &[0x40, 0x01, 0xc8], // empty REX
+            &[0x42, 0x01, 0xc8], // redundant REX.X
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
+    }
+
     // spec: A64-ISA-17
     #[test]
     fn native_test_and_xor_match_scalar_flags_and_writeback() {
@@ -1014,7 +1116,6 @@ mod tests {
             &[0x48, 0x8d, 0x44, 0x48, 1],          // lea rax, [rax + rcx*2 + 1]
             &[0x48, 0x8d, 0x04, 0x4c],             // lea rax, [rsp + rcx*2]
             &[0x67, 0x48, 0x8d, 0x04, 0x48],       // lea rax, [eax + ecx*2]
-            &[0x01, 0xc8],                         // add eax, ecx
             &[0x48, 0x03, 0xc1],                   // alternate encoding of add rax, rcx
             &[0x48, 0x01, 0xcc],                   // add rsp, rcx
             &[0x48, 0x01, 0xe0],                   // add rax, rsp
