@@ -9,9 +9,9 @@ use crate::{
     cache::CodeCache,
     encode::{self, Cond, Reg, Shift, Size},
     translate::front::amd64::{
-        AluSource, Condition, ConditionFlag, ConvertOp, DecodedStep, ExtendOp, PackedLogic,
-        QwordTransfer, RegisterArithmetic, RegisterLogic, RegisterOperand, ShiftCount, ShiftOp,
-        UnaryOp, decode_step,
+        AddressBase, AluSource, Condition, ConditionFlag, ConvertOp, DecodedStep, ExtendOp, FlagOp,
+        GuestAddress, MemoryOp, PackedLogic, QwordTransfer, RegisterArithmetic, RegisterLogic,
+        RegisterOperand, ShiftCount, ShiftOp, UnaryOp, decode_step,
     },
 };
 
@@ -47,11 +47,42 @@ pub enum StepOutcome {
     Native,
     CheckedRead(PendingRead),
     CheckedWrite(PendingWrite),
+    CheckedModify(PendingModify),
+}
+
+/// A checked memory read whose ALU result is committed only after the matching store.
+pub struct PendingModify {
+    address: u64,
+    width: usize,
+    memory_dest: bool,
+    reg: usize,
+    source: u64,
+    arithmetic: Option<RegisterArithmetic>,
+    logic: Option<RegisterLogic>,
+    unary: Option<UnaryOp>,
+    shift: Option<(ShiftOp, u64)>,
+    bit: Option<(Option<bool>, bool, u64)>,
+    exchange: Option<usize>,
+    next_rip: u64,
+    flags: u64,
+}
+
+impl PendingModify {
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
 }
 
 struct QwordResume {
     rip: u64,
     rsp: Option<u64>,
+    rflags: Option<u64>,
+    reg: Option<(usize, u64, usize)>,
+    rbp: Option<u64>,
 }
 
 impl QwordResume {
@@ -59,18 +90,60 @@ impl QwordResume {
         if let Some(rsp) = self.rsp {
             state.regs[RSP] = rsp;
         }
+        if let Some(rbp) = self.rbp {
+            state.regs[5] = rbp;
+        }
+        if let Some((dst, value, width)) = self.reg {
+            state.regs[dst] = merge_width(state.regs[dst], value, width);
+        }
+        if let Some(rflags) = self.rflags {
+            state.rflags = rflags;
+        }
         state.rip = self.rip;
     }
 }
 
 enum QwordReadResume {
-    Register { dst: usize, resume: QwordResume },
-    Return { next_sp: u64 },
+    Register {
+        dst: usize,
+        resume: QwordResume,
+    },
+    Extend {
+        dst: usize,
+        op: ExtendOp,
+        dword: bool,
+        resume: QwordResume,
+    },
+    Cmov {
+        dst: usize,
+        taken: bool,
+        dword: bool,
+        resume: QwordResume,
+    },
+    Return {
+        next_sp: u64,
+    },
+    BitScan {
+        dst: usize,
+        reverse: bool,
+        width: usize,
+        resume: QwordResume,
+    },
+    Multiply {
+        dst: usize,
+        width: usize,
+        resume: QwordResume,
+    },
+    Jump,
+    Leave {
+        next_rip: u64,
+    },
 }
 
 /// A native effective address, without any guest state or memory access committed.
 pub struct PendingRead {
     address: u64,
+    width: usize,
     resume: QwordReadResume,
 }
 
@@ -79,12 +152,98 @@ impl PendingRead {
         self.address
     }
 
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
     /// Commit only after a checked guest read and, for a return, a canonical target.
     pub fn commit(self, state: &mut ScalarState, value: u64) -> Result<(), ScalarStepError> {
         match self.resume {
             QwordReadResume::Register { dst, resume } => {
-                state.regs[dst] = value;
+                state.regs[dst] = match self.width {
+                    1 => (state.regs[dst] & !0xff) | (value & 0xff),
+                    2 => (state.regs[dst] & !0xffff) | (value & 0xffff),
+                    4 => u64::from(value as u32),
+                    _ => value,
+                };
                 resume.commit(state);
+            }
+            QwordReadResume::Extend {
+                dst,
+                op,
+                dword,
+                resume,
+            } => {
+                let extended = match op {
+                    ExtendOp::Zero8 => value & 0xff,
+                    ExtendOp::Zero16 => value & 0xffff,
+                    ExtendOp::Sign8 => i64::from(value as u8 as i8) as u64,
+                    ExtendOp::Sign16 => i64::from(value as u16 as i16) as u64,
+                    ExtendOp::Sign32 => i64::from(value as u32 as i32) as u64,
+                };
+                state.regs[dst] = if dword {
+                    u64::from(extended as u32)
+                } else {
+                    extended
+                };
+                resume.commit(state);
+            }
+            QwordReadResume::Cmov {
+                dst,
+                taken,
+                dword,
+                resume,
+            } => {
+                let chosen = if taken { value } else { state.regs[dst] };
+                state.regs[dst] = if dword {
+                    u64::from(chosen as u32)
+                } else {
+                    chosen
+                };
+                resume.commit(state);
+            }
+            QwordReadResume::BitScan {
+                dst,
+                reverse,
+                width,
+                resume,
+            } => {
+                let src = mask_width(value, width);
+                if src == 0 {
+                    state.rflags |= 1 << 6;
+                } else {
+                    let index = if reverse {
+                        63 - src.leading_zeros()
+                    } else {
+                        src.trailing_zeros()
+                    };
+                    state.regs[dst] = merge_width(state.regs[dst], u64::from(index), width);
+                    state.rflags &= !(1 << 6);
+                }
+                resume.commit(state);
+            }
+            QwordReadResume::Multiply { dst, width, resume } => {
+                let left = mask_width(state.regs[dst], width);
+                let right = mask_width(value, width);
+                let product = if width == 8 {
+                    left.wrapping_mul(right)
+                } else {
+                    u64::from((left as u32).wrapping_mul(right as u32))
+                };
+                state.rflags = multiply_flags(width != 8, state.rflags, left, right);
+                state.regs[dst] = merge_width(state.regs[dst], product, width.max(4));
+                resume.commit(state);
+            }
+            QwordReadResume::Jump => {
+                // spec: A64-ISA-18
+                check_target(value)?;
+                state.rip = value;
+            }
+            QwordReadResume::Leave { next_rip } => {
+                let frame = state.regs[5];
+                state.regs[RSP] = frame.wrapping_add(8);
+                state.regs[5] = value;
+                state.rip = next_rip;
             }
             QwordReadResume::Return { next_sp } => {
                 // spec: A64-ISA-30
@@ -92,6 +251,9 @@ impl PendingRead {
                 QwordResume {
                     rip: value,
                     rsp: Some(next_sp),
+                    rflags: None,
+                    reg: None,
+                    rbp: None,
                 }
                 .commit(state);
             }
@@ -104,6 +266,7 @@ impl PendingRead {
 pub struct PendingWrite {
     address: u64,
     value: u64,
+    width: usize,
     resume: QwordResume,
 }
 
@@ -114,6 +277,10 @@ impl PendingWrite {
 
     pub fn value(&self) -> u64 {
         self.value
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
     }
 
     /// Commit register updates only after the runtime completed the guest write.
@@ -213,16 +380,9 @@ impl RegisterJit {
                 state.rip = next_rip;
                 return Ok(StepOutcome::Native);
             }
-            Some(DecodedStep::TransferQword {
-                transfer,
-                base,
-                displacement,
-                next_rip,
-            }) if allow_memory => {
+            Some(DecodedStep::Memory(step)) if allow_memory => {
                 // spec: A64-ISA-15
-                let entry = self.add_entry(0)?;
-                let address = self.call_leaf(entry, state.regs[base], displacement as u64);
-                return Ok(pending_qword(state, transfer, address, next_rip, None));
+                return self.prepare_memory(state, step);
             }
             Some(DecodedStep::StackQword { transfer, next_rip }) if allow_memory => {
                 // spec: A64-ISA-28
@@ -255,21 +415,86 @@ impl RegisterJit {
                 return Ok(StepOutcome::CheckedWrite(PendingWrite {
                     address: sp,
                     value: next_rip,
+                    width: 8,
                     resume: QwordResume {
                         rip: target,
                         rsp: Some(sp),
+                        rflags: None,
+                        reg: None,
+                        rbp: None,
                     },
                 }));
             }
-            Some(DecodedStep::Return) if allow_memory => {
+            Some(DecodedStep::Return { extra }) if allow_memory => {
                 // spec: A64-ISA-30
                 let entry = self.add_entry(0)?;
                 let sp = state.regs[RSP];
-                let next_sp = self.call_leaf(entry, sp, 8);
+                let next_sp = self.call_leaf(entry, sp, 8u64.wrapping_add(extra));
                 return Ok(StepOutcome::CheckedRead(PendingRead {
                     address: sp,
+                    width: 8,
                     resume: QwordReadResume::Return { next_sp },
                 }));
+            }
+            Some(DecodedStep::CallRegister { target, next_rip }) if allow_memory => {
+                // spec: A64-ISA-30
+                let dest = state.regs[target];
+                check_target(dest).map_err(|error| format!("{error:?}"))?;
+                let entry = self.add_entry(0)?;
+                let sp = self.call_leaf(entry, state.regs[RSP], (-8i64) as u64);
+                return Ok(StepOutcome::CheckedWrite(PendingWrite {
+                    address: sp,
+                    value: next_rip,
+                    width: 8,
+                    resume: QwordResume {
+                        rip: dest,
+                        rsp: Some(sp),
+                        rflags: None,
+                        reg: None,
+                        rbp: None,
+                    },
+                }));
+            }
+            Some(DecodedStep::JumpRegister { target }) => {
+                // spec: A64-ISA-18
+                let dest = state.regs[target];
+                check_target(dest).map_err(|error| format!("{error:?}"))?;
+                state.rip = dest;
+                return Ok(StepOutcome::Native);
+            }
+            Some(DecodedStep::Leave { next_rip }) if allow_memory => {
+                return Ok(StepOutcome::CheckedRead(PendingRead {
+                    address: state.regs[5],
+                    width: 8,
+                    resume: QwordReadResume::Leave { next_rip },
+                }));
+            }
+            Some(DecodedStep::PushImmediate { value, next_rip }) if allow_memory => {
+                let entry = self.add_entry(0)?;
+                let sp = self.call_leaf(entry, state.regs[RSP], (-8i64) as u64);
+                return Ok(StepOutcome::CheckedWrite(PendingWrite {
+                    address: sp,
+                    value,
+                    width: 8,
+                    resume: QwordResume {
+                        rip: next_rip,
+                        rsp: Some(sp),
+                        rflags: None,
+                        reg: None,
+                        rbp: None,
+                    },
+                }));
+            }
+            Some(DecodedStep::Flags { op, next_rip }) => {
+                state.rflags = match op {
+                    FlagOp::ClearCarry => state.rflags & !1,
+                    FlagOp::SetCarry => state.rflags | 1,
+                    FlagOp::ComplementCarry => state.rflags ^ 1,
+                    FlagOp::ClearDirection => state.rflags & !(1 << 10),
+                    FlagOp::SetDirection => state.rflags | (1 << 10),
+                };
+                state.rip = next_rip;
+                return Ok(StepOutcome::Native);
             }
             Some(DecodedStep::JumpRelative {
                 displacement,
@@ -310,10 +535,14 @@ impl RegisterJit {
                 return Ok(StepOutcome::Native);
             }
             Some(
-                DecodedStep::TransferQword { .. }
+                DecodedStep::Memory(_)
+                | DecodedStep::TransferQword { .. }
                 | DecodedStep::StackQword { .. }
                 | DecodedStep::CallRelative { .. }
-                | DecodedStep::Return,
+                | DecodedStep::CallRegister { .. }
+                | DecodedStep::Leave { .. }
+                | DecodedStep::PushImmediate { .. }
+                | DecodedStep::Return { .. },
             )
             | None => return Ok(StepOutcome::Declined),
         };
@@ -322,9 +551,15 @@ impl RegisterJit {
                 let address = self.add_entry(shift)?;
                 Some(self.call_leaf(address, state.regs[base], state.regs[index]))
             }
+            RegisterOperand::Lea { address, wide } => {
+                // spec: A64-ISA-7
+                let value = self.effective_address(state, &address)?;
+                Some(if wide { value } else { u64::from(value as u32) })
+            }
             RegisterOperand::Immediate(value) | RegisterOperand::Immediate32(value) => {
                 Some(self.immediate(value)?)
             }
+            RegisterOperand::NarrowCopy { source } => Some(state.regs[source]),
             RegisterOperand::Copy32(source) => Some(self.copy(Size::W, state.regs[source])?),
             RegisterOperand::Copy64(source) => Some(self.copy(Size::X, state.regs[source])?),
             RegisterOperand::ZeroExtend8(source) => Some(self.zero_extend8(state.regs[source])?),
@@ -354,16 +589,22 @@ impl RegisterJit {
             }
             RegisterOperand::Logic(operation, source) => {
                 // spec: A64-ISA-17 A64-ISA-23 A64-ISA-26
-                let rhs = alu_value(state, source);
+                let width = usize::from(op.width);
+                let rhs = mask_width(alu_value(state, source), width);
                 let address = self.logic_entry(operation)?;
-                let result = self.call_leaf(address, state.regs[op.dst], rhs);
-                state.rflags = logic_flags(operation, state.rflags, result);
+                let result = mask_width(self.call_leaf(address, state.regs[op.dst], rhs), width);
+                state.rflags = if width < 4 {
+                    narrow_logic_flags(width, state.rflags, result)
+                } else {
+                    logic_flags(operation, state.rflags, result)
+                };
                 (!matches!(operation, RegisterLogic::Test | RegisterLogic::Test32))
                     .then_some(result)
             }
             RegisterOperand::Arithmetic(operation, source) => {
-                let lhs = state.regs[op.dst];
-                let rhs = alu_value(state, source);
+                let width = usize::from(op.width);
+                let lhs = mask_width(state.regs[op.dst], width);
+                let rhs = mask_width(alu_value(state, source), width);
                 let result = if operation.carry_in() {
                     let entry = self.carry_entry(operation)?;
                     self.call_leaf3(entry, lhs, rhs, state.rflags & 1)
@@ -376,17 +617,86 @@ impl RegisterJit {
                     };
                     self.call_leaf(address, lhs, rhs)
                 };
-                state.rflags = arithmetic_flags(operation, state.rflags, lhs, rhs, result);
+                let result = mask_width(result, width);
+                state.rflags = if width < 4 {
+                    narrow_arithmetic_flags(operation, width, state.rflags, lhs, rhs, result)
+                } else {
+                    arithmetic_flags(operation, state.rflags, lhs, rhs, result)
+                };
                 operation.writes_destination().then_some(result)
             }
             RegisterOperand::Extend { op, source, dword } => {
                 Some(self.extend(op, state.regs[source], dword)?)
             }
             RegisterOperand::Unary(unary, dword) => {
-                let lhs = state.regs[op.dst];
-                let result = self.unary(unary, lhs, dword)?;
-                state.rflags = unary_flags(unary, dword, state.rflags, lhs, result);
+                let width = usize::from(op.width);
+                let lhs = mask_width(state.regs[op.dst], width);
+                let result = mask_width(self.unary(unary, lhs, dword || width < 4)?, width);
+                state.rflags = if width < 4 {
+                    narrow_unary_flags(unary, width, state.rflags, lhs, result)
+                } else {
+                    unary_flags(unary, dword, state.rflags, lhs, result)
+                };
                 Some(result)
+            }
+            RegisterOperand::BitTest {
+                set,
+                toggle,
+                source,
+            } => {
+                let width = usize::from(op.width);
+                let bits = (width * 8) as u64;
+                let bit = alu_value(state, source) % bits;
+                let value = mask_width(state.regs[op.dst], width);
+                state.rflags = (state.rflags & !1) | ((value >> bit) & 1);
+                let updated = if toggle {
+                    Some(value ^ (1 << bit))
+                } else {
+                    set.map(|set| {
+                        if set {
+                            value | (1 << bit)
+                        } else {
+                            value & !(1 << bit)
+                        }
+                    })
+                };
+                updated
+            }
+            RegisterOperand::BitScan { source, reverse } => {
+                let width = usize::from(op.width);
+                let src = mask_width(state.regs[source], width);
+                if src == 0 {
+                    state.rflags |= 1 << 6;
+                    None
+                } else {
+                    let index = if reverse {
+                        63 - src.leading_zeros()
+                    } else {
+                        src.trailing_zeros()
+                    };
+                    state.rflags &= !(1 << 6);
+                    Some(u64::from(index))
+                }
+            }
+            RegisterOperand::Shift {
+                op: shift,
+                count,
+                dword,
+            } if op.width < 4 => {
+                let raw = match count {
+                    ShiftCount::One => 1,
+                    ShiftCount::Immediate(imm) => u64::from(imm),
+                    ShiftCount::Cl => state.regs[1],
+                };
+                let (result, flags) = narrow_shift(
+                    shift,
+                    usize::from(op.width),
+                    state.rflags,
+                    state.regs[op.dst],
+                    raw,
+                );
+                state.rflags = flags;
+                (raw & 31 != 0).then_some(result)
             }
             RegisterOperand::Shift {
                 op: shift,
@@ -436,16 +746,441 @@ impl RegisterJit {
                 Some(right)
             }
             RegisterOperand::ByteSwap { dword } => Some(self.byte_swap(state.regs[op.dst], dword)?),
+            RegisterOperand::Convert(ConvertOp::Cbw) => {
+                let extended = i16::from(state.regs[0] as i8) as u16 as u64;
+                state.regs[0] = (state.regs[0] & !0xffff) | extended;
+                None
+            }
+            RegisterOperand::Convert(ConvertOp::Cwd) => {
+                let fill = if (state.regs[0] as i16) < 0 {
+                    0xffff
+                } else {
+                    0
+                };
+                state.regs[2] = (state.regs[2] & !0xffff) | fill;
+                None
+            }
             RegisterOperand::Convert(convert) => {
                 self.convert(state, convert)?;
                 None
             }
         };
         if let Some(value) = value {
-            state.regs[op.dst] = value;
+            state.regs[op.dst] = merge_width(state.regs[op.dst], value, usize::from(op.width));
         }
         state.rip = op.next_rip;
         Ok(StepOutcome::Native)
+    }
+
+    fn effective_address(
+        &mut self,
+        state: &ScalarState,
+        address: &GuestAddress,
+    ) -> Result<u64, String> {
+        let mut value = match address.base {
+            AddressBase::Register(index) => state.regs[index],
+            AddressBase::Rip(rip) => rip,
+        };
+        if let Some(index) = address.index {
+            let entry = self.add_entry(address.shift as usize)?;
+            value = self.call_leaf(entry, value, state.regs[index]);
+        }
+        if address.displacement != 0 || address.index.is_none() {
+            let entry = self.add_entry(0)?;
+            value = self.call_leaf(entry, value, address.displacement as u64);
+        }
+        Ok(value)
+    }
+
+    fn prepare_memory(
+        &mut self,
+        state: &ScalarState,
+        step: crate::translate::front::amd64::MemoryStep,
+    ) -> Result<StepOutcome, String> {
+        let address = self.effective_address(state, &step.address)?;
+        let width = usize::from(step.width);
+        let resume = QwordResume {
+            rip: step.next_rip,
+            rsp: None,
+            rflags: None,
+            reg: None,
+            rbp: None,
+        };
+        Ok(match step.op {
+            MemoryOp::Load { dst } => StepOutcome::CheckedRead(PendingRead {
+                address,
+                width,
+                resume: QwordReadResume::Register { dst, resume },
+            }),
+            MemoryOp::Store { src } => StepOutcome::CheckedWrite(PendingWrite {
+                address,
+                value: state.regs[src],
+                width,
+                resume,
+            }),
+            MemoryOp::Alu {
+                arithmetic,
+                logic,
+                source,
+                memory_dest,
+                reg,
+            } => StepOutcome::CheckedModify(PendingModify {
+                address,
+                width,
+                memory_dest,
+                reg,
+                source: mask_width(alu_value(state, source), width),
+                arithmetic,
+                logic,
+                unary: None,
+                shift: None,
+                bit: None,
+                exchange: None,
+                next_rip: step.next_rip,
+                flags: state.rflags,
+            }),
+            MemoryOp::Unary(unary) => StepOutcome::CheckedModify(PendingModify {
+                address,
+                width,
+                memory_dest: true,
+                reg: 0,
+                source: 0,
+                arithmetic: None,
+                logic: None,
+                unary: Some(unary),
+                shift: None,
+                bit: None,
+                exchange: None,
+                next_rip: step.next_rip,
+                flags: state.rflags,
+            }),
+            MemoryOp::Shift { op, count } => {
+                let raw = match count {
+                    ShiftCount::One => 1,
+                    ShiftCount::Immediate(imm) => u64::from(imm),
+                    ShiftCount::Cl => state.regs[1],
+                };
+                StepOutcome::CheckedModify(PendingModify {
+                    address,
+                    width,
+                    memory_dest: true,
+                    reg: 0,
+                    source: raw,
+                    arithmetic: None,
+                    logic: None,
+                    unary: None,
+                    shift: Some((op, raw)),
+                    bit: None,
+                    exchange: None,
+                    next_rip: step.next_rip,
+                    flags: state.rflags,
+                })
+            }
+            MemoryOp::Bit {
+                set,
+                toggle,
+                bit,
+                relative,
+            } => {
+                let bits = (step.width as u64) * 8;
+                let raw = if relative {
+                    state.regs[bit as usize]
+                } else {
+                    bit
+                };
+                let (address, bit) = if relative {
+                    let signed = match step.width {
+                        2 => i64::from(raw as u16 as i16),
+                        4 => i64::from(raw as u32 as i32),
+                        _ => raw as i64,
+                    };
+                    let word = signed.div_euclid(bits as i64);
+                    let bit = signed.rem_euclid(bits as i64) as u64;
+                    let delta = word.wrapping_mul(i64::from(step.width)) as u64;
+                    (address.wrapping_add(delta), bit)
+                } else {
+                    (address, raw % bits)
+                };
+                StepOutcome::CheckedModify(PendingModify {
+                    address,
+                    width,
+                    memory_dest: true,
+                    reg: 0,
+                    source: 0,
+                    arithmetic: None,
+                    logic: None,
+                    unary: None,
+                    shift: None,
+                    bit: Some((set, toggle, bit)),
+                    exchange: None,
+                    next_rip: step.next_rip,
+                    flags: state.rflags,
+                })
+            }
+            MemoryOp::Extend { op, dst, dword } => StepOutcome::CheckedRead(PendingRead {
+                address,
+                width,
+                resume: QwordReadResume::Extend {
+                    dst,
+                    op,
+                    dword,
+                    resume,
+                },
+            }),
+            MemoryOp::StoreImm { value } => StepOutcome::CheckedWrite(PendingWrite {
+                address,
+                value,
+                width,
+                resume,
+            }),
+            MemoryOp::SetCondition { condition } => {
+                let bit = u64::from(self.condition_holds(condition, state.rflags)?);
+                StepOutcome::CheckedWrite(PendingWrite {
+                    address,
+                    value: bit,
+                    width: 1,
+                    resume,
+                })
+            }
+            MemoryOp::Exchange { reg } => StepOutcome::CheckedModify(PendingModify {
+                address,
+                width,
+                memory_dest: true,
+                reg,
+                source: state.regs[reg],
+                arithmetic: None,
+                logic: None,
+                unary: None,
+                shift: None,
+                bit: None,
+                exchange: Some(reg),
+                next_rip: step.next_rip,
+                flags: state.rflags,
+            }),
+            MemoryOp::Multiply { dst } => StepOutcome::CheckedRead(PendingRead {
+                address,
+                width,
+                resume: QwordReadResume::Multiply { dst, width, resume },
+            }),
+            MemoryOp::BitScan { dst, reverse } => StepOutcome::CheckedRead(PendingRead {
+                address,
+                width,
+                resume: QwordReadResume::BitScan {
+                    dst,
+                    reverse,
+                    width,
+                    resume,
+                },
+            }),
+            MemoryOp::Jump => StepOutcome::CheckedRead(PendingRead {
+                address,
+                width: 8,
+                resume: QwordReadResume::Jump,
+            }),
+            MemoryOp::Cmov {
+                dst,
+                condition,
+                dword,
+            } => {
+                let taken = self.condition_holds(condition, state.rflags)?;
+                StepOutcome::CheckedRead(PendingRead {
+                    address,
+                    width,
+                    resume: QwordReadResume::Cmov {
+                        dst,
+                        taken,
+                        dword,
+                        resume,
+                    },
+                })
+            }
+        })
+    }
+
+    /// Finish a memory ALU after the runtime read the operand. Compare and test commit here.
+    pub fn finish_modify(
+        &mut self,
+        state: &mut ScalarState,
+        modify: PendingModify,
+        loaded: u64,
+    ) -> Result<Option<PendingWrite>, String> {
+        let loaded = mask_width(loaded, modify.width);
+        let dword = modify.width != 8;
+        if let Some(reg) = modify.exchange {
+            return Ok(Some(PendingWrite {
+                address: modify.address,
+                value: modify.source,
+                width: modify.width,
+                resume: QwordResume {
+                    rip: modify.next_rip,
+                    rsp: None,
+                    rflags: None,
+                    reg: Some((reg, loaded, modify.width)),
+                    rbp: None,
+                },
+            }));
+        }
+        if let Some((set, toggle, bit)) = modify.bit {
+            let flags = (modify.flags & !1) | ((loaded >> bit) & 1);
+            let updated = if toggle {
+                Some(loaded ^ (1 << bit))
+            } else {
+                set.map(|set| {
+                    if set {
+                        loaded | (1 << bit)
+                    } else {
+                        loaded & !(1 << bit)
+                    }
+                })
+            };
+            let Some(updated) = updated else {
+                state.rflags = flags;
+                state.rip = modify.next_rip;
+                return Ok(None);
+            };
+            return Ok(Some(PendingWrite {
+                address: modify.address,
+                value: updated,
+                width: modify.width,
+                resume: QwordResume {
+                    rip: modify.next_rip,
+                    rsp: None,
+                    rflags: Some(flags),
+                    reg: None,
+                    rbp: None,
+                },
+            }));
+        }
+        if let Some((shift, raw)) = modify.shift {
+            if modify.width < 4 {
+                let (result, flags) = narrow_shift(shift, modify.width, modify.flags, loaded, raw);
+                if raw & 31 == 0 {
+                    state.rip = modify.next_rip;
+                    return Ok(None);
+                }
+                return Ok(Some(PendingWrite {
+                    address: modify.address,
+                    value: result,
+                    width: modify.width,
+                    resume: QwordResume {
+                        rip: modify.next_rip,
+                        rsp: None,
+                        rflags: Some(flags),
+                        reg: None,
+                        rbp: None,
+                    },
+                }));
+            }
+            let masked = raw & if dword { 31 } else { 63 };
+            if masked == 0 {
+                state.rip = modify.next_rip;
+                return Ok(None);
+            }
+            let result = self.shift(shift, loaded, masked, dword)?;
+            let flags = shift_flags(shift, dword, modify.flags, loaded, result, masked);
+            return Ok(Some(PendingWrite {
+                address: modify.address,
+                value: result,
+                width: modify.width,
+                resume: QwordResume {
+                    rip: modify.next_rip,
+                    rsp: None,
+                    rflags: Some(flags),
+                    reg: None,
+                    rbp: None,
+                },
+            }));
+        }
+        if let Some(unary) = modify.unary {
+            let result = mask_width(self.unary(unary, loaded, dword)?, modify.width);
+            let flags = if modify.width < 4 {
+                narrow_unary_flags(unary, modify.width, modify.flags, loaded, result)
+            } else {
+                unary_flags(unary, dword, modify.flags, loaded, result)
+            };
+            return Ok(Some(PendingWrite {
+                address: modify.address,
+                value: result,
+                width: modify.width,
+                resume: QwordResume {
+                    rip: modify.next_rip,
+                    rsp: None,
+                    rflags: Some(flags),
+                    reg: None,
+                    rbp: None,
+                },
+            }));
+        }
+        let (lhs, rhs) = if modify.memory_dest {
+            (loaded, mask_width(modify.source, modify.width))
+        } else {
+            (mask_width(state.regs[modify.reg], modify.width), loaded)
+        };
+        let (result, flags) = if let Some(operation) = modify.arithmetic {
+            let result = if operation.carry_in() {
+                let entry = self.carry_entry(operation)?;
+                self.call_leaf3(entry, lhs, rhs, modify.flags & 1)
+            } else {
+                let address = match operation {
+                    RegisterArithmetic::Add => self.add_entry(0)?,
+                    RegisterArithmetic::Add32 => self.add32_entry()?,
+                    RegisterArithmetic::Sub | RegisterArithmetic::Cmp => self.sub_entry()?,
+                    _ => self.sub32_entry()?,
+                };
+                self.call_leaf(address, lhs, rhs)
+            };
+            let result = mask_width(result, modify.width);
+            let flags = if modify.width < 4 {
+                narrow_arithmetic_flags(operation, modify.width, modify.flags, lhs, rhs, result)
+            } else {
+                arithmetic_flags(operation, modify.flags, lhs, rhs, result)
+            };
+            (result, flags)
+        } else {
+            let operation = modify.logic.ok_or("memory logic is missing")?;
+            let address = self.logic_entry(operation)?;
+            let result = mask_width(self.call_leaf(address, lhs, rhs), modify.width);
+            let flags = if modify.width < 4 {
+                narrow_logic_flags(modify.width, modify.flags, result)
+            } else {
+                logic_flags(operation, modify.flags, result)
+            };
+            (result, flags)
+        };
+        let writes = modify
+            .arithmetic
+            .map(RegisterArithmetic::writes_destination)
+            .unwrap_or_else(|| {
+                !matches!(
+                    modify.logic,
+                    Some(RegisterLogic::Test | RegisterLogic::Test32)
+                )
+            });
+        if !modify.memory_dest {
+            if writes {
+                state.regs[modify.reg] = merge_width(state.regs[modify.reg], result, modify.width);
+            }
+            state.rflags = flags;
+            state.rip = modify.next_rip;
+            return Ok(None);
+        }
+        if !writes {
+            state.rflags = flags;
+            state.rip = modify.next_rip;
+            return Ok(None);
+        }
+        Ok(Some(PendingWrite {
+            address: modify.address,
+            value: result,
+            width: modify.width,
+            resume: QwordResume {
+                rip: modify.next_rip,
+                rsp: None,
+                rflags: Some(flags),
+                reg: None,
+                rbp: None,
+            },
+        }))
     }
 
     fn add_entry(&mut self, shift: usize) -> Result<usize, String> {
@@ -861,6 +1596,9 @@ impl RegisterJit {
             ConvertOp::Cdqe => 1,
             ConvertOp::Cdq => 2,
             ConvertOp::Cqo => 3,
+            ConvertOp::Cbw | ConvertOp::Cwd => {
+                return Err("narrow conversion uses the scalar path".into());
+            }
         };
         let address = if let Some(address) = self.convert_entries[slot] {
             address
@@ -871,6 +1609,9 @@ impl RegisterJit {
                 ConvertOp::Cdqe => encode::sbfx(Size::X, Reg::new(0), Reg::new(1), 0, 32),
                 ConvertOp::Cdq => encode::asr_imm(Size::W, Reg::new(0), Reg::new(1), 31),
                 ConvertOp::Cqo => encode::asr_imm(Size::X, Reg::new(0), Reg::new(1), 63),
+                ConvertOp::Cbw | ConvertOp::Cwd => {
+                    return Err("narrow conversion uses the scalar path".into());
+                }
             });
             let address = self.publish_leaf(asm)?;
             self.convert_entries[slot] = Some(address);
@@ -885,6 +1626,9 @@ impl RegisterJit {
             }
             ConvertOp::Cqo => {
                 state.regs[2] = self.call_leaf(address, 0, state.regs[0]);
+            }
+            ConvertOp::Cbw | ConvertOp::Cwd => {
+                return Err("narrow conversion uses the scalar path".into());
             }
         }
         Ok(())
@@ -914,6 +1658,96 @@ impl RegisterJit {
     }
 }
 
+fn mask_width(value: u64, width: usize) -> u64 {
+    match width {
+        1 => value & 0xff,
+        2 => value & 0xffff,
+        4 => u64::from(value as u32),
+        _ => value,
+    }
+}
+
+fn merge_width(old: u64, value: u64, width: usize) -> u64 {
+    match width {
+        1 => (old & !0xff) | (value & 0xff),
+        2 => (old & !0xffff) | (value & 0xffff),
+        4 => u64::from(value as u32),
+        _ => value,
+    }
+}
+
+fn narrow_arithmetic_flags(
+    operation: RegisterArithmetic,
+    width: usize,
+    previous: u64,
+    lhs: u64,
+    rhs: u64,
+    result: u64,
+) -> u64 {
+    let bits = width * 8;
+    let sign = 1u64 << (bits - 1);
+    let mask = (1u64 << bits) - 1;
+    let carry_in = u64::from(operation.carry_in() && previous & 1 != 0);
+    let add = matches!(
+        operation,
+        RegisterArithmetic::Add32 | RegisterArithmetic::Adc32
+    );
+    let (carry, overflow) = if add {
+        let wide = lhs + rhs + carry_in;
+        let overflow = if operation.carry_in() {
+            !(lhs ^ rhs) & (lhs ^ result)
+        } else {
+            (lhs ^ result) & (rhs ^ result)
+        };
+        (wide > mask, overflow & sign != 0)
+    } else {
+        (
+            lhs < rhs + carry_in,
+            (lhs ^ result) & (lhs ^ rhs) & sign != 0,
+        )
+    };
+    (previous & !0x8d5)
+        | u64::from(carry)
+        | (u64::from((result as u8).count_ones() % 2 == 0) << 2)
+        | (u64::from((lhs ^ rhs ^ result) & 0x10 != 0) << 4)
+        | (u64::from(result == 0) << 6)
+        | (u64::from(result & sign != 0) << 7)
+        | (u64::from(overflow) << 11)
+}
+
+fn narrow_logic_flags(width: usize, previous: u64, result: u64) -> u64 {
+    let sign = 1u64 << (width * 8 - 1);
+    (previous & !0x8c5)
+        | (u64::from((result as u8).count_ones() % 2 == 0) << 2)
+        | (u64::from(result == 0) << 6)
+        | (u64::from(result & sign != 0) << 7)
+}
+
+fn narrow_unary_flags(
+    operation: UnaryOp,
+    width: usize,
+    previous: u64,
+    lhs: u64,
+    result: u64,
+) -> u64 {
+    match operation {
+        UnaryOp::Not => previous,
+        UnaryOp::Inc => {
+            let flags =
+                narrow_arithmetic_flags(RegisterArithmetic::Add32, width, previous, lhs, 1, result);
+            (flags & !1) | (previous & 1)
+        }
+        UnaryOp::Dec => {
+            let flags =
+                narrow_arithmetic_flags(RegisterArithmetic::Sub32, width, previous, lhs, 1, result);
+            (flags & !1) | (previous & 1)
+        }
+        UnaryOp::Neg => {
+            narrow_arithmetic_flags(RegisterArithmetic::Sub32, width, previous, 0, lhs, result)
+        }
+    }
+}
+
 fn alu_value(state: &ScalarState, source: AluSource) -> u64 {
     match source {
         AluSource::Register(index) => state.regs[index],
@@ -928,15 +1762,23 @@ fn pending_qword(
     rip: u64,
     rsp: Option<u64>,
 ) -> StepOutcome {
-    let resume = QwordResume { rip, rsp };
+    let resume = QwordResume {
+        rip,
+        rsp,
+        rflags: None,
+        reg: None,
+        rbp: None,
+    };
     match transfer {
         QwordTransfer::Read(dst) => StepOutcome::CheckedRead(PendingRead {
             address,
+            width: 8,
             resume: QwordReadResume::Register { dst, resume },
         }),
         QwordTransfer::Write(src) => StepOutcome::CheckedWrite(PendingWrite {
             address,
             value: state.regs[src],
+            width: 8,
             resume,
         }),
     }
@@ -1096,6 +1938,105 @@ fn shift_flags(
     }
 }
 
+fn narrow_shift(
+    operation: ShiftOp,
+    width: usize,
+    previous: u64,
+    value: u64,
+    raw_count: u64,
+) -> (u64, u64) {
+    let bits = (width * 8) as u32;
+    let mask = (1u64 << bits) - 1;
+    let value = value & mask;
+    let count = (raw_count & 31) as u32;
+    if count == 0 {
+        return (value, previous);
+    }
+    let sign = 1u64 << (bits - 1);
+    let (result, carry) = match operation {
+        ShiftOp::Shl => {
+            let result = if count >= bits {
+                0
+            } else {
+                (value << count) & mask
+            };
+            let carry = if count > bits {
+                0
+            } else {
+                (value >> (bits - count)) & 1
+            };
+            (result, carry)
+        }
+        ShiftOp::Shr => {
+            let result = if count >= bits { 0 } else { value >> count };
+            let carry = if count > bits {
+                0
+            } else {
+                (value >> (count - 1)) & 1
+            };
+            (result, carry)
+        }
+        ShiftOp::Sar => {
+            let signed = if value & sign != 0 {
+                value | !mask
+            } else {
+                value
+            } as i64;
+            let result = (signed >> count.min(bits - 1)) as u64 & mask;
+            let carry = (value >> (count - 1).min(bits - 1)) & 1;
+            (result, carry)
+        }
+        ShiftOp::Rol | ShiftOp::Ror => {
+            let amount = count % bits;
+            let result = if amount == 0 {
+                value
+            } else if matches!(operation, ShiftOp::Rol) {
+                ((value << amount) | (value >> (bits - amount))) & mask
+            } else {
+                ((value >> amount) | (value << (bits - amount))) & mask
+            };
+            let carry = if matches!(operation, ShiftOp::Rol) {
+                result & 1
+            } else {
+                (result >> (bits - 1)) & 1
+            };
+            (result, carry)
+        }
+    };
+    let bit = |set, pos| u64::from(set) << pos;
+    match operation {
+        ShiftOp::Rol | ShiftOp::Ror => {
+            let mut flags = (previous & !1) | carry;
+            if count == 1 {
+                let overflow = if matches!(operation, ShiftOp::Rol) {
+                    ((result >> (bits - 1)) & 1) ^ carry
+                } else {
+                    ((result >> (bits - 1)) ^ (result >> (bits - 2))) & 1
+                };
+                flags = (flags & !(1 << 11)) | (overflow << 11);
+            }
+            (result, flags)
+        }
+        ShiftOp::Shl | ShiftOp::Shr | ShiftOp::Sar => {
+            let mut defined = 0x0c5;
+            let mut flags = carry
+                | bit((result as u8).count_ones() % 2 == 0, 2)
+                | bit(result == 0, 6)
+                | bit(result & sign != 0, 7);
+            if count == 1 {
+                defined |= 1 << 11;
+                let overflow = match operation {
+                    ShiftOp::Shl => u64::from(result & sign != 0) ^ carry,
+                    ShiftOp::Shr => u64::from(value & sign != 0),
+                    _ => 0,
+                };
+                flags |= overflow << 11;
+            }
+            (result, (previous & !defined) | flags)
+        }
+    }
+}
+
 fn multiply_flags(dword: bool, previous: u64, left: u64, right: u64) -> u64 {
     let overflow = if dword {
         i64::from(left as u32 as i32) * i64::from(right as u32 as i32)
@@ -1218,7 +2159,6 @@ mod tests {
         let before = state.clone();
         for bytes in [
             &[0xbc, 1, 0, 0, 0][..],   // mov esp, 1
-            &[0x66, 0xb8, 1, 0],       // mov ax, 1
             &[0xc7, 0xc0, 1, 0, 0, 0], // mov eax, 1 via C7
             &[0xc7, 0x00, 1, 0, 0, 0], // mov dword [rax], 1
             &[0x40, 0xb8, 1, 0, 0, 0], // empty REX
@@ -1281,7 +2221,7 @@ mod tests {
             &[0x8b, 0xc1],             // reverse opcode
             &[0x40, 0x89, 0xc8],       // redundant REX
             &[0x42, 0x89, 0xc8],       // redundant REX.X
-            &[0x66, 0x89, 0xc8],       // 16-bit
+            &[0x88, 0xe0],             // AH source
             &[0x89],                   // incomplete ModRM
             &[0x48, 0x89, 0xe0],       // RSP source
             &[0x48, 0x89, 0xc4],       // RSP destination
@@ -1606,8 +2546,7 @@ mod tests {
         let mut state = ScalarState::new(0x1_2345_6789);
         let before = state.clone();
         for bytes in [
-            &[0xff, 0xe0][..],               // indirect rax
-            &[0xff, 0x20],                   // indirect [rax]
+            &[0xff, 0x20][..],               // indirect [rax]
             &[0x66, 0xeb, 0],                // operand-size prefix
             &[0x40, 0xeb, 0],                // redundant REX
             &[0x40, 0xe9, 0, 0, 0, 0],       // prefixed direct rel32
@@ -2140,14 +3079,14 @@ mod tests {
         state.regs[0] = 0x1234_5678_9abc_def0;
         let before = state.clone();
         for bytes in [
-            &[0x00, 0xc8][..],   // add al, cl
-            &[0x66, 0x01, 0xc8], // add ax, cx
-            &[0x01, 0x08],       // add [rax], ecx
-            &[0x01, 0xe0],       // add eax, esp
-            &[0x01, 0xc4],       // add esp, eax
-            &[0x03, 0xc1],       // alternate add eax, ecx
-            &[0x40, 0x01, 0xc8], // empty REX
-            &[0x42, 0x01, 0xc8], // redundant REX.X
+            &[0x00, 0xe0][..],         // add al, ah
+            &[0xf0, 0x66, 0x01, 0xc8], // locked add [rax], cx
+            &[0xf0, 0x01, 0x08],       // locked add [rax], ecx
+            &[0x01, 0xe0],             // add eax, esp
+            &[0x01, 0xc4],             // add esp, eax
+            &[0x03, 0xc1],             // alternate add eax, ecx
+            &[0x40, 0x01, 0xc8],       // empty REX
+            &[0x42, 0x01, 0xc8],       // redundant REX.X
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -2229,14 +3168,14 @@ mod tests {
         state.regs[0] = 0xfedc_ba98_7654_3210;
         let before = state.clone();
         for bytes in [
-            &[0x29, 0x08][..],   // sub [rax], ecx
-            &[0x39, 0x08],       // cmp [rax], ecx
-            &[0x29, 0xe0],       // sub eax, esp
-            &[0x39, 0xc4],       // cmp esp, eax
-            &[0x2b, 0xc1],       // alternate sub eax, ecx
-            &[0x3b, 0xc1],       // alternate cmp eax, ecx
-            &[0x66, 0x29, 0xc8], // sub ax, cx
-            &[0x40, 0x39, 0xc8], // redundant REX on cmp eax, ecx
+            &[0xf0, 0x29, 0x08][..],   // locked sub [rax], ecx
+            &[0xf0, 0x39, 0x08],       // locked cmp [rax], ecx
+            &[0x29, 0xe0],             // sub eax, esp
+            &[0x39, 0xc4],             // cmp esp, eax
+            &[0x2b, 0xc1],             // alternate sub eax, ecx
+            &[0x3b, 0xc1],             // alternate cmp eax, ecx
+            &[0xf0, 0x66, 0x29, 0xc8], // locked sub [rax], cx
+            &[0x40, 0x39, 0xc8],       // redundant REX on cmp eax, ecx
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -2299,14 +3238,14 @@ mod tests {
         state.rflags = 0x8d7;
         let before = state.clone();
         for bytes in [
-            &[0x48, 0x85, 0x01][..], // test [rcx], rax
-            &[0x48, 0x31, 0x01],     // xor [rcx], rax
-            &[0x84, 0xc8],           // test al, cl
-            &[0x30, 0xc8],           // xor al, cl
-            &[0x48, 0x85, 0xe0],     // test rax, rsp
-            &[0x48, 0x31, 0xc4],     // xor rsp, rax
-            &[0x48, 0x33, 0xc1],     // alternate encoding xor rax, rcx
-            &[0x4a, 0x85, 0xc8],     // redundant REX.X
+            &[0xf0, 0x48, 0x85, 0x01][..], // locked test [rcx], rax
+            &[0xf0, 0x48, 0x31, 0x01],     // locked xor [rcx], rax
+            &[0x84, 0xe0],                 // test al, ah
+            &[0x30, 0xe0],                 // xor al, ah
+            &[0x48, 0x85, 0xe0],           // test rax, rsp
+            &[0x48, 0x31, 0xc4],           // xor rsp, rax
+            &[0x48, 0x33, 0xc1],           // alternate encoding xor rax, rcx
+            &[0x4a, 0x85, 0xc8],           // redundant REX.X
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -2389,13 +3328,13 @@ mod tests {
         state.regs[0] = 0xfedc_ba98_7654_3210;
         let before = state.clone();
         for bytes in [
-            &[0x48, 0x21, 0x08][..], // and [rax], rcx
-            &[0x48, 0x09, 0x08],     // or [rax], rcx
-            &[0x48, 0x21, 0xe0],     // and rax, rsp
-            &[0x48, 0x09, 0xc4],     // or rsp, rax
-            &[0x48, 0x23, 0xc1],     // alternate and rax, rcx
-            &[0x48, 0x0b, 0xc1],     // alternate or rax, rcx
-            &[0x4a, 0x21, 0xc8],     // redundant REX.X
+            &[0xf0, 0x48, 0x21, 0x08][..], // locked and [rax], rcx
+            &[0xf0, 0x48, 0x09, 0x08],     // locked or [rax], rcx
+            &[0x48, 0x21, 0xe0],           // and rax, rsp
+            &[0x48, 0x09, 0xc4],           // or rsp, rax
+            &[0x48, 0x23, 0xc1],           // alternate and rax, rcx
+            &[0x48, 0x0b, 0xc1],           // alternate or rax, rcx
+            &[0x4a, 0x21, 0xc8],           // redundant REX.X
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -2481,18 +3420,18 @@ mod tests {
         state.regs[0] = 0xfedc_ba98_7654_3210;
         let before = state.clone();
         for bytes in [
-            &[0x21, 0x08][..],   // and [rax], ecx
-            &[0x09, 0x08],       // or [rax], ecx
-            &[0x21, 0xe0],       // and eax, esp
-            &[0x09, 0xc4],       // or esp, eax
-            &[0x23, 0xc1],       // alternate and eax, ecx
-            &[0x0b, 0xc1],       // alternate or eax, ecx
-            &[0x66, 0x21, 0xc8], // and ax, cx
-            &[0x40, 0x21, 0xc8], // redundant REX on and eax, ecx
-            &[0x42, 0x21, 0xc8], // redundant REX.X on and eax, ecx
-            &[0x66, 0x09, 0xc8], // or ax, cx
-            &[0x40, 0x09, 0xc8], // redundant REX on or eax, ecx
-            &[0x42, 0x09, 0xc8], // redundant REX.X on or eax, ecx
+            &[0xf0, 0x21, 0x08][..],   // locked and [rax], ecx
+            &[0xf0, 0x09, 0x08],       // locked or [rax], ecx
+            &[0x21, 0xe0],             // and eax, esp
+            &[0x09, 0xc4],             // or esp, eax
+            &[0x23, 0xc1],             // alternate and eax, ecx
+            &[0x0b, 0xc1],             // alternate or eax, ecx
+            &[0xf0, 0x66, 0x21, 0xc8], // locked and [rax], cx
+            &[0x40, 0x21, 0xc8],       // redundant REX on and eax, ecx
+            &[0x42, 0x21, 0xc8],       // redundant REX.X on and eax, ecx
+            &[0xf0, 0x66, 0x09, 0xc8], // locked or [rax], cx
+            &[0x40, 0x09, 0xc8],       // redundant REX on or eax, ecx
+            &[0x42, 0x09, 0xc8],       // redundant REX.X on or eax, ecx
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -2572,13 +3511,13 @@ mod tests {
         state.regs[0] = 0xfedc_ba98_7654_3210;
         let before = state.clone();
         for bytes in [
-            &[0x85, 0x08][..],   // test [rax], ecx
-            &[0x31, 0x08],       // xor [rax], ecx
-            &[0x85, 0xe0],       // test eax, esp
-            &[0x31, 0xc4],       // xor esp, eax
-            &[0x33, 0xc1],       // alternate xor eax, ecx
-            &[0x66, 0x85, 0xc8], // test ax, cx
-            &[0x40, 0x31, 0xc8], // redundant REX on xor eax, ecx
+            &[0xf0, 0x85, 0x08][..],   // locked test [rax], ecx
+            &[0xf0, 0x31, 0x08],       // locked xor [rax], ecx
+            &[0x85, 0xe0],             // test eax, esp
+            &[0x31, 0xc4],             // xor esp, eax
+            &[0x33, 0xc1],             // alternate xor eax, ecx
+            &[0xf0, 0x66, 0x85, 0xc8], // locked test [rax], cx
+            &[0x40, 0x31, 0xc8],       // redundant REX on xor eax, ecx
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -2951,26 +3890,17 @@ mod tests {
         let mut state = ScalarState::new(0x1000);
         let before = state.clone();
         for bytes in [
-            &[0x48, 0x8b, 0x00][..],            // no displacement
-            &[0x48, 0x8b, 0x80, 0x01, 0, 0, 0], // disp32
-            &[0x48, 0x8b, 0x44, 0x48, 0x08],    // indexed
-            &[0x48, 0x8b, 0x44, 0x24, 0x08],    // RSP base
-            &[0x48, 0x8b, 0x60, 0x08],          // RSP data register
-            &[0x8b, 0x40, 0x08],                // 32-bit data register
-            &[0x48, 0x8b, 0x05, 0x08, 0, 0, 0], // RIP-relative
-            &[0x65, 0x48, 0x8b, 0x40, 0x08],    // GS override
-            &[0x67, 0x48, 0x8b, 0x40, 0x08],    // address width override
-            &[0x4a, 0x8b, 0x40, 0x08],          // redundant REX.X
+            &[0x8a, 0x60, 0x08][..],         // AH load
+            &[0x65, 0x48, 0x8b, 0x40, 0x08], // GS override
+            &[0x67, 0x48, 0x8b, 0x40, 0x08], // address width override
+            &[0x4a, 0x8b, 0x40, 0x08],       // redundant REX.X
+            &[0xf0, 0x48, 0x8b, 0x40, 0x08], // LOCK
         ] {
-            let mut store = bytes.to_vec();
-            store[bytes.iter().position(|&byte| byte == 0x8b).unwrap()] = 0x89;
-            for form in [bytes, &store] {
-                assert!(matches!(
-                    jit.step_or_prepare_memory(&mut state, form).unwrap(),
-                    StepOutcome::Declined
-                ));
-                assert_eq!(state, before);
-            }
+            assert!(matches!(
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
         }
         assert_eq!(jit.cache.used(), 0);
     }
@@ -3149,11 +4079,9 @@ mod tests {
             &[0x5c],       // POP RSP
             &[0x66, 0x50], // PUSH AX
             &[0x40, 0x58], // redundant REX
-            &[0x6a, 0x01], // PUSH immediate
             &[0xff, 0x30], // PUSH [rax]
             &[0x8f, 0x00], // POP [rax]
             &[0xff, 0x10], // CALL [rax]
-            &[0xc2, 8, 0], // RET imm16
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -3254,11 +4182,9 @@ mod tests {
         let mut state = ScalarState::new(0x1000);
         let before = state.clone();
         for bytes in [
-            &[0xff, 0xd0][..],         // CALL rax
-            &[0xff, 0x10],             // CALL [rax]
+            &[0xff, 0x10][..],         // CALL [rax]
             &[0x40, 0xe8, 0, 0, 0, 0], // prefixed CALL rel32
             &[0xe8, 0, 0],             // incomplete relative displacement
-            &[0xc2, 8, 0],             // RET imm16
             &[0x40, 0xc3],             // prefixed RET
         ] {
             assert!(matches!(
@@ -3280,8 +4206,6 @@ mod tests {
         let before = state.clone();
         for bytes in [
             &[0x48, 0xbc, 0, 0, 0, 0, 1, 0, 0, 0][..], // mov rsp, imm64
-            &[0x48, 0x8d, 0x44, 0x48, 1],              // lea rax, [rax + rcx*2 + 1]
-            &[0x48, 0x8d, 0x04, 0x4c],                 // lea rax, [rsp + rcx*2]
             &[0x67, 0x48, 0x8d, 0x04, 0x48],           // lea rax, [eax + ecx*2]
             &[0x48, 0x03, 0xc1],                       // alternate encoding of add rax, rcx
             &[0x48, 0x01, 0xcc],                       // add rsp, rcx
@@ -3425,12 +4349,11 @@ mod tests {
         for bytes in [
             &[0x83, 0xc4, 1][..],    // add esp, 1
             &[0x48, 0x83, 0xc0][..], // truncated add rax, imm8
-            &[0x00, 0xc1],           // add cl, al
+            &[0x00, 0xe0],           // add al, ah
             &[0xd1, 0xd0],           // rcl eax, 1
             &[0x48, 0xf7, 0xe1],     // mul rcx
             &[0x0f, 0xaf, 0x01],     // imul eax, [rcx]
             &[0x0f, 0xbe, 0xc4],     // movsx eax, ah
-            &[0x66, 0x98],           // cbw
             &[0x40, 0xff, 0xc0],     // redundant REX on inc eax
             &[0x44, 0xd1, 0xe0],     // redundant REX.R on shl eax, 1
             &[0x4c, 0xd1, 0xe0],     // redundant REX.WR on shl rax, 1
@@ -3517,5 +4440,520 @@ mod tests {
             assert_eq!(state, before);
         }
         assert_eq!(jit.cache.used(), 0);
+    }
+
+    fn retire_memory(
+        jit: &mut RegisterJit,
+        state: &mut ScalarState,
+        memory: &mut adv_cpu_core::amd64::GuestAddressSpace,
+        code: u64,
+        bytes: &[u8],
+    ) {
+        let outcome = memory
+            .with_executable_bytes(code, |bytes| jit.step_or_prepare_memory(state, bytes))
+            .unwrap()
+            .unwrap();
+        match outcome {
+            StepOutcome::CheckedRead(read) => {
+                let mut raw = [0; 8];
+                memory
+                    .read(read.address(), &mut raw[..read.width()])
+                    .unwrap();
+                read.commit(state, u64::from_le_bytes(raw)).unwrap();
+            }
+            StepOutcome::CheckedWrite(write) => {
+                memory
+                    .write(
+                        write.address(),
+                        &write.value().to_le_bytes()[..write.width()],
+                    )
+                    .unwrap();
+                write.commit(state);
+            }
+            StepOutcome::CheckedModify(modify) => {
+                let mut raw = [0; 8];
+                memory
+                    .read(modify.address(), &mut raw[..modify.width()])
+                    .unwrap();
+                if let Some(write) = jit
+                    .finish_modify(state, modify, u64::from_le_bytes(raw))
+                    .unwrap()
+                {
+                    memory
+                        .write(
+                            write.address(),
+                            &write.value().to_le_bytes()[..write.width()],
+                        )
+                        .unwrap();
+                    write.commit(state);
+                }
+            }
+            other => panic!(
+                "expected a checked memory step for {bytes:02x?}, got {}",
+                match other {
+                    StepOutcome::Declined => "declined",
+                    StepOutcome::Native => "native",
+                    _ => "other",
+                }
+            ),
+        }
+    }
+
+    // spec: A64-ISA-7 A64-ISA-15
+    #[test]
+    fn checked_integer_memory_matches_scalar_loads_stores_and_alu() {
+        use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions};
+
+        let code = 0x1_2345_0000;
+        let data = code + PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let cases: &[&[u8]] = &[
+            &[0x48, 0x8b, 0x00],                         // mov rax, [rax]
+            &[0x8b, 0x40, 0x08],                         // mov eax, [rax+8]
+            &[0x48, 0x8b, 0x44, 0x24, 0x08],             // mov rax, [rsp+8]
+            &[0x4c, 0x8b, 0x04, 0x48],                   // mov r8, [rax+rcx*2]
+            &[0x48, 0x8b, 0x80, 0x10, 0, 0, 0],          // mov rax, [rax+16]
+            &[0x48, 0x89, 0x08],                         // mov [rax], rcx
+            &[0x89, 0x48, 0x04],                         // mov [rax+4], ecx
+            &[0x48, 0x89, 0x60, 0x08],                   // mov [rax+8], rsp
+            &[0x03, 0x00],                               // add eax, [rax]
+            &[0x48, 0x03, 0x00],                         // add rax, [rax]
+            &[0x01, 0x08],                               // add [rax], ecx
+            &[0x48, 0x01, 0x08],                         // add [rax], rcx
+            &[0x83, 0x00, 0x05],                         // add dword [rax], 5
+            &[0x48, 0x83, 0x00, 0xfb],                   // add qword [rax], -5
+            &[0x2b, 0x00],                               // sub eax, [rax]
+            &[0x29, 0x08],                               // sub [rax], ecx
+            &[0x3b, 0x00],                               // cmp eax, [rax]
+            &[0x39, 0x08],                               // cmp [rax], ecx
+            &[0x48, 0x39, 0x08],                         // cmp [rax], rcx
+            &[0x23, 0x00],                               // and eax, [rax]
+            &[0x21, 0x08],                               // and [rax], ecx
+            &[0x0b, 0x00],                               // or eax, [rax]
+            &[0x09, 0x08],                               // or [rax], ecx
+            &[0x33, 0x00],                               // xor eax, [rax]
+            &[0x31, 0x08],                               // xor [rax], ecx
+            &[0x85, 0x08],                               // test [rax], ecx
+            &[0x48, 0x85, 0x08],                         // test [rax], rcx
+            &[0x13, 0x00],                               // adc eax, [rax]
+            &[0x11, 0x08],                               // adc [rax], ecx
+            &[0x1b, 0x00],                               // sbb eax, [rax]
+            &[0x19, 0x08],                               // sbb [rax], ecx
+            &[0xff, 0x00],                               // inc dword [rax]
+            &[0x48, 0xff, 0x08],                         // dec qword [rax]
+            &[0xf7, 0x10],                               // not dword [rax]
+            &[0x48, 0xf7, 0x18],                         // neg qword [rax]
+            &[0x81, 0x20, 0xff, 0x00, 0xff, 0x00],       // and dword [rax], 0xff00ff
+            &[0x48, 0xf7, 0x00, 0x0f, 0, 0, 0],          // test qword [rax], 15
+            &[0x8a, 0x08],                               // mov cl, [rax]
+            &[0x88, 0x08],                               // mov [rax], cl
+            &[0x66, 0x8b, 0x08],                         // mov cx, [rax]
+            &[0x66, 0x89, 0x08],                         // mov [rax], cx
+            &[0xd1, 0x20],                               // shl dword [rax], 1
+            &[0x48, 0xd1, 0x28],                         // shr qword [rax], 1
+            &[0xc1, 0x38, 0x04],                         // sar dword [rax], 4
+            &[0x48, 0xd3, 0x00],                         // rol qword [rax], cl
+            &[0x0f, 0xb6, 0x08],                         // movzx ecx, byte [rax]
+            &[0x48, 0x0f, 0xbe, 0x08],                   // movsx rcx, byte [rax]
+            &[0x0f, 0xb7, 0x08],                         // movzx ecx, word [rax]
+            &[0x48, 0x63, 0x08],                         // movsxd rcx, dword [rax]
+            &[0x0f, 0x44, 0x08],                         // cmove ecx, [rax]
+            &[0x48, 0x0f, 0x45, 0x08],                   // cmovne rcx, [rax]
+            &[0x02, 0x08],                               // add cl, [rax]
+            &[0x00, 0x08],                               // add [rax], al
+            &[0x80, 0x00, 0x05],                         // add byte [rax], 5
+            &[0x66, 0x03, 0x08],                         // add cx, [rax]
+            &[0x66, 0x29, 0x08],                         // sub [rax], cx
+            &[0x66, 0x83, 0x38, 0x07],                   // cmp word [rax], 7
+            &[0x20, 0x08],                               // and [rax], al
+            &[0x08, 0x08],                               // or [rax], al
+            &[0x30, 0x08],                               // xor [rax], al
+            &[0x84, 0x08],                               // test [rax], al
+            &[0xfe, 0x00],                               // inc byte [rax]
+            &[0xf6, 0x18],                               // neg byte [rax]
+            &[0x66, 0xff, 0x08],                         // dec word [rax]
+            &[0x0f, 0xba, 0x20, 0x03],                   // bt dword [rax], 3
+            &[0x0f, 0xba, 0x28, 0x01],                   // bts dword [rax], 1
+            &[0x0f, 0xa3, 0x08],                         // bt dword [rax], ecx
+            &[0x48, 0x0f, 0xab, 0x08],                   // bts qword [rax], rcx
+            &[0x66, 0x0f, 0xb3, 0x08],                   // btr word [rax], cx
+            &[0xc7, 0x00, 0x78, 0x56, 0x34, 0x12],       // mov dword [rax], 0x12345678
+            &[0x48, 0xc7, 0x00, 0xff, 0xff, 0xff, 0xff], // mov qword [rax], -1
+            &[0xc6, 0x00, 0x5a],                         // mov byte [rax], 0x5a
+            &[0x66, 0xc7, 0x00, 0x34, 0x12],             // mov word [rax], 0x1234
+            &[0x0f, 0x94, 0x00],                         // sete byte [rax]
+            &[0x0f, 0x95, 0x00],                         // setne byte [rax]
+            &[0x87, 0x08],                               // xchg [rax], ecx
+            &[0x48, 0x87, 0x08],                         // xchg [rax], rcx
+            &[0x0f, 0xaf, 0x08],                         // imul ecx, [rax]
+            &[0x48, 0x0f, 0xaf, 0x08],                   // imul rcx, [rax]
+            &[0x0f, 0xbc, 0x08],                         // bsf ecx, [rax]
+            &[0x48, 0x0f, 0xbd, 0x08],                   // bsr rcx, [rax]
+            &[0xd0, 0x20],                               // shl byte [rax], 1
+            &[0x66, 0xd1, 0x28],                         // shr word [rax], 1
+            &[0xc0, 0x38, 0x04],                         // sar byte [rax], 4
+        ];
+        let mut jit = RegisterJit::new().unwrap();
+        for bytes in cases {
+            let mut native_mem = GuestAddressSpace::new(2);
+            let mut scalar_mem = GuestAddressSpace::new(2);
+            for memory in [&mut native_mem, &mut scalar_mem] {
+                memory.map_zeroed(code, 2 * PAGE_SIZE as u64, rw).unwrap();
+                memory.write(code, bytes).unwrap();
+                memory
+                    .write(data, &0x0123_4567_89ab_cdefu64.to_le_bytes())
+                    .unwrap();
+                memory
+                    .write(data + 8, &0xfedc_ba98_7654_3210u64.to_le_bytes())
+                    .unwrap();
+                memory
+                    .protect(
+                        code,
+                        PAGE_SIZE as u64,
+                        Permissions {
+                            read: true,
+                            write: false,
+                            execute: true,
+                        },
+                    )
+                    .unwrap();
+            }
+            let mut state = ScalarState::new(code);
+            state.regs = std::array::from_fn(|i| 0x1000 + i as u64);
+            state.regs[0] = data;
+            state.regs[1] = 2;
+            state.regs[4] = data;
+            state.rflags = 0x203;
+            let mut scalar = state.clone();
+            retire_memory(&mut jit, &mut state, &mut native_mem, code, bytes);
+            scalar.step(&mut scalar_mem).unwrap();
+            assert_eq!(state, scalar, "state {bytes:02x?}");
+            let mut native_bytes = [0; 16];
+            let mut scalar_bytes = [0; 16];
+            native_mem.read(data, &mut native_bytes).unwrap();
+            scalar_mem.read(data, &mut scalar_bytes).unwrap();
+            assert_eq!(
+                native_bytes, scalar_bytes,
+                "memory {bytes:02x?} native {native_bytes:02x?} scalar {scalar_bytes:02x?}"
+            );
+        }
+
+        for bytes in [
+            &[0x48, 0x8d, 0x44, 0x48, 0x01][..], // lea rax, [rax+rcx*2+1]
+            &[0x8d, 0x04, 0x48],                 // lea eax, [rax+rcx*2]
+            &[0x48, 0x8d, 0x04, 0x24],           // lea rax, [rsp]
+            &[0x48, 0x8d, 0x05, 0x10, 0, 0, 0],  // lea rax, [rip+16]
+        ] {
+            let mut state = ScalarState::new(code);
+            state.regs[0] = u64::MAX - 8;
+            state.regs[1] = 7;
+            state.regs[4] = data;
+            state.rflags = 0x8d7;
+            let mut scalar = state.clone();
+            scalar.step_scalar(bytes).unwrap();
+            assert!(jit.step(&mut state, bytes).unwrap(), "{bytes:02x?}");
+            assert_eq!(state, scalar, "{bytes:02x?}");
+        }
+    }
+
+    // spec: A64-ISA-15
+    #[test]
+    fn checked_memory_fault_preserves_state_and_destination() {
+        use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions};
+
+        let code = 0x2000;
+        let mut jit = RegisterJit::new().unwrap();
+        let mut memory = GuestAddressSpace::new(1);
+        memory
+            .map_zeroed(
+                code,
+                PAGE_SIZE as u64,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        let bytes = [0x48, 0x01, 0x08]; // add [rax], rcx
+        memory.write(code, &bytes).unwrap();
+        memory
+            .protect(
+                code,
+                PAGE_SIZE as u64,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        let mut state = ScalarState::new(code);
+        state.regs[0] = 0x8000;
+        state.regs[1] = 3;
+        state.rflags = 0x202;
+        let before = state.clone();
+        let outcome = memory
+            .with_executable_bytes(code, |code_bytes| {
+                jit.step_or_prepare_memory(&mut state, code_bytes)
+            })
+            .unwrap()
+            .unwrap();
+        let StepOutcome::CheckedModify(modify) = outcome else {
+            panic!("expected modify")
+        };
+        let mut raw = [0; 8];
+        assert!(memory.read(modify.address(), &mut raw).is_err());
+        assert_eq!(state, before);
+    }
+
+    // spec: A64-ISA-9 A64-ISA-17
+    #[test]
+    fn native_narrow_register_alu_matches_the_scalar_step() {
+        let mut jit = RegisterJit::new().unwrap();
+        for bytes in [
+            &[0x00, 0xc8][..],
+            &[0x02, 0xc8],
+            &[0x80, 0xc0, 0x05],
+            &[0x66, 0x01, 0xc8],
+            &[0x66, 0x83, 0xc0, 0x07],
+            &[0x28, 0xc8],
+            &[0x38, 0xc1],
+            &[0x20, 0xc8],
+            &[0x08, 0xc8],
+            &[0x30, 0xc8],
+            &[0x84, 0xc8],
+            &[0xfe, 0xc0],
+            &[0xf6, 0xd8],
+            &[0x66, 0xff, 0xc8],
+            &[0xd0, 0xe0],
+            &[0x66, 0xd1, 0xe8],
+            &[0xc0, 0xf8, 0x03],
+            &[0x0f, 0xa3, 0xc8],
+            &[0x48, 0x0f, 0xab, 0xc1],
+            &[0x0f, 0xba, 0xe0, 0x03],
+            &[0x0f, 0xbc, 0xc1],
+            &[0x48, 0x0f, 0xbd, 0xc1],
+            &[0x66, 0x98],
+            &[0x66, 0x99],
+            &[0xf8],
+            &[0xf9],
+            &[0xf5],
+            &[0xfc],
+            &[0xfd],
+        ] {
+            for flags in [0x202, 0x203, 0x8d7] {
+                let mut state = ScalarState::new(0x1_2345_6000);
+                state.regs[0] = 0xffff_ffff_8000_00f3;
+                state.regs[1] = 0x1111_2222_0000_0021;
+                state.rflags = flags;
+                let mut scalar = state.clone();
+                scalar.step_scalar(bytes).unwrap();
+                assert!(jit.step(&mut state, bytes).unwrap(), "{bytes:02x?}");
+                assert_eq!(state, scalar, "{bytes:02x?} flags {flags:#x}");
+            }
+        }
+    }
+
+    // spec: A64-ISA-18 A64-ISA-30
+    #[test]
+    fn checked_control_and_flag_forms_match_the_scalar_step() {
+        use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions};
+
+        let code = 0x1_2345_0000;
+        let data = code + PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut jit = RegisterJit::new().unwrap();
+        for bytes in [
+            &[0xff, 0x20][..],               // jmp [rax]
+            &[0xff, 0xd1],                   // call rcx
+            &[0xc2, 0x08, 0x00],             // ret 8
+            &[0xc9],                         // leave
+            &[0x6a, 0xf8],                   // push -8
+            &[0x68, 0x78, 0x56, 0x34, 0x12], // push 0x12345678
+        ] {
+            let mut native_mem = GuestAddressSpace::new(2);
+            let mut scalar_mem = GuestAddressSpace::new(2);
+            for memory in [&mut native_mem, &mut scalar_mem] {
+                memory.map_zeroed(code, 2 * PAGE_SIZE as u64, rw).unwrap();
+                memory.write(code, bytes).unwrap();
+                memory.write(data, &code.to_le_bytes()).unwrap();
+                memory
+                    .protect(
+                        code,
+                        PAGE_SIZE as u64,
+                        Permissions {
+                            read: true,
+                            write: false,
+                            execute: true,
+                        },
+                    )
+                    .unwrap();
+            }
+            let mut state = ScalarState::new(code);
+            state.regs[0] = data;
+            state.regs[1] = code;
+            state.regs[4] = data + 16;
+            state.regs[5] = data;
+            let mut scalar = state.clone();
+            retire_memory(&mut jit, &mut state, &mut native_mem, code, bytes);
+            scalar.step(&mut scalar_mem).unwrap();
+            assert_eq!(state, scalar, "state {bytes:02x?}");
+        }
+
+        let mut state = ScalarState::new(code);
+        state.regs[1] = code;
+        let mut scalar = state.clone();
+        scalar.step_scalar(&[0xff, 0xe1]).unwrap();
+        assert!(jit.step(&mut state, &[0xff, 0xe1]).unwrap());
+        assert_eq!(state, scalar);
+    }
+
+    // spec: A64-ISA-15 A64-ISA-27 A64-ISA-34
+    #[test]
+    fn narrow_moves_bit_scans_and_memory_faults_match_scalar_behavior() {
+        use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions};
+
+        let mut jit = RegisterJit::new().unwrap();
+        for bytes in [
+            &[0xb0, 0x5a][..],
+            &[0xb1, 0xa5],
+            &[0x88, 0xc8],
+            &[0x8a, 0xc1],
+            &[0x40, 0x88, 0xc5],
+            &[0x66, 0xb8, 0x34, 0x12],
+            &[0x66, 0x89, 0xc8],
+            &[0x66, 0x8b, 0xc1],
+            &[0x41, 0xb0, 0x11],
+            &[0x66, 0x41, 0xb8, 0x78, 0x56],
+            &[0x0f, 0xbc, 0xc1],
+            &[0x0f, 0xbd, 0xc1],
+            &[0x66, 0x0f, 0xbc, 0xc1],
+            &[0x48, 0x0f, 0xbc, 0xc1],
+            &[0x0f, 0xa3, 0xc8],
+            &[0x0f, 0xbb, 0xc8],
+            &[0x66, 0x0f, 0xab, 0xc8],
+            &[0x48, 0x0f, 0xb3, 0xc8],
+            &[0x0f, 0xba, 0xf0, 0x1f],
+            &[0x48, 0x0f, 0xba, 0xe8, 0x3f],
+        ] {
+            for source in [0u64, 1, 0x8000, 0xffff_ffff_8000_0001] {
+                let mut state = ScalarState::new(0x1000);
+                state.regs[0] = 0xfedc_ba98_7654_3210;
+                state.regs[1] = source;
+                state.rflags = 0x8d7;
+                let mut scalar = state.clone();
+                scalar.step_scalar(bytes).unwrap();
+                assert!(jit.step(&mut state, bytes).unwrap(), "{bytes:02x?}");
+                assert_eq!(state, scalar, "{bytes:02x?} source {source:#x}");
+            }
+        }
+
+        let code = 0x3000;
+        let mut memory = GuestAddressSpace::new(1);
+        memory
+            .map_zeroed(
+                code,
+                PAGE_SIZE as u64,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        for bytes in [
+            &[0x0f, 0xba, 0x28, 0x01][..],
+            &[0x87, 0x08],
+            &[0xc7, 0x00, 0x01, 0x00, 0x00, 0x00],
+            &[0x0f, 0x94, 0x00],
+        ] {
+            memory.write(code, bytes).unwrap();
+            memory
+                .protect(
+                    code,
+                    PAGE_SIZE as u64,
+                    Permissions {
+                        read: true,
+                        write: false,
+                        execute: true,
+                    },
+                )
+                .unwrap();
+            let mut state = ScalarState::new(code);
+            state.regs[0] = 0x8000;
+            state.regs[1] = 7;
+            let before = state.clone();
+            let outcome = memory
+                .with_executable_bytes(code, |code_bytes| {
+                    jit.step_or_prepare_memory(&mut state, code_bytes)
+                })
+                .unwrap()
+                .unwrap();
+            match outcome {
+                StepOutcome::CheckedModify(modify) => {
+                    let mut raw = [0; 8];
+                    assert!(
+                        memory
+                            .read(modify.address(), &mut raw[..modify.width()])
+                            .is_err()
+                    );
+                }
+                StepOutcome::CheckedWrite(write) => {
+                    assert!(
+                        memory
+                            .write(
+                                write.address(),
+                                &write.value().to_le_bytes()[..write.width()]
+                            )
+                            .is_err()
+                    );
+                }
+                _ => panic!("expected a checked access for {bytes:02x?}"),
+            }
+            assert_eq!(state, before, "{bytes:02x?}");
+            memory
+                .protect(
+                    code,
+                    PAGE_SIZE as u64,
+                    Permissions {
+                        read: true,
+                        write: true,
+                        execute: false,
+                    },
+                )
+                .unwrap();
+        }
+
+        let mut state = ScalarState::new(0x1000);
+        let before = state.clone();
+        for bytes in [
+            &[0xb4, 0x01][..],
+            &[0x88, 0xe0],
+            &[0xf3, 0x0f, 0xbc, 0xc1],
+            &[0xf0, 0x0f, 0xba, 0x28, 0x01],
+            &[0x67, 0xff, 0x20],
+            &[0x66, 0xff, 0xe0],
+            &[0x40, 0xc9],
+            &[0x66, 0x6a, 0x01],
+        ] {
+            assert!(!jit.step(&mut state, bytes).unwrap(), "{bytes:02x?}");
+            assert!(
+                matches!(
+                    jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
+                    StepOutcome::Declined
+                ),
+                "{bytes:02x?}"
+            );
+            assert_eq!(state, before);
+        }
     }
 }

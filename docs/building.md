@@ -81,18 +81,17 @@ a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
 
 On supported AArch64 hosts, the import-free headless console accepts an
-explicit `--backend jit` for 32-bit or 64-bit register-immediate MOV, canonical nonstack 32-bit or
-64-bit register MOV, scaled LEA,
+explicit `--backend jit` for 8-bit through 64-bit register MOV and immediate MOV, scaled LEA,
 register MOVZX, MOVSX and MOVSXD,
-canonical register ADD, ADC, SUB, SBB, CMP, TEST, XOR, AND, OR, INC, DEC, NOT or NEG at 32 or 64 bits,
-including sign-extended immediate forms, shifts and rotates by 1, CL or imm8,
-IMUL, XCHG, BSWAP, CWDE, CDQE, CDQ, CQO and NOP,
-32-bit or 64-bit register CMOVcc, low-byte register SETcc,
-direct Jcc or JMP with 8-bit or 32-bit displacements,
+canonical register or memory ADD, ADC, SUB, SBB, CMP, TEST, XOR, AND, OR, INC, DEC, NOT or NEG,
+including 8-bit and 16-bit forms, sign-extended immediate forms, shifts and rotates by 1, CL or imm8,
+IMUL, XCHG, BSWAP, CBW, CWDE, CDQE, CWD, CDQ, CQO, bit tests, bit scans and NOP,
+register CMOVcc, SETcc, CLC, STC, CMC, CLD and STD,
+direct Jcc or JMP with 8-bit or 32-bit displacements, and register or memory JMP,
 legacy register MOVSS, PXOR, XORPS, XORPD, PAND, ANDPS, ANDPD, POR, ORPS, ORPD, PANDN, ANDNPS or ANDNPD,
-nonstack qword MOV with a simple `[gpr64+disp8]` operand and no SIB or segment override,
-register PUSH or POP without an explicit RSP operand, direct CALL with a 32-bit displacement,
-plain non-root RET, and prefix-free `CPUID` and `RDTSC`.
+MOV, LEA, MOVZX, MOVSX, MOVSXD, CMOVcc, immediate stores and XCHG with a canonical memory operand,
+register PUSH or POP, immediate PUSH, LEAVE, direct or register CALL,
+RET or RET imm16, and prefix-free `CPUID` and `RDTSC`.
 A checked root return finishes execution. Unsupported instructions fail rather
 than falling back. `instructions` counts all retired guest instructions;
 `native_instructions` counts native register, vector, control, `CPUID` and `RDTSC` steps. Memory transfers use native

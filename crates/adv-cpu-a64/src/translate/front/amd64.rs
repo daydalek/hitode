@@ -117,6 +117,10 @@ pub(crate) enum RegisterOperand {
         index: usize,
         shift: usize,
     },
+    Lea {
+        address: GuestAddress,
+        wide: bool,
+    },
     Immediate(u64),
     Immediate32(u64),
     Copy32(usize),
@@ -148,6 +152,18 @@ pub(crate) enum RegisterOperand {
         dword: bool,
     },
     Convert(ConvertOp),
+    BitTest {
+        set: Option<bool>,
+        toggle: bool,
+        source: AluSource,
+    },
+    BitScan {
+        source: usize,
+        reverse: bool,
+    },
+    NarrowCopy {
+        source: usize,
+    },
     SetCondition {
         condition: Condition,
     },
@@ -160,15 +176,27 @@ pub(crate) enum RegisterOperand {
 
 #[derive(Clone, Copy)]
 pub(crate) enum ConvertOp {
+    Cbw,
     Cwde,
     Cdqe,
+    Cwd,
     Cdq,
     Cqo,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FlagOp {
+    ClearCarry,
+    SetCarry,
+    ComplementCarry,
+    ClearDirection,
+    SetDirection,
 }
 
 pub(crate) struct RegisterStep {
     pub dst: usize,
     pub operand: RegisterOperand,
+    pub width: u8,
     pub next_rip: u64,
 }
 
@@ -258,8 +286,85 @@ pub(crate) fn condition_from_nibble(nibble: u8) -> Option<Condition> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AddressBase {
+    Register(usize),
+    Rip(u64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GuestAddress {
+    pub base: AddressBase,
+    pub index: Option<usize>,
+    pub shift: u8,
+    pub displacement: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MemoryOp {
+    Load {
+        dst: usize,
+    },
+    Store {
+        src: usize,
+    },
+    Alu {
+        arithmetic: Option<RegisterArithmetic>,
+        logic: Option<RegisterLogic>,
+        source: AluSource,
+        memory_dest: bool,
+        reg: usize,
+    },
+    Unary(UnaryOp),
+    Shift {
+        op: ShiftOp,
+        count: ShiftCount,
+    },
+    Extend {
+        op: ExtendOp,
+        dst: usize,
+        dword: bool,
+    },
+    Cmov {
+        dst: usize,
+        condition: Condition,
+        dword: bool,
+    },
+    Bit {
+        set: Option<bool>,
+        toggle: bool,
+        bit: u64,
+        relative: bool,
+    },
+    StoreImm {
+        value: u64,
+    },
+    SetCondition {
+        condition: Condition,
+    },
+    Exchange {
+        reg: usize,
+    },
+    Multiply {
+        dst: usize,
+    },
+    BitScan {
+        dst: usize,
+        reverse: bool,
+    },
+    Jump,
+}
+
+pub(crate) struct MemoryStep {
+    pub address: GuestAddress,
+    pub width: u8,
+    pub op: MemoryOp,
+    pub next_rip: u64,
+}
+
 pub(crate) enum DecodedStep {
     Register(RegisterStep),
+    Memory(MemoryStep),
     MoveSingle {
         dst: usize,
         source: usize,
@@ -285,7 +390,27 @@ pub(crate) enum DecodedStep {
         displacement: i64,
         next_rip: u64,
     },
-    Return,
+    Return {
+        extra: u64,
+    },
+    CallRegister {
+        target: usize,
+        next_rip: u64,
+    },
+    JumpRegister {
+        target: usize,
+    },
+    Leave {
+        next_rip: u64,
+    },
+    PushImmediate {
+        value: u64,
+        next_rip: u64,
+    },
+    Flags {
+        op: FlagOp,
+        next_rip: u64,
+    },
     JumpRelative {
         displacement: i64,
         next_rip: u64,
@@ -390,6 +515,18 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             _ => {}
         }
     }
+    if let Some(step) = decode_narrow_register(&insn, bytes.get(..insn.len()).unwrap_or(&[])) {
+        return Some(DecodedStep::Register(step));
+    }
+    if let Some(step) = decode_narrow_shift(&insn, bytes.get(..insn.len()).unwrap_or(&[])) {
+        return Some(DecodedStep::Register(step));
+    }
+    if let Some(step) = decode_narrow_move(&insn, bytes.get(..insn.len()).unwrap_or(&[])) {
+        return Some(DecodedStep::Register(step));
+    }
+    if let Some(step) = decode_flag_or_stack(&insn, bytes.get(..insn.len()).unwrap_or(&[])) {
+        return Some(step);
+    }
     if matches!(
         insn.code(),
         Code::Nopw
@@ -408,11 +545,21 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         });
     }
     let operand = match insn.code() {
-        Code::Lea_r64_m if insn.memory_displ_size() == 0 => RegisterOperand::ScaledAddress {
-            base: gpr_index(insn.memory_base())?,
-            index: gpr_index(insn.memory_index())?,
-            shift: insn.memory_index_scale().trailing_zeros() as usize,
-        },
+        Code::Lea_r32_m | Code::Lea_r64_m => {
+            let wide = insn.code() == Code::Lea_r64_m;
+            let dst = if wide {
+                gpr_index(insn.op0_register())?
+            } else {
+                dword_gpr_index(insn.op0_register())?
+            };
+            let address = decode_guest_address(&insn, bytes.get(..insn.len())?, wide, Some(dst))?;
+            return Some(DecodedStep::Register(RegisterStep {
+                dst,
+                operand: RegisterOperand::Lea { address, wide },
+                width: if wide { 8 } else { 4 },
+                next_rip: insn.next_ip(),
+            }));
+        }
         Code::Mov_r64_imm64 => RegisterOperand::Immediate(insn.immediate64()),
         Code::Mov_r32_imm32
             if matches!(
@@ -441,32 +588,6 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         {
             RegisterOperand::Copy64(gpr_index(insn.op1_register())?)
         }
-        Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if insn.len() == 4 => {
-            // A single REX.W (optional R/B), ModRM base + disp8, no SIB.
-            let [0x48 | 0x49 | 0x4c | 0x4d, opcode, modrm, displacement] =
-                bytes.get(..insn.len())?
-            else {
-                return None;
-            };
-            if modrm & 0xc0 != 0x40 || modrm & 7 == 4 {
-                return None;
-            }
-            let transfer = match opcode {
-                0x8b if insn.op1_kind() == OpKind::Memory => {
-                    QwordTransfer::Read(gpr_index(insn.op0_register())?)
-                }
-                0x89 if insn.op0_kind() == OpKind::Memory => {
-                    QwordTransfer::Write(gpr_index(insn.op1_register())?)
-                }
-                _ => return None,
-            };
-            return Some(DecodedStep::TransferQword {
-                transfer,
-                base: gpr_index(insn.memory_base())?,
-                displacement: *displacement as i8,
-                next_rip: insn.next_ip(),
-            });
-        }
         Code::Add_rm32_r32 | Code::Sub_rm32_r32 | Code::Cmp_rm32_r32
             if matches!(
                 bytes.get(..insn.len())?,
@@ -485,18 +606,36 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             )
         }
         // One REX.W, opcode and register ModRM; no redundant legacy prefixes.
-        Code::Add_rm64_r64 if insn.len() == 3 => RegisterOperand::Arithmetic(
-            RegisterArithmetic::Add,
-            AluSource::Register(gpr_index(insn.op1_register())?),
-        ),
-        Code::Sub_rm64_r64 if insn.len() == 3 => RegisterOperand::Arithmetic(
-            RegisterArithmetic::Sub,
-            AluSource::Register(gpr_index(insn.op1_register())?),
-        ),
-        Code::Cmp_rm64_r64 if insn.len() == 3 => RegisterOperand::Arithmetic(
-            RegisterArithmetic::Cmp,
-            AluSource::Register(gpr_index(insn.op1_register())?),
-        ),
+        Code::Add_rm64_r64
+            if insn.len() == 3
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register =>
+        {
+            RegisterOperand::Arithmetic(
+                RegisterArithmetic::Add,
+                AluSource::Register(gpr_index(insn.op1_register())?),
+            )
+        }
+        Code::Sub_rm64_r64
+            if insn.len() == 3
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register =>
+        {
+            RegisterOperand::Arithmetic(
+                RegisterArithmetic::Sub,
+                AluSource::Register(gpr_index(insn.op1_register())?),
+            )
+        }
+        Code::Cmp_rm64_r64
+            if insn.len() == 3
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register =>
+        {
+            RegisterOperand::Arithmetic(
+                RegisterArithmetic::Cmp,
+                AluSource::Register(gpr_index(insn.op1_register())?),
+            )
+        }
         Code::Adc_rm32_r32 | Code::Sbb_rm32_r32
             if matches!(
                 bytes.get(..insn.len())?,
@@ -513,14 +652,26 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 AluSource::Register(dword_gpr_index(insn.op1_register())?),
             )
         }
-        Code::Adc_rm64_r64 if insn.len() == 3 => RegisterOperand::Arithmetic(
-            RegisterArithmetic::Adc,
-            AluSource::Register(gpr_index(insn.op1_register())?),
-        ),
-        Code::Sbb_rm64_r64 if insn.len() == 3 => RegisterOperand::Arithmetic(
-            RegisterArithmetic::Sbb,
-            AluSource::Register(gpr_index(insn.op1_register())?),
-        ),
+        Code::Adc_rm64_r64
+            if insn.len() == 3
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register =>
+        {
+            RegisterOperand::Arithmetic(
+                RegisterArithmetic::Adc,
+                AluSource::Register(gpr_index(insn.op1_register())?),
+            )
+        }
+        Code::Sbb_rm64_r64
+            if insn.len() == 3
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register =>
+        {
+            RegisterOperand::Arithmetic(
+                RegisterArithmetic::Sbb,
+                AluSource::Register(gpr_index(insn.op1_register())?),
+            )
+        }
         Code::Test_rm32_r32 | Code::Xor_rm32_r32 | Code::And_rm32_r32 | Code::Or_rm32_r32
             if matches!(
                 bytes.get(..insn.len())?,
@@ -541,6 +692,8 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         }
         Code::Test_rm64_r64 | Code::Xor_rm64_r64 | Code::And_rm64_r64 | Code::Or_rm64_r64
             if insn.len() == 3
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register
                 && matches!(bytes.first().copied(), Some(0x48 | 0x49 | 0x4c | 0x4d)) =>
         {
             let operation = match insn.code() {
@@ -571,6 +724,7 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         | Code::Cmovle_r64_rm64
         | Code::Cmovg_r64_rm64
             if insn.len() == 4
+                && insn.op1_kind() == OpKind::Register
                 && matches!(bytes.first().copied(), Some(0x48 | 0x49 | 0x4c | 0x4d)) =>
         {
             let [_, 0x0f, opcode @ 0x40..=0x4f, _] = bytes.get(..insn.len())? else {
@@ -633,7 +787,39 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             });
         }
         Code::Retnq if matches!(bytes.get(..insn.len())?, [0xc3]) => {
-            return Some(DecodedStep::Return);
+            return Some(DecodedStep::Return { extra: 0 });
+        }
+        Code::Retnq_imm16 => {
+            let [0xc2, lo, hi] = bytes.get(..insn.len())? else {
+                return None;
+            };
+            return Some(DecodedStep::Return {
+                extra: u64::from(u16::from_le_bytes([*lo, *hi])),
+            });
+        }
+        Code::Jmp_rm64 if insn.op0_kind() == OpKind::Register => {
+            match bytes.get(..insn.len())? {
+                [0xff, 0xe0..=0xe7] | [0x41, 0xff, 0xe0..=0xe7] => {}
+                _ => return None,
+            }
+            return Some(DecodedStep::JumpRegister {
+                target: any_gpr64(insn.op0_register())?,
+            });
+        }
+        Code::Call_rm64 if insn.op0_kind() == OpKind::Register => {
+            match bytes.get(..insn.len())? {
+                [0xff, 0xd0..=0xd7] | [0x41, 0xff, 0xd0..=0xd7] => {}
+                _ => return None,
+            }
+            return Some(DecodedStep::CallRegister {
+                target: any_gpr64(insn.op0_register())?,
+                next_rip: insn.next_ip(),
+            });
+        }
+        Code::Leaveq if matches!(bytes.get(..insn.len())?, [0xc9]) => {
+            return Some(DecodedStep::Leave {
+                next_rip: insn.next_ip(),
+            });
         }
         Code::Jmp_rel8_64 | Code::Jmp_rel32_64 => {
             let displacement = match bytes.get(..insn.len())? {
@@ -705,20 +891,47 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         | Code::Setge_rm8
         | Code::Setle_rm8
         | Code::Setg_rm8 => {
-            let Some(condition) = canonical_setcc(bytes.get(..insn.len())?) else {
+            if let Some(condition) = canonical_setcc(bytes.get(..insn.len())?) {
+                RegisterOperand::SetCondition { condition }
+            } else if let Some(step) = decode_memory_step(&insn, bytes.get(..insn.len())?) {
+                return Some(DecodedStep::Memory(step));
+            } else {
                 return None;
-            };
-            RegisterOperand::SetCondition { condition }
+            }
         }
+        _ if let Some(decoded) = decode_register_bit(&insn, bytes.get(..insn.len())?) => decoded,
+        _ if let Some(decoded) = decode_register_scan(&insn, bytes.get(..insn.len())?) => decoded,
         _ if let Some(decoded) = decode_register_integer(&insn, bytes.get(..insn.len())?) => {
             decoded
+        }
+        _ if let Some(step) = decode_memory_step(&insn, bytes.get(..insn.len())?) => {
+            return Some(DecodedStep::Memory(step));
         }
         _ => return None,
     };
     let dst = match &operand {
         RegisterOperand::SetCondition { .. } => low_gpr_index(insn.op0_register())?,
+        RegisterOperand::BitTest { .. } | RegisterOperand::BitScan { .. } => {
+            let width = match insn.op0_register() {
+                reg if reg.is_gpr16() => 2,
+                reg if reg.is_gpr32() => 4,
+                _ => 8,
+            };
+            memory_reg_index(insn.op0_register(), width)?
+        }
+        RegisterOperand::Shift { .. } if insn.op0_register().is_gpr8() => {
+            low_gpr_index(insn.op0_register())?
+        }
+        RegisterOperand::Shift { .. } if insn.op0_register().is_gpr16() => {
+            memory_reg_index(insn.op0_register(), 2)?
+        }
         RegisterOperand::Convert(
-            ConvertOp::Cwde | ConvertOp::Cdqe | ConvertOp::Cdq | ConvertOp::Cqo,
+            ConvertOp::Cbw
+            | ConvertOp::Cwde
+            | ConvertOp::Cdqe
+            | ConvertOp::Cwd
+            | ConvertOp::Cdq
+            | ConvertOp::Cqo,
         ) => 0,
         RegisterOperand::Copy32(_)
         | RegisterOperand::ZeroExtend8(_)
@@ -742,6 +955,30 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
     };
     Some(DecodedStep::Register(RegisterStep {
         dst,
+        width: match &operand {
+            RegisterOperand::Arithmetic(operation, _) if operation.is_dword() => 4,
+            RegisterOperand::Logic(operation, _) if operation.is_dword() => 4,
+            RegisterOperand::Unary(_, true)
+            | RegisterOperand::Shift { dword: true, .. }
+            | RegisterOperand::Copy32(_)
+            | RegisterOperand::Immediate32(_)
+            | RegisterOperand::Extend { dword: true, .. }
+            | RegisterOperand::Multiply { dword: true, .. }
+            | RegisterOperand::ByteSwap { dword: true }
+            | RegisterOperand::Exchange { dword: true, .. }
+            | RegisterOperand::MoveCondition { dword: true, .. } => 4,
+            RegisterOperand::SetCondition { .. } | RegisterOperand::ZeroExtend8(_) => 8,
+            RegisterOperand::BitTest { .. } | RegisterOperand::BitScan { .. } => {
+                match insn.op0_register() {
+                    reg if reg.is_gpr16() => 2,
+                    reg if reg.is_gpr32() => 4,
+                    _ => 8,
+                }
+            }
+            RegisterOperand::Shift { .. } if insn.op0_register().is_gpr16() => 2,
+            RegisterOperand::Shift { .. } if insn.op0_register().is_gpr8() => 1,
+            _ => 8,
+        },
         operand,
         next_rip: insn.next_ip(),
     }))
@@ -767,8 +1004,10 @@ fn decode_register_integer(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option
         return Some(operand);
     }
     match (insn.code(), bytes) {
+        (Code::Cbw, [0x66, 0x98]) => Some(RegisterOperand::Convert(ConvertOp::Cbw)),
         (Code::Cwde, [0x98]) => Some(RegisterOperand::Convert(ConvertOp::Cwde)),
         (Code::Cdqe, [0x48, 0x98]) => Some(RegisterOperand::Convert(ConvertOp::Cdqe)),
+        (Code::Cwd, [0x66, 0x99]) => Some(RegisterOperand::Convert(ConvertOp::Cwd)),
         (Code::Cdq, [0x99]) => Some(RegisterOperand::Convert(ConvertOp::Cdq)),
         (Code::Cqo, [0x48, 0x99]) => Some(RegisterOperand::Convert(ConvertOp::Cqo)),
         _ => None,
@@ -1146,4 +1385,971 @@ fn dword_gpr_index(register: Register) -> Option<usize> {
 
 fn gpr_index(register: Register) -> Option<usize> {
     (register.is_gpr64() && register != Register::RSP).then(|| register.number())
+}
+
+fn any_gpr64(register: Register) -> Option<usize> {
+    register.is_gpr64().then(|| register.number())
+}
+
+fn any_gpr32(register: Register) -> Option<usize> {
+    register
+        .is_gpr32()
+        .then(|| register.full_register().number())
+}
+
+fn decode_guest_address(
+    insn: &iced_x86::Instruction,
+    raw: &[u8],
+    wide: bool,
+    reg: Option<usize>,
+) -> Option<GuestAddress> {
+    if raw.len() != insn.len() || insn.op_count() == 0 {
+        return None;
+    }
+    if !raw.iter().any(|_| true) {
+        return None;
+    }
+    let body = if raw.first() == Some(&0x66) {
+        if insn.memory_size().size() != 2 {
+            return None;
+        }
+        &raw[1..]
+    } else if insn.memory_size().size() == 2
+        && !matches!(
+            insn.code(),
+            Code::Movzx_r32_rm16
+                | Code::Movzx_r64_rm16
+                | Code::Movsx_r32_rm16
+                | Code::Movsx_r64_rm16
+        )
+    {
+        return None;
+    } else {
+        raw
+    };
+    let rex = match body.first().copied() {
+        Some(byte @ 0x40..=0x4f) => Some(byte),
+        Some(0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65) => {
+            return None;
+        }
+        _ => None,
+    };
+    if rex.is_some() && body.get(1).is_some_and(|byte| (0x40..=0x4f).contains(byte)) {
+        return None;
+    }
+    let memory_at = if insn.op0_kind() == OpKind::Memory {
+        0
+    } else if insn.op_count() > 1 && insn.op1_kind() == OpKind::Memory {
+        1
+    } else {
+        return None;
+    };
+    let _ = memory_at;
+    let rip = insn.is_ip_rel_memory_operand();
+    let base = if rip {
+        AddressBase::Rip(insn.next_ip())
+    } else {
+        AddressBase::Register(any_gpr64(insn.memory_base())?)
+    };
+    let displacement = if rip {
+        insn.ip_rel_memory_address().wrapping_sub(insn.next_ip()) as i64
+    } else {
+        insn.memory_displacement64() as i64
+    };
+    let index = match insn.memory_index() {
+        Register::None => None,
+        index if index.is_gpr64() && index != Register::RSP => Some(index.number()),
+        _ => return None,
+    };
+    let scale = insn.memory_index_scale();
+    if !matches!(scale, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let mut need = 0x40;
+    if wide {
+        need |= 0x08;
+    }
+    if reg.is_some_and(|value| value >= 8) {
+        need |= 0x04;
+    }
+    if index.is_some_and(|value| value >= 8) {
+        need |= 0x02;
+    }
+    if let AddressBase::Register(value) = base
+        && value >= 8
+    {
+        need |= 0x01;
+    }
+    match rex {
+        None if need == 0x40 => {}
+        Some(byte) if byte == need && need != 0x40 => {}
+        _ => return None,
+    }
+    Some(GuestAddress {
+        base,
+        index,
+        shift: scale.trailing_zeros() as u8,
+        displacement,
+    })
+}
+
+fn decode_memory_step(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<MemoryStep> {
+    let width = insn.memory_size().size();
+    if !matches!(width, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let wide = width == 8
+        || insn.op0_register().is_gpr64()
+        || (insn.op_count() > 1 && insn.op1_register().is_gpr64());
+    let _reg_index = |register: Register| {
+        if wide {
+            any_gpr64(register)
+        } else {
+            any_gpr32(register)
+        }
+    };
+    let (op, reg) = match insn.code() {
+        Code::Mov_r8_rm8 | Code::Mov_r16_rm16 | Code::Mov_r32_rm32 | Code::Mov_r64_rm64 => {
+            let dst = memory_reg_index(insn.op0_register(), width)?;
+            (MemoryOp::Load { dst }, Some(dst))
+        }
+        Code::Mov_rm8_r8 | Code::Mov_rm16_r16 | Code::Mov_rm32_r32 | Code::Mov_rm64_r64 => {
+            let src = memory_reg_index(insn.op1_register(), width)?;
+            (MemoryOp::Store { src }, Some(src))
+        }
+        Code::Add_r32_rm32
+        | Code::Add_r64_rm64
+        | Code::Adc_r32_rm32
+        | Code::Adc_r64_rm64
+        | Code::Sub_r32_rm32
+        | Code::Sub_r64_rm64
+        | Code::Sbb_r32_rm32
+        | Code::Sbb_r64_rm64
+        | Code::Cmp_r32_rm32
+        | Code::Cmp_r64_rm64
+        | Code::And_r32_rm32
+        | Code::And_r64_rm64
+        | Code::Or_r32_rm32
+        | Code::Or_r64_rm64
+        | Code::Xor_r32_rm32
+        | Code::Xor_r64_rm64
+        | Code::Add_r8_rm8
+        | Code::Add_r16_rm16
+        | Code::Adc_r8_rm8
+        | Code::Adc_r16_rm16
+        | Code::Sub_r8_rm8
+        | Code::Sub_r16_rm16
+        | Code::Sbb_r8_rm8
+        | Code::Sbb_r16_rm16
+        | Code::Cmp_r8_rm8
+        | Code::Cmp_r16_rm16
+        | Code::And_r8_rm8
+        | Code::And_r16_rm16
+        | Code::Or_r8_rm8
+        | Code::Or_r16_rm16
+        | Code::Xor_r8_rm8
+        | Code::Xor_r16_rm16
+        | Code::Add_rm8_r8
+        | Code::Add_rm16_r16
+        | Code::Adc_rm8_r8
+        | Code::Adc_rm16_r16
+        | Code::Sub_rm8_r8
+        | Code::Sub_rm16_r16
+        | Code::Sbb_rm8_r8
+        | Code::Sbb_rm16_r16
+        | Code::Cmp_rm8_r8
+        | Code::Cmp_rm16_r16
+        | Code::And_rm8_r8
+        | Code::And_rm16_r16
+        | Code::Or_rm8_r8
+        | Code::Or_rm16_r16
+        | Code::Xor_rm8_r8
+        | Code::Xor_rm16_r16
+        | Code::Test_rm8_r8
+        | Code::Test_rm16_r16
+        | Code::Add_rm32_r32
+        | Code::Add_rm64_r64
+        | Code::Adc_rm32_r32
+        | Code::Adc_rm64_r64
+        | Code::Sub_rm32_r32
+        | Code::Sub_rm64_r64
+        | Code::Sbb_rm32_r32
+        | Code::Sbb_rm64_r64
+        | Code::Cmp_rm32_r32
+        | Code::Cmp_rm64_r64
+        | Code::And_rm32_r32
+        | Code::And_rm64_r64
+        | Code::Or_rm32_r32
+        | Code::Or_rm64_r64
+        | Code::Xor_rm32_r32
+        | Code::Xor_rm64_r64
+        | Code::Test_rm32_r32
+        | Code::Test_rm64_r64 => {
+            let memory_dest = insn.op0_kind() == OpKind::Memory;
+            let reg = memory_reg_index(
+                if memory_dest {
+                    insn.op1_register()
+                } else {
+                    insn.op0_register()
+                },
+                width,
+            )?;
+            let (arithmetic, logic) = memory_alu_kind(insn.code())?;
+            (
+                MemoryOp::Alu {
+                    arithmetic,
+                    logic,
+                    source: AluSource::Register(reg),
+                    memory_dest,
+                    reg,
+                },
+                Some(reg),
+            )
+        }
+        Code::Add_rm32_imm8
+        | Code::Add_rm64_imm8
+        | Code::Add_rm32_imm32
+        | Code::Add_rm64_imm32
+        | Code::Or_rm32_imm8
+        | Code::Or_rm64_imm8
+        | Code::Or_rm32_imm32
+        | Code::Or_rm64_imm32
+        | Code::Adc_rm32_imm8
+        | Code::Adc_rm64_imm8
+        | Code::Adc_rm32_imm32
+        | Code::Adc_rm64_imm32
+        | Code::Sbb_rm32_imm8
+        | Code::Sbb_rm64_imm8
+        | Code::Sbb_rm32_imm32
+        | Code::Sbb_rm64_imm32
+        | Code::And_rm32_imm8
+        | Code::And_rm64_imm8
+        | Code::And_rm32_imm32
+        | Code::And_rm64_imm32
+        | Code::Sub_rm32_imm8
+        | Code::Sub_rm64_imm8
+        | Code::Sub_rm32_imm32
+        | Code::Sub_rm64_imm32
+        | Code::Xor_rm32_imm8
+        | Code::Xor_rm64_imm8
+        | Code::Xor_rm32_imm32
+        | Code::Xor_rm64_imm32
+        | Code::Cmp_rm32_imm8
+        | Code::Cmp_rm64_imm8
+        | Code::Cmp_rm32_imm32
+        | Code::Cmp_rm64_imm32
+        | Code::Test_rm32_imm32
+        | Code::Test_rm64_imm32
+        | Code::Add_rm8_imm8
+        | Code::Add_rm16_imm8
+        | Code::Add_rm16_imm16
+        | Code::Or_rm8_imm8
+        | Code::Or_rm16_imm8
+        | Code::Or_rm16_imm16
+        | Code::Adc_rm8_imm8
+        | Code::Adc_rm16_imm8
+        | Code::Adc_rm16_imm16
+        | Code::Sbb_rm8_imm8
+        | Code::Sbb_rm16_imm8
+        | Code::Sbb_rm16_imm16
+        | Code::And_rm8_imm8
+        | Code::And_rm16_imm8
+        | Code::And_rm16_imm16
+        | Code::Sub_rm8_imm8
+        | Code::Sub_rm16_imm8
+        | Code::Sub_rm16_imm16
+        | Code::Xor_rm8_imm8
+        | Code::Xor_rm16_imm8
+        | Code::Xor_rm16_imm16
+        | Code::Cmp_rm8_imm8
+        | Code::Cmp_rm16_imm8
+        | Code::Cmp_rm16_imm16
+        | Code::Test_rm8_imm8
+        | Code::Test_rm16_imm16 => {
+            if insn.op0_kind() != OpKind::Memory {
+                return None;
+            }
+            let (arithmetic, logic) = memory_alu_kind(insn.code())?;
+            let imm = memory_immediate(insn, width)?;
+            (
+                MemoryOp::Alu {
+                    arithmetic,
+                    logic,
+                    source: AluSource::Immediate(imm),
+                    memory_dest: true,
+                    reg: 0,
+                },
+                None,
+            )
+        }
+        Code::Mov_rm8_imm8 | Code::Mov_rm16_imm16 | Code::Mov_rm32_imm32 | Code::Mov_rm64_imm32 => {
+            let value = if insn.code() == Code::Mov_rm64_imm32 {
+                i64::from(insn.immediate32() as i32) as u64
+            } else {
+                insn.immediate(1)
+            };
+            (MemoryOp::StoreImm { value }, None)
+        }
+        Code::Seto_rm8
+        | Code::Setno_rm8
+        | Code::Setb_rm8
+        | Code::Setae_rm8
+        | Code::Sete_rm8
+        | Code::Setne_rm8
+        | Code::Setbe_rm8
+        | Code::Seta_rm8
+        | Code::Sets_rm8
+        | Code::Setns_rm8
+        | Code::Setp_rm8
+        | Code::Setnp_rm8
+        | Code::Setl_rm8
+        | Code::Setge_rm8
+        | Code::Setle_rm8
+        | Code::Setg_rm8
+            if insn.op0_kind() == OpKind::Memory =>
+        {
+            let nibble = match raw {
+                [0x0f, opcode @ 0x90..=0x9f, ..]
+                | [0x40..=0x4f, 0x0f, opcode @ 0x90..=0x9f, ..] => opcode & 0x0f,
+                _ => return None,
+            };
+            (
+                MemoryOp::SetCondition {
+                    condition: condition_from_nibble(nibble)?,
+                },
+                None,
+            )
+        }
+        Code::Xchg_rm8_r8 | Code::Xchg_rm16_r16 | Code::Xchg_rm32_r32 | Code::Xchg_rm64_r64 => {
+            let reg = memory_reg_index(
+                if insn.op0_kind() == OpKind::Memory {
+                    insn.op1_register()
+                } else {
+                    insn.op0_register()
+                },
+                width,
+            )?;
+            (MemoryOp::Exchange { reg }, Some(reg))
+        }
+        Code::Imul_r32_rm32 | Code::Imul_r64_rm64 if insn.op1_kind() == OpKind::Memory => {
+            let dst = memory_reg_index(insn.op0_register(), width)?;
+            (MemoryOp::Multiply { dst }, Some(dst))
+        }
+        Code::Bsf_r16_rm16
+        | Code::Bsf_r32_rm32
+        | Code::Bsf_r64_rm64
+        | Code::Bsr_r16_rm16
+        | Code::Bsr_r32_rm32
+        | Code::Bsr_r64_rm64
+            if insn.op1_kind() == OpKind::Memory =>
+        {
+            let dst = memory_reg_index(insn.op0_register(), width)?;
+            let reverse = matches!(
+                insn.code(),
+                Code::Bsr_r16_rm16 | Code::Bsr_r32_rm32 | Code::Bsr_r64_rm64
+            );
+            (MemoryOp::BitScan { dst, reverse }, Some(dst))
+        }
+        Code::Jmp_rm64 if insn.op0_kind() == OpKind::Memory => (MemoryOp::Jump, None),
+        Code::Inc_rm8 | Code::Inc_rm16 | Code::Inc_rm32 | Code::Inc_rm64 => {
+            (MemoryOp::Unary(UnaryOp::Inc), None)
+        }
+        Code::Dec_rm8 | Code::Dec_rm16 | Code::Dec_rm32 | Code::Dec_rm64 => {
+            (MemoryOp::Unary(UnaryOp::Dec), None)
+        }
+        Code::Not_rm8 | Code::Not_rm16 | Code::Not_rm32 | Code::Not_rm64 => {
+            (MemoryOp::Unary(UnaryOp::Not), None)
+        }
+        Code::Neg_rm8 | Code::Neg_rm16 | Code::Neg_rm32 | Code::Neg_rm64 => {
+            (MemoryOp::Unary(UnaryOp::Neg), None)
+        }
+        _ if let Some(extra) = decode_memory_extra(insn, width) => extra,
+        _ => return None,
+    };
+    if matches!(
+        op,
+        MemoryOp::Shift { .. } | MemoryOp::Extend { .. } | MemoryOp::Cmov { .. }
+    ) && !matches!(width, 1 | 2 | 4 | 8)
+    {
+        return None;
+    }
+    // Group encodings use ModRM.reg as an opcode extension, so REX.R is redundant.
+    let reg = if matches!(
+        op,
+        MemoryOp::Unary(_)
+            | MemoryOp::Alu {
+                source: AluSource::Immediate(_),
+                ..
+            }
+            | MemoryOp::StoreImm { .. }
+            | MemoryOp::SetCondition { .. }
+            | MemoryOp::Jump
+            | MemoryOp::Shift { .. }
+    ) {
+        None
+    } else {
+        reg
+    };
+    // Near jumps are 64-bit without REX.W, unlike other 64-bit memory operands.
+    let wide = wide && !matches!(op, MemoryOp::Jump);
+    let address = decode_guest_address(insn, raw, wide, reg)?;
+    Some(MemoryStep {
+        address,
+        width: width as u8,
+        op,
+        next_rip: insn.next_ip(),
+    })
+}
+
+fn memory_alu_kind(code: Code) -> Option<(Option<RegisterArithmetic>, Option<RegisterLogic>)> {
+    Some(match code {
+        Code::Add_r8_rm8
+        | Code::Add_rm8_r8
+        | Code::Add_rm8_imm8
+        | Code::Add_r16_rm16
+        | Code::Add_rm16_r16
+        | Code::Add_rm16_imm8
+        | Code::Add_rm16_imm16
+        | Code::Add_r32_rm32
+        | Code::Add_rm32_r32
+        | Code::Add_rm32_imm8
+        | Code::Add_rm32_imm32 => (Some(RegisterArithmetic::Add32), None),
+        Code::Add_r64_rm64 | Code::Add_rm64_r64 | Code::Add_rm64_imm8 | Code::Add_rm64_imm32 => {
+            (Some(RegisterArithmetic::Add), None)
+        }
+        Code::Adc_r8_rm8
+        | Code::Adc_rm8_r8
+        | Code::Adc_rm8_imm8
+        | Code::Adc_r16_rm16
+        | Code::Adc_rm16_r16
+        | Code::Adc_rm16_imm8
+        | Code::Adc_rm16_imm16
+        | Code::Adc_r32_rm32
+        | Code::Adc_rm32_r32
+        | Code::Adc_rm32_imm8
+        | Code::Adc_rm32_imm32 => (Some(RegisterArithmetic::Adc32), None),
+        Code::Adc_r64_rm64 | Code::Adc_rm64_r64 | Code::Adc_rm64_imm8 | Code::Adc_rm64_imm32 => {
+            (Some(RegisterArithmetic::Adc), None)
+        }
+        Code::Sub_r8_rm8
+        | Code::Sub_rm8_r8
+        | Code::Sub_rm8_imm8
+        | Code::Sub_r16_rm16
+        | Code::Sub_rm16_r16
+        | Code::Sub_rm16_imm8
+        | Code::Sub_rm16_imm16
+        | Code::Sub_r32_rm32
+        | Code::Sub_rm32_r32
+        | Code::Sub_rm32_imm8
+        | Code::Sub_rm32_imm32 => (Some(RegisterArithmetic::Sub32), None),
+        Code::Sub_r64_rm64 | Code::Sub_rm64_r64 | Code::Sub_rm64_imm8 | Code::Sub_rm64_imm32 => {
+            (Some(RegisterArithmetic::Sub), None)
+        }
+        Code::Sbb_r8_rm8
+        | Code::Sbb_rm8_r8
+        | Code::Sbb_rm8_imm8
+        | Code::Sbb_r16_rm16
+        | Code::Sbb_rm16_r16
+        | Code::Sbb_rm16_imm8
+        | Code::Sbb_rm16_imm16
+        | Code::Sbb_r32_rm32
+        | Code::Sbb_rm32_r32
+        | Code::Sbb_rm32_imm8
+        | Code::Sbb_rm32_imm32 => (Some(RegisterArithmetic::Sbb32), None),
+        Code::Sbb_r64_rm64 | Code::Sbb_rm64_r64 | Code::Sbb_rm64_imm8 | Code::Sbb_rm64_imm32 => {
+            (Some(RegisterArithmetic::Sbb), None)
+        }
+        Code::Cmp_r8_rm8
+        | Code::Cmp_rm8_r8
+        | Code::Cmp_rm8_imm8
+        | Code::Cmp_r16_rm16
+        | Code::Cmp_rm16_r16
+        | Code::Cmp_rm16_imm8
+        | Code::Cmp_rm16_imm16
+        | Code::Cmp_r32_rm32
+        | Code::Cmp_rm32_r32
+        | Code::Cmp_rm32_imm8
+        | Code::Cmp_rm32_imm32 => (Some(RegisterArithmetic::Cmp32), None),
+        Code::Cmp_r64_rm64 | Code::Cmp_rm64_r64 | Code::Cmp_rm64_imm8 | Code::Cmp_rm64_imm32 => {
+            (Some(RegisterArithmetic::Cmp), None)
+        }
+        Code::And_r8_rm8
+        | Code::And_rm8_r8
+        | Code::And_rm8_imm8
+        | Code::And_r16_rm16
+        | Code::And_rm16_r16
+        | Code::And_rm16_imm8
+        | Code::And_rm16_imm16
+        | Code::And_r32_rm32
+        | Code::And_rm32_r32
+        | Code::And_rm32_imm8
+        | Code::And_rm32_imm32 => (None, Some(RegisterLogic::And32)),
+        Code::And_r64_rm64 | Code::And_rm64_r64 | Code::And_rm64_imm8 | Code::And_rm64_imm32 => {
+            (None, Some(RegisterLogic::And))
+        }
+        Code::Or_r8_rm8
+        | Code::Or_rm8_r8
+        | Code::Or_rm8_imm8
+        | Code::Or_r16_rm16
+        | Code::Or_rm16_r16
+        | Code::Or_rm16_imm8
+        | Code::Or_rm16_imm16
+        | Code::Or_r32_rm32
+        | Code::Or_rm32_r32
+        | Code::Or_rm32_imm8
+        | Code::Or_rm32_imm32 => (None, Some(RegisterLogic::Or32)),
+        Code::Or_r64_rm64 | Code::Or_rm64_r64 | Code::Or_rm64_imm8 | Code::Or_rm64_imm32 => {
+            (None, Some(RegisterLogic::Or))
+        }
+        Code::Xor_r8_rm8
+        | Code::Xor_rm8_r8
+        | Code::Xor_rm8_imm8
+        | Code::Xor_r16_rm16
+        | Code::Xor_rm16_r16
+        | Code::Xor_rm16_imm8
+        | Code::Xor_rm16_imm16
+        | Code::Xor_r32_rm32
+        | Code::Xor_rm32_r32
+        | Code::Xor_rm32_imm8
+        | Code::Xor_rm32_imm32 => (None, Some(RegisterLogic::Xor32)),
+        Code::Xor_r64_rm64 | Code::Xor_rm64_r64 | Code::Xor_rm64_imm8 | Code::Xor_rm64_imm32 => {
+            (None, Some(RegisterLogic::Xor))
+        }
+        Code::Test_rm8_r8
+        | Code::Test_rm8_imm8
+        | Code::Test_rm16_r16
+        | Code::Test_rm16_imm16
+        | Code::Test_rm32_r32
+        | Code::Test_rm32_imm32 => (None, Some(RegisterLogic::Test32)),
+        Code::Test_rm64_r64 | Code::Test_rm64_imm32 => (None, Some(RegisterLogic::Test)),
+        _ => return None,
+    })
+}
+
+fn decode_narrow_register(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<RegisterStep> {
+    if raw.len() != insn.len() || insn.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let width = match insn.op0_register() {
+        reg if reg.is_gpr8() => 1,
+        reg if reg.is_gpr16() => 2,
+        _ => return None,
+    };
+    if width == 2 && raw.first() != Some(&0x66) {
+        return None;
+    }
+    if width == 1 && raw.first() == Some(&0x66) {
+        return None;
+    }
+    if insn.op_count() > 1 && insn.op1_kind() == OpKind::Memory {
+        return None;
+    }
+    let dst = memory_reg_index(insn.op0_register(), width)?;
+    let operand = if let Some((arithmetic, logic)) = memory_alu_kind(insn.code()) {
+        let source = if insn.op_count() > 1 && insn.op1_kind() == OpKind::Register {
+            AluSource::Register(memory_reg_index(insn.op1_register(), width)?)
+        } else if insn.op_count() > 1 {
+            AluSource::Immediate(memory_immediate(insn, width)?)
+        } else {
+            return None;
+        };
+        if let Some(operation) = arithmetic {
+            RegisterOperand::Arithmetic(operation, source)
+        } else {
+            RegisterOperand::Logic(logic?, source)
+        }
+    } else {
+        let unary = match insn.mnemonic() {
+            iced_x86::Mnemonic::Inc => UnaryOp::Inc,
+            iced_x86::Mnemonic::Dec => UnaryOp::Dec,
+            iced_x86::Mnemonic::Not => UnaryOp::Not,
+            iced_x86::Mnemonic::Neg => UnaryOp::Neg,
+            _ => return None,
+        };
+        RegisterOperand::Unary(unary, true)
+    };
+    Some(RegisterStep {
+        dst,
+        operand,
+        width: width as u8,
+        next_rip: insn.next_ip(),
+    })
+}
+
+fn memory_reg_index(register: Register, width: usize) -> Option<usize> {
+    match width {
+        1 => low_gpr_index(register),
+        2 if register.is_gpr16() => Some(register.full_register().number()),
+        4 => any_gpr32(register),
+        8 => any_gpr64(register),
+        _ => None,
+    }
+}
+
+fn decode_memory_extra(
+    insn: &iced_x86::Instruction,
+    width: usize,
+) -> Option<(MemoryOp, Option<usize>)> {
+    use iced_x86::Mnemonic;
+    if insn.op0_kind() == OpKind::Memory
+        && matches!(
+            insn.mnemonic(),
+            Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+        )
+        && matches!(width, 2 | 4 | 8)
+    {
+        let (set, toggle) = match insn.mnemonic() {
+            Mnemonic::Bt => (None, false),
+            Mnemonic::Bts => (Some(true), false),
+            Mnemonic::Btr => (Some(false), false),
+            _ => (None, true),
+        };
+        let (bit, relative) = if insn.op1_kind() == OpKind::Immediate8 {
+            (u64::from(insn.immediate8()), false)
+        } else if insn.op1_kind() == OpKind::Register {
+            (memory_reg_index(insn.op1_register(), width)? as u64, true)
+        } else {
+            return None;
+        };
+        return Some((
+            MemoryOp::Bit {
+                set,
+                toggle,
+                bit,
+                relative,
+            },
+            relative.then_some(bit as usize),
+        ));
+    }
+    if insn.op0_kind() == OpKind::Memory
+        && matches!(
+            insn.mnemonic(),
+            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Rol | Mnemonic::Ror
+        )
+        && matches!(width, 1 | 2 | 4 | 8)
+    {
+        let op = match insn.mnemonic() {
+            Mnemonic::Shl => ShiftOp::Shl,
+            Mnemonic::Shr => ShiftOp::Shr,
+            Mnemonic::Sar => ShiftOp::Sar,
+            Mnemonic::Rol => ShiftOp::Rol,
+            _ => ShiftOp::Ror,
+        };
+        let count = match insn.op1_kind() {
+            OpKind::Immediate8 if insn.immediate8() == 1 && insn.code() as u32 != 0 => {
+                // D1 encodes count 1; C1 encodes an immediate, including the value 1.
+                if matches!(
+                    insn.code(),
+                    Code::Shl_rm32_imm8
+                        | Code::Shl_rm64_imm8
+                        | Code::Shr_rm32_imm8
+                        | Code::Shr_rm64_imm8
+                        | Code::Sar_rm32_imm8
+                        | Code::Sar_rm64_imm8
+                        | Code::Rol_rm32_imm8
+                        | Code::Rol_rm64_imm8
+                        | Code::Ror_rm32_imm8
+                        | Code::Ror_rm64_imm8
+                ) {
+                    ShiftCount::Immediate(1)
+                } else {
+                    ShiftCount::One
+                }
+            }
+            OpKind::Immediate8 => ShiftCount::Immediate(insn.immediate8()),
+            OpKind::Register if insn.op1_register() == Register::CL => ShiftCount::Cl,
+            _ => return None,
+        };
+        return Some((MemoryOp::Shift { op, count }, None));
+    }
+    if matches!(
+        insn.code(),
+        Code::Movzx_r32_rm8
+            | Code::Movzx_r64_rm8
+            | Code::Movzx_r32_rm16
+            | Code::Movzx_r64_rm16
+            | Code::Movsx_r32_rm8
+            | Code::Movsx_r64_rm8
+            | Code::Movsx_r32_rm16
+            | Code::Movsx_r64_rm16
+            | Code::Movsxd_r64_rm32
+    ) {
+        let dword = insn.op0_register().is_gpr32();
+        let dst = if dword {
+            dword_gpr_index(insn.op0_register())?
+        } else {
+            gpr_index(insn.op0_register())?
+        };
+        let op = match insn.code() {
+            Code::Movzx_r32_rm8 | Code::Movzx_r64_rm8 => ExtendOp::Zero8,
+            Code::Movzx_r32_rm16 | Code::Movzx_r64_rm16 => ExtendOp::Zero16,
+            Code::Movsx_r32_rm8 | Code::Movsx_r64_rm8 => ExtendOp::Sign8,
+            Code::Movsx_r32_rm16 | Code::Movsx_r64_rm16 => ExtendOp::Sign16,
+            _ => ExtendOp::Sign32,
+        };
+        return Some((MemoryOp::Extend { op, dst, dword }, Some(dst)));
+    }
+    if insn.mnemonic() == Mnemonic::Cmovo
+        || matches!(
+            insn.code(),
+            Code::Cmovo_r32_rm32
+                | Code::Cmovno_r32_rm32
+                | Code::Cmovb_r32_rm32
+                | Code::Cmovae_r32_rm32
+                | Code::Cmove_r32_rm32
+                | Code::Cmovne_r32_rm32
+                | Code::Cmovbe_r32_rm32
+                | Code::Cmova_r32_rm32
+                | Code::Cmovs_r32_rm32
+                | Code::Cmovns_r32_rm32
+                | Code::Cmovp_r32_rm32
+                | Code::Cmovnp_r32_rm32
+                | Code::Cmovl_r32_rm32
+                | Code::Cmovge_r32_rm32
+                | Code::Cmovle_r32_rm32
+                | Code::Cmovg_r32_rm32
+                | Code::Cmovo_r64_rm64
+                | Code::Cmovno_r64_rm64
+                | Code::Cmovb_r64_rm64
+                | Code::Cmovae_r64_rm64
+                | Code::Cmove_r64_rm64
+                | Code::Cmovne_r64_rm64
+                | Code::Cmovbe_r64_rm64
+                | Code::Cmova_r64_rm64
+                | Code::Cmovs_r64_rm64
+                | Code::Cmovns_r64_rm64
+                | Code::Cmovp_r64_rm64
+                | Code::Cmovnp_r64_rm64
+                | Code::Cmovl_r64_rm64
+                | Code::Cmovge_r64_rm64
+                | Code::Cmovle_r64_rm64
+                | Code::Cmovg_r64_rm64
+        )
+    {
+        if insn.op1_kind() != OpKind::Memory {
+            return None;
+        }
+        let dword = width == 4;
+        let dst = memory_reg_index(insn.op0_register(), width)?;
+        let nibble = (insn.code() as u32).wrapping_sub(if dword {
+            Code::Cmovo_r32_rm32 as u32
+        } else {
+            Code::Cmovo_r64_rm64 as u32
+        }) as u8;
+        return Some((
+            MemoryOp::Cmov {
+                dst,
+                condition: condition_from_nibble(nibble)?,
+                dword,
+            },
+            Some(dst),
+        ));
+    }
+    None
+}
+
+fn decode_flag_or_stack(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<DecodedStep> {
+    let next_rip = insn.next_ip();
+    Some(match (insn.code(), raw) {
+        (Code::Clc, [0xf8]) => DecodedStep::Flags {
+            op: FlagOp::ClearCarry,
+            next_rip,
+        },
+        (Code::Stc, [0xf9]) => DecodedStep::Flags {
+            op: FlagOp::SetCarry,
+            next_rip,
+        },
+        (Code::Cmc, [0xf5]) => DecodedStep::Flags {
+            op: FlagOp::ComplementCarry,
+            next_rip,
+        },
+        (Code::Cld, [0xfc]) => DecodedStep::Flags {
+            op: FlagOp::ClearDirection,
+            next_rip,
+        },
+        (Code::Std, [0xfd]) => DecodedStep::Flags {
+            op: FlagOp::SetDirection,
+            next_rip,
+        },
+        (Code::Pushq_imm8, [0x6a, imm]) => DecodedStep::PushImmediate {
+            value: i64::from(*imm as i8) as u64,
+            next_rip,
+        },
+        (Code::Pushq_imm32, [0x68, a, b, c, d]) => DecodedStep::PushImmediate {
+            value: i64::from(i32::from_le_bytes([*a, *b, *c, *d])) as u64,
+            next_rip,
+        },
+        _ => return None,
+    })
+}
+
+fn decode_narrow_move(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<RegisterStep> {
+    let width = match insn.code() {
+        Code::Mov_r8_rm8 | Code::Mov_rm8_r8 | Code::Mov_r8_imm8 => 1,
+        Code::Mov_r16_rm16 | Code::Mov_rm16_r16 | Code::Mov_r16_imm16 => 2,
+        _ => return None,
+    };
+    if width == 2 && raw.first() != Some(&0x66) {
+        return None;
+    }
+    if insn.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let dst = memory_reg_index(insn.op0_register(), width)?;
+    let operand = if matches!(insn.code(), Code::Mov_r8_imm8 | Code::Mov_r16_imm16) {
+        RegisterOperand::Immediate(insn.immediate(1))
+    } else {
+        let source = if insn.op1_kind() == OpKind::Register {
+            insn.op1_register()
+        } else if insn.op0_kind() == OpKind::Register && insn.op1_kind() != OpKind::Memory {
+            return None;
+        } else {
+            return None;
+        };
+        if insn.op1_kind() == OpKind::Memory {
+            return None;
+        }
+        RegisterOperand::NarrowCopy {
+            source: memory_reg_index(source, width)?,
+        }
+    };
+    Some(RegisterStep {
+        dst,
+        operand,
+        width: width as u8,
+        next_rip: insn.next_ip(),
+    })
+}
+
+fn decode_narrow_shift(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<RegisterStep> {
+    let width = match insn.op0_register() {
+        reg if reg.is_gpr8() => 1,
+        reg if reg.is_gpr16() => 2,
+        _ => return None,
+    };
+    if insn.op0_kind() != OpKind::Register || insn.op1_kind() == OpKind::Memory {
+        return None;
+    }
+    if width == 2 && raw.first() != Some(&0x66) {
+        return None;
+    }
+    let body = if width == 2 { &raw[1..] } else { raw };
+    let body = match body {
+        [0x40..=0x4f, rest @ ..] if width == 1 => rest,
+        [0x40..=0x4f, ..] => return None,
+        _ => body,
+    };
+    let (op, count) = match body {
+        [0xd0 | 0xd1, modrm] if *modrm >= 0xc0 => {
+            let op = shift_group(*modrm)?;
+            (op, ShiftCount::One)
+        }
+        [0xc0 | 0xc1, modrm, imm] if *modrm >= 0xc0 => {
+            (shift_group(*modrm)?, ShiftCount::Immediate(*imm))
+        }
+        [0xd2 | 0xd3, modrm] if *modrm >= 0xc0 => (shift_group(*modrm)?, ShiftCount::Cl),
+        _ => return None,
+    };
+    let dst = memory_reg_index(insn.op0_register(), width)?;
+    Some(RegisterStep {
+        dst,
+        operand: RegisterOperand::Shift {
+            op,
+            count,
+            dword: true,
+        },
+        width: width as u8,
+        next_rip: insn.next_ip(),
+    })
+}
+
+fn shift_group(modrm: u8) -> Option<ShiftOp> {
+    Some(match (modrm >> 3) & 7 {
+        0 => ShiftOp::Rol,
+        1 => ShiftOp::Ror,
+        4 => ShiftOp::Shl,
+        5 => ShiftOp::Shr,
+        7 => ShiftOp::Sar,
+        _ => return None,
+    })
+}
+
+fn decode_register_bit(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<RegisterOperand> {
+    use iced_x86::Mnemonic;
+    if insn.op0_kind() != OpKind::Register
+        || !matches!(
+            insn.mnemonic(),
+            Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+        )
+    {
+        return None;
+    }
+    let width = match insn.op0_register() {
+        reg if reg.is_gpr16() => 2,
+        reg if reg.is_gpr32() => 4,
+        reg if reg.is_gpr64() => 8,
+        _ => return None,
+    };
+    if width == 2 && raw.first() != Some(&0x66) {
+        return None;
+    }
+    if width != 2 && raw.first() == Some(&0x66) {
+        return None;
+    }
+    let (set, toggle) = match insn.mnemonic() {
+        Mnemonic::Bt => (None, false),
+        Mnemonic::Bts => (Some(true), false),
+        Mnemonic::Btr => (Some(false), false),
+        _ => (None, true),
+    };
+    let source = if insn.op1_kind() == OpKind::Immediate8 {
+        AluSource::Immediate(u64::from(insn.immediate8()))
+    } else if insn.op1_kind() == OpKind::Register {
+        AluSource::Register(memory_reg_index(insn.op1_register(), width)?)
+    } else {
+        return None;
+    };
+    let _ = raw;
+    Some(RegisterOperand::BitTest {
+        set,
+        toggle,
+        source,
+    })
+}
+
+fn decode_register_scan(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<RegisterOperand> {
+    if insn.op0_kind() != OpKind::Register || insn.op1_kind() != OpKind::Register {
+        return None;
+    }
+    let reverse = match insn.code() {
+        Code::Bsf_r16_rm16 | Code::Bsf_r32_rm32 | Code::Bsf_r64_rm64 => false,
+        Code::Bsr_r16_rm16 | Code::Bsr_r32_rm32 | Code::Bsr_r64_rm64 => true,
+        _ => return None,
+    };
+    let width = match insn.op0_register() {
+        reg if reg.is_gpr16() => 2,
+        reg if reg.is_gpr32() => 4,
+        reg if reg.is_gpr64() => 8,
+        _ => return None,
+    };
+    if width == 2 && raw.first() != Some(&0x66) {
+        return None;
+    }
+    if width != 2 && raw.contains(&0x66) {
+        return None;
+    }
+    Some(RegisterOperand::BitScan {
+        source: memory_reg_index(insn.op1_register(), width)?,
+        reverse,
+    })
+}
+
+fn memory_immediate(insn: &iced_x86::Instruction, width: usize) -> Option<u64> {
+    let imm = insn.immediate(1);
+    Some(match width {
+        1 => imm & 0xff,
+        2 => imm & 0xffff,
+        4 => u64::from(imm as u32),
+        _ => imm,
+    })
 }
