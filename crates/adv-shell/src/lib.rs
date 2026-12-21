@@ -320,6 +320,8 @@ pub struct Options {
     codec_kernels: adv_runtime::wine::codec::Mode,
     #[cfg(unix)]
     win64_unsupported_option: Option<String>,
+    #[cfg(unix)]
+    win64_jit_requested: bool,
     time_skip: bool,
 }
 
@@ -600,6 +602,8 @@ impl Options {
             codec_kernels: adv_runtime::wine::codec::Mode::Native,
             #[cfg(unix)]
             win64_unsupported_option: None,
+            #[cfg(unix)]
+            win64_jit_requested: false,
             time_skip: true,
         }
     }
@@ -707,6 +711,10 @@ impl Options {
                         "jit" => true,
                         "interpreter" => false,
                         other => return Err(format!("unknown backend: {other}")),
+                    };
+                    #[cfg(unix)]
+                    {
+                        options.win64_jit_requested = options.jit;
                     }
                 }
                 "--codepage" => {

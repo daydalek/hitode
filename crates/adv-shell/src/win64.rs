@@ -9,14 +9,20 @@ use std::{
     time::Duration,
 };
 
-const RUNNING: &str = concat!(
-    "{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
-    "\"stop_reason\":\"running\",\"guest_exit_code\":null}\n"
-);
-const FAILED: &str = concat!(
-    "{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
-    "\"stop_reason\":\"failed\",\"guest_exit_code\":null}\n"
-);
+fn backend(jit: bool) -> &'static str {
+    if jit { "jit" } else { "interpreter" }
+}
+
+fn report_without_exit(jit: bool, reason: &str) -> String {
+    format!(
+        concat!(
+            "{{\"backend\":\"{}\",\"guest_arch\":\"amd64\",",
+            "\"stop_reason\":\"{}\",\"guest_exit_code\":null}}\n"
+        ),
+        backend(jit),
+        reason
+    )
+}
 
 pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     let Some(path) = options.exe.as_ref().filter(|_| options.program.is_none()) else {
@@ -43,37 +49,47 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
         .map_err(|e| e.to_string())?;
     if let Some(report) = &mut report {
         // Clear any older guest status before a classified startup can fail.
-        report.write(RUNNING).map_err(|e| e.to_string())?;
+        report
+            .write(&report_without_exit(options.win64_jit_requested, "running"))
+            .map_err(|e| e.to_string())?;
     }
     let result = run_console(options, source, path.parent());
     if let Some(report) = &mut report {
         match &result {
-            Ok(outcome) => report.write(&completed_report(*outcome)),
-            Err(_) => report.write(FAILED),
+            Ok((outcome, native)) => report.write(&completed_report(*outcome, *native)),
+            Err(_) => report.write(&report_without_exit(options.win64_jit_requested, "failed")),
         }
         .map_err(|e| e.to_string())?;
     }
     // Keep the full guest status in the report; the CLI status is eight bits.
-    match result?.stop {
+    match result?.0.stop {
         ConsoleStop::GuestExit(code) => Ok(Some(code as u8)),
         ConsoleStop::TimeLimit => Err("AMD64 guest reached the time limit".into()),
         ConsoleStop::InstructionLimit => Err("AMD64 guest reached the instruction limit".into()),
     }
 }
 
-fn completed_report(outcome: ConsoleResult) -> String {
+fn completed_report(outcome: ConsoleResult, native: Option<u64>) -> String {
     let (reason, exit) = match outcome.stop {
         ConsoleStop::GuestExit(code) => ("guest_exit", code.to_string()),
         ConsoleStop::TimeLimit => ("time_limit", "null".into()),
         ConsoleStop::InstructionLimit => ("instruction_limit", "null".into()),
     };
+    let native_field = native
+        .map(|count| format!(",\"native_instructions\":{count}"))
+        .unwrap_or_default();
     format!(
         concat!(
-            "{{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
+            "{{\"backend\":\"{}\",\"guest_arch\":\"amd64\",",
             "\"stop_reason\":\"{}\",\"guest_exit_code\":{},",
-            "\"guest_entry\":{},\"instructions\":{}}}\n"
+            "\"guest_entry\":{},\"instructions\":{}{}}}\n"
         ),
-        reason, exit, outcome.entry, outcome.instructions
+        backend(native.is_some()),
+        reason,
+        exit,
+        outcome.entry,
+        outcome.instructions,
+        native_field
     )
 }
 
@@ -81,13 +97,13 @@ fn run_console(
     options: &Options,
     source: Amd64Source,
     search_dir: Option<&Path>,
-) -> Result<ConsoleResult, String> {
+) -> Result<(ConsoleResult, Option<u64>), String> {
     if let Some(option) = &options.win64_unsupported_option {
         return Err(format!(
             "AMD64 freestanding console does not support {option}"
         ));
     }
-    if !options.headless || options.jit {
+    if !options.headless || (options.jit && !options.win64_jit_requested) {
         return Err("AMD64 freestanding console requires --headless --backend interpreter".into());
     }
     let limit = options
@@ -97,9 +113,14 @@ fn run_console(
         .map_err(|e| e.to_string())?
         .unwrap_or(Duration::from_secs(5));
     let image = source.snapshot().map_err(|e| e.to_string())?;
-    image
+    if options.win64_jit_requested {
+        let result = image.run_jit_console(limit).map_err(|e| e.to_string())?;
+        return Ok((result.outcome, Some(result.native_instructions)));
+    }
+    let outcome = image
         .run_console_in(limit, search_dir)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok((outcome, None))
 }
 
 struct Report(File);
@@ -137,6 +158,54 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    // spec: EXEC-AMD64-26
+    #[test]
+    fn explicit_native_mode_follows_the_last_backend_option() {
+        for (backends, (shared_jit, explicit_jit)) in [
+            (&[][..], (true, false)),
+            (&["jit"][..], (true, true)),
+            (&["jit", "interpreter"][..], (false, false)),
+            (&["interpreter", "jit"][..], (true, true)),
+        ] {
+            let arguments = ["fixture.exe"]
+                .into_iter()
+                .chain(backends.iter().flat_map(|backend| ["--backend", *backend]));
+            let options = Options::parse_args(arguments.map(str::to_owned))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (options.jit, options.win64_jit_requested),
+                (shared_jit, explicit_jit)
+            );
+        }
+    }
+
+    // spec: EXEC-AMD64-26
+    #[test]
+    fn native_report_keeps_the_interpreter_shape_and_counts_only_native_steps() {
+        let outcome = ConsoleResult {
+            stop: ConsoleStop::GuestExit(78),
+            instructions: 4,
+            entry: 16,
+        };
+        assert_eq!(
+            completed_report(outcome, None),
+            concat!(
+                "{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
+                "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
+                "\"guest_entry\":16,\"instructions\":4}\n"
+            )
+        );
+        assert_eq!(
+            completed_report(outcome, Some(3)),
+            concat!(
+                "{\"backend\":\"jit\",\"guest_arch\":\"amd64\",",
+                "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
+                "\"guest_entry\":16,\"instructions\":4,\"native_instructions\":3}\n"
+            )
+        );
+    }
 
     const BASE: u64 = 0x140000000;
     const OPTIONAL: usize = 0x98;
@@ -390,11 +459,14 @@ mod tests {
             (ConsoleStop::InstructionLimit, "instruction_limit", 3),
         ] {
             assert_eq!(
-                completed_report(ConsoleResult {
-                    stop,
-                    instructions,
-                    entry: 16
-                }),
+                completed_report(
+                    ConsoleResult {
+                        stop,
+                        instructions,
+                        entry: 16,
+                    },
+                    None,
+                ),
                 format!(
                     concat!(
                         "{{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",

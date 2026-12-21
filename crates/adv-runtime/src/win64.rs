@@ -16,6 +16,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(
+    target_arch = "aarch64",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+mod jit_console;
+
 const PAGE: u64 = PAGE_SIZE as u64;
 const ALLOC_GRANULARITY: u64 = 0x10000;
 const IMAGE_LIMIT: u64 = 128 << 20;
@@ -83,7 +94,42 @@ pub struct ConsoleResult {
     pub entry: u64,
 }
 
+/// Outcome of the explicitly selected native console, not the interpreter ABI.
+pub struct JitConsoleResult {
+    pub outcome: ConsoleResult,
+    pub native_instructions: u64,
+}
+
 impl Executable {
+    /// The narrow native console has no import or Windows loader path.
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    pub fn run_jit_console(&self, limit: Duration) -> io::Result<JitConsoleResult> {
+        jit_console::run(self, limit)
+    }
+
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    )))]
+    pub fn run_jit_console(&self, _limit: Duration) -> io::Result<JitConsoleResult> {
+        Err(unsupported(
+            "AMD64 console JIT requires a supported AArch64 host",
+        ))
+    }
+
     /// A short machine probe keeps non-AMD64 inputs on the existing loader path
     /// without reading their entire file. The complete owned bytes are parsed
     /// again before use, independently of the probe.

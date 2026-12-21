@@ -1,0 +1,109 @@
+//! Explicit, import-free AMD64 console path. It never starts a Windows loader.
+
+use super::{
+    ConsoleResult, ConsoleStop, Executable, JitConsoleResult, PAGE, RETIRE_LIMIT, ROOT_RETURN,
+    map_image_writable, protect_image, runtime_error, unsupported, validate_loader_directories,
+};
+use adv_cpu::{
+    amd64::{GuestAddressSpace, Permissions, ScalarState, ScalarStep},
+    amd64_jit::RegisterJit,
+};
+use adv_pe::{Pe64Image, dir};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitConsoleResult> {
+    let started = Instant::now();
+    let layout = executable.console_layout()?;
+    require_freestanding(&layout.image)?;
+    let image_base = layout.image.headers().image_base;
+    let stack_size = layout.stack.end - layout.stack.start;
+    let max_pages = (u64::from(layout.image.mapped_size()) + stack_size) / PAGE;
+    let mut memory = GuestAddressSpace::new(max_pages as usize);
+    let writable = Permissions {
+        read: true,
+        write: true,
+        execute: false,
+    };
+    map_image_writable(&mut memory, &layout.image, image_base, writable)?;
+    protect_image(&mut memory, &layout.image, image_base)?;
+    memory
+        .map_zeroed(layout.stack.start, stack_size, writable)
+        .map_err(runtime_error)?;
+    memory
+        .write(layout.rsp, &ROOT_RETURN.to_le_bytes())
+        .map_err(runtime_error)?;
+
+    let mut state = ScalarState::new(layout.entry);
+    state.regs[4] = layout.rsp;
+    let mut jit = None;
+    let finish = |stop, instructions, native_instructions| JitConsoleResult {
+        outcome: ConsoleResult {
+            stop,
+            instructions,
+            entry: layout.entry,
+        },
+        native_instructions,
+    };
+
+    // spec: EXEC-AMD64-26
+    for retired in 0..RETIRE_LIMIT {
+        if started.elapsed() >= limit {
+            return Ok(finish(ConsoleStop::TimeLimit, retired, retired));
+        }
+
+        let root_return = memory
+            .with_executable_bytes(state.rip, |bytes| {
+                // This is the only interpreter step; it cannot run before a native leaf.
+                if retired != 0 && state.regs[4] == layout.rsp && bytes.first() == Some(&0xc3) {
+                    return Ok(true);
+                }
+                let native = match &mut jit {
+                    Some(native) => native,
+                    None => jit.insert(RegisterJit::new().map_err(io::Error::other)?),
+                };
+                if !native.step(&mut state, bytes).map_err(io::Error::other)? {
+                    return Err(unsupported("AMD64 JIT instruction is unsupported"));
+                }
+                Ok(false)
+            })
+            .map_err(runtime_error)??;
+
+        if root_return {
+            let step = state.step(&mut memory).map_err(runtime_error)?;
+            if step != ScalarStep::Returned
+                || state.rip != ROOT_RETURN
+                || state.regs[4] != layout.rsp + 8
+            {
+                return Err(unsupported(
+                    "AMD64 JIT did not return from the console entry",
+                ));
+            }
+            return Ok(finish(
+                ConsoleStop::GuestExit(state.regs[0] as u32),
+                retired + 1,
+                retired,
+            ));
+        }
+    }
+    Ok(finish(
+        ConsoleStop::InstructionLimit,
+        RETIRE_LIMIT,
+        RETIRE_LIMIT,
+    ))
+}
+
+fn require_freestanding(image: &Pe64Image<'_>) -> io::Result<()> {
+    let headers = image.headers();
+    validate_loader_directories(headers)?;
+    let iat = headers.dirs[dir::IAT];
+    let imports = headers.dirs[dir::IMPORT];
+    if iat.rva != 0 || iat.size != 0 || imports.rva != 0 || imports.size != 0 {
+        return Err(unsupported(
+            "AMD64 JIT requires an import-free freestanding console image",
+        ));
+    }
+    Ok(())
+}

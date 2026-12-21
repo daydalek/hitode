@@ -16,15 +16,20 @@ SOURCES = ROOT / "crates/adv-runtime/tests/probe"
 ASSEMBLY = SOURCES / "win64_integer_abi.S"
 ORACLE = Path(__file__).resolve().with_name("win64_abi_native.c")
 CALCULATION_ORACLE = ORACLE.with_name("win64_calculation_native.c")
-CALCULATIONS = {"score_sum": 76, "weighted_score": 18, "clip_coordinates": 13}
+CALCULATIONS = {
+    "score_sum": 76, "weighted_score": 18, "clip_coordinates": 13, "jit_index": 0x10000004e,
+}
 IMAGE_BASE = 0x140000000
 
 
-def verify_guest(runner: Path, work: Path, entry: int, status: int) -> None:
+def verify_guest(
+    runner: Path, work: Path, entry: int, status: int, *, jit_counts: tuple[int, int] | None = None,
+) -> None:
+    backend = "jit" if jit_counts is not None else "interpreter"
     report_path = work / "guest-report.json"
     process = subprocess.run(
         [
-            str(runner.resolve(strict=True)), "--headless", "--backend", "interpreter",
+            str(runner.resolve(strict=True)), "--headless", "--backend", backend,
             "--exe", str(work / "probe.exe"), "--seconds", "3", "--report", str(report_path),
         ],
         cwd=work,
@@ -39,20 +44,24 @@ def verify_guest(runner: Path, work: Path, entry: int, status: int) -> None:
     if not report_path.is_file():
         raise SystemExit("adv-run did not create a fresh guest report")
     report = json.loads(report_path.read_text())
-    for key, expected in {
-        "backend": "interpreter",
+    expected_report = {
+        "backend": backend,
         "guest_arch": "amd64",
         "stop_reason": "guest_exit",
         "guest_exit_code": status,
         "guest_entry": entry,
-    }.items():
+    }
+    if jit_counts is not None:
+        expected_report.update(instructions=jit_counts[0], native_instructions=jit_counts[1])
+    for key, expected in expected_report.items():
         observed = report.get(key)
         if type(observed) is not type(expected) or observed != expected:
             raise SystemExit(f"adv-run guest report: {key} was {observed!r}, expected {expected!r}")
     instructions = report.get("instructions")
     if type(instructions) is not int or instructions <= 0:
         raise SystemExit("adv-run did not report retired guest instructions")
-    print(f"adv-run verified guest exit {status} after {instructions} instructions at {entry:#x}")
+    native = f" ({jit_counts[1]} native)" if jit_counts is not None else ""
+    print(f"adv-run verified guest exit {status} after {instructions} instructions{native} at {entry:#x}")
 
 
 def main() -> None:
@@ -70,7 +79,9 @@ def main() -> None:
     )
     args = parser.parse_args()
     calculation = args.calculation
-    status = CALCULATIONS[calculation] if calculation else (73 if args.mismatch else 0)
+    jit_index = calculation == "jit_index"
+    native_result = CALCULATIONS[calculation] if calculation else (73 if args.mismatch else 0)
+    status = native_result & 0xffffffff
     output = args.output or Path("target") / f"win64_{calculation or 'integer_abi'}.exe"
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("the native oracle requires x86-64 Linux")
@@ -82,12 +93,19 @@ def main() -> None:
             subprocess.run(command, cwd=work, check=True, timeout=timeout)
 
         if calculation:
+            if jit_index:
+                run("as", "--64", str(ORACLE.with_name("win64_jit_index.S")), "-o", "probe.o")
+            else:
+                run(
+                    "gcc", "-c", "-O2", "-ffreestanding", "-fno-asynchronous-unwind-tables",
+                    "-fno-stack-protector", "-fno-ident",
+                    str(ORACLE.with_name(f"win64_{calculation}.c")), "-o", "probe.o",
+                )
+            wide = ("-DWIN64_WIDE_RESULT=1",) if jit_index else ()
             run(
-                "gcc", "-c", "-O2", "-ffreestanding", "-fno-asynchronous-unwind-tables",
-                "-fno-stack-protector", "-fno-ident",
-                str(ORACLE.with_name(f"win64_{calculation}.c")), "-o", "probe.o",
+                "gcc", f"-DWIN64_EXPECTED={native_result}", *wide,
+                str(CALCULATION_ORACLE), "probe.o", "-o", "oracle",
             )
-            run("gcc", f"-DWIN64_EXPECTED={status}", str(CALCULATION_ORACLE), "probe.o", "-o", "oracle")
             entry_symbol, sections = "entry", ("--only-section=.text",)
         else:
             define = ("--defsym", "ABI_RESULT_MISMATCH=1") if args.mismatch else ()
@@ -100,10 +118,18 @@ def main() -> None:
         run("./oracle", timeout=5)
         run("objcopy", "-O", "binary", "-j", ".text", "probe.o", "native.text")
         run("objcopy", *sections, "-O", "pe-x86-64", "probe.o", "probe.obj")
+        layout = ()
+        if jit_index:
+            # GNU ld's default PE layout emits an empty import directory.
+            # This authored fixture needs only its own executable section.
+            (work / "index.ld").write_text(
+                f"SECTIONS {{ .text {IMAGE_BASE + 0x1000:#x} : {{ *(.text) }} }}\n"
+            )
+            layout = ("-T", "index.ld")
         run(
             "ld", "-m", "i386pep", "--subsystem", "console", "--strip-all",
             "--no-insert-timestamp", "--image-base", hex(IMAGE_BASE),
-            "--entry", entry_symbol, "probe.obj", "-o", "probe.exe",
+            "--entry", entry_symbol, *layout, "probe.obj", "-o", "probe.exe",
         )
         run("objcopy", "-O", "binary", "-j", ".text", "probe.exe", "guest.text")
         code = (work / "native.text").read_bytes()
@@ -120,13 +146,15 @@ def main() -> None:
             or struct.unpack_from("<H", probe, optional)[0] != 0x20B
             or struct.unpack_from("<Q", probe, optional + 24)[0] != IMAGE_BASE
             or not code_base <= entry < code_base + len(code)
-            or (not calculation and entry != code_base)
+            or ((not calculation or jit_index) and entry != code_base)
+            or (jit_index and any(probe[optional + 112:optional + 240]))
         ):
             raise SystemExit("expected an AMD64 PE32+ with entry in verified code")
         if calculation:
-            print(f"Native {calculation} returned {status}; PE SHA-256 {sha256(probe).hexdigest()}", flush=True)
+            result = f"{native_result:#x}" if jit_index else str(native_result)
+            print(f"Native {calculation} returned {result}; PE SHA-256 {sha256(probe).hexdigest()}", flush=True)
         if args.adv_run is not None:
-            verify_guest(args.adv_run, work, IMAGE_BASE + entry, status)
+            verify_guest(args.adv_run, work, IMAGE_BASE + entry, status, jit_counts=(4, 3) if jit_index else None)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(probe)

@@ -80,6 +80,19 @@ The standalone stack can commit one adjacent page of its PE reserve after
 a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
 
+On supported AArch64 hosts, the import-free headless console accepts an
+explicit `--backend jit` for the register-immediate MOV and scaled LEA
+native slice and a checked root return. Unsupported instructions fail
+rather than falling back. A successful report includes the native count
+in `native_instructions` and all completed guest instructions in
+`instructions`. The interpreter and default routing remain unchanged.
+
+`python3 tools/cpu/win64_abi_probe.py --calculation jit_index` builds the
+matching PE and checks the full 64-bit result on native x86-64 Linux.
+Add `--adv-run path/to/adv-run` to require a JIT-capable AArch64
+runner or its local wrapper. The report must show guest exit 78, four
+retired guest instructions and three native steps.
+
 `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` checks
 build-to-build guest outputs, not agreement with Windows. On a native
 AArch64 host `tools/cpu/arm64-check.sh REF` checks execution results with

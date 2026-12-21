@@ -170,6 +170,21 @@ impl GuestAddressSpace {
         Ok(())
     }
 
+    /// Give a bounded instruction view using the existing checked execute fetch.
+    pub fn with_executable_bytes<T>(
+        &self,
+        address: u64,
+        use_bytes: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, MemoryError> {
+        let fetch = self.fetch(address);
+        if fetch.bytes().is_empty()
+            && let Some(error) = fetch.stopped
+        {
+            return Err(error);
+        }
+        Ok(use_bytes(fetch.bytes()))
+    }
+
     /// Read at most one instruction's executable bytes, recording the first
     /// inaccessible address without turning a complete shorter instruction
     /// into a fetch fault.

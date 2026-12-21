@@ -186,7 +186,7 @@ host clock. Builds without it omit these hooks.
 | `--exe` | Feature | Required; also accepted as a positional argument |
 | `--wine` | Feature | Required: the Wine userland installation the game runs on |
 | `--wine-prefix` | Host path override | One prefix shared by every game, beside the data folder |
-| `--backend` | Diagnostic | `jit` (Tier 0 with the a64 translator); `interpreter` optional |
+| `--backend` | Diagnostic | `jit` (Tier 0 with the a64 translator); `interpreter` optional. AMD64 headless native execution requires explicit `jit` on supported AArch64 hosts. |
 | `--no-time-skip` | Diagnostic | Absent: startup clock polling and Ctrl time skip allowed when their conditions hold |
 | `--codepage` | Feature | `auto`: 936 for marked or mostly GB2312 executables, otherwise 932; `932`, `936` and `950` (Big5) override |
 | `--headless` | Fixture | Off: a host window is shown |
