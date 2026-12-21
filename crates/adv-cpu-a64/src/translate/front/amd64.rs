@@ -55,6 +55,12 @@ pub(crate) struct RegisterStep {
     pub next_rip: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ConditionFlag {
+    Zero,
+    Carry,
+}
+
 pub(crate) enum DecodedStep {
     Register(RegisterStep),
     MoveSingle {
@@ -77,7 +83,8 @@ pub(crate) enum DecodedStep {
         displacement: i64,
         next_rip: u64,
     },
-    JumpZero {
+    JumpCondition {
+        flag: ConditionFlag,
         invert: bool,
         target: u64,
         next_rip: u64,
@@ -208,14 +215,22 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 next_rip: insn.next_ip(),
             });
         }
-        Code::Je_rel8_64 | Code::Jne_rel8_64 | Code::Je_rel32_64 | Code::Jne_rel32_64
-            if matches!(
-                bytes.get(..insn.len())?,
-                [0x74 | 0x75, _] | [0x0f, 0x84 | 0x85, _, _, _, _]
-            ) =>
-        {
-            return Some(DecodedStep::JumpZero {
-                invert: matches!(insn.code(), Code::Jne_rel8_64 | Code::Jne_rel32_64),
+        Code::Je_rel8_64
+        | Code::Jne_rel8_64
+        | Code::Je_rel32_64
+        | Code::Jne_rel32_64
+        | Code::Jb_rel8_64
+        | Code::Jae_rel8_64 => {
+            let (flag, invert) = match bytes.get(..insn.len())? {
+                [0x74, _] | [0x0f, 0x84, _, _, _, _] => (ConditionFlag::Zero, false),
+                [0x75, _] | [0x0f, 0x85, _, _, _, _] => (ConditionFlag::Zero, true),
+                [0x72, _] => (ConditionFlag::Carry, false),
+                [0x73, _] => (ConditionFlag::Carry, true),
+                _ => return None,
+            };
+            return Some(DecodedStep::JumpCondition {
+                flag,
+                invert,
                 target: insn.near_branch_target(),
                 next_rip: insn.next_ip(),
             });

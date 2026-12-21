@@ -9,7 +9,7 @@ use crate::{
     cache::CodeCache,
     encode::{self, Cond, Reg, Shift, Size},
     translate::front::amd64::{
-        DecodedStep, RegisterArithmetic, RegisterLogic, RegisterOperand, decode_step,
+        ConditionFlag, DecodedStep, RegisterArithmetic, RegisterLogic, RegisterOperand, decode_step,
     },
 };
 
@@ -22,7 +22,7 @@ pub struct RegisterJit {
     sub_entry: Option<usize>,
     sub32_entry: Option<usize>,
     logic_entries: [Option<usize>; 4],
-    zero_condition_entry: Option<usize>,
+    condition_entries: [Option<usize>; 2],
     select_entry: Option<usize>,
     move_single_entry: Option<usize>,
 }
@@ -63,7 +63,7 @@ impl RegisterJit {
             sub_entry: None,
             sub32_entry: None,
             logic_entries: [None; 4],
-            zero_condition_entry: None,
+            condition_entries: [None; 2],
             select_entry: None,
             move_single_entry: None,
         })
@@ -154,13 +154,14 @@ impl RegisterJit {
                 state.rip = target;
                 return Ok(StepOutcome::Native);
             }
-            Some(DecodedStep::JumpZero {
+            Some(DecodedStep::JumpCondition {
+                flag,
                 invert,
                 target,
                 next_rip,
             }) => {
                 // spec: A64-ISA-13
-                let next = if self.zero_condition(state.rflags, invert)? != 0 {
+                let next = if self.flag_condition(flag, state.rflags, invert)? != 0 {
                     check_target(target).map_err(|error| format!("{error:?}"))?;
                     target
                 } else {
@@ -178,11 +179,11 @@ impl RegisterJit {
             }
             RegisterOperand::Immediate(value) => Some(self.immediate(value)?),
             RegisterOperand::SetZero { invert } => {
-                let bit = self.zero_condition(state.rflags, invert)?;
+                let bit = self.flag_condition(ConditionFlag::Zero, state.rflags, invert)?;
                 Some((state.regs[op.dst] & !0xff) | bit)
             }
             RegisterOperand::MoveZero { source, invert } => {
-                let bit = self.zero_condition(state.rflags, invert)?;
+                let bit = self.flag_condition(ConditionFlag::Zero, state.rflags, invert)?;
                 Some(self.select(state.regs[op.dst], state.regs[source], bit)?)
             }
             RegisterOperand::Logic(operation, source) => {
@@ -296,23 +297,30 @@ impl RegisterJit {
         Ok(address)
     }
 
-    fn zero_condition(&mut self, flags: u64, invert: bool) -> Result<u64, String> {
-        let address = self.zero_condition_entry()?;
-        Ok(self.call_leaf(address, flags, u64::from(invert)))
-    }
-
     // spec: A64-ISA-12 A64-ISA-13
-    fn zero_condition_entry(&mut self) -> Result<usize, String> {
-        if let Some(address) = self.zero_condition_entry {
-            return Ok(address);
-        }
-        let x0 = Reg::new(0);
-        let mut asm = Asm::new();
-        asm.emit(encode::ubfx(Size::X, x0, x0, 6, 1)); // guest ZF
-        asm.emit(encode::eor(Size::X, x0, x0, Reg::new(1), Shift::Lsl, 0));
-        let address = self.publish_leaf(asm)?;
-        self.zero_condition_entry = Some(address);
-        Ok(address)
+    fn flag_condition(
+        &mut self,
+        flag: ConditionFlag,
+        flags: u64,
+        invert: bool,
+    ) -> Result<u64, String> {
+        let slot = flag as usize;
+        let address = if let Some(address) = self.condition_entries[slot] {
+            address
+        } else {
+            let bit = match flag {
+                ConditionFlag::Zero => 6,
+                ConditionFlag::Carry => 0,
+            };
+            let x0 = Reg::new(0);
+            let mut asm = Asm::new();
+            asm.emit(encode::ubfx(Size::X, x0, x0, bit, 1));
+            asm.emit(encode::eor(Size::X, x0, x0, Reg::new(1), Shift::Lsl, 0));
+            let address = self.publish_leaf(asm)?;
+            self.condition_entries[slot] = Some(address);
+            address
+        };
+        Ok(self.call_leaf(address, flags, u64::from(invert)))
     }
 
     // spec: A64-ISA-14
@@ -642,20 +650,25 @@ mod tests {
     #[test]
     fn native_short_conditions_match_scalar_taken_and_fallthrough_in_both_directions() {
         let mut jit = RegisterJit::new().unwrap();
-        for (opcode, invert) in [(0x74, false), (0x75, true)] {
+        for (opcode, flag, invert) in [
+            (0x74, 0x40, false),
+            (0x75, 0x40, true),
+            (0x72, 1, false),
+            (0x73, 1, true),
+        ] {
             for displacement in [-17i8, 13] {
-                for zero in [false, true] {
+                for flags in [0, 1, 0x40, 0x41] {
                     let rip = 0x1_2345_1000;
                     let bytes = [opcode, displacement as u8];
                     let mut state = ScalarState::new(rip);
                     state.regs[0] = 0x1234_5678_9abc_def0;
                     state.xmm[0] = [0x5a; 16];
-                    state.rflags = 0x893 | (u64::from(zero) << 6);
+                    state.rflags = (0x893 & !0x41) | flags;
                     let mut reference = state.clone();
                     reference.step_scalar(&bytes).unwrap();
                     assert!(jit.step(&mut state, &bytes).unwrap());
                     assert_eq!(state, reference);
-                    let relative = if zero ^ invert {
+                    let relative = if (flags & flag != 0) ^ invert {
                         i64::from(displacement)
                     } else {
                         0
@@ -664,31 +677,33 @@ mod tests {
                 }
             }
         }
-        assert_eq!(jit.cache.used(), 3 * 4);
+        assert_eq!(jit.cache.used(), 2 * 3 * 4);
     }
 
     // spec: A64-ISA-13
     #[test]
     fn native_short_condition_validates_only_a_taken_target_before_committing() {
         let mut jit = RegisterJit::new().unwrap();
-        let mut state = ScalarState::new(0x7fff_ffff_fffb);
-        let bytes = [0x74, 4];
-        state.rflags |= 0x40;
-        let mut reference = state.clone();
-        let error = reference.step_scalar(&bytes).unwrap_err();
-        assert_eq!(
-            jit.step(&mut state, &bytes).unwrap_err(),
-            format!("{error:?}")
-        );
-        assert_eq!(state, reference);
-        assert_eq!(state.rip, 0x7fff_ffff_fffb);
+        for (opcode, flag) in [(0x74, 0x40), (0x72, 1)] {
+            let mut state = ScalarState::new(0x7fff_ffff_fffb);
+            let bytes = [opcode, 4];
+            state.rflags |= flag;
+            let mut reference = state.clone();
+            let error = reference.step_scalar(&bytes).unwrap_err();
+            assert_eq!(
+                jit.step(&mut state, &bytes).unwrap_err(),
+                format!("{error:?}")
+            );
+            assert_eq!(state, reference);
+            assert_eq!(state.rip, 0x7fff_ffff_fffb);
 
-        state.rflags &= !0x40;
-        reference = state.clone();
-        reference.step_scalar(&bytes).unwrap();
-        assert!(jit.step(&mut state, &bytes).unwrap());
-        assert_eq!(state, reference);
-        assert_eq!(state.rip, 0x7fff_ffff_fffd);
+            state.rflags &= !flag;
+            reference = state.clone();
+            reference.step_scalar(&bytes).unwrap();
+            assert!(jit.step(&mut state, &bytes).unwrap());
+            assert_eq!(state, reference);
+            assert_eq!(state.rip, 0x7fff_ffff_fffd);
+        }
     }
 
     // spec: A64-ISA-18
@@ -732,8 +747,9 @@ mod tests {
             &[0x66, 0xeb, 0],                // operand-size prefix
             &[0x40, 0xeb, 0],                // redundant REX
             &[0x40, 0xe9, 0, 0, 0, 0],       // prefixed direct rel32
+            &[0x40, 0x72, 0],                // prefixed carry rel8
             &[0x66, 0x0f, 0x84, 0, 0, 0, 0], // prefixed conditional rel32
-            &[0x0f, 0x82, 0, 0, 0, 0],       // unsupported condition: carry
+            &[0x0f, 0x82, 0, 0, 0, 0],       // unsupported carry rel32
             &[0xeb],                         // incomplete low displacement
             &[0xe9, 0, 0, 0],                // incomplete wide displacement
             &[0x0f, 0x85, 0, 0, 0],          // incomplete wide displacement
@@ -811,6 +827,7 @@ mod tests {
             )
             .unwrap();
         memory.write(0x1ffc, &[0x74, 3, 0xeb, 1]).unwrap();
+        memory.write(0x1fd0, &[0x72, 0x2f]).unwrap();
         memory.write(0x1fe0, &[0xe9, 0x1c, 0, 0, 0]).unwrap();
         memory.write(0x1fe5, &[0x0f, 0x84, 0x16, 0, 0, 0]).unwrap();
         memory
@@ -824,9 +841,9 @@ mod tests {
                 },
             )
             .unwrap();
-        for rip in [0x1ffc, 0x1ffe, 0x1fe0, 0x1fe5] {
+        for rip in [0x1ffc, 0x1ffe, 0x1fe0, 0x1fe5, 0x1fd0] {
             let mut state = ScalarState::new(rip);
-            state.rflags |= 0x40;
+            state.rflags |= 0x41;
             let mut reference = state.clone();
             reference.step(&mut memory).unwrap();
             let mut jit = RegisterJit::new().unwrap();
@@ -1508,7 +1525,7 @@ mod tests {
             &[0x0f, 0x9c, 0xc0],                   // setl al
             &[0x0f, 0x87, 4, 0, 0, 0],             // ja rel32
             &[0x0f, 0x8c, 4, 0, 0, 0],             // jl rel32
-            &[0x72, 4],                            // jb rel8
+            &[0x7c, 4],                            // jl rel8
             &[0x0f, 0x44, 0xc1],                   // cmove eax, ecx
             &[0x48, 0x0f, 0x44, 0xe1],             // cmove rsp, rcx
             &[0x48, 0x0f, 0x44, 0xc4],             // cmove rax, rsp
