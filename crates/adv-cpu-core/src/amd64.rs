@@ -21,6 +21,8 @@ pub struct ScalarState {
     pub mxcsr: u32,
     /// Linear base for GS-prefixed memory accesses (Win64 TEB); 0 disables GS.
     pub gs_base: u64,
+    /// Monotonic guest timestamp returned by `RDTSC`.
+    pub tsc: u64,
 }
 
 /// A reported return has already committed RIP and popped its stack slot.
@@ -53,6 +55,7 @@ impl ScalarState {
             xmm: [[0; 16]; 16],
             mxcsr: 0x1f80,
             gs_base: 0,
+            tsc: 0,
         }
     }
 
@@ -98,6 +101,12 @@ impl ScalarState {
         ) {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
+        }
+        if insn.mnemonic() == M::Cpuid {
+            return self.execute_cpuid(insn);
+        }
+        if insn.mnemonic() == M::Rdtsc {
+            return self.execute_rdtsc(insn);
         }
         if matches!(insn.code(), Code::Cmpxchg8b_m64 | Code::Cmpxchg16b_m128) {
             return self.execute_cmpxchg_wide(insn, space);
@@ -280,6 +289,26 @@ impl ScalarState {
             }
             _ => false,
         }
+    }
+
+    fn execute_cpuid(&mut self, insn: &Instruction) -> Result<ScalarStep, ScalarStepError> {
+        let [eax, ebx, ecx, edx] =
+            crate::cpu_profile::cpuid_amd64(self.regs[0] as u32, self.regs[1] as u32);
+        self.regs[0] = u64::from(eax);
+        self.regs[3] = u64::from(ebx);
+        self.regs[1] = u64::from(ecx);
+        self.regs[2] = u64::from(edx);
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn execute_rdtsc(&mut self, insn: &Instruction) -> Result<ScalarStep, ScalarStepError> {
+        let stamp = self.tsc;
+        self.tsc = stamp.wrapping_add(1);
+        self.regs[0] = stamp & 0xffff_ffff;
+        self.regs[2] = stamp >> 32;
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
     }
 
     fn flag_control(&mut self, insn: &Instruction) -> bool {
@@ -1994,8 +2023,6 @@ mod tests {
         let before = state.clone();
         for bytes in [
             &[0x63, 0xc0][..], // movsxd eax, eax
-            &[0x0f, 0xa2],     // cpuid
-            &[0x0f, 0x31],     // rdtsc
             &[0x0f, 0x05],     // syscall
             &[0xf4],           // hlt
         ] {
@@ -2006,6 +2033,96 @@ mod tests {
             ));
             assert_eq!(state, before);
         }
+    }
+
+    // spec: EXEC-AMD64-54
+    #[test]
+    fn cpuid_and_rdtsc_write_the_amd64_profile_and_a_monotonic_timestamp() {
+        let mut state = ScalarState::new(0x1_0000);
+        state.regs = [
+            0xffff_ffff_0000_0000,
+            0x1111_1111_1111_1111,
+            0x2222_2222_2222_2222,
+            0x3333_3333_3333_3333,
+            0,
+            0,
+            0,
+            0,
+            0x4444_4444_4444_4444,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        state.step_scalar(&[0x0f, 0xa2]).unwrap();
+        let vendor = crate::cpu_profile::PROCESSOR_IDENTITY.vendor.as_bytes();
+        assert_eq!(state.regs[0], 1);
+        assert_eq!(
+            state.regs[3] as u32,
+            u32::from_le_bytes(vendor[0..4].try_into().unwrap())
+        );
+        assert_eq!(
+            state.regs[2] as u32,
+            u32::from_le_bytes(vendor[4..8].try_into().unwrap())
+        );
+        assert_eq!(
+            state.regs[1] as u32,
+            u32::from_le_bytes(vendor[8..12].try_into().unwrap())
+        );
+        assert_eq!(state.regs[0] >> 32, 0);
+        assert_eq!(state.regs[1] >> 32, 0);
+        assert_eq!(state.regs[2] >> 32, 0);
+        assert_eq!(state.regs[3] >> 32, 0);
+        assert_eq!(state.regs[8], 0x4444_4444_4444_4444);
+        assert_eq!(state.rip, 0x1_0002);
+
+        state.regs[0] = 1;
+        state.regs[1] = 0;
+        state.step_scalar(&[0x0f, 0xa2]).unwrap();
+        assert_eq!(
+            state.regs[0],
+            u64::from(crate::cpu_profile::PROCESSOR_IDENTITY.signature)
+        );
+        assert_eq!(state.regs[3], 1 << 16);
+        assert_eq!(state.regs[1], 0);
+        let features = state.regs[2] as u32;
+        assert_eq!(features & (1 << 0), 0, "x87");
+        assert_ne!(features & (1 << 4), 0, "tsc");
+        assert_ne!(features & (1 << 8), 0, "cx8");
+        assert_ne!(features & (1 << 15), 0, "cmov");
+        assert_eq!(features & (1 << 23), 0, "mmx");
+        assert_eq!(features & (1 << 24), 0, "fxsr");
+        assert_ne!(features & (1 << 25), 0, "sse");
+        assert_ne!(features & (1 << 26), 0, "sse2");
+        assert_eq!(state.regs[1] & (1 << 28), 0, "avx");
+
+        state.regs[0] = 0x8000_0001;
+        state.step_scalar(&[0x0f, 0xa2]).unwrap();
+        let extended = state.regs[2] as u32;
+        assert_ne!(extended & (1 << 20), 0, "nx");
+        assert_ne!(extended & (1 << 29), 0, "lm");
+        assert_eq!(extended & (1 << 11), 0, "syscall");
+        assert_eq!(state.regs[0] >> 32, 0);
+        assert_eq!(state.regs[1] >> 32, 0);
+        assert_eq!(state.regs[2] >> 32, 0);
+        assert_eq!(state.regs[3] >> 32, 0);
+
+        state.tsc = 0x1_0000_0005;
+        state.regs[0] = u64::MAX;
+        state.regs[2] = u64::MAX;
+        let flags = state.rflags;
+        state.step_scalar(&[0x0f, 0x31]).unwrap();
+        assert_eq!(state.regs[0], 5);
+        assert_eq!(state.regs[2], 1);
+        assert_eq!(state.tsc, 0x1_0000_0006);
+        assert_eq!(state.rflags, flags);
+        state.step_scalar(&[0x0f, 0x31]).unwrap();
+        assert_eq!(state.regs[0], 6);
+        assert_eq!(state.regs[2], 1);
+        assert_eq!(state.tsc, 0x1_0000_0007);
     }
 
     // spec: EXEC-AMD64-7

@@ -337,6 +337,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin CRT thunks MUST implement `memcpy_s`, `memmove_s`, `strcpy_s`, `strncpy_s`, `strcat_s`, `strncat_s`, `strncat`, `strspn`, `strcspn`, `strpbrk`, and their wide variants, plus `_wcsicmp` and `_wcsnicmp`. Builtin CRT thunks MUST implement ASCII wide `ctype` classification and case conversion functions (`iswalpha` through `towupper`). Builtin CRT thunks MUST implement `_mktime64`, `mktime`, `_mkgmtime64`, `_difftime64`, `difftime`, `strftime`, and `wcsftime`.
 **Verification**: Test
 
+### EXEC-AMD64-54 AMD64 CPUID and RDTSC
+
+**Rule**: AMD64 `CPUID` MUST write the virtual long-mode profile into `EAX`, `EBX`, `ECX` and `EDX` and MUST clear the upper 32 bits of those registers. The profile MUST report long mode, NX, SSE and SSE2 and MUST NOT report x87, AVX, `SYSCALL` or `RDTSCP`. AMD64 `RDTSC` MUST write a monotonic timestamp into `EDX:EAX`, MUST clear the upper 32 bits of `RAX` and `RDX`, and MUST leave flags unchanged.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
