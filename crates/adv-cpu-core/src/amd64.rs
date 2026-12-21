@@ -980,7 +980,9 @@ fn read_qword(space: &GuestAddressSpace, address: u64) -> Result<u64, ScalarStep
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn check_target(target: u64) -> Result<(), ScalarStepError> {
+/// Check a taken control transfer before committing it, for either execution engine.
+/// The next instruction fetch still checks whether this guest address is executable.
+pub fn check_target(target: u64) -> Result<(), ScalarStepError> {
     memory::canonical(target).map_err(|_| ScalarStepError::NonCanonicalTarget(target))
 }
 

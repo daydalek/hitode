@@ -1,14 +1,17 @@
-//! Bounded native arithmetic for the separate AMD64 scalar state.
-use adv_cpu_core::{amd64::ScalarState, virtual_memory::host_page_size};
+//! Bounded native steps for the separate AMD64 scalar state.
+use adv_cpu_core::{
+    amd64::{ScalarState, check_target},
+    virtual_memory::host_page_size,
+};
 
 use crate::{
     asm::Asm,
     cache::CodeCache,
     encode::{self, Reg, Shift, Size},
-    translate::front::amd64::{RegisterArithmetic, RegisterOperand, register_step},
+    translate::front::amd64::{DecodedStep, RegisterArithmetic, RegisterOperand, decode_step},
 };
 
-/// An explicit native step for a few AMD64 register operations. It does not
+/// An explicit native step for a small AMD64 instruction slice. It does not
 /// participate in the existing interpreter or i386 dispatch paths.
 pub struct RegisterJit {
     cache: CodeCache,
@@ -31,8 +34,24 @@ impl RegisterJit {
     /// Try the first instruction in `bytes` without fetching guest memory.
     /// Returns `false` for every form outside this slice, leaving state unchanged.
     pub fn step(&mut self, state: &mut ScalarState, bytes: &[u8]) -> Result<bool, String> {
-        let Some(op) = register_step(state.rip, bytes) else {
-            return Ok(false);
+        let op = match decode_step(state.rip, bytes) {
+            Some(DecodedStep::Register(op)) => op,
+            Some(DecodedStep::JumpZero {
+                invert,
+                target,
+                next_rip,
+            }) => {
+                // spec: A64-ISA-13
+                let next = if self.zero_condition(state.rflags, invert)? != 0 {
+                    check_target(target).map_err(|error| format!("{error:?}"))?;
+                    target
+                } else {
+                    next_rip
+                };
+                state.rip = next;
+                return Ok(true);
+            }
+            None => return Ok(false),
         };
         let value = match op.operand {
             RegisterOperand::ScaledAddress { base, index, shift } => {
@@ -41,8 +60,7 @@ impl RegisterJit {
             }
             RegisterOperand::Immediate(value) => Some(self.immediate(value)?),
             RegisterOperand::SetZero { invert } => {
-                let address = self.zero_condition_entry()?;
-                let bit = self.call_leaf(address, state.rflags, u64::from(invert));
+                let bit = self.zero_condition(state.rflags, invert)?;
                 Some((state.regs[op.dst] & !0xff) | bit)
             }
             RegisterOperand::Arithmetic(operation, source) => {
@@ -89,7 +107,12 @@ impl RegisterJit {
         Ok(address)
     }
 
-    // spec: A64-ISA-12
+    fn zero_condition(&mut self, flags: u64, invert: bool) -> Result<u64, String> {
+        let address = self.zero_condition_entry()?;
+        Ok(self.call_leaf(address, flags, u64::from(invert)))
+    }
+
+    // spec: A64-ISA-12 A64-ISA-13
     fn zero_condition_entry(&mut self) -> Result<usize, String> {
         if let Some(address) = self.zero_condition_entry {
             return Ok(address);
@@ -372,7 +395,108 @@ mod tests {
         assert_eq!(jit.cache.used(), 3 * 4);
     }
 
-    // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-12
+    // spec: A64-ISA-13
+    #[test]
+    fn native_short_conditions_match_scalar_taken_and_fallthrough_in_both_directions() {
+        let mut jit = RegisterJit::new().unwrap();
+        for (opcode, invert) in [(0x74, false), (0x75, true)] {
+            for displacement in [-17i8, 13] {
+                for zero in [false, true] {
+                    let rip = 0x1_2345_1000;
+                    let bytes = [opcode, displacement as u8];
+                    let mut state = ScalarState::new(rip);
+                    state.regs[0] = 0x1234_5678_9abc_def0;
+                    state.xmm[0] = [0x5a; 16];
+                    state.rflags = 0x893 | (u64::from(zero) << 6);
+                    let mut reference = state.clone();
+                    reference.step_scalar(&bytes).unwrap();
+                    assert!(jit.step(&mut state, &bytes).unwrap());
+                    assert_eq!(state, reference);
+                    let relative = if zero ^ invert {
+                        i64::from(displacement)
+                    } else {
+                        0
+                    };
+                    assert_eq!(state.rip, (rip + 2).wrapping_add_signed(relative));
+                }
+            }
+        }
+        assert_eq!(jit.cache.used(), 3 * 4);
+    }
+
+    // spec: A64-ISA-13
+    #[test]
+    fn native_short_condition_validates_only_a_taken_target_before_committing() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x7fff_ffff_fffb);
+        let bytes = [0x74, 4];
+        state.rflags |= 0x40;
+        let mut reference = state.clone();
+        let error = reference.step_scalar(&bytes).unwrap_err();
+        assert_eq!(
+            jit.step(&mut state, &bytes).unwrap_err(),
+            format!("{error:?}")
+        );
+        assert_eq!(state, reference);
+        assert_eq!(state.rip, 0x7fff_ffff_fffb);
+
+        state.rflags &= !0x40;
+        reference = state.clone();
+        reference.step_scalar(&bytes).unwrap();
+        assert!(jit.step(&mut state, &bytes).unwrap());
+        assert_eq!(state, reference);
+        assert_eq!(state.rip, 0x7fff_ffff_fffd);
+    }
+
+    // spec: A64-ISA-13
+    #[test]
+    fn native_short_condition_leaves_the_target_to_the_existing_next_fetch() {
+        use adv_cpu_core::amd64::{GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions};
+
+        let mut memory = GuestAddressSpace::new(1);
+        memory
+            .map_zeroed(
+                0x1000,
+                PAGE_SIZE as u64,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        memory.write(0x1ffe, &[0x74, 1]).unwrap();
+        memory
+            .protect(
+                0x1000,
+                PAGE_SIZE as u64,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        let mut state = ScalarState::new(0x1ffe);
+        state.rflags |= 0x40;
+        let mut reference = state.clone();
+        reference.step(&mut memory).unwrap();
+        let mut jit = RegisterJit::new().unwrap();
+        assert!(
+            memory
+                .with_executable_bytes(state.rip, |bytes| jit.step(&mut state, bytes))
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(state, reference);
+        assert_eq!(state.rip, 0x2001);
+        assert_eq!(
+            memory.with_executable_bytes(state.rip, |_| ()),
+            Err(MemoryError::Unmapped(0x2001))
+        );
+    }
+
+    // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-12 A64-ISA-13
     #[test]
     fn other_valid_scalar_forms_leave_the_native_slice_untouched() {
         let mut jit = RegisterJit::new().unwrap();
@@ -407,6 +531,9 @@ mod tests {
             &[0x40, 0x0f, 0x94, 0xc4],             // sete spl (not ah)
             &[0x66, 0x0f, 0x94, 0xc0],             // redundant prefix on sete al
             &[0x0f, 0x9c, 0xc0],                   // setl al
+            &[0x0f, 0x84, 4, 0, 0, 0],             // je rel32
+            &[0x0f, 0x85, 4, 0, 0, 0],             // jne rel32
+            &[0x72, 4],                            // jb rel8
         ] {
             let mut reference = before.clone();
             reference.step_scalar(bytes).unwrap();

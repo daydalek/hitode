@@ -1,4 +1,4 @@
-//! Decode the bounded, register-only AMD64 arithmetic slice.
+//! Decode the bounded AMD64 register and short direct-branch slice.
 use iced_x86::{Code, Decoder, DecoderOptions, Register};
 
 #[derive(Clone, Copy)]
@@ -27,7 +27,16 @@ pub(crate) struct RegisterStep {
     pub next_rip: u64,
 }
 
-pub(crate) fn register_step(rip: u64, bytes: &[u8]) -> Option<RegisterStep> {
+pub(crate) enum DecodedStep {
+    Register(RegisterStep),
+    JumpZero {
+        invert: bool,
+        target: u64,
+        next_rip: u64,
+    },
+}
+
+pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
     let insn = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE).decode();
     if insn.segment_prefix() != Register::None
         || insn.has_lock_prefix()
@@ -53,6 +62,13 @@ pub(crate) fn register_step(rip: u64, bytes: &[u8]) -> Option<RegisterStep> {
         Code::Cmp_rm64_r64 if insn.len() == 3 => {
             RegisterOperand::Arithmetic(RegisterArithmetic::Cmp, gpr_index(insn.op1_register())?)
         }
+        Code::Je_rel8_64 | Code::Jne_rel8_64 if insn.len() == 2 => {
+            return Some(DecodedStep::JumpZero {
+                invert: insn.code() == Code::Jne_rel8_64,
+                target: insn.near_branch_target(),
+                next_rip: insn.next_ip(),
+            });
+        }
         Code::Sete_rm8 | Code::Setne_rm8 if canonical_setcc(bytes.get(..insn.len())?) => {
             RegisterOperand::SetZero {
                 invert: insn.code() == Code::Setne_rm8,
@@ -64,11 +80,11 @@ pub(crate) fn register_step(rip: u64, bytes: &[u8]) -> Option<RegisterStep> {
         RegisterOperand::SetZero { .. } => low_gpr_index(insn.op0_register())?,
         _ => gpr_index(insn.op0_register())?,
     };
-    Some(RegisterStep {
+    Some(DecodedStep::Register(RegisterStep {
         dst,
         operand,
         next_rip: insn.next_ip(),
-    })
+    }))
 }
 
 fn canonical_setcc(bytes: &[u8]) -> bool {
