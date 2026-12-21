@@ -121,6 +121,17 @@ impl RegisterJit {
                     next_rip,
                 }));
             }
+            Some(DecodedStep::JumpShort {
+                displacement,
+                next_rip,
+            }) => {
+                // spec: A64-ISA-18
+                let entry = self.add_entry(0)?;
+                let target = self.call_leaf(entry, next_rip, displacement as u64);
+                check_target(target).map_err(|error| format!("{error:?}"))?;
+                state.rip = target;
+                return Ok(StepOutcome::Native);
+            }
             Some(DecodedStep::JumpZero {
                 invert,
                 target,
@@ -602,9 +613,58 @@ mod tests {
         assert_eq!(state.rip, 0x7fff_ffff_fffd);
     }
 
-    // spec: A64-ISA-13
+    // spec: A64-ISA-18
     #[test]
-    fn native_short_condition_leaves_the_target_to_the_existing_next_fetch() {
+    fn native_direct_short_jump_matches_scalar_target_and_state() {
+        let mut jit = RegisterJit::new().unwrap();
+        for (rip, displacement) in [
+            (0x1_2345_6789, -128_i8),
+            (0x1_2345_6789, 127),
+            (0x1_2345_6789, 0),
+            (u64::MAX - 4, 6),     // wraps to a canonical low address
+            (0x7fff_ffff_fffb, 4), // enters the noncanonical gap
+        ] {
+            let bytes = [0xeb, displacement as u8];
+            let mut state = ScalarState::new(rip);
+            state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64);
+            state.rflags = 0xed7;
+            state.xmm[0] = [0x5a; 16];
+            state.mxcsr = 0x2041;
+            let mut scalar = state.clone();
+            let oracle = scalar.step_scalar(&bytes);
+            let native = jit.step(&mut state, &bytes);
+            match oracle {
+                Ok(_) => assert!(native.unwrap()),
+                Err(error) => assert_eq!(native.unwrap_err(), format!("{error:?}")),
+            }
+            assert_eq!(state, scalar);
+        }
+        assert_eq!(jit.cache.used(), 8); // existing native ADD + RET
+    }
+
+    // spec: A64-ISA-18
+    #[test]
+    fn native_direct_short_jump_declines_other_jump_forms() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_6789);
+        let before = state.clone();
+        for bytes in [
+            &[0xe9, 0, 0, 0, 0][..], // near rel32
+            &[0xff, 0xe0],           // indirect rax
+            &[0xff, 0x20],           // indirect [rax]
+            &[0x66, 0xeb, 0],        // operand-size prefix
+            &[0x40, 0xeb, 0],        // redundant REX
+            &[0xeb],                 // incomplete low displacement
+        ] {
+            assert!(!jit.step(&mut state, bytes).unwrap());
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-13 A64-ISA-18
+    #[test]
+    fn native_short_jumps_leave_the_target_to_the_existing_next_fetch() {
         use adv_cpu_core::amd64::{GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions};
 
         let mut memory = GuestAddressSpace::new(1);
@@ -619,7 +679,7 @@ mod tests {
                 },
             )
             .unwrap();
-        memory.write(0x1ffe, &[0x74, 1]).unwrap();
+        memory.write(0x1ffc, &[0x74, 3, 0xeb, 1]).unwrap();
         memory
             .protect(
                 0x1000,
@@ -631,23 +691,25 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut state = ScalarState::new(0x1ffe);
-        state.rflags |= 0x40;
-        let mut reference = state.clone();
-        reference.step(&mut memory).unwrap();
-        let mut jit = RegisterJit::new().unwrap();
-        assert!(
-            memory
-                .with_executable_bytes(state.rip, |bytes| jit.step(&mut state, bytes))
-                .unwrap()
-                .unwrap()
-        );
-        assert_eq!(state, reference);
-        assert_eq!(state.rip, 0x2001);
-        assert_eq!(
-            memory.with_executable_bytes(state.rip, |_| ()),
-            Err(MemoryError::Unmapped(0x2001))
-        );
+        for rip in [0x1ffc, 0x1ffe] {
+            let mut state = ScalarState::new(rip);
+            state.rflags |= 0x40;
+            let mut reference = state.clone();
+            reference.step(&mut memory).unwrap();
+            let mut jit = RegisterJit::new().unwrap();
+            assert!(
+                memory
+                    .with_executable_bytes(state.rip, |bytes| jit.step(&mut state, bytes))
+                    .unwrap()
+                    .unwrap()
+            );
+            assert_eq!(state, reference);
+            assert_eq!(state.rip, 0x2001);
+            assert_eq!(
+                memory.with_executable_bytes(state.rip, |_| ()),
+                Err(MemoryError::Unmapped(0x2001))
+            );
+        }
     }
 
     // spec: A64-ISA-14

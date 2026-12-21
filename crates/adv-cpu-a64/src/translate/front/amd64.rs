@@ -51,6 +51,10 @@ pub(crate) enum DecodedStep {
         displacement: i8,
         next_rip: u64,
     },
+    JumpShort {
+        displacement: i8,
+        next_rip: u64,
+    },
     JumpZero {
         invert: bool,
         target: u64,
@@ -131,6 +135,15 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 source: gpr_index(insn.op1_register())?,
                 invert: insn.code() == Code::Cmovne_r64_rm64,
             }
+        }
+        Code::Jmp_rel8_64 => {
+            let [0xeb, displacement] = bytes.get(..insn.len())? else {
+                return None;
+            };
+            return Some(DecodedStep::JumpShort {
+                displacement: *displacement as i8,
+                next_rip: insn.next_ip(),
+            });
         }
         Code::Je_rel8_64 | Code::Jne_rel8_64 if insn.len() == 2 => {
             return Some(DecodedStep::JumpZero {
