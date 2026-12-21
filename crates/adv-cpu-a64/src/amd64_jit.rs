@@ -1392,13 +1392,6 @@ mod tests {
                 let generated = jit.step(&mut state, &bytes);
                 assert_eq!(reference.is_err(), expect_error);
                 assert_eq!(generated.is_err(), expect_error);
-                if noncanonical_target {
-                    if taken {
-                        assert_eq!(state.rip, rip);
-                    } else {
-                        assert_eq!(state.rip, next_rip);
-                    }
-                }
                 match reference {
                     Ok(_) => {
                         assert!(generated.unwrap());

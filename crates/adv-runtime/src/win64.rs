@@ -2395,8 +2395,8 @@ mod tests {
             &mut file,
             0x200,
             &[
-                0xb8, 1, 0, 0, 0, // mov eax, 1
-                0xb9, 2, 0, 0, 0, // mov ecx, 2
+                0xb8, 0x00, 0x00, 0x00, 0x80, // mov eax, i32::MIN
+                0xb9, 1, 0, 0, 0, // mov ecx, 1
                 0x39, 0xc8, // cmp eax, ecx
                 0x0f, 0x8c, 0x06, 0, 0, 0, // jl success
                 0xb8, 0, 0, 0, 0,    // mov eax, 0
