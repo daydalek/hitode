@@ -18,6 +18,7 @@ ORACLE = Path(__file__).resolve().with_name("win64_abi_native.c")
 CALCULATION_ORACLE = ORACLE.with_name("win64_calculation_native.c")
 CALCULATIONS = {
     "score_sum": 76, "weighted_score": 18, "clip_coordinates": 13, "jit_index": 0x10000004e,
+    "jit_add": 0x10000001b,
 }
 IMAGE_BASE = 0x140000000
 
@@ -79,7 +80,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     calculation = args.calculation
-    jit_index = calculation == "jit_index"
+    jit_calculation = calculation in ("jit_index", "jit_add")
     native_result = CALCULATIONS[calculation] if calculation else (73 if args.mismatch else 0)
     status = native_result & 0xffffffff
     output = args.output or Path("target") / f"win64_{calculation or 'integer_abi'}.exe"
@@ -93,15 +94,15 @@ def main() -> None:
             subprocess.run(command, cwd=work, check=True, timeout=timeout)
 
         if calculation:
-            if jit_index:
-                run("as", "--64", str(ORACLE.with_name("win64_jit_index.S")), "-o", "probe.o")
+            if jit_calculation:
+                run("as", "--64", str(ORACLE.with_name(f"win64_{calculation}.S")), "-o", "probe.o")
             else:
                 run(
                     "gcc", "-c", "-O2", "-ffreestanding", "-fno-asynchronous-unwind-tables",
                     "-fno-stack-protector", "-fno-ident",
                     str(ORACLE.with_name(f"win64_{calculation}.c")), "-o", "probe.o",
                 )
-            wide = ("-DWIN64_WIDE_RESULT=1",) if jit_index else ()
+            wide = ("-DWIN64_WIDE_RESULT=1",) if jit_calculation else ()
             run(
                 "gcc", f"-DWIN64_EXPECTED={native_result}", *wide,
                 str(CALCULATION_ORACLE), "probe.o", "-o", "oracle",
@@ -119,7 +120,7 @@ def main() -> None:
         run("objcopy", "-O", "binary", "-j", ".text", "probe.o", "native.text")
         run("objcopy", *sections, "-O", "pe-x86-64", "probe.o", "probe.obj")
         layout = ()
-        if jit_index:
+        if jit_calculation:
             # GNU ld's default PE layout emits an empty import directory.
             # This authored fixture needs only its own executable section.
             (work / "index.ld").write_text(
@@ -146,15 +147,15 @@ def main() -> None:
             or struct.unpack_from("<H", probe, optional)[0] != 0x20B
             or struct.unpack_from("<Q", probe, optional + 24)[0] != IMAGE_BASE
             or not code_base <= entry < code_base + len(code)
-            or ((not calculation or jit_index) and entry != code_base)
-            or (jit_index and any(probe[optional + 112:optional + 240]))
+            or ((not calculation or jit_calculation) and entry != code_base)
+            or (jit_calculation and any(probe[optional + 112:optional + 240]))
         ):
             raise SystemExit("expected an AMD64 PE32+ with entry in verified code")
         if calculation:
-            result = f"{native_result:#x}" if jit_index else str(native_result)
+            result = f"{native_result:#x}" if jit_calculation else str(native_result)
             print(f"Native {calculation} returned {result}; PE SHA-256 {sha256(probe).hexdigest()}", flush=True)
         if args.adv_run is not None:
-            verify_guest(args.adv_run, work, IMAGE_BASE + entry, status, jit_counts=(4, 3) if jit_index else None)
+            verify_guest(args.adv_run, work, IMAGE_BASE + entry, status, jit_counts=(4, 3) if jit_calculation else None)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(probe)

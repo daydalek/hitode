@@ -12,7 +12,7 @@ use crate::{
 /// participate in the existing interpreter or i386 dispatch paths.
 pub struct RegisterJit {
     cache: CodeCache,
-    lea_entries: [Option<usize>; 4],
+    add_entries: [Option<usize>; 4],
 }
 
 impl RegisterJit {
@@ -20,7 +20,7 @@ impl RegisterJit {
         let page = host_page_size()?;
         Ok(Self {
             cache: CodeCache::with_limit(page, page, page)?,
-            lea_entries: [None; 4],
+            add_entries: [None; 4],
         })
     }
 
@@ -32,18 +32,26 @@ impl RegisterJit {
         };
         let value = match op.operand {
             RegisterOperand::ScaledAddress { base, index, shift } => {
-                let address = self.lea_entry(shift)?;
+                let address = self.add_entry(shift)?;
                 self.call_leaf(address, state.regs[base], state.regs[index])
             }
             RegisterOperand::Immediate(value) => self.immediate(value)?,
+            RegisterOperand::Add(source) => {
+                let lhs = state.regs[op.dst];
+                let rhs = state.regs[source];
+                let address = self.add_entry(0)?;
+                let sum = self.call_leaf(address, lhs, rhs);
+                state.rflags = add_flags(state.rflags, lhs, rhs, sum);
+                sum
+            }
         };
         state.regs[op.dst] = value;
         state.rip = op.next_rip;
         Ok(true)
     }
 
-    fn lea_entry(&mut self, shift: usize) -> Result<usize, String> {
-        if let Some(address) = self.lea_entries[shift] {
+    fn add_entry(&mut self, shift: usize) -> Result<usize, String> {
+        if let Some(address) = self.add_entries[shift] {
             return Ok(address);
         }
         let x0 = Reg::new(0);
@@ -51,7 +59,7 @@ impl RegisterJit {
         let mut asm = Asm::new();
         asm.emit(encode::add(Size::X, x0, x0, x1, Shift::Lsl, shift as u32));
         let address = self.publish_leaf(asm)?;
-        self.lea_entries[shift] = Some(address);
+        self.add_entries[shift] = Some(address);
         Ok(address)
     }
 
@@ -91,6 +99,19 @@ impl RegisterJit {
     }
 }
 
+// spec: A64-ISA-9
+fn add_flags(previous: u64, lhs: u64, rhs: u64, sum: u64) -> u64 {
+    const ADD_FLAGS: u64 = 0x8d5; // OF, SF, ZF, AF, PF and CF.
+    let bit = |set, pos| u64::from(set) << pos;
+    (previous & !ADD_FLAGS)
+        | bit(sum < lhs, 0)
+        | bit((sum as u8).count_ones() % 2 == 0, 2)
+        | bit((lhs ^ rhs ^ sum) & 0x10 != 0, 4)
+        | bit(sum == 0, 6)
+        | bit(sum >> 63 != 0, 7)
+        | bit(((lhs ^ sum) & (rhs ^ sum)) >> 63 != 0, 11)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,7 +135,7 @@ mod tests {
                 assert!(jit.step(&mut state, &bytes).unwrap());
                 assert_eq!(state, reference);
             }
-            let entry = jit.lea_entries[usize::from(shift)].unwrap();
+            let entry = jit.add_entries[usize::from(shift)].unwrap();
             assert_eq!(jit.cache.word(entry + 4), encode::ret(Reg::LR));
         }
         assert_eq!(jit.cache.used(), 4 * 2 * 4);
@@ -131,7 +152,7 @@ mod tests {
         state.xmm[0] = [0x5a; 16];
         let lea = [0x4f, 0x8d, 0x0c, 0x90]; // lea r9, [r8 + r10*4]
         assert!(jit.step(&mut state, &lea).unwrap());
-        let entry = jit.lea_entries[2].unwrap();
+        let entry = jit.add_entries[2].unwrap();
         let scratch = jit.cache.next();
         let instructions = [0x1234_0000_9888_4321u64, u64::MAX, 0, 0x1_abc0_1234];
         for value in instructions {
@@ -148,10 +169,48 @@ mod tests {
         reference.step_scalar(&lea).unwrap();
         assert!(jit.step(&mut state, &lea).unwrap());
         assert_eq!(state, reference);
-        assert_eq!(jit.lea_entries[2], Some(entry));
+        assert_eq!(jit.add_entries[2], Some(entry));
     }
 
-    // spec: A64-ISA-7 A64-ISA-8
+    // spec: A64-ISA-9
+    #[test]
+    fn native_add_matches_scalar_flags_at_64_bit_boundaries_and_aliases() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_0000);
+        state.xmm[0] = [0x5a; 16];
+        let keep = !0x8d5u64;
+        let sign = 1u64 << 63;
+        for (bytes, dst, src, lhs, rhs, sum, flags) in [
+            ([0x48, 0x01, 0xc8], 0, 1, 0, 0, 0, 0x44),
+            ([0x48, 0x01, 0xc8], 0, 1, u64::MAX, 1, 0, 0x55),
+            ([0x48, 0x01, 0xc8], 0, 1, sign - 1, 1, sign, 0x894),
+            ([0x48, 0x01, 0xc8], 0, 1, sign, u64::MAX, sign - 1, 0x805),
+            ([0x48, 0x01, 0xc8], 0, 1, 15, 1, 16, 0x10),
+            ([0x48, 0x01, 0xc8], 0, 1, 254, 1, 255, 0x04),
+            (
+                [0x48, 0x01, 0xc8],
+                0,
+                1,
+                0x1_0000_000a,
+                17,
+                0x1_0000_001b,
+                0x04,
+            ),
+            ([0x4d, 0x01, 0xc9], 9, 9, sign, sign, 0, 0x845),
+        ] {
+            state.regs[dst] = lhs;
+            state.regs[src] = rhs;
+            state.rflags = u64::MAX;
+            let mut reference = state.clone();
+            reference.step_scalar(&bytes).unwrap();
+            assert!(jit.step(&mut state, &bytes).unwrap());
+            assert_eq!(state, reference, "{lhs:#x} + {rhs:#x}");
+            assert_eq!((state.regs[dst], state.rflags), (sum, keep | flags));
+        }
+        assert_eq!(jit.cache.used(), 2 * 4);
+    }
+
+    // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9
     #[test]
     fn other_valid_scalar_forms_leave_the_native_slice_untouched() {
         let mut jit = RegisterJit::new().unwrap();
@@ -166,12 +225,19 @@ mod tests {
             &[0x48, 0x8d, 0x44, 0x48, 1],          // lea rax, [rax + rcx*2 + 1]
             &[0x48, 0x8d, 0x04, 0x4c],             // lea rax, [rsp + rcx*2]
             &[0x67, 0x48, 0x8d, 0x04, 0x48],       // lea rax, [eax + ecx*2]
+            &[0x01, 0xc8],                         // add eax, ecx
+            &[0x48, 0x03, 0xc1],                   // alternate encoding of add rax, rcx
+            &[0x48, 0x01, 0xcc],                   // add rsp, rcx
+            &[0x48, 0x01, 0xe0],                   // add rax, rsp
+            &[0x66, 0x48, 0x01, 0xc8],             // redundant prefix on add rax, rcx
         ] {
             let mut reference = before.clone();
             reference.step_scalar(bytes).unwrap();
             assert!(!jit.step(&mut state, bytes).unwrap());
             assert_eq!(state, before);
         }
+        assert!(!jit.step(&mut state, &[0x48, 0x01, 0x08]).unwrap()); // add [rax], rcx
+        assert_eq!(state, before);
         assert_eq!(jit.cache.used(), 0);
     }
 }

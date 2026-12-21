@@ -8,6 +8,7 @@ pub(crate) enum RegisterOperand {
         shift: usize,
     },
     Immediate(u64),
+    Add(usize),
 }
 
 pub(crate) struct RegisterStep {
@@ -32,6 +33,10 @@ pub(crate) fn register_step(rip: u64, bytes: &[u8]) -> Option<RegisterStep> {
             shift: insn.memory_index_scale().trailing_zeros() as usize,
         },
         Code::Mov_r64_imm64 => RegisterOperand::Immediate(insn.immediate64()),
+        // One REX.W, opcode and register ModRM; no redundant legacy prefixes.
+        Code::Add_rm64_r64 if insn.len() == 3 => {
+            RegisterOperand::Add(gpr_index(insn.op1_register())?)
+        }
         _ => return None,
     };
     Some(RegisterStep {
