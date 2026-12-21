@@ -1,5 +1,5 @@
-//! Decode the bounded AMD64 register and short direct-branch slice.
-use iced_x86::{Code, Decoder, DecoderOptions, Register};
+//! Decode the bounded AMD64 native console slice.
+use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
 
 #[derive(Clone, Copy)]
 pub(crate) enum RegisterArithmetic {
@@ -33,6 +33,12 @@ pub(crate) struct RegisterStep {
 
 pub(crate) enum DecodedStep {
     Register(RegisterStep),
+    ReadQword {
+        dst: usize,
+        base: usize,
+        displacement: i8,
+        next_rip: u64,
+    },
     JumpZero {
         invert: bool,
         target: u64,
@@ -56,6 +62,21 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             shift: insn.memory_index_scale().trailing_zeros() as usize,
         },
         Code::Mov_r64_imm64 => RegisterOperand::Immediate(insn.immediate64()),
+        Code::Mov_r64_rm64 if insn.op1_kind() == OpKind::Memory && insn.len() == 4 => {
+            // A single REX.W (optional R/B), ModRM base + disp8, no SIB.
+            let [0x48 | 0x49 | 0x4c | 0x4d, 0x8b, modrm, displacement] = bytes.get(..4)? else {
+                return None;
+            };
+            if modrm & 0xc0 != 0x40 || modrm & 7 == 4 {
+                return None;
+            }
+            return Some(DecodedStep::ReadQword {
+                dst: gpr_index(insn.op0_register())?,
+                base: gpr_index(insn.memory_base())?,
+                displacement: *displacement as i8,
+                next_rip: insn.next_ip(),
+            });
+        }
         // One REX.W, opcode and register ModRM; no redundant legacy prefixes.
         Code::Add_rm64_r64 if insn.len() == 3 => {
             RegisterOperand::Arithmetic(RegisterArithmetic::Add, gpr_index(insn.op1_register())?)

@@ -21,6 +21,32 @@ pub struct RegisterJit {
     select_entry: Option<usize>,
 }
 
+/// Completion of a generated register/control step, or a read for the runtime to finish.
+pub enum StepOutcome {
+    Declined,
+    Native,
+    CheckedRead(PendingRead),
+}
+
+/// A native effective address, without any guest state or memory access committed.
+pub struct PendingRead {
+    address: u64,
+    dst: usize,
+    next_rip: u64,
+}
+
+impl PendingRead {
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// Commit this step's writeback only after reading the qword from guest memory.
+    pub fn commit(self, state: &mut ScalarState, value: u64) {
+        state.regs[self.dst] = value;
+        state.rip = self.next_rip;
+    }
+}
+
 impl RegisterJit {
     pub fn new() -> Result<Self, String> {
         let page = host_page_size()?;
@@ -34,10 +60,47 @@ impl RegisterJit {
     }
 
     /// Try the first instruction in `bytes` without fetching guest memory.
-    /// Returns `false` for every form outside this slice, leaving state unchanged.
+    /// Returns `false` for memory operands and other unsupported forms, leaving state unchanged.
     pub fn step(&mut self, state: &mut ScalarState, bytes: &[u8]) -> Result<bool, String> {
+        Ok(matches!(
+            self.step_inner(state, bytes, false)?,
+            StepOutcome::Native
+        ))
+    }
+
+    /// Step from already-checked executable bytes; a pending read retires only
+    /// after the runtime performs its usual checked guest memory read.
+    pub fn step_or_prepare_read(
+        &mut self,
+        state: &mut ScalarState,
+        bytes: &[u8],
+    ) -> Result<StepOutcome, String> {
+        self.step_inner(state, bytes, true)
+    }
+
+    fn step_inner(
+        &mut self,
+        state: &mut ScalarState,
+        bytes: &[u8],
+        allow_read: bool,
+    ) -> Result<StepOutcome, String> {
         let op = match decode_step(state.rip, bytes) {
             Some(DecodedStep::Register(op)) => op,
+            Some(DecodedStep::ReadQword {
+                dst,
+                base,
+                displacement,
+                next_rip,
+            }) if allow_read => {
+                // spec: A64-ISA-15
+                let entry = self.add_entry(0)?;
+                let address = self.call_leaf(entry, state.regs[base], displacement as u64);
+                return Ok(StepOutcome::CheckedRead(PendingRead {
+                    address,
+                    dst,
+                    next_rip,
+                }));
+            }
             Some(DecodedStep::JumpZero {
                 invert,
                 target,
@@ -51,9 +114,9 @@ impl RegisterJit {
                     next_rip
                 };
                 state.rip = next;
-                return Ok(true);
+                return Ok(StepOutcome::Native);
             }
-            None => return Ok(false),
+            Some(DecodedStep::ReadQword { .. }) | None => return Ok(StepOutcome::Declined),
         };
         let value = match op.operand {
             RegisterOperand::ScaledAddress { base, index, shift } => {
@@ -85,7 +148,7 @@ impl RegisterJit {
             state.regs[op.dst] = value;
         }
         state.rip = op.next_rip;
-        Ok(true)
+        Ok(StepOutcome::Native)
     }
 
     fn add_entry(&mut self, shift: usize) -> Result<usize, String> {
@@ -547,6 +610,137 @@ mod tests {
             }
         }
         assert_eq!(jit.cache.used(), 6 * 4);
+    }
+
+    // spec: A64-ISA-15
+    #[test]
+    fn native_read_address_matches_scalar_state_and_checked_read_errors() {
+        use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions, ScalarStepError};
+
+        let page = PAGE_SIZE as u64;
+        let code = 0x1000;
+        let data = 0x1_1234_5000;
+        let address = data + page - 3; // an ordinary unaligned qword across two pages
+        let value = 0xfedc_ba98_7654_3210_u64;
+        let writable = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut jit = RegisterJit::new().unwrap();
+
+        for (base, index, bytes) in [
+            (address + 8, 0, [0x48, 0x8b, 0x40, 0xf8]), // mov rax, [rax - 8]
+            (address - 16, 9, [0x4d, 0x8b, 0x51, 0x10]), // mov r10, [r9 + 16]
+        ] {
+            let mut memory = GuestAddressSpace::new(3);
+            memory.map_zeroed(code, page, writable).unwrap();
+            memory.map_zeroed(data, page * 2, writable).unwrap();
+            memory.write(code, &bytes).unwrap();
+            memory.write(address, &value.to_le_bytes()).unwrap();
+            memory
+                .protect(
+                    code,
+                    page,
+                    Permissions {
+                        read: true,
+                        write: false,
+                        execute: true,
+                    },
+                )
+                .unwrap();
+
+            let mut initial = ScalarState::new(code);
+            initial.regs = std::array::from_fn(|i| 0x1234_5678_0123_0000 + i as u64);
+            initial.regs[index] = base;
+            initial.rflags = 0x893;
+            initial.xmm[0] = [0x5a; 16];
+            assert!(!jit.step(&mut initial, &bytes).unwrap());
+
+            for access in [Some(true), Some(false), None] {
+                if let Some(readable) = access {
+                    memory
+                        .protect(
+                            data + page,
+                            page,
+                            Permissions {
+                                read: readable,
+                                write: false,
+                                execute: false,
+                            },
+                        )
+                        .unwrap();
+                } else {
+                    memory.unmap(data + page, page).unwrap();
+                }
+
+                let mut native_state = initial.clone();
+                let mut scalar_state = initial.clone();
+                let outcome = memory
+                    .with_executable_bytes(code, |code_bytes| {
+                        jit.step_or_prepare_read(&mut native_state, code_bytes)
+                    })
+                    .unwrap()
+                    .unwrap();
+                let StepOutcome::CheckedRead(read) = outcome else {
+                    panic!("no pending qword read")
+                };
+                assert_eq!(read.address(), address);
+                assert_eq!(native_state, initial);
+                let mut data_bytes = [0; 8];
+                let result = memory
+                    .read(read.address(), &mut data_bytes)
+                    .map_err(ScalarStepError::Read);
+                match result {
+                    Ok(()) => {
+                        assert!(scalar_state.step(&mut memory).is_ok());
+                        assert_eq!(u64::from_le_bytes(data_bytes), value);
+                        read.commit(&mut native_state, u64::from_le_bytes(data_bytes));
+                    }
+                    Err(error) => assert_eq!(scalar_state.step(&mut memory), Err(error)),
+                }
+                assert_eq!(native_state, scalar_state);
+            }
+        }
+
+        // The effective address itself wraps; the runtime checks the resulting span.
+        let mut state = ScalarState::new(code);
+        state.regs[0] = u64::MAX - 3;
+        let before = state.clone();
+        let wrapped = jit
+            .step_or_prepare_read(&mut state, &[0x48, 0x8b, 0x40, 8])
+            .unwrap();
+        assert!(matches!(wrapped, StepOutcome::CheckedRead(read) if read.address() == 4));
+        assert_eq!(state, before);
+        assert_eq!(jit.cache.used(), 8); // reuses one generated ADD + RET leaf
+    }
+
+    // spec: A64-ISA-15
+    #[test]
+    fn checked_read_admits_only_simple_canonical_disp8() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1000);
+        let before = state.clone();
+        for bytes in [
+            &[0x48, 0x8b, 0x00][..],            // no displacement
+            &[0x48, 0x8b, 0x80, 0x01, 0, 0, 0], // disp32
+            &[0x48, 0x8b, 0x44, 0x48, 0x08],    // indexed
+            &[0x48, 0x8b, 0x44, 0x24, 0x08],    // RSP base
+            &[0x48, 0x8b, 0x60, 0x08],          // RSP destination
+            &[0x48, 0x89, 0x40, 0x08],          // store
+            &[0x8b, 0x40, 0x08],                // 32-bit destination
+            &[0x48, 0x8b, 0x05, 0x08, 0, 0, 0], // RIP-relative
+            &[0x65, 0x48, 0x8b, 0x40, 0x08],    // GS override
+            &[0x67, 0x48, 0x8b, 0x40, 0x08],    // address width override
+            &[0x4a, 0x8b, 0x40, 0x08],          // redundant REX.X
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
     }
 
     // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-12 A64-ISA-13 A64-ISA-14

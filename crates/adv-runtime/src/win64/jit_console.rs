@@ -5,8 +5,8 @@ use super::{
     map_image_writable, protect_image, runtime_error, unsupported, validate_loader_directories,
 };
 use adv_cpu::{
-    amd64::{GuestAddressSpace, Permissions, ScalarState, ScalarStep},
-    amd64_jit::RegisterJit,
+    amd64::{GuestAddressSpace, Permissions, ScalarState, ScalarStep, ScalarStepError},
+    amd64_jit::{RegisterJit, StepOutcome},
 };
 use adv_pe::{Pe64Image, dir};
 use std::{
@@ -39,35 +39,65 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
     let mut state = ScalarState::new(layout.entry);
     state.regs[4] = layout.rsp;
     let mut jit = None;
-    let finish = |stop, instructions, native_instructions| JitConsoleResult {
-        outcome: ConsoleResult {
-            stop,
-            instructions,
-            entry: layout.entry,
-        },
-        native_instructions,
-    };
+    let mut native_instructions = 0;
+    let mut checked_read_instructions = 0;
+    let finish =
+        |stop, instructions, native_instructions, checked_read_instructions| JitConsoleResult {
+            outcome: ConsoleResult {
+                stop,
+                instructions,
+                entry: layout.entry,
+            },
+            native_instructions,
+            checked_read_instructions,
+        };
 
     // spec: EXEC-AMD64-26
     for retired in 0..RETIRE_LIMIT {
         if started.elapsed() >= limit {
-            return Ok(finish(ConsoleStop::TimeLimit, retired, retired));
+            return Ok(finish(
+                ConsoleStop::TimeLimit,
+                retired,
+                native_instructions,
+                checked_read_instructions,
+            ));
         }
 
         let root_return = memory
             .with_executable_bytes(state.rip, |bytes| {
                 // This is the only interpreter step; it cannot run before a native leaf.
-                if retired != 0 && state.regs[4] == layout.rsp && bytes.first() == Some(&0xc3) {
+                if native_instructions != 0
+                    && state.regs[4] == layout.rsp
+                    && bytes.first() == Some(&0xc3)
+                {
                     return Ok(true);
                 }
                 let native = match &mut jit {
                     Some(native) => native,
                     None => jit.insert(RegisterJit::new().map_err(io::Error::other)?),
                 };
-                if !native.step(&mut state, bytes).map_err(io::Error::other)? {
-                    return Err(unsupported("AMD64 JIT instruction is unsupported"));
+                match native
+                    .step_or_prepare_read(&mut state, bytes)
+                    .map_err(io::Error::other)?
+                {
+                    StepOutcome::Declined => {
+                        Err(unsupported("AMD64 JIT instruction is unsupported"))
+                    }
+                    StepOutcome::Native => {
+                        native_instructions += 1;
+                        Ok(false)
+                    }
+                    StepOutcome::CheckedRead(read) => {
+                        let mut value = [0; 8];
+                        memory
+                            .read(read.address(), &mut value)
+                            .map_err(ScalarStepError::Read)
+                            .map_err(runtime_error)?;
+                        read.commit(&mut state, u64::from_le_bytes(value));
+                        checked_read_instructions += 1;
+                        Ok(false)
+                    }
                 }
-                Ok(false)
             })
             .map_err(runtime_error)??;
 
@@ -84,14 +114,16 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
             return Ok(finish(
                 ConsoleStop::GuestExit(state.regs[0] as u32),
                 retired + 1,
-                retired,
+                native_instructions,
+                checked_read_instructions,
             ));
         }
     }
     Ok(finish(
         ConsoleStop::InstructionLimit,
         RETIRE_LIMIT,
-        RETIRE_LIMIT,
+        native_instructions,
+        checked_read_instructions,
     ))
 }
 

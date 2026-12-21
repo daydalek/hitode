@@ -56,7 +56,9 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     let result = run_console(options, source, path.parent());
     if let Some(report) = &mut report {
         match &result {
-            Ok((outcome, native)) => report.write(&completed_report(*outcome, *native)),
+            Ok((outcome, native, checked_read)) => {
+                report.write(&completed_report(*outcome, *native, *checked_read))
+            }
             Err(_) => report.write(&report_without_exit(options.win64_jit_requested, "failed")),
         }
         .map_err(|e| e.to_string())?;
@@ -69,7 +71,7 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     }
 }
 
-fn completed_report(outcome: ConsoleResult, native: Option<u64>) -> String {
+fn completed_report(outcome: ConsoleResult, native: Option<u64>, checked_read: u64) -> String {
     let (reason, exit) = match outcome.stop {
         ConsoleStop::GuestExit(code) => ("guest_exit", code.to_string()),
         ConsoleStop::TimeLimit => ("time_limit", "null".into()),
@@ -78,18 +80,24 @@ fn completed_report(outcome: ConsoleResult, native: Option<u64>) -> String {
     let native_field = native
         .map(|count| format!(",\"native_instructions\":{count}"))
         .unwrap_or_default();
+    let checked_read_field = if checked_read == 0 {
+        String::new()
+    } else {
+        format!(",\"checked_read_instructions\":{checked_read}")
+    };
     format!(
         concat!(
             "{{\"backend\":\"{}\",\"guest_arch\":\"amd64\",",
             "\"stop_reason\":\"{}\",\"guest_exit_code\":{},",
-            "\"guest_entry\":{},\"instructions\":{}{}}}\n"
+            "\"guest_entry\":{},\"instructions\":{}{}{}}}\n"
         ),
         backend(native.is_some()),
         reason,
         exit,
         outcome.entry,
         outcome.instructions,
-        native_field
+        native_field,
+        checked_read_field
     )
 }
 
@@ -97,7 +105,7 @@ fn run_console(
     options: &Options,
     source: Amd64Source,
     search_dir: Option<&Path>,
-) -> Result<(ConsoleResult, Option<u64>), String> {
+) -> Result<(ConsoleResult, Option<u64>, u64), String> {
     if let Some(option) = &options.win64_unsupported_option {
         return Err(format!(
             "AMD64 freestanding console does not support {option}"
@@ -115,12 +123,16 @@ fn run_console(
     let image = source.snapshot().map_err(|e| e.to_string())?;
     if options.win64_jit_requested {
         let result = image.run_jit_console(limit).map_err(|e| e.to_string())?;
-        return Ok((result.outcome, Some(result.native_instructions)));
+        return Ok((
+            result.outcome,
+            Some(result.native_instructions),
+            result.checked_read_instructions,
+        ));
     }
     let outcome = image
         .run_console_in(limit, search_dir)
         .map_err(|e| e.to_string())?;
-    Ok((outcome, None))
+    Ok((outcome, None, 0))
 }
 
 struct Report(File);
@@ -190,7 +202,7 @@ mod tests {
             entry: 16,
         };
         assert_eq!(
-            completed_report(outcome, None),
+            completed_report(outcome, None, 0),
             concat!(
                 "{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
                 "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
@@ -198,11 +210,20 @@ mod tests {
             )
         );
         assert_eq!(
-            completed_report(outcome, Some(3)),
+            completed_report(outcome, Some(3), 0),
             concat!(
                 "{\"backend\":\"jit\",\"guest_arch\":\"amd64\",",
                 "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
                 "\"guest_entry\":16,\"instructions\":4,\"native_instructions\":3}\n"
+            )
+        );
+        assert_eq!(
+            completed_report(outcome, Some(2), 1),
+            concat!(
+                "{\"backend\":\"jit\",\"guest_arch\":\"amd64\",",
+                "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
+                "\"guest_entry\":16,\"instructions\":4,\"native_instructions\":2,",
+                "\"checked_read_instructions\":1}\n"
             )
         );
     }
@@ -466,6 +487,7 @@ mod tests {
                         entry: 16,
                     },
                     None,
+                    0,
                 ),
                 format!(
                     concat!(

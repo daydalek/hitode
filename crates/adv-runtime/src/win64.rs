@@ -100,6 +100,7 @@ pub struct ConsoleResult {
 pub struct JitConsoleResult {
     pub outcome: ConsoleResult,
     pub native_instructions: u64,
+    pub checked_read_instructions: u64,
 }
 
 impl Executable {

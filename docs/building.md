@@ -83,10 +83,14 @@ or emulate Windows guard-page exceptions.
 On supported AArch64 hosts, the import-free headless console accepts an
 explicit `--backend jit` for register-immediate MOV, scaled LEA,
 canonical 64-bit register ADD, SUB, CMP, CMOVE or CMOVNE, low-byte
-register SETE or SETNE, and short direct JE or JNE. A checked root return finishes execution.
-Unsupported instructions fail rather than falling back. A successful report includes the native count
-in `native_instructions` and all completed guest instructions in
-`instructions`. The interpreter and default routing remain unchanged.
+register SETE or SETNE, short direct JE or JNE, and nonstack
+`MOV r64,[gpr64+disp8]` without an index or segment override. A checked root
+return finishes execution. Unsupported instructions fail rather than falling
+back. `instructions` counts all retired guest instructions;
+`native_instructions` counts native register/control steps. Reads use native
+address calculation followed by a checked guest read, and appear separately
+as `checked_read_instructions` when nonzero. The interpreter and default
+routing remain unchanged.
 
 `python3 tools/cpu/win64_abi_probe.py --calculation jit_index` builds the
 matching PE and checks the full 64-bit result on native x86-64 Linux.
