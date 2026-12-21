@@ -1129,10 +1129,12 @@ mod tests {
             &[0x40, 0xe9, 0, 0, 0, 0],       // prefixed direct rel32
             &[0x40, 0x72, 0],                // prefixed carry rel8
             &[0x66, 0x0f, 0x84, 0, 0, 0, 0], // prefixed conditional rel32
-            &[0x0f, 0x82, 0, 0, 0, 0],       // unsupported carry rel32
+            &[0x40, 0x0f, 0x82, 0, 0, 0, 0], // prefixed carry rel32
+            &[0x66, 0x0f, 0x83, 0, 0, 0, 0], // operand-size carry rel32
             &[0xeb],                         // incomplete low displacement
             &[0xe9, 0, 0, 0],                // incomplete wide displacement
             &[0x0f, 0x85, 0, 0, 0],          // incomplete wide displacement
+            &[0x0f, 0x82, 0, 0, 0],          // incomplete carry rel32
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap());
             assert_eq!(state, before);
@@ -1187,6 +1189,51 @@ mod tests {
             }
         }
         assert_eq!(jit.cache.used(), 8 + 12); // existing ADD and zero-condition leaves
+    }
+
+    // spec: A64-ISA-13
+    #[test]
+    fn native_carry_rel32_jumps_match_scalar_state_and_taken_target_errors() {
+        let mut jit = RegisterJit::new().unwrap();
+        for (rip, displacement) in [
+            (0x1_2345_1000, i32::MIN),
+            (0x1_2345_1000, i32::MAX),
+            (u64::MAX - 8, 0x4567),     // wraps to a canonical low address
+            (0x7fff_ffff_fff7, 0x4567), // enters the noncanonical gap
+        ] {
+            for (prefix, invert) in [(&[0x0f, 0x82][..], false), (&[0x0f, 0x83], true)] {
+                let mut bytes = prefix.to_vec();
+                bytes.extend_from_slice(&displacement.to_le_bytes());
+                let next_rip = rip.wrapping_add(bytes.len() as u64);
+                for carry in [false, true] {
+                    let mut state = ScalarState::new(rip);
+                    state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64);
+                    state.rflags = 0x892 | u64::from(carry);
+                    state.xmm[0] = [0x5a; 16];
+                    state.mxcsr = 0x2041;
+                    let mut scalar = state.clone();
+                    let reference = scalar.step_scalar(&bytes);
+                    let generated = jit.step(&mut state, &bytes);
+                    match reference {
+                        Ok(_) => {
+                            assert!(generated.unwrap());
+                            let delta = if carry ^ invert {
+                                i64::from(displacement)
+                            } else {
+                                0
+                            };
+                            assert_eq!(state.rip, next_rip.wrapping_add_signed(delta));
+                        }
+                        Err(error) => {
+                            assert_eq!(generated.unwrap_err(), format!("{error:?}"));
+                            assert_eq!(state.rip, rip);
+                        }
+                    }
+                    assert_eq!(state, scalar);
+                }
+            }
+        }
+        assert_eq!(jit.cache.used(), 12); // one generated carry-condition leaf
     }
 
     // spec: A64-ISA-13 A64-ISA-18

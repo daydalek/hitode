@@ -387,12 +387,14 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         | Code::Je_rel32_64
         | Code::Jne_rel32_64
         | Code::Jb_rel8_64
-        | Code::Jae_rel8_64 => {
+        | Code::Jae_rel8_64
+        | Code::Jb_rel32_64
+        | Code::Jae_rel32_64 => {
             let (flag, invert) = match bytes.get(..insn.len())? {
                 [0x74, _] | [0x0f, 0x84, _, _, _, _] => (ConditionFlag::Zero, false),
                 [0x75, _] | [0x0f, 0x85, _, _, _, _] => (ConditionFlag::Zero, true),
-                [0x72, _] => (ConditionFlag::Carry, false),
-                [0x73, _] => (ConditionFlag::Carry, true),
+                [0x72, _] | [0x0f, 0x82, _, _, _, _] => (ConditionFlag::Carry, false),
+                [0x73, _] | [0x0f, 0x83, _, _, _, _] => (ConditionFlag::Carry, true),
                 _ => return None,
             };
             return Some(DecodedStep::JumpCondition {
