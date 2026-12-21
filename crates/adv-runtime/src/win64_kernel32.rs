@@ -32,6 +32,7 @@ const HANDLE_STDIN: u64 = 0x10;
 const HANDLE_STDOUT: u64 = 0x14;
 const HANDLE_STDERR: u64 = 0x18;
 const FIRST_FILE_HANDLE: u64 = 0x100;
+const FIRST_FIND_HANDLE: u64 = 0x0002_0000;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -39,12 +40,14 @@ const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
 pub(super) const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_FILE_EXISTS: u32 = 80;
 pub(super) const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub(super) const ERROR_MOD_NOT_FOUND: u32 = 126;
 pub(super) const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_NEGATIVE_SEEK: u32 = 131;
+const ERROR_DIR_NOT_EMPTY: u32 = 145;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 const ERROR_DIRECTORY: u32 = 267;
@@ -56,6 +59,8 @@ const FILE_TYPE_CHAR: u64 = 2;
 const INVALID_FILE_ATTRIBUTES: u64 = u32::MAX as u64;
 const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
 const FILE_ATTRIBUTE_ARCHIVE: u64 = 0x20;
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+const VOLUME_SERIAL: u32 = 0x4854_4431;
 const DEFAULT_EXE_PATH: &str = "C:\\app.exe";
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -158,6 +163,20 @@ pub(super) enum Thunk {
     SetCurrentDirectoryW,
     GetFullPathNameA,
     GetFullPathNameW,
+    FindFirstFileA,
+    FindFirstFileW,
+    FindNextFileA,
+    FindNextFileW,
+    FindClose,
+    RemoveDirectoryA,
+    RemoveDirectoryW,
+    MoveFileA,
+    MoveFileW,
+    MoveFileExA,
+    MoveFileExW,
+    GetFileInformationByHandle,
+    GetTempPathA,
+    GetTempPathW,
     GetCPInfo,
     MultiByteToWideChar,
     WideCharToMultiByte,
@@ -315,6 +334,20 @@ impl Thunk {
             "SetCurrentDirectoryW" => Self::SetCurrentDirectoryW,
             "GetFullPathNameA" => Self::GetFullPathNameA,
             "GetFullPathNameW" => Self::GetFullPathNameW,
+            "FindFirstFileA" => Self::FindFirstFileA,
+            "FindFirstFileW" => Self::FindFirstFileW,
+            "FindNextFileA" => Self::FindNextFileA,
+            "FindNextFileW" => Self::FindNextFileW,
+            "FindClose" => Self::FindClose,
+            "RemoveDirectoryA" => Self::RemoveDirectoryA,
+            "RemoveDirectoryW" => Self::RemoveDirectoryW,
+            "MoveFileA" => Self::MoveFileA,
+            "MoveFileW" => Self::MoveFileW,
+            "MoveFileExA" => Self::MoveFileExA,
+            "MoveFileExW" => Self::MoveFileExW,
+            "GetFileInformationByHandle" => Self::GetFileInformationByHandle,
+            "GetTempPathA" => Self::GetTempPathA,
+            "GetTempPathW" => Self::GetTempPathW,
             "GetCPInfo" => Self::GetCPInfo,
             "MultiByteToWideChar" => Self::MultiByteToWideChar,
             "WideCharToMultiByte" => Self::WideCharToMultiByte,
@@ -378,6 +411,20 @@ struct OpenFile {
     append: bool,
     pos: u64,
     size: u64,
+    mtime: u64,
+}
+
+#[derive(Clone)]
+struct FindEntry {
+    name: String,
+    is_dir: bool,
+    size: u64,
+    mtime: u64,
+}
+
+struct FindState {
+    entries: Vec<FindEntry>,
+    cursor: usize,
 }
 
 pub(super) struct Kernel32Host {
@@ -388,6 +435,8 @@ pub(super) struct Kernel32Host {
     cwd: Vec<String>,
     files: HashMap<u64, OpenFile>,
     next_file_handle: u64,
+    finds: HashMap<u64, FindState>,
+    next_find_handle: u64,
     pub(super) modules: Vec<LoadedModule>,
     pub(super) occupied: Vec<Range<u64>>,
     pub(super) total_mapped: u64,
@@ -432,6 +481,8 @@ impl Kernel32Host {
             cwd: Vec::new(),
             files: HashMap::new(),
             next_file_handle: FIRST_FILE_HANDLE,
+            finds: HashMap::new(),
+            next_find_handle: FIRST_FIND_HANDLE,
             modules,
             occupied,
             total_mapped,
@@ -721,6 +772,22 @@ impl Kernel32Host {
             Thunk::GetFullPathNameW => {
                 self.get_full_path_name(memory, a1, a2 as u32, a3, a4, true)?
             }
+            Thunk::FindFirstFileA => self.find_first_file(memory, a1, a2, false)?,
+            Thunk::FindFirstFileW => self.find_first_file(memory, a1, a2, true)?,
+            Thunk::FindNextFileA => self.find_next_file(memory, a1, a2, false)?,
+            Thunk::FindNextFileW => self.find_next_file(memory, a1, a2, true)?,
+            Thunk::FindClose => self.find_close(memory, a1)?,
+            Thunk::RemoveDirectoryA => self.remove_directory(memory, a1, false)?,
+            Thunk::RemoveDirectoryW => self.remove_directory(memory, a1, true)?,
+            Thunk::MoveFileA => self.move_file(memory, a1, a2, 0, false)?,
+            Thunk::MoveFileW => self.move_file(memory, a1, a2, 0, true)?,
+            Thunk::MoveFileExA => self.move_file(memory, a1, a2, a3 as u32, false)?,
+            Thunk::MoveFileExW => self.move_file(memory, a1, a2, a3 as u32, true)?,
+            Thunk::GetFileInformationByHandle => {
+                self.get_file_information_by_handle(memory, a1, a2)?
+            }
+            Thunk::GetTempPathA => self.get_temp_path(memory, a1 as u32, a2, false)?,
+            Thunk::GetTempPathW => self.get_temp_path(memory, a1 as u32, a2, true)?,
             Thunk::GetCPInfo => self.get_cp_info(memory, a1 as u32, a2)?,
             Thunk::MultiByteToWideChar => {
                 let wide_ptr = read_u64(memory, old_rsp.wrapping_add(0x28))?;
@@ -1796,7 +1863,10 @@ impl Kernel32Host {
                 return Ok(INVALID_HANDLE_VALUE);
             }
         };
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let (size, mtime) = file
+            .metadata()
+            .map(|m| (m.len(), metadata_mtime_filetime(&m)))
+            .unwrap_or((0, FILETIME_UNIX_EPOCH_OFFSET));
         let handle = self.next_file_handle;
         self.next_file_handle = self.next_file_handle.wrapping_add(4);
         self.files.insert(
@@ -1808,6 +1878,7 @@ impl Kernel32Host {
                 append,
                 pos: 0,
                 size,
+                mtime,
             },
         );
         let err = if matches!(disposition, 2 | 4) && existed {
@@ -2478,6 +2549,398 @@ impl Kernel32Host {
         memory.write(out_ptr, &out).map_err(runtime_error)?;
         Ok(1)
     }
+
+    fn find_first_file(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        pattern_ptr: u64,
+        data_ptr: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if pattern_ptr == 0 || data_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(INVALID_HANDLE_VALUE);
+        }
+        let raw = if wide {
+            read_utf16_z(memory, pattern_ptr, 1024)?
+        } else {
+            read_ascii_z(memory, pattern_ptr, 1024)?
+        };
+        let (parts, trailing_sep) = match self.normalize_virtual_path(&raw) {
+            Ok(v) => v,
+            Err(code) => {
+                self.set_last_error(memory, code)?;
+                return Ok(INVALID_HANDLE_VALUE);
+            }
+        };
+        if parts.is_empty() || trailing_sep {
+            self.set_last_error(memory, ERROR_FILE_NOT_FOUND)?;
+            return Ok(INVALID_HANDLE_VALUE);
+        }
+        let Some((pattern, parent_parts)) = parts.split_last() else {
+            self.set_last_error(memory, ERROR_FILE_NOT_FOUND)?;
+            return Ok(INVALID_HANDLE_VALUE);
+        };
+        let host_parent = match self.resolve_host_path(parent_parts) {
+            Ok(p) => p,
+            Err(code) => {
+                self.set_last_error(memory, code)?;
+                return Ok(INVALID_HANDLE_VALUE);
+            }
+        };
+        let read_dir = match fs::read_dir(&host_parent) {
+            Ok(rd) => rd,
+            Err(e) => {
+                let code = if e.kind() == io::ErrorKind::NotFound {
+                    ERROR_PATH_NOT_FOUND
+                } else {
+                    io_err_to_win32(&e)
+                };
+                self.set_last_error(memory, code)?;
+                return Ok(INVALID_HANDLE_VALUE);
+            }
+        };
+        let mut entries = Vec::new();
+        for item in read_dir {
+            let Ok(entry) = item else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !win32_wildcard_match(pattern, &name) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            entries.push(FindEntry {
+                name,
+                is_dir,
+                size: if is_dir { 0 } else { meta.len() },
+                mtime: metadata_mtime_filetime(&meta),
+            });
+        }
+        entries.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        if entries.is_empty() {
+            self.set_last_error(memory, ERROR_FILE_NOT_FOUND)?;
+            return Ok(INVALID_HANDLE_VALUE);
+        }
+        write_find_data(memory, data_ptr, &entries[0], wide)?;
+        let handle = self.next_find_handle;
+        self.next_find_handle = self.next_find_handle.wrapping_add(4);
+        self.finds.insert(handle, FindState { entries, cursor: 1 });
+        self.set_last_error(memory, 0)?;
+        Ok(handle)
+    }
+
+    fn find_next_file(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        data_ptr: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if data_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let next_entry = match self.finds.get_mut(&handle) {
+            Some(state) => {
+                if state.cursor >= state.entries.len() {
+                    None
+                } else {
+                    let entry = state.entries[state.cursor].clone();
+                    state.cursor += 1;
+                    Some(entry)
+                }
+            }
+            None => {
+                self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                return Ok(0);
+            }
+        };
+        let Some(entry) = next_entry else {
+            self.set_last_error(memory, ERROR_NO_MORE_FILES)?;
+            return Ok(0);
+        };
+        write_find_data(memory, data_ptr, &entry, wide)?;
+        self.set_last_error(memory, 0)?;
+        Ok(1)
+    }
+
+    fn find_close(&mut self, memory: &mut GuestAddressSpace, handle: u64) -> io::Result<u64> {
+        if self.finds.remove(&handle).is_some() {
+            Ok(1)
+        } else {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            Ok(0)
+        }
+    }
+
+    fn remove_directory(
+        &self,
+        memory: &mut GuestAddressSpace,
+        name_ptr: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if name_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let raw = if wide {
+            read_utf16_z(memory, name_ptr, 1024)?
+        } else {
+            read_ascii_z(memory, name_ptr, 1024)?
+        };
+        let (parts, _) = match self.normalize_virtual_path(&raw) {
+            Ok(v) => v,
+            Err(code) => {
+                self.set_last_error(memory, code)?;
+                return Ok(0);
+            }
+        };
+        if parts.is_empty() {
+            self.set_last_error(memory, ERROR_ACCESS_DENIED)?;
+            return Ok(0);
+        }
+        let host_path = match self.resolve_host_path(&parts) {
+            Ok(p) => p,
+            Err(code) => {
+                self.set_last_error(memory, code)?;
+                return Ok(0);
+            }
+        };
+        if let Err(e) = fs::remove_dir(&host_path) {
+            let code = match e.kind() {
+                io::ErrorKind::NotFound => ERROR_PATH_NOT_FOUND,
+                io::ErrorKind::DirectoryNotEmpty => ERROR_DIR_NOT_EMPTY,
+                _ => io_err_to_win32(&e),
+            };
+            self.set_last_error(memory, code)?;
+            return Ok(0);
+        }
+        Ok(1)
+    }
+
+    fn move_file(
+        &self,
+        memory: &mut GuestAddressSpace,
+        src_ptr: u64,
+        dst_ptr: u64,
+        flags: u32,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if src_ptr == 0 || dst_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let (src_raw, dst_raw) = if wide {
+            (
+                read_utf16_z(memory, src_ptr, 1024)?,
+                read_utf16_z(memory, dst_ptr, 1024)?,
+            )
+        } else {
+            (
+                read_ascii_z(memory, src_ptr, 1024)?,
+                read_ascii_z(memory, dst_ptr, 1024)?,
+            )
+        };
+        let (src_parts, _) = match self.normalize_virtual_path(&src_raw) {
+            Ok(v) => v,
+            Err(code) => {
+                self.set_last_error(memory, code)?;
+                return Ok(0);
+            }
+        };
+        let (dst_parts, _) = match self.normalize_virtual_path(&dst_raw) {
+            Ok(v) => v,
+            Err(code) => {
+                self.set_last_error(memory, code)?;
+                return Ok(0);
+            }
+        };
+        if src_parts.is_empty() || dst_parts.is_empty() {
+            self.set_last_error(memory, ERROR_ACCESS_DENIED)?;
+            return Ok(0);
+        }
+        let src_host = match self.resolve_host_path(&src_parts) {
+            Ok(p) => p,
+            Err(code) => {
+                self.set_last_error(memory, code)?;
+                return Ok(0);
+            }
+        };
+        let dst_host = match self.resolve_host_path(&dst_parts) {
+            Ok(p) => p,
+            Err(code) => {
+                self.set_last_error(memory, code)?;
+                return Ok(0);
+            }
+        };
+        if !src_host.exists() {
+            self.set_last_error(memory, ERROR_FILE_NOT_FOUND)?;
+            return Ok(0);
+        }
+        if dst_host.exists() && (flags & MOVEFILE_REPLACE_EXISTING) == 0 {
+            self.set_last_error(memory, ERROR_ALREADY_EXISTS)?;
+            return Ok(0);
+        }
+        if let Err(e) = fs::rename(&src_host, &dst_host) {
+            self.set_last_error(memory, io_err_to_win32(&e))?;
+            return Ok(0);
+        }
+        Ok(1)
+    }
+
+    fn get_file_information_by_handle(
+        &self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        info_ptr: u64,
+    ) -> io::Result<u64> {
+        if info_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let Some(open) = self.files.get(&handle) else {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        };
+        let mut buf = [0u8; 52];
+        buf[0x00..0x04].copy_from_slice(&(FILE_ATTRIBUTE_ARCHIVE as u32).to_le_bytes());
+        buf[0x04..0x0c].copy_from_slice(&open.mtime.to_le_bytes());
+        buf[0x0c..0x14].copy_from_slice(&open.mtime.to_le_bytes());
+        buf[0x14..0x1c].copy_from_slice(&open.mtime.to_le_bytes());
+        buf[0x1c..0x20].copy_from_slice(&VOLUME_SERIAL.to_le_bytes());
+        buf[0x20..0x24].copy_from_slice(&((open.size >> 32) as u32).to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&(open.size as u32).to_le_bytes());
+        buf[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&((handle >> 32) as u32).to_le_bytes());
+        buf[0x30..0x34].copy_from_slice(&(handle as u32).to_le_bytes());
+        memory.write(info_ptr, &buf).map_err(runtime_error)?;
+        Ok(1)
+    }
+
+    fn get_temp_path(
+        &self,
+        memory: &mut GuestAddressSpace,
+        buf_len: u32,
+        buf_ptr: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        let temp_parts = vec!["temp".to_string()];
+        let host_temp = match self.resolve_host_path(&temp_parts) {
+            Ok(p) => p,
+            Err(code) => {
+                self.set_last_error(memory, code)?;
+                return Ok(0);
+            }
+        };
+        if let Err(e) = fs::create_dir_all(&host_temp) {
+            self.set_last_error(memory, io_err_to_win32(&e))?;
+            return Ok(0);
+        }
+        let temp_path = "C:\\temp\\";
+        let char_len = temp_path.len();
+        let needed = char_len + 1;
+        if buf_len == 0 || (buf_len as usize) < needed || buf_ptr == 0 {
+            return Ok(needed as u64);
+        }
+        if wide {
+            let mut bytes = Vec::with_capacity(needed * 2);
+            for unit in temp_path.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            memory.write(buf_ptr, &bytes).map_err(runtime_error)?;
+        } else {
+            let mut bytes = Vec::with_capacity(needed);
+            bytes.extend_from_slice(temp_path.as_bytes());
+            bytes.push(0);
+            memory.write(buf_ptr, &bytes).map_err(runtime_error)?;
+        }
+        Ok(char_len as u64)
+    }
+}
+
+fn write_find_data(
+    memory: &mut GuestAddressSpace,
+    data_ptr: u64,
+    entry: &FindEntry,
+    wide: bool,
+) -> io::Result<()> {
+    let attrs = if entry.is_dir {
+        FILE_ATTRIBUTE_DIRECTORY as u32
+    } else {
+        FILE_ATTRIBUTE_ARCHIVE as u32
+    };
+    let total_len = if wide { 592 } else { 320 };
+    let mut buf = vec![0u8; total_len];
+    buf[0x00..0x04].copy_from_slice(&attrs.to_le_bytes());
+    buf[0x04..0x0c].copy_from_slice(&entry.mtime.to_le_bytes());
+    buf[0x0c..0x14].copy_from_slice(&entry.mtime.to_le_bytes());
+    buf[0x14..0x1c].copy_from_slice(&entry.mtime.to_le_bytes());
+    buf[0x1c..0x20].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
+    buf[0x20..0x24].copy_from_slice(&(entry.size as u32).to_le_bytes());
+    if wide {
+        for (i, unit) in entry.name.encode_utf16().take(259).enumerate() {
+            let off = 0x2c + i * 2;
+            buf[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    } else {
+        for (i, byte) in entry.name.as_bytes().iter().take(259).enumerate() {
+            buf[0x2c + i] = *byte;
+        }
+    }
+    memory.write(data_ptr, &buf).map_err(runtime_error)
+}
+
+fn metadata_mtime_filetime(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| FILETIME_UNIX_EPOCH_OFFSET.saturating_add((d.as_nanos() / 100) as u64))
+        .unwrap_or(FILETIME_UNIX_EPOCH_OFFSET)
+}
+
+fn win32_wildcard_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*.*" {
+        return true;
+    }
+    let pat: Vec<u8> = pattern
+        .as_bytes()
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    let txt: Vec<u8> = text.as_bytes().iter().map(u8::to_ascii_lowercase).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 fn format_virtual_path(parts: &[String]) -> String {
@@ -2493,6 +2956,7 @@ fn io_err_to_win32(err: &io::Error) -> u32 {
         io::ErrorKind::NotFound => ERROR_FILE_NOT_FOUND,
         io::ErrorKind::PermissionDenied => ERROR_ACCESS_DENIED,
         io::ErrorKind::AlreadyExists => ERROR_ALREADY_EXISTS,
+        io::ErrorKind::DirectoryNotEmpty => ERROR_DIR_NOT_EMPTY,
         _ => ERROR_INVALID_PARAMETER,
     }
 }

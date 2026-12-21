@@ -242,6 +242,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin `kernel32.dll` thunks MUST implement `CreateFileA`, `CreateFileW`, `SetFilePointerEx`, `GetFileSizeEx`, `SetEndOfFile`, `DeleteFileA`, `DeleteFileW` and `GetFileAttributesA`, `GetFileAttributesW` scoped to the app directory. `ReadFile`, `WriteFile`, `FlushFileBuffers`, `GetFileType` and `CloseHandle` MUST support open disk handles. `GetCurrentDirectoryA`, `GetCurrentDirectoryW`, `SetCurrentDirectoryA`, `SetCurrentDirectoryW`, `CreateDirectoryA`, `CreateDirectoryW`, `GetFullPathNameA` and `GetFullPathNameW` MUST normalize paths within `C:\` and reject traversal outside it.
 **Verification**: Test
 
+### EXEC-AMD64-35 Win64 directory enumeration, metadata and temp-path thunks
+
+**Rule**: Builtin `kernel32.dll` thunks MUST implement `FindFirstFileA`, `FindFirstFileW`, `FindNextFileA`, `FindNextFileW` and `FindClose` scoped to the app directory with wildcard matching. `RemoveDirectoryA`, `RemoveDirectoryW`, `MoveFileA`, `MoveFileW`, `MoveFileExA` and `MoveFileExW` MUST enforce `C:\` sandbox confinement. `GetFileInformationByHandle`, `GetTempPathA` and `GetTempPathW` MUST report handle metadata and an app-local temp directory.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
