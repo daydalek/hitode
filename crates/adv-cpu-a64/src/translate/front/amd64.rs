@@ -49,6 +49,7 @@ pub(crate) enum RegisterOperand {
     },
     Immediate(u64),
     Copy32(usize),
+    Copy64(usize),
     ZeroExtend8(usize),
     Arithmetic(RegisterArithmetic, usize),
     Logic(RegisterLogic, usize),
@@ -217,6 +218,14 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         }
         Code::Movzx_r32_rm8 if canonical_movzx8(bytes.get(..insn.len())?) => {
             RegisterOperand::ZeroExtend8(low_gpr_index(insn.op1_register())?)
+        }
+        Code::Mov_rm64_r64
+            if matches!(
+                bytes.get(..insn.len())?,
+                [0x48 | 0x49 | 0x4c | 0x4d, 0x89, 0xc0..=0xff]
+            ) =>
+        {
+            RegisterOperand::Copy64(gpr_index(insn.op1_register())?)
         }
         Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if insn.len() == 4 => {
             // A single REX.W (optional R/B), ModRM base + disp8, no SIB.

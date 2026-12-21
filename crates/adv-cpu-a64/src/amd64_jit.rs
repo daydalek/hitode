@@ -22,7 +22,7 @@ pub struct RegisterJit {
     cache: CodeCache,
     add_entries: [Option<usize>; 4],
     add32_entry: Option<usize>,
-    copy32_entry: Option<usize>,
+    copy_entries: [Option<usize>; 2],
     zero_extend8_entry: Option<usize>,
     sub_entry: Option<usize>,
     sub32_entry: Option<usize>,
@@ -121,7 +121,7 @@ impl RegisterJit {
             cache: CodeCache::with_limit(page, page, page)?,
             add_entries: [None; 4],
             add32_entry: None,
-            copy32_entry: None,
+            copy_entries: [None; 2],
             zero_extend8_entry: None,
             sub_entry: None,
             sub32_entry: None,
@@ -297,7 +297,8 @@ impl RegisterJit {
                 Some(self.call_leaf(address, state.regs[base], state.regs[index]))
             }
             RegisterOperand::Immediate(value) => Some(self.immediate(value)?),
-            RegisterOperand::Copy32(source) => Some(self.copy32(state.regs[source])?),
+            RegisterOperand::Copy32(source) => Some(self.copy(Size::W, state.regs[source])?),
+            RegisterOperand::Copy64(source) => Some(self.copy(Size::X, state.regs[source])?),
             RegisterOperand::ZeroExtend8(source) => Some(self.zero_extend8(state.regs[source])?),
             RegisterOperand::SetCondition { flag, invert } => {
                 let bit = self.flag_condition(flag, state.rflags, invert)?;
@@ -394,14 +395,15 @@ impl RegisterJit {
     }
 
     // spec: A64-ISA-27
-    fn copy32(&mut self, source: u64) -> Result<u64, String> {
-        let address = if let Some(address) = self.copy32_entry {
+    fn copy(&mut self, size: Size, source: u64) -> Result<u64, String> {
+        let slot = usize::from(size == Size::X);
+        let address = if let Some(address) = self.copy_entries[slot] {
             address
         } else {
             let mut asm = Asm::new();
-            asm.emit(encode::mov(Size::W, Reg::new(0), Reg::new(1)));
+            asm.emit(encode::mov(size, Reg::new(0), Reg::new(1)));
             let address = self.publish_leaf(asm)?;
-            self.copy32_entry = Some(address);
+            self.copy_entries[slot] = Some(address);
             address
         };
         Ok(self.call_leaf(address, 0, source))
@@ -691,52 +693,67 @@ mod tests {
 
     // spec: A64-ISA-27
     #[test]
-    fn native_copy32_zero_extends_and_leaves_other_state_unchanged() {
+    fn native_register_copies_match_scalar_at_both_widths() {
         let mut jit = RegisterJit::new().unwrap();
-        for (bytes, dst, source) in [
-            (&[0x89, 0xc8][..], 0, 1),
-            (&[0x41, 0x89, 0xc8], 8, 1),
-            (&[0x44, 0x89, 0xc8], 0, 9),
-            (&[0x45, 0x89, 0xc8], 8, 9),
-            (&[0x45, 0x89, 0xc9], 9, 9),
-        ] {
-            for value in [0x1234_5678_0000_0000, 0xabcd_efab_8000_0000, u64::MAX] {
-                let mut state = ScalarState::new(0x1_2345_0000);
-                state.regs[dst] = 0xabcd_0123_4567_89ff;
-                state.regs[source] = value;
-                state.xmm[0] = [0x5a; 16];
-                state.rflags = 0xed7;
-                let mut reference = state.clone();
-                reference.step_scalar(bytes).unwrap();
+        for dst in (0u8..16).filter(|&reg| reg != 4) {
+            for source in (0u8..16).filter(|&reg| reg != 4) {
+                for value in [0, 0x1234_5678_0000_0000, 0xabcd_efab_8000_0000, u64::MAX] {
+                    for wide in [false, true] {
+                        let rex = 0x40 | ((source & 8) >> 1) | (dst >> 3) | (u8::from(wide) << 3);
+                        let bytes = [rex, 0x89, 0xc0 | ((source & 7) << 3) | (dst & 7)];
+                        let bytes = &bytes[usize::from(rex == 0x40)..];
+                        let mut state = ScalarState::new(0x1_2345_0000);
+                        state.regs[usize::from(dst)] = 0xabcd_0123_4567_89ff;
+                        state.regs[usize::from(source)] = value;
+                        state.xmm[0] = [0x5a; 16];
+                        state.rflags = 0xed7;
+                        let mut reference = state.clone();
+                        reference.step_scalar(bytes).unwrap();
 
-                assert!(jit.step(&mut state, bytes).unwrap());
-                assert_eq!(state.regs[dst], value & 0xffff_ffff);
-                assert_eq!(state, reference);
+                        assert!(jit.step(&mut state, bytes).unwrap());
+                        assert_eq!(
+                            state.regs[usize::from(dst)],
+                            if wide { value } else { u64::from(value as u32) }
+                        );
+                        assert_eq!(state, reference);
+                    }
+                }
             }
         }
-        let entry = jit.copy32_entry.unwrap();
-        assert_eq!(jit.cache.word(entry), 0x2a01_03e0); // mov w0, w1
-        assert_eq!(jit.cache.word(entry + 4), encode::ret(Reg::LR));
-        assert_eq!(jit.cache.used(), 8);
+        for (slot, word) in [0x2a01_03e0, 0xaa01_03e0].into_iter().enumerate() {
+            let entry = jit.copy_entries[slot].unwrap();
+            assert_eq!(jit.cache.word(entry), word); // mov w0, w1 / mov x0, x1
+            assert_eq!(jit.cache.word(entry + 4), encode::ret(Reg::LR));
+        }
+        assert_eq!(jit.cache.used(), 2 * 8);
     }
 
     // spec: A64-ISA-27
     #[test]
-    fn native_copy32_declines_other_move_encodings_unchanged() {
+    fn native_register_copies_decline_unsupported_encodings_unchanged() {
         let mut jit = RegisterJit::new().unwrap();
         let mut state = ScalarState::new(0x1_2345_0000);
         state.regs[0] = 0x9876_5432_0123_4567;
         state.regs[1] = 0x1234_5678_abcdefab;
         let initial = state.clone();
         for bytes in [
-            &[0x89, 0xe0][..],   // ESP source
-            &[0x89, 0xc4],       // ESP destination
-            &[0x89, 0x08],       // memory
-            &[0x8b, 0xc1],       // reverse opcode
-            &[0x40, 0x89, 0xc8], // redundant REX
-            &[0x42, 0x89, 0xc8], // redundant REX.X
-            &[0x66, 0x89, 0xc8], // 16-bit
-            &[0x48, 0x89, 0xc8], // 64-bit
+            &[0x89, 0xe0][..],         // ESP source
+            &[0x89, 0xc4],             // ESP destination
+            &[0x89, 0x08],             // memory
+            &[0x8b, 0xc1],             // reverse opcode
+            &[0x40, 0x89, 0xc8],       // redundant REX
+            &[0x42, 0x89, 0xc8],       // redundant REX.X
+            &[0x66, 0x89, 0xc8],       // 16-bit
+            &[0x89],                   // incomplete ModRM
+            &[0x48, 0x89, 0xe0],       // RSP source
+            &[0x48, 0x89, 0xc4],       // RSP destination
+            &[0x48, 0x89, 0x08],       // unsupported memory
+            &[0x48, 0x89, 0x48, 0x08], // checked store is not a register copy
+            &[0x48, 0x8b, 0xc1],       // reverse opcode
+            &[0x4a, 0x89, 0xc8],       // redundant REX.X
+            &[0x40, 0x48, 0x89, 0xc8], // redundant REX before REX.W
+            &[0x66, 0x48, 0x89, 0xc8], // redundant legacy prefix
+            &[0x48, 0x89],             // incomplete ModRM
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap());
             assert_eq!(state, initial);
@@ -2311,8 +2328,7 @@ mod tests {
         state.regs[1] = 59;
         let before = state.clone();
         for bytes in [
-            &[0x48, 0x89, 0xc8][..],               // mov rax, rcx
-            &[0xb8, 9, 0, 0, 0],                   // mov eax, 9
+            &[0xb8, 9, 0, 0, 0][..],               // mov eax, 9
             &[0x48, 0xbc, 0, 0, 0, 0, 1, 0, 0, 0], // mov rsp, imm64
             &[0x48, 0x8d, 0x44, 0x48, 1],          // lea rax, [rax + rcx*2 + 1]
             &[0x48, 0x8d, 0x04, 0x4c],             // lea rax, [rsp + rcx*2]
