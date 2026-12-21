@@ -224,7 +224,7 @@ pub fn resume(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[thread, previous] = args else {
         unreachable!()
     };
-    status::finish((|| {
+    let result = (|| {
         let mut request = ResumeThreadRequest {
             handle: thread,
             ..Default::default()
@@ -234,8 +234,14 @@ pub fn resume(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         if previous != 0 {
             write_u32(env, previous, reply.count as u32)?;
         }
-        Ok(())
-    })())
+        Ok(reply.count)
+    })();
+    match result {
+        // A final resume writes a select wake, not a signal. Return to the
+        // session so signals::wake can run before the next suspend or idle wait.
+        Ok(1) => Outcome::host_request(|_| Outcome::Return(status::SUCCESS)),
+        other => status::finish(other.map(|_| ())),
+    }
 }
 
 /// NtTerminateThread(thread, exit_code)

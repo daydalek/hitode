@@ -38,9 +38,20 @@ int main(void)
     Sleep(20);
     after = spins;
     frozen = before == after;
+    /* A controller that resumes a worker for one tick must not starve
+     * it by suspending it again as soon as its own sleep ends. Allow
+     * occasional missed turns on a busy host. */
+    unsigned progressed = 0;
+    for (unsigned i = 0; i < 30; ++i) {
+        before = spins;
+        resumed = ResumeThread(spinning);
+        if (resumed != 1) return 2;
+        Sleep(2);
+        if (SuspendThread(spinning) != 0) return 3;
+        if (spins != before) ++progressed;
+    }
+    ran = progressed >= 15;
     resumed = ResumeThread(spinning);
-    while (spins == after) Sleep(1);
-    ran = spins != after;
     TerminateThread(spinning, 3);
     joined = WaitForSingleObject(spinning, INFINITE);
     GetExitCodeThread(spinning, &code);
