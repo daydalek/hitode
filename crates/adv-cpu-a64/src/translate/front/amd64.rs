@@ -290,6 +290,7 @@ pub(crate) fn condition_from_nibble(nibble: u8) -> Option<Condition> {
 pub(crate) enum AddressBase {
     Register(usize),
     Rip(u64),
+    Absolute,
 }
 
 #[derive(Clone, Copy)]
@@ -298,6 +299,7 @@ pub(crate) struct GuestAddress {
     pub index: Option<usize>,
     pub shift: u8,
     pub displacement: i64,
+    pub gs: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -348,11 +350,60 @@ pub(crate) enum MemoryOp {
     Multiply {
         dst: usize,
     },
+    ImulImmediate {
+        dst: usize,
+        immediate: u64,
+    },
     BitScan {
         dst: usize,
         reverse: bool,
     },
     Jump,
+    Call,
+    Push,
+    Pop,
+    Wide {
+        kind: WideKind,
+    },
+    Xadd {
+        reg: usize,
+    },
+    Cmpxchg {
+        reg: usize,
+    },
+    Cmpxchg8b,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WideKind {
+    Mul,
+    Imul,
+    Div,
+    Idiv,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StringKind {
+    Movs,
+    Stos,
+    Cmps,
+    Scas,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StringRepeat {
+    Once,
+    Rep,
+    Repne,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StringStep {
+    pub kind: StringKind,
+    pub width: u8,
+    pub repeat: StringRepeat,
+    pub gs: bool,
+    pub next_rip: u64,
 }
 
 pub(crate) struct MemoryStep {
@@ -423,6 +474,25 @@ pub(crate) enum DecodedStep {
     Cpuid,
     Rdtsc,
     Nop {
+        next_rip: u64,
+    },
+    Wide {
+        kind: WideKind,
+        width: u8,
+        source: usize,
+        next_rip: u64,
+    },
+    String(StringStep),
+    Xadd {
+        dst: usize,
+        src: usize,
+        width: u8,
+        next_rip: u64,
+    },
+    Cmpxchg {
+        dst: usize,
+        src: usize,
+        width: u8,
         next_rip: u64,
     },
 }
@@ -501,7 +571,10 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             next_rip: insn.next_ip(),
         });
     }
-    if insn.segment_prefix() != Register::None
+    if let Some(step) = decode_string(&insn, bytes.get(..insn.len()).unwrap_or(&[])) {
+        return Some(DecodedStep::String(step));
+    }
+    if !matches!(insn.segment_prefix(), Register::None | Register::GS)
         || insn.has_lock_prefix()
         || insn.has_rep_prefix()
         || insn.has_repne_prefix()
@@ -904,6 +977,12 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         _ if let Some(decoded) = decode_register_scan(&insn, bytes.get(..insn.len())?) => decoded,
         _ if let Some(decoded) = decode_register_integer(&insn, bytes.get(..insn.len())?) => {
             decoded
+        }
+        _ if let Some(step) = decode_wide_register(&insn, bytes.get(..insn.len())?) => {
+            return Some(step);
+        }
+        _ if let Some(step) = decode_xadd_or_cmpxchg(&insn, bytes.get(..insn.len())?) => {
+            return Some(step);
         }
         _ if let Some(step) = decode_memory_step(&insn, bytes.get(..insn.len())?) => {
             return Some(DecodedStep::Memory(step));
@@ -1411,6 +1490,8 @@ fn decode_guest_address(
     if !raw.iter().any(|_| true) {
         return None;
     }
+    let gs = raw.first() == Some(&0x65);
+    let raw = if gs { &raw[1..] } else { raw };
     let body = if raw.first() == Some(&0x66) {
         if insn.memory_size().size() != 2 {
             return None;
@@ -1450,6 +1531,8 @@ fn decode_guest_address(
     let rip = insn.is_ip_rel_memory_operand();
     let base = if rip {
         AddressBase::Rip(insn.next_ip())
+    } else if insn.memory_base() == Register::None {
+        AddressBase::Absolute
     } else {
         AddressBase::Register(any_gpr64(insn.memory_base())?)
     };
@@ -1494,6 +1577,7 @@ fn decode_guest_address(
         index,
         shift: scale.trailing_zeros() as u8,
         displacement,
+        gs,
     })
 }
 
@@ -1734,6 +1818,23 @@ fn decode_memory_step(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<Memory
             let dst = memory_reg_index(insn.op0_register(), width)?;
             (MemoryOp::Multiply { dst }, Some(dst))
         }
+        Code::Imul_r16_rm16_imm8
+        | Code::Imul_r32_rm32_imm8
+        | Code::Imul_r64_rm64_imm8
+        | Code::Imul_r16_rm16_imm16
+        | Code::Imul_r32_rm32_imm32
+        | Code::Imul_r64_rm64_imm32
+            if insn.op1_kind() == OpKind::Memory =>
+        {
+            let dst = memory_reg_index(insn.op0_register(), width)?;
+            (
+                MemoryOp::ImulImmediate {
+                    dst,
+                    immediate: imul_immediate(insn, width)?,
+                },
+                Some(dst),
+            )
+        }
         Code::Bsf_r16_rm16
         | Code::Bsf_r32_rm32
         | Code::Bsf_r64_rm64
@@ -1750,6 +1851,65 @@ fn decode_memory_step(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<Memory
             (MemoryOp::BitScan { dst, reverse }, Some(dst))
         }
         Code::Jmp_rm64 if insn.op0_kind() == OpKind::Memory => (MemoryOp::Jump, None),
+        Code::Call_rm64 if insn.op0_kind() == OpKind::Memory => (MemoryOp::Call, None),
+        Code::Push_rm64 if insn.op0_kind() == OpKind::Memory => (MemoryOp::Push, None),
+        Code::Pop_rm64 if insn.op0_kind() == OpKind::Memory => (MemoryOp::Pop, None),
+        Code::Mul_rm8 | Code::Mul_rm16 | Code::Mul_rm32 | Code::Mul_rm64
+            if insn.op0_kind() == OpKind::Memory =>
+        {
+            (
+                MemoryOp::Wide {
+                    kind: WideKind::Mul,
+                },
+                None,
+            )
+        }
+        Code::Imul_rm8 | Code::Imul_rm16 | Code::Imul_rm32 | Code::Imul_rm64
+            if insn.op0_kind() == OpKind::Memory =>
+        {
+            (
+                MemoryOp::Wide {
+                    kind: WideKind::Imul,
+                },
+                None,
+            )
+        }
+        Code::Div_rm8 | Code::Div_rm16 | Code::Div_rm32 | Code::Div_rm64
+            if insn.op0_kind() == OpKind::Memory =>
+        {
+            (
+                MemoryOp::Wide {
+                    kind: WideKind::Div,
+                },
+                None,
+            )
+        }
+        Code::Idiv_rm8 | Code::Idiv_rm16 | Code::Idiv_rm32 | Code::Idiv_rm64
+            if insn.op0_kind() == OpKind::Memory =>
+        {
+            (
+                MemoryOp::Wide {
+                    kind: WideKind::Idiv,
+                },
+                None,
+            )
+        }
+        Code::Xadd_rm8_r8 | Code::Xadd_rm16_r16 | Code::Xadd_rm32_r32 | Code::Xadd_rm64_r64
+            if insn.op0_kind() == OpKind::Memory =>
+        {
+            let reg = memory_reg_index(insn.op1_register(), width)?;
+            (MemoryOp::Xadd { reg }, Some(reg))
+        }
+        Code::Cmpxchg_rm8_r8
+        | Code::Cmpxchg_rm16_r16
+        | Code::Cmpxchg_rm32_r32
+        | Code::Cmpxchg_rm64_r64
+            if insn.op0_kind() == OpKind::Memory =>
+        {
+            let reg = memory_reg_index(insn.op1_register(), width)?;
+            (MemoryOp::Cmpxchg { reg }, Some(reg))
+        }
+        Code::Cmpxchg8b_m64 if insn.op0_kind() == OpKind::Memory => (MemoryOp::Cmpxchg8b, None),
         Code::Inc_rm8 | Code::Inc_rm16 | Code::Inc_rm32 | Code::Inc_rm64 => {
             (MemoryOp::Unary(UnaryOp::Inc), None)
         }
@@ -1783,14 +1943,23 @@ fn decode_memory_step(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<Memory
             | MemoryOp::StoreImm { .. }
             | MemoryOp::SetCondition { .. }
             | MemoryOp::Jump
+            | MemoryOp::Call
+            | MemoryOp::Push
+            | MemoryOp::Pop
+            | MemoryOp::Wide { .. }
+            | MemoryOp::Cmpxchg8b
             | MemoryOp::Shift { .. }
     ) {
         None
     } else {
         reg
     };
-    // Near jumps are 64-bit without REX.W, unlike other 64-bit memory operands.
-    let wide = wide && !matches!(op, MemoryOp::Jump);
+    // Near jumps, calls and stack moves are 64-bit without REX.W.
+    let wide = wide
+        && !matches!(
+            op,
+            MemoryOp::Jump | MemoryOp::Call | MemoryOp::Push | MemoryOp::Pop | MemoryOp::Cmpxchg8b
+        );
     let address = decode_guest_address(insn, raw, wide, reg, width == 1 && reg.is_some())?;
     Some(MemoryStep {
         address,
@@ -2354,5 +2523,247 @@ fn memory_immediate(insn: &iced_x86::Instruction, width: usize) -> Option<u64> {
         2 => imm & 0xffff,
         4 => u64::from(imm as u32),
         _ => imm,
+    })
+}
+
+fn imul_immediate(insn: &iced_x86::Instruction, _width: usize) -> Option<u64> {
+    Some(match insn.code() {
+        Code::Imul_r16_rm16_imm8 | Code::Imul_r32_rm32_imm8 | Code::Imul_r64_rm64_imm8 => {
+            i64::from(insn.immediate8() as i8) as u64
+        }
+        Code::Imul_r16_rm16_imm16 => i64::from(insn.immediate16() as i16) as u64,
+        Code::Imul_r32_rm32_imm32 => u64::from(insn.immediate32()),
+        Code::Imul_r64_rm64_imm32 => i64::from(insn.immediate32() as i32) as u64,
+        _ => return None,
+    })
+}
+
+fn decode_wide_register(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<DecodedStep> {
+    if raw.len() != insn.len() || insn.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let (kind, width) = match insn.code() {
+        Code::Mul_rm8 => (WideKind::Mul, 1),
+        Code::Mul_rm16 => (WideKind::Mul, 2),
+        Code::Mul_rm32 => (WideKind::Mul, 4),
+        Code::Mul_rm64 => (WideKind::Mul, 8),
+        Code::Imul_rm8 => (WideKind::Imul, 1),
+        Code::Imul_rm16 => (WideKind::Imul, 2),
+        Code::Imul_rm32 => (WideKind::Imul, 4),
+        Code::Imul_rm64 => (WideKind::Imul, 8),
+        Code::Div_rm8 => (WideKind::Div, 1),
+        Code::Div_rm16 => (WideKind::Div, 2),
+        Code::Div_rm32 => (WideKind::Div, 4),
+        Code::Div_rm64 => (WideKind::Div, 8),
+        Code::Idiv_rm8 => (WideKind::Idiv, 1),
+        Code::Idiv_rm16 => (WideKind::Idiv, 2),
+        Code::Idiv_rm32 => (WideKind::Idiv, 4),
+        Code::Idiv_rm64 => (WideKind::Idiv, 8),
+        _ => return None,
+    };
+    if width == 2 && raw.first() != Some(&0x66) {
+        return None;
+    }
+    if width != 2 && raw.contains(&0x66) {
+        return None;
+    }
+    let source = memory_reg_index(insn.op0_register(), width)?;
+    let body = if width == 2 { &raw[1..] } else { raw };
+    let rex = match body.first().copied() {
+        Some(byte @ 0x40..=0x4f) => Some(byte),
+        _ => None,
+    };
+    let mut need = 0x40;
+    if width == 8 {
+        need |= 0x08;
+    }
+    if source >= 8 {
+        need |= 0x01;
+    }
+    let byte_needs_rex = width == 1 && (4..=7).contains(&source);
+    match rex {
+        None if need == 0x40 && !byte_needs_rex => {}
+        Some(byte) if byte == need && (need != 0x40 || byte_needs_rex) => {}
+        _ => return None,
+    }
+    let opcode = if rex.is_some() {
+        body.get(1)
+    } else {
+        body.first()
+    }?;
+    let modrm = if rex.is_some() {
+        body.get(2)
+    } else {
+        body.get(1)
+    }?;
+    let group = (modrm >> 3) & 7;
+    let expect = match kind {
+        WideKind::Mul => 4,
+        WideKind::Imul => 5,
+        WideKind::Div => 6,
+        WideKind::Idiv => 7,
+    };
+    let opcode_ok = if width == 1 {
+        *opcode == 0xf6
+    } else {
+        *opcode == 0xf7
+    };
+    if !opcode_ok
+        || *modrm < 0xc0
+        || group != expect
+        || body.len() != if rex.is_some() { 3 } else { 2 }
+    {
+        return None;
+    }
+    Some(DecodedStep::Wide {
+        kind,
+        width: width as u8,
+        source,
+        next_rip: insn.next_ip(),
+    })
+}
+
+fn decode_xadd_or_cmpxchg(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<DecodedStep> {
+    if raw.len() != insn.len() || insn.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let (xadd, width) = match insn.code() {
+        Code::Xadd_rm8_r8 => (true, 1),
+        Code::Xadd_rm16_r16 => (true, 2),
+        Code::Xadd_rm32_r32 => (true, 4),
+        Code::Xadd_rm64_r64 => (true, 8),
+        Code::Cmpxchg_rm8_r8 => (false, 1),
+        Code::Cmpxchg_rm16_r16 => (false, 2),
+        Code::Cmpxchg_rm32_r32 => (false, 4),
+        Code::Cmpxchg_rm64_r64 => (false, 8),
+        _ => return None,
+    };
+    if width == 2 && raw.first() != Some(&0x66) {
+        return None;
+    }
+    if width != 2 && raw.contains(&0x66) {
+        return None;
+    }
+    let dst = memory_reg_index(insn.op0_register(), width)?;
+    let src = memory_reg_index(insn.op1_register(), width)?;
+    let body = if width == 2 { &raw[1..] } else { raw };
+    let rex = matches!(body.first(), Some(0x40..=0x4f));
+    let opcode_at = if rex { 1 } else { 0 };
+    if body.get(opcode_at) != Some(&0x0f) {
+        return None;
+    }
+    let expect = match (xadd, width == 1) {
+        (true, true) => 0xc0,
+        (true, false) => 0xc1,
+        (false, true) => 0xb0,
+        (false, false) => 0xb1,
+    };
+    if body.get(opcode_at + 1) != Some(&expect) {
+        return None;
+    }
+    let modrm = *body.get(opcode_at + 2)?;
+    if modrm < 0xc0 || body.len() != opcode_at + 3 {
+        return None;
+    }
+    let mut need = 0x40;
+    if width == 8 {
+        need |= 0x08;
+    }
+    if src >= 8 {
+        need |= 0x04;
+    }
+    if dst >= 8 {
+        need |= 0x01;
+    }
+    let byte_needs_rex = width == 1 && ((4..=7).contains(&dst) || (4..=7).contains(&src));
+    match body
+        .first()
+        .copied()
+        .filter(|byte| (0x40..=0x4f).contains(byte))
+    {
+        None if need == 0x40 && !byte_needs_rex => {}
+        Some(byte) if byte == need && (need != 0x40 || byte_needs_rex) => {}
+        _ => return None,
+    }
+    Some(if xadd {
+        DecodedStep::Xadd {
+            dst,
+            src,
+            width: width as u8,
+            next_rip: insn.next_ip(),
+        }
+    } else {
+        DecodedStep::Cmpxchg {
+            dst,
+            src,
+            width: width as u8,
+            next_rip: insn.next_ip(),
+        }
+    })
+}
+
+fn decode_string(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<StringStep> {
+    if raw.len() != insn.len() {
+        return None;
+    }
+    let mut rest = raw;
+    let repeat = if rest.first() == Some(&0xf3) {
+        rest = &rest[1..];
+        StringRepeat::Rep
+    } else if rest.first() == Some(&0xf2) {
+        rest = &rest[1..];
+        StringRepeat::Repne
+    } else {
+        StringRepeat::Once
+    };
+    let gs = if rest.first() == Some(&0x65) {
+        rest = &rest[1..];
+        true
+    } else {
+        false
+    };
+    let word = if rest.first() == Some(&0x66) {
+        rest = &rest[1..];
+        true
+    } else {
+        false
+    };
+    let wide = if rest.first() == Some(&0x48) {
+        if word {
+            return None;
+        }
+        rest = &rest[1..];
+        true
+    } else {
+        false
+    };
+    let [opcode] = rest else {
+        return None;
+    };
+    let (kind, width) = match (*opcode, word, wide) {
+        (0xa4, false, false) => (StringKind::Movs, 1),
+        (0xa5, true, false) => (StringKind::Movs, 2),
+        (0xa5, false, false) => (StringKind::Movs, 4),
+        (0xa5, false, true) => (StringKind::Movs, 8),
+        (0xaa, false, false) => (StringKind::Stos, 1),
+        (0xab, true, false) => (StringKind::Stos, 2),
+        (0xab, false, false) => (StringKind::Stos, 4),
+        (0xab, false, true) => (StringKind::Stos, 8),
+        (0xa6, false, false) => (StringKind::Cmps, 1),
+        (0xa7, true, false) => (StringKind::Cmps, 2),
+        (0xa7, false, false) => (StringKind::Cmps, 4),
+        (0xa7, false, true) => (StringKind::Cmps, 8),
+        (0xae, false, false) => (StringKind::Scas, 1),
+        (0xaf, true, false) => (StringKind::Scas, 2),
+        (0xaf, false, false) => (StringKind::Scas, 4),
+        (0xaf, false, true) => (StringKind::Scas, 8),
+        _ => return None,
+    };
+    Some(StringStep {
+        kind,
+        width,
+        repeat,
+        gs,
+        next_rip: insn.next_ip(),
     })
 }

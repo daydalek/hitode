@@ -89,9 +89,13 @@ IMUL, XCHG, BSWAP, CBW, CWDE, CDQE, CWD, CDQ, CQO, bit tests, bit scans and NOP,
 register CMOVcc, SETcc, CLC, STC, CMC, CLD and STD,
 direct Jcc or JMP with 8-bit or 32-bit displacements, and register or memory JMP,
 legacy register MOVSS, PXOR, XORPS, XORPD, PAND, ANDPS, ANDPD, POR, ORPS, ORPD, PANDN, ANDNPS or ANDNPD,
-MOV, LEA, MOVZX, MOVSX, MOVSXD, CMOVcc, immediate stores and XCHG with a canonical memory operand,
-register PUSH or POP, immediate PUSH, LEAVE, direct or register CALL,
+MOV, LEA, MOVZX, MOVSX, MOVSXD, CMOVcc, immediate stores, XCHG, XADD, CMPXCHG and CMPXCHG8B with a canonical memory operand,
+GS memory operands and GS LEA, absolute addresses, memory PUSH or POP, memory CALL,
+one-operand MUL, IMUL, DIV and IDIV, three-operand IMUL with a memory source,
+MOVSB through MOVSQ, STOS, CMPS and SCAS, including one element of a REP or REPNE form,
+register PUSH or POP, immediate PUSH, LEAVE, direct, register or memory CALL,
 RET or RET imm16, and prefix-free `CPUID` and `RDTSC`.
+A GS dereference declines while `gs_base` is clear, and LEA ignores the GS base.
 A checked root return finishes execution. Unsupported instructions fail rather
 than falling back. `instructions` counts all retired guest instructions;
 `native_instructions` counts native register, vector, control, `CPUID` and `RDTSC` steps. Memory transfers use native

@@ -2574,6 +2574,61 @@ mod tests {
         assert_eq!(result.checked_write_instructions, 2);
     }
 
+    // spec: EXEC-AMD64-26 A64-ISA-15 A64-ISA-30 A64-ISA-34
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_console_div_and_indirect_call_reach_the_guest_exit() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0xb8, 100, 0, 0, 0, // mov eax, 100
+                0x31, 0xd2, // xor edx, edx
+                0xb9, 7, 0, 0, 0, // mov ecx, 7
+                0xf7, 0xf1, // div ecx
+                0x6b, 0xc0, 3, // imul eax, eax, 3
+                0x48, 0x8d, 0x0d, 0x0b, 0, 0, 0, // lea rcx, [rip+0x0b]
+                0xff, 0x11, // call [rcx]
+                0xc3, // ret
+                0, 0, 0, 0, 0, 0, 0, 0, // padding before the pointer
+            ],
+        );
+        // LEA ends at offset 24, so disp 11 reaches the pointer at offset 35.
+        let pointer = 0x200 + 35;
+        let callee = pointer + 8;
+        put(
+            &mut file,
+            pointer,
+            &(0x1_4000_0000u64 + 0x1000 + (callee - 0x200) as u64).to_le_bytes(),
+        );
+        put(
+            &mut file,
+            callee,
+            &[
+                0x83, 0xc0, 1, // add eax, 1
+                0xc3, // ret
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(43));
+        assert_eq!(result.outcome.instructions, 10);
+        assert_eq!(result.native_instructions, 7);
+        assert_eq!(result.checked_read_instructions, 2);
+        assert_eq!(result.checked_write_instructions, 1);
+    }
+
     // spec: EXEC-AMD64-17
     #[test]
     fn bounded_console_reports_only_completed_instructions_at_each_limit() {
