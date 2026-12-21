@@ -1,7 +1,6 @@
 //! Preferred-address image, app-local DLL binding, minimal builtin
 //! `kernel32.dll` thunks and initial stack geometry for an AMD64 guest.
 
-#[path = "win64_kernel32.rs"]
 mod kernel32;
 #[path = "win64_seh.rs"]
 mod seh;
