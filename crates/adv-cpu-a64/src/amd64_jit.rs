@@ -26,7 +26,7 @@ pub struct RegisterJit {
     zero_extend8_entry: Option<usize>,
     sub_entry: Option<usize>,
     sub32_entry: Option<usize>,
-    logic_entries: [Option<usize>; 6],
+    logic_entries: [Option<usize>; RegisterLogic::LEAF_COUNT],
     condition_entries: [Option<usize>; 2],
     select_entry: Option<usize>,
     move_single_entry: Option<usize>,
@@ -125,7 +125,7 @@ impl RegisterJit {
             zero_extend8_entry: None,
             sub_entry: None,
             sub32_entry: None,
-            logic_entries: [None; 6],
+            logic_entries: [None; RegisterLogic::LEAF_COUNT],
             condition_entries: [None; 2],
             select_entry: None,
             move_single_entry: None,
@@ -434,12 +434,7 @@ impl RegisterJit {
 
     fn logic_entry(&mut self, operation: RegisterLogic) -> Result<usize, String> {
         // AND and TEST compute the same result; only guest writeback differs.
-        let slot = match operation {
-            RegisterLogic::And => RegisterLogic::Test as usize,
-            RegisterLogic::And32 => RegisterLogic::Test32 as usize,
-            RegisterLogic::Or32 => 5,
-            _ => operation as usize,
-        };
+        let slot = operation.leaf_slot();
         if let Some(address) = self.logic_entries[slot] {
             return Ok(address);
         }
@@ -1520,7 +1515,7 @@ mod tests {
         let mut jit = RegisterJit::new().unwrap();
         let mut test_state = ScalarState::new(0x1_2345_6000);
         assert!(jit.step(&mut test_state, &[0x48, 0x85, 0xc8]).unwrap());
-        let and_leaf = jit.logic_entries[RegisterLogic::Test as usize].unwrap();
+        let and_leaf = jit.logic_entries[RegisterLogic::Test.leaf_slot()].unwrap();
         let inputs = [
             (0, 0),
             (0x8000_0000_0000_0003, u64::MAX),
@@ -1572,7 +1567,7 @@ mod tests {
         );
         assert_eq!(
             jit.cache
-                .word(jit.logic_entries[RegisterLogic::Or as usize].unwrap()),
+                .word(jit.logic_entries[RegisterLogic::Or.leaf_slot()].unwrap()),
             encode::orr(Size::X, x0, x0, x1, Shift::Lsl, 0)
         );
         assert_eq!(jit.cache.used(), 16);
@@ -1611,7 +1606,7 @@ mod tests {
         let mut jit = RegisterJit::new().unwrap();
         let mut test_state = ScalarState::new(0x1_2345_6000);
         assert!(jit.step(&mut test_state, &[0x85, 0xc8]).unwrap());
-        let and_leaf = jit.logic_entries[RegisterLogic::Test32 as usize].unwrap();
+        let and_leaf = jit.logic_entries[RegisterLogic::Test32.leaf_slot()].unwrap();
         let pairs: [(u32, u32); 7] = [
             (0, 0),
             (0x8000_0000, 0x8000_0000),
@@ -1628,6 +1623,9 @@ mod tests {
                 (3, 10, 0x44, 0xd3),
                 (9, 10, 0x45, 0xd1),
                 (0, 0, 0, 0xc0),
+                (12, 1, 0x41, 0xcc),
+                (0, 12, 0x44, 0xe0),
+                (12, 12, 0x45, 0xe4),
             ] {
                 let bytes = [rex, opcode, modrm];
                 let code = &bytes[usize::from(rex == 0)..];
@@ -1662,7 +1660,8 @@ mod tests {
             encode::and(Size::W, x0, x0, x1, Shift::Lsl, 0)
         );
         assert_eq!(
-            jit.cache.word(jit.logic_entries[5].unwrap()),
+            jit.cache
+                .word(jit.logic_entries[RegisterLogic::Or32.leaf_slot()].unwrap()),
             encode::orr(Size::W, x0, x0, x1, Shift::Lsl, 0)
         );
         assert_eq!(jit.cache.used(), 16);
@@ -1686,6 +1685,10 @@ mod tests {
             &[0x83, 0xc8, 1],    // or eax, 1
             &[0x66, 0x21, 0xc8], // and ax, cx
             &[0x40, 0x21, 0xc8], // redundant REX on and eax, ecx
+            &[0x42, 0x21, 0xc8], // redundant REX.X on and eax, ecx
+            &[0x66, 0x09, 0xc8], // or ax, cx
+            &[0x40, 0x09, 0xc8], // redundant REX on or eax, ecx
+            &[0x42, 0x09, 0xc8], // redundant REX.X on or eax, ecx
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -1746,12 +1749,12 @@ mod tests {
         let x1 = Reg::new(1);
         assert_eq!(
             jit.cache
-                .word(jit.logic_entries[RegisterLogic::Test32 as usize].unwrap()),
+                .word(jit.logic_entries[RegisterLogic::Test32.leaf_slot()].unwrap()),
             encode::and(Size::W, x0, x0, x1, Shift::Lsl, 0)
         );
         assert_eq!(
             jit.cache
-                .word(jit.logic_entries[RegisterLogic::Xor32 as usize].unwrap()),
+                .word(jit.logic_entries[RegisterLogic::Xor32.leaf_slot()].unwrap()),
             encode::eor(Size::W, x0, x0, x1, Shift::Lsl, 0)
         );
         assert_eq!(jit.cache.used(), 16);
@@ -1903,7 +1906,7 @@ mod tests {
                 }
             }
         }
-        let address = jit.logic_entries[RegisterLogic::Xor as usize].unwrap();
+        let address = jit.logic_entries[RegisterLogic::Xor.leaf_slot()].unwrap();
         assert_eq!(
             jit.cache.word(address),
             encode::eor(
@@ -1915,7 +1918,7 @@ mod tests {
                 0
             )
         );
-        let and_leaf = jit.logic_entries[RegisterLogic::Test as usize].unwrap();
+        let and_leaf = jit.logic_entries[RegisterLogic::Test.leaf_slot()].unwrap();
         assert_eq!(jit.logic_entry(RegisterLogic::And).unwrap(), and_leaf);
         assert_eq!(
             jit.cache.word(and_leaf),
@@ -1928,7 +1931,7 @@ mod tests {
                 0
             )
         );
-        let or_leaf = jit.logic_entries[RegisterLogic::Or as usize].unwrap();
+        let or_leaf = jit.logic_entries[RegisterLogic::Or.leaf_slot()].unwrap();
         assert_eq!(jit.logic_entry(RegisterLogic::Or).unwrap(), or_leaf);
         assert_eq!(
             jit.cache.word(or_leaf),

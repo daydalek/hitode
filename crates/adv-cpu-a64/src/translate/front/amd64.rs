@@ -30,8 +30,22 @@ pub(crate) enum RegisterLogic {
 }
 
 impl RegisterLogic {
+    pub(crate) const LEAF_COUNT: usize = 6;
+
     pub(crate) const fn is_dword(self) -> bool {
         matches!(self, Self::Test32 | Self::Xor32 | Self::And32 | Self::Or32)
+    }
+
+    /// Cache slot for the generated leaf. AND shares the TEST leaf at each width.
+    pub(crate) const fn leaf_slot(self) -> usize {
+        match self {
+            Self::Test | Self::And => 0,
+            Self::Xor => 1,
+            Self::Test32 | Self::And32 => 2,
+            Self::Xor32 => 3,
+            Self::Or => 4,
+            Self::Or32 => 5,
+        }
     }
 }
 
