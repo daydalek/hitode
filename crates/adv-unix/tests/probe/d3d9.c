@@ -91,6 +91,7 @@ int main(void)
         GetModuleHandleW(L"d3d9.dll"), "DebugSetMute");
     if (!mute) return 10;
     mute();
+    D3DPERF_SetOptions(1);
     if (!(d3d = Direct3DCreate9(D3D_SDK_VERSION))) return 2;
     window = CreateWindowExW(0, L"static", L"probe", WS_POPUP | WS_VISIBLE, 0, 0, WIDTH, HEIGHT,
                              NULL, NULL, NULL, NULL);
