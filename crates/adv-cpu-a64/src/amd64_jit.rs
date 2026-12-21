@@ -9,8 +9,9 @@ use crate::{
     cache::CodeCache,
     encode::{self, Cond, Reg, Shift, Size},
     translate::front::amd64::{
-        Condition, ConditionFlag, DecodedStep, PackedLogic, QwordTransfer, RegisterArithmetic,
-        RegisterLogic, RegisterOperand, decode_step,
+        AluSource, Condition, ConditionFlag, ConvertOp, DecodedStep, ExtendOp, PackedLogic,
+        QwordTransfer, RegisterArithmetic, RegisterLogic, RegisterOperand, ShiftCount, ShiftOp,
+        UnaryOp, decode_step,
     },
 };
 
@@ -31,6 +32,13 @@ pub struct RegisterJit {
     select_entry: Option<usize>,
     move_single_entry: Option<usize>,
     packed_and_not_entry: Option<usize>,
+    carry_entries: [Option<usize>; 4],
+    unary_entries: [Option<usize>; 4],
+    shift_entries: [Option<usize>; 8],
+    extend_entries: [Option<usize>; 9],
+    multiply_entries: [Option<usize>; 2],
+    swap_entries: [Option<usize>; 2],
+    convert_entries: [Option<usize>; 4],
 }
 
 /// A generated register/control step, or a guest transfer for the runtime to finish.
@@ -130,6 +138,13 @@ impl RegisterJit {
             select_entry: None,
             move_single_entry: None,
             packed_and_not_entry: None,
+            carry_entries: [None; 4],
+            unary_entries: [None; 4],
+            shift_entries: [None; 8],
+            extend_entries: [None; 9],
+            multiply_entries: [None; 2],
+            swap_entries: [None; 2],
+            convert_entries: [None; 4],
         })
     }
 
@@ -283,6 +298,10 @@ impl RegisterJit {
                 state.rip = next;
                 return Ok(StepOutcome::Native);
             }
+            Some(DecodedStep::Nop { next_rip }) => {
+                state.rip = next_rip;
+                return Ok(StepOutcome::Native);
+            }
             Some(DecodedStep::Cpuid | DecodedStep::Rdtsc) => {
                 // spec: A64-ISA-31
                 state
@@ -314,35 +333,112 @@ impl RegisterJit {
                 let bit = u64::from(self.condition_holds(condition, state.rflags)?);
                 Some((state.regs[op.dst] & !0xff) | bit)
             }
-            RegisterOperand::MoveCondition { source, condition } => {
+            RegisterOperand::MoveCondition {
+                source,
+                condition,
+                dword,
+            } => {
                 // spec: A64-ISA-14
                 let bit = u64::from(self.condition_holds(condition, state.rflags)?);
-                Some(self.select(state.regs[op.dst], state.regs[source], bit)?)
+                let old = if dword {
+                    u64::from(state.regs[op.dst] as u32)
+                } else {
+                    state.regs[op.dst]
+                };
+                let chosen = self.select(old, state.regs[source], bit)?;
+                Some(if dword {
+                    u64::from(chosen as u32)
+                } else {
+                    chosen
+                })
             }
             RegisterOperand::Logic(operation, source) => {
                 // spec: A64-ISA-17 A64-ISA-23 A64-ISA-26
+                let rhs = alu_value(state, source);
                 let address = self.logic_entry(operation)?;
-                let result = self.call_leaf(address, state.regs[op.dst], state.regs[source]);
+                let result = self.call_leaf(address, state.regs[op.dst], rhs);
                 state.rflags = logic_flags(operation, state.rflags, result);
                 (!matches!(operation, RegisterLogic::Test | RegisterLogic::Test32))
                     .then_some(result)
             }
             RegisterOperand::Arithmetic(operation, source) => {
                 let lhs = state.regs[op.dst];
-                let rhs = state.regs[source];
-                let address = match operation {
-                    RegisterArithmetic::Add => self.add_entry(0)?,
-                    RegisterArithmetic::Add32 => self.add32_entry()?,
-                    RegisterArithmetic::Sub | RegisterArithmetic::Cmp => self.sub_entry()?,
-                    RegisterArithmetic::Sub32 | RegisterArithmetic::Cmp32 => self.sub32_entry()?,
+                let rhs = alu_value(state, source);
+                let result = if operation.carry_in() {
+                    let entry = self.carry_entry(operation)?;
+                    self.call_leaf3(entry, lhs, rhs, state.rflags & 1)
+                } else {
+                    let address = match operation {
+                        RegisterArithmetic::Add => self.add_entry(0)?,
+                        RegisterArithmetic::Add32 => self.add32_entry()?,
+                        RegisterArithmetic::Sub | RegisterArithmetic::Cmp => self.sub_entry()?,
+                        _ => self.sub32_entry()?,
+                    };
+                    self.call_leaf(address, lhs, rhs)
                 };
-                let result = self.call_leaf(address, lhs, rhs);
                 state.rflags = arithmetic_flags(operation, state.rflags, lhs, rhs, result);
-                (!matches!(
-                    operation,
-                    RegisterArithmetic::Cmp | RegisterArithmetic::Cmp32
-                ))
-                .then_some(result)
+                operation.writes_destination().then_some(result)
+            }
+            RegisterOperand::Extend { op, source, dword } => {
+                Some(self.extend(op, state.regs[source], dword)?)
+            }
+            RegisterOperand::Unary(unary, dword) => {
+                let lhs = state.regs[op.dst];
+                let result = self.unary(unary, lhs, dword)?;
+                state.rflags = unary_flags(unary, dword, state.rflags, lhs, result);
+                Some(result)
+            }
+            RegisterOperand::Shift {
+                op: shift,
+                count,
+                dword,
+            } => {
+                let raw = match count {
+                    ShiftCount::One => 1,
+                    ShiftCount::Immediate(imm) => u64::from(imm),
+                    ShiftCount::Cl => state.regs[1],
+                };
+                let masked = raw & if dword { 31 } else { 63 };
+                if masked == 0 {
+                    // A masked zero count leaves flags unchanged and still writes a 32-bit destination.
+                    dword.then_some(u64::from(state.regs[op.dst] as u32))
+                } else {
+                    let lhs = state.regs[op.dst];
+                    let result = self.shift(shift, lhs, masked, dword)?;
+                    state.rflags = shift_flags(shift, dword, state.rflags, lhs, result, masked);
+                    Some(result)
+                }
+            }
+            RegisterOperand::Multiply {
+                source,
+                immediate,
+                dword,
+            } => {
+                let left = if immediate.is_some() {
+                    state.regs[source]
+                } else {
+                    state.regs[op.dst]
+                };
+                let right = immediate.unwrap_or(state.regs[source]);
+                let result = self.multiply(left, right, dword)?;
+                state.rflags = multiply_flags(dword, state.rflags, left, right);
+                Some(result)
+            }
+            RegisterOperand::Exchange { source, dword } => {
+                let left = state.regs[op.dst];
+                let right = state.regs[source];
+                let (left, right) = if dword {
+                    (u64::from(left as u32), u64::from(right as u32))
+                } else {
+                    (left, right)
+                };
+                state.regs[source] = left;
+                Some(right)
+            }
+            RegisterOperand::ByteSwap { dword } => Some(self.byte_swap(state.regs[op.dst], dword)?),
+            RegisterOperand::Convert(convert) => {
+                self.convert(state, convert)?;
+                None
             }
         };
         if let Some(value) = value {
@@ -578,6 +674,228 @@ impl RegisterJit {
         Ok(result)
     }
 
+    fn carry_entry(&mut self, operation: RegisterArithmetic) -> Result<usize, String> {
+        let slot = match operation {
+            RegisterArithmetic::Adc => 0,
+            RegisterArithmetic::Adc32 => 1,
+            RegisterArithmetic::Sbb => 2,
+            _ => 3,
+        };
+        if let Some(address) = self.carry_entries[slot] {
+            return Ok(address);
+        }
+        let size = if operation.is_dword() {
+            Size::W
+        } else {
+            Size::X
+        };
+        let x0 = Reg::new(0);
+        let mut asm = Asm::new();
+        if matches!(
+            operation,
+            RegisterArithmetic::Adc | RegisterArithmetic::Adc32
+        ) {
+            asm.emit(encode::add(size, x0, x0, Reg::new(1), Shift::Lsl, 0));
+            asm.emit(encode::add(size, x0, x0, Reg::new(2), Shift::Lsl, 0));
+        } else {
+            asm.emit(encode::sub(size, x0, x0, Reg::new(1), Shift::Lsl, 0));
+            asm.emit(encode::sub(size, x0, x0, Reg::new(2), Shift::Lsl, 0));
+        }
+        let address = self.publish_leaf(asm)?;
+        self.carry_entries[slot] = Some(address);
+        Ok(address)
+    }
+
+    fn unary(&mut self, operation: UnaryOp, value: u64, dword: bool) -> Result<u64, String> {
+        match operation {
+            UnaryOp::Inc => {
+                let address = if dword {
+                    self.add32_entry()?
+                } else {
+                    self.add_entry(0)?
+                };
+                Ok(self.call_leaf(address, value, 1))
+            }
+            UnaryOp::Dec | UnaryOp::Neg => {
+                let address = if dword {
+                    self.sub32_entry()?
+                } else {
+                    self.sub_entry()?
+                };
+                let lhs = if matches!(operation, UnaryOp::Neg) {
+                    0
+                } else {
+                    value
+                };
+                let rhs = if matches!(operation, UnaryOp::Neg) {
+                    value
+                } else {
+                    1
+                };
+                Ok(self.call_leaf(address, lhs, rhs))
+            }
+            UnaryOp::Not => {
+                let slot = usize::from(!dword);
+                let address = if let Some(address) = self.unary_entries[slot] {
+                    address
+                } else {
+                    let size = if dword { Size::W } else { Size::X };
+                    let mut asm = Asm::new();
+                    asm.emit(encode::mvn(size, Reg::new(0), Reg::new(1)));
+                    let address = self.publish_leaf(asm)?;
+                    self.unary_entries[slot] = Some(address);
+                    address
+                };
+                Ok(self.call_leaf(address, 0, value))
+            }
+        }
+    }
+
+    fn shift(
+        &mut self,
+        operation: ShiftOp,
+        value: u64,
+        count: u64,
+        dword: bool,
+    ) -> Result<u64, String> {
+        let bits = if dword { 32 } else { 64 };
+        let (slot, amount) = match operation {
+            ShiftOp::Shl => (0, count),
+            ShiftOp::Shr => (1, count),
+            ShiftOp::Sar => (2, count),
+            ShiftOp::Ror => (3, count),
+            ShiftOp::Rol => (3, bits - count),
+        };
+        let slot = slot + if dword { 4 } else { 0 };
+        let address = if let Some(address) = self.shift_entries[slot] {
+            address
+        } else {
+            let size = if dword { Size::W } else { Size::X };
+            let mut asm = Asm::new();
+            asm.emit(match operation {
+                ShiftOp::Shl => {
+                    encode::shiftv(size, Shift::Lsl, Reg::new(0), Reg::new(0), Reg::new(1))
+                }
+                ShiftOp::Shr => {
+                    encode::shiftv(size, Shift::Lsr, Reg::new(0), Reg::new(0), Reg::new(1))
+                }
+                ShiftOp::Sar => {
+                    encode::shiftv(size, Shift::Asr, Reg::new(0), Reg::new(0), Reg::new(1))
+                }
+                ShiftOp::Rol | ShiftOp::Ror => {
+                    encode::rorv(size, Reg::new(0), Reg::new(0), Reg::new(1))
+                }
+            });
+            let address = self.publish_leaf(asm)?;
+            self.shift_entries[slot] = Some(address);
+            address
+        };
+        Ok(self.call_leaf(address, value, amount))
+    }
+
+    fn extend(&mut self, operation: ExtendOp, source: u64, dword: bool) -> Result<u64, String> {
+        let slot = match (operation, dword) {
+            (ExtendOp::Zero8, true) => 0,
+            (ExtendOp::Zero8, false) => 1,
+            (ExtendOp::Zero16, true) => 2,
+            (ExtendOp::Zero16, false) => 3,
+            (ExtendOp::Sign8, true) => 4,
+            (ExtendOp::Sign8, false) => 5,
+            (ExtendOp::Sign16, true) => 6,
+            (ExtendOp::Sign16, false) => 7,
+            (ExtendOp::Sign32, false) => 8,
+            (ExtendOp::Sign32, true) => return Err("32-bit MOVSXD is not admitted".into()),
+        };
+        let address = if let Some(address) = self.extend_entries[slot] {
+            address
+        } else {
+            let size = if dword { Size::W } else { Size::X };
+            let mut asm = Asm::new();
+            asm.emit(match operation {
+                ExtendOp::Zero8 => encode::ubfx(size, Reg::new(0), Reg::new(1), 0, 8),
+                ExtendOp::Zero16 => encode::ubfx(size, Reg::new(0), Reg::new(1), 0, 16),
+                ExtendOp::Sign8 => encode::sbfx(size, Reg::new(0), Reg::new(1), 0, 8),
+                ExtendOp::Sign16 => encode::sbfx(size, Reg::new(0), Reg::new(1), 0, 16),
+                ExtendOp::Sign32 => encode::sbfx(Size::X, Reg::new(0), Reg::new(1), 0, 32),
+            });
+            let address = self.publish_leaf(asm)?;
+            self.extend_entries[slot] = Some(address);
+            address
+        };
+        Ok(self.call_leaf(address, 0, source))
+    }
+
+    fn multiply(&mut self, left: u64, right: u64, dword: bool) -> Result<u64, String> {
+        let slot = usize::from(!dword);
+        let address = if let Some(address) = self.multiply_entries[slot] {
+            address
+        } else {
+            let size = if dword { Size::W } else { Size::X };
+            let mut asm = Asm::new();
+            asm.emit(encode::mul(size, Reg::new(0), Reg::new(0), Reg::new(1)));
+            let address = self.publish_leaf(asm)?;
+            self.multiply_entries[slot] = Some(address);
+            address
+        };
+        Ok(self.call_leaf(address, left, right))
+    }
+
+    fn byte_swap(&mut self, value: u64, dword: bool) -> Result<u64, String> {
+        let slot = usize::from(!dword);
+        let address = if let Some(address) = self.swap_entries[slot] {
+            address
+        } else {
+            let size = if dword { Size::W } else { Size::X };
+            let mut asm = Asm::new();
+            asm.emit(encode::rev(size, Reg::new(0), Reg::new(1)));
+            let address = self.publish_leaf(asm)?;
+            self.swap_entries[slot] = Some(address);
+            address
+        };
+        Ok(self.call_leaf(address, 0, value))
+    }
+
+    fn convert(&mut self, state: &mut ScalarState, operation: ConvertOp) -> Result<(), String> {
+        let slot = match operation {
+            ConvertOp::Cwde => 0,
+            ConvertOp::Cdqe => 1,
+            ConvertOp::Cdq => 2,
+            ConvertOp::Cqo => 3,
+        };
+        let address = if let Some(address) = self.convert_entries[slot] {
+            address
+        } else {
+            let mut asm = Asm::new();
+            asm.emit(match operation {
+                ConvertOp::Cwde => encode::sbfx(Size::W, Reg::new(0), Reg::new(1), 0, 16),
+                ConvertOp::Cdqe => encode::sbfx(Size::X, Reg::new(0), Reg::new(1), 0, 32),
+                ConvertOp::Cdq => encode::asr_imm(Size::W, Reg::new(0), Reg::new(1), 31),
+                ConvertOp::Cqo => encode::asr_imm(Size::X, Reg::new(0), Reg::new(1), 63),
+            });
+            let address = self.publish_leaf(asm)?;
+            self.convert_entries[slot] = Some(address);
+            address
+        };
+        match operation {
+            ConvertOp::Cwde | ConvertOp::Cdqe => {
+                state.regs[0] = self.call_leaf(address, 0, state.regs[0]);
+            }
+            ConvertOp::Cdq => {
+                state.regs[2] = self.call_leaf(address, 0, state.regs[0]);
+            }
+            ConvertOp::Cqo => {
+                state.regs[2] = self.call_leaf(address, 0, state.regs[0]);
+            }
+        }
+        Ok(())
+    }
+
+    fn call_leaf3(&self, address: usize, lhs: u64, rhs: u64, carry: u64) -> u64 {
+        // SAFETY: the leaf is live, synchronized and uses only argument registers.
+        let leaf: extern "C" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(address) };
+        leaf(lhs, rhs, carry)
+    }
+
     fn publish_leaf(&mut self, mut asm: Asm) -> Result<usize, String> {
         asm.emit(encode::ret(Reg::LR));
         let address = self
@@ -593,6 +911,13 @@ impl RegisterJit {
         // live cache. Each follows the C register ABI and touches no memory.
         let leaf: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(address) };
         leaf(lhs, rhs)
+    }
+}
+
+fn alu_value(state: &ScalarState, source: AluSource) -> u64 {
+    match source {
+        AluSource::Register(index) => state.regs[index],
+        AluSource::Immediate(value) => value,
     }
 }
 
@@ -632,14 +957,34 @@ fn arithmetic_flags(
     } else {
         (lhs, rhs, 1 << 63)
     };
+    let carry_in = u64::from(operation.carry_in() && previous & 1 != 0);
     let (carry, overflow) = match operation {
-        RegisterArithmetic::Add | RegisterArithmetic::Add32 => {
-            (result < lhs, (lhs ^ result) & (rhs ^ result))
+        RegisterArithmetic::Add
+        | RegisterArithmetic::Add32
+        | RegisterArithmetic::Adc
+        | RegisterArithmetic::Adc32 => {
+            let wide = u128::from(lhs) + u128::from(rhs) + u128::from(carry_in);
+            let mask = if operation.is_dword() {
+                u128::from(u32::MAX)
+            } else {
+                u128::from(u64::MAX)
+            };
+            let overflow = if operation.carry_in() {
+                !(lhs ^ rhs) & (lhs ^ result)
+            } else {
+                (lhs ^ result) & (rhs ^ result)
+            };
+            (wide > mask, overflow)
         }
         RegisterArithmetic::Sub
         | RegisterArithmetic::Sub32
+        | RegisterArithmetic::Sbb
+        | RegisterArithmetic::Sbb32
         | RegisterArithmetic::Cmp
-        | RegisterArithmetic::Cmp32 => (lhs < rhs, (lhs ^ result) & (lhs ^ rhs)),
+        | RegisterArithmetic::Cmp32 => (
+            u128::from(lhs) < u128::from(rhs) + u128::from(carry_in),
+            (lhs ^ result) & (lhs ^ rhs),
+        ),
     };
     (previous & !ARITHMETIC_FLAGS)
         | bit(carry, 0)
@@ -648,6 +993,119 @@ fn arithmetic_flags(
         | bit(result == 0, 6)
         | bit(result & sign != 0, 7)
         | bit(overflow & sign != 0, 11)
+}
+
+fn unary_flags(operation: UnaryOp, dword: bool, previous: u64, lhs: u64, result: u64) -> u64 {
+    match operation {
+        UnaryOp::Not => previous,
+        UnaryOp::Inc => {
+            let flags = arithmetic_flags(
+                if dword {
+                    RegisterArithmetic::Add32
+                } else {
+                    RegisterArithmetic::Add
+                },
+                previous,
+                lhs,
+                1,
+                result,
+            );
+            (flags & !1) | (previous & 1)
+        }
+        UnaryOp::Dec => {
+            let flags = arithmetic_flags(
+                if dword {
+                    RegisterArithmetic::Sub32
+                } else {
+                    RegisterArithmetic::Sub
+                },
+                previous,
+                lhs,
+                1,
+                result,
+            );
+            (flags & !1) | (previous & 1)
+        }
+        UnaryOp::Neg => arithmetic_flags(
+            if dword {
+                RegisterArithmetic::Sub32
+            } else {
+                RegisterArithmetic::Sub
+            },
+            previous,
+            0,
+            lhs,
+            result,
+        ),
+    }
+}
+
+fn shift_flags(
+    operation: ShiftOp,
+    dword: bool,
+    previous: u64,
+    lhs: u64,
+    result: u64,
+    count: u64,
+) -> u64 {
+    let bits = if dword { 32 } else { 64 };
+    let mask = if dword { u64::from(u32::MAX) } else { u64::MAX };
+    let lhs = lhs & mask;
+    let sign = 1 << (bits - 1);
+    let bit = |set, pos| u64::from(set) << pos;
+    match operation {
+        ShiftOp::Rol | ShiftOp::Ror => {
+            let carry = if matches!(operation, ShiftOp::Rol) {
+                result & 1
+            } else {
+                (result >> (bits - 1)) & 1
+            };
+            let mut flags = (previous & !1) | carry;
+            if count == 1 {
+                let overflow = if matches!(operation, ShiftOp::Rol) {
+                    ((result >> (bits - 1)) & 1) ^ carry
+                } else {
+                    ((result >> (bits - 1)) ^ (result >> (bits - 2))) & 1
+                };
+                flags = (flags & !(1 << 11)) | (overflow << 11);
+            }
+            flags
+        }
+        ShiftOp::Shl | ShiftOp::Shr | ShiftOp::Sar => {
+            let carry = match operation {
+                ShiftOp::Shl => (lhs >> (bits - count)) & 1,
+                ShiftOp::Shr | ShiftOp::Sar => (lhs >> (count - 1)) & 1,
+                _ => 0,
+            };
+            let mut defined = 0x0c5; // SF, ZF, PF and CF; AF and OF stay unless the count is 1.
+            let mut flags = carry
+                | bit((result as u8).count_ones() % 2 == 0, 2)
+                | bit(result & mask == 0, 6)
+                | bit(result & sign != 0, 7);
+            if count == 1 {
+                defined |= 1 << 11;
+                let overflow = match operation {
+                    ShiftOp::Shl => ((result & sign != 0) as u64) ^ carry,
+                    ShiftOp::Shr => (lhs & sign != 0) as u64,
+                    _ => 0,
+                };
+                flags |= overflow << 11;
+            }
+            (previous & !defined) | flags
+        }
+    }
+}
+
+fn multiply_flags(dword: bool, previous: u64, left: u64, right: u64) -> u64 {
+    let overflow = if dword {
+        i64::from(left as u32 as i32) * i64::from(right as u32 as i32)
+            != i64::from((left as u32).wrapping_mul(right as u32) as i32)
+    } else {
+        i128::from(left as i64) * i128::from(right as i64)
+            != i128::from((left as i64).wrapping_mul(right as i64))
+    };
+    let bits = u64::from(overflow);
+    (previous & !0x801) | bits | (bits << 11)
 }
 
 // spec: A64-ISA-17 A64-ISA-23
@@ -890,8 +1348,6 @@ mod tests {
             &[0x40, 0x0f, 0xb6, 0xc1], // redundant REX
             &[0x42, 0x0f, 0xb6, 0xc1], // redundant REX.X
             &[0x66, 0x0f, 0xb6, 0xc1], // 16-bit destination
-            &[0x48, 0x0f, 0xb6, 0xc1], // 64-bit destination
-            &[0x0f, 0xb7, 0xc1],       // word source
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap());
             assert_eq!(state, original);
@@ -1690,7 +2146,6 @@ mod tests {
             &[0x01, 0xe0],       // add eax, esp
             &[0x01, 0xc4],       // add esp, eax
             &[0x03, 0xc1],       // alternate add eax, ecx
-            &[0x83, 0xc0, 1],    // add eax, 1
             &[0x40, 0x01, 0xc8], // empty REX
             &[0x42, 0x01, 0xc8], // redundant REX.X
         ] {
@@ -1780,8 +2235,6 @@ mod tests {
             &[0x39, 0xc4],       // cmp esp, eax
             &[0x2b, 0xc1],       // alternate sub eax, ecx
             &[0x3b, 0xc1],       // alternate cmp eax, ecx
-            &[0x83, 0xe8, 1],    // sub eax, 1
-            &[0x83, 0xf8, 1],    // cmp eax, 1
             &[0x66, 0x29, 0xc8], // sub ax, cx
             &[0x40, 0x39, 0xc8], // redundant REX on cmp eax, ecx
         ] {
@@ -1846,15 +2299,14 @@ mod tests {
         state.rflags = 0x8d7;
         let before = state.clone();
         for bytes in [
-            &[0x48, 0x85, 0x01][..],   // test [rcx], rax
-            &[0x48, 0x31, 0x01],       // xor [rcx], rax
-            &[0x84, 0xc8],             // test al, cl
-            &[0x30, 0xc8],             // xor al, cl
-            &[0x48, 0x85, 0xe0],       // test rax, rsp
-            &[0x48, 0x31, 0xc4],       // xor rsp, rax
-            &[0x48, 0x33, 0xc1],       // alternate encoding xor rax, rcx
-            &[0x4a, 0x85, 0xc8],       // redundant REX.X
-            &[0x48, 0xa9, 1, 0, 0, 0], // test rax, 1
+            &[0x48, 0x85, 0x01][..], // test [rcx], rax
+            &[0x48, 0x31, 0x01],     // xor [rcx], rax
+            &[0x84, 0xc8],           // test al, cl
+            &[0x30, 0xc8],           // xor al, cl
+            &[0x48, 0x85, 0xe0],     // test rax, rsp
+            &[0x48, 0x31, 0xc4],     // xor rsp, rax
+            &[0x48, 0x33, 0xc1],     // alternate encoding xor rax, rcx
+            &[0x4a, 0x85, 0xc8],     // redundant REX.X
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -1943,8 +2395,6 @@ mod tests {
             &[0x48, 0x09, 0xc4],     // or rsp, rax
             &[0x48, 0x23, 0xc1],     // alternate and rax, rcx
             &[0x48, 0x0b, 0xc1],     // alternate or rax, rcx
-            &[0x48, 0x83, 0xe0, 1],  // and rax, 1
-            &[0x48, 0x83, 0xc8, 1],  // or rax, 1
             &[0x4a, 0x21, 0xc8],     // redundant REX.X
         ] {
             assert!(matches!(
@@ -2037,8 +2487,6 @@ mod tests {
             &[0x09, 0xc4],       // or esp, eax
             &[0x23, 0xc1],       // alternate and eax, ecx
             &[0x0b, 0xc1],       // alternate or eax, ecx
-            &[0x83, 0xe0, 1],    // and eax, 1
-            &[0x83, 0xc8, 1],    // or eax, 1
             &[0x66, 0x21, 0xc8], // and ax, cx
             &[0x40, 0x21, 0xc8], // redundant REX on and eax, ecx
             &[0x42, 0x21, 0xc8], // redundant REX.X on and eax, ecx
@@ -2124,15 +2572,13 @@ mod tests {
         state.regs[0] = 0xfedc_ba98_7654_3210;
         let before = state.clone();
         for bytes in [
-            &[0x85, 0x08][..],         // test [rax], ecx
-            &[0x31, 0x08],             // xor [rax], ecx
-            &[0x85, 0xe0],             // test eax, esp
-            &[0x31, 0xc4],             // xor esp, eax
-            &[0x33, 0xc1],             // alternate xor eax, ecx
-            &[0xf7, 0xc0, 1, 0, 0, 0], // test eax, 1
-            &[0x83, 0xf0, 1],          // xor eax, 1
-            &[0x66, 0x85, 0xc8],       // test ax, cx
-            &[0x40, 0x31, 0xc8],       // redundant REX on xor eax, ecx
+            &[0x85, 0x08][..],   // test [rax], ecx
+            &[0x31, 0x08],       // xor [rax], ecx
+            &[0x85, 0xe0],       // test eax, esp
+            &[0x31, 0xc4],       // xor esp, eax
+            &[0x33, 0xc1],       // alternate xor eax, ecx
+            &[0x66, 0x85, 0xc8], // test ax, cx
+            &[0x40, 0x31, 0xc8], // redundant REX on xor eax, ecx
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -2858,10 +3304,9 @@ mod tests {
             &[0x42, 0x0f, 0x92, 0xc0],                 // redundant REX.X on setb al
             &[0x0f, 0x90, 0xc4],                       // seto ah
             &[0x66, 0x0f, 0x9a, 0xc0],                 // redundant prefix on setp al
-            &[0x0f, 0x44, 0xc1],                       // cmove eax, ecx
             &[0x48, 0x0f, 0x44, 0xe1],                 // cmove rsp, rcx
             &[0x48, 0x0f, 0x44, 0xc4],                 // cmove rax, rsp
-            &[0x0f, 0x42, 0xc1],                       // cmovb eax, ecx
+            &[0x0f, 0x44, 0xc4],                       // cmove eax, esp
             &[0x4a, 0x0f, 0x44, 0xc1],                 // redundant REX.X on cmove rax, rcx
         ] {
             let mut reference = before.clone();
@@ -2877,6 +3322,123 @@ mod tests {
         assert!(!jit.step(&mut state, &[0x48, 0x0f, 0x44, 0x01]).unwrap()); // cmove rax, [rcx]
         assert_eq!(state, before);
         assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-14 A64-ISA-17 A64-ISA-19 A64-ISA-20 A64-ISA-23 A64-ISA-26 A64-ISA-29 A64-ISA-31 A64-ISA-33 A64-ISA-34
+    #[test]
+    fn native_register_integer_forms_match_the_scalar_step() {
+        let mut jit = RegisterJit::new().unwrap();
+        let cases: &[&[u8]] = &[
+            &[0x83, 0xc0, 1],                            // add eax, 1
+            &[0x48, 0x83, 0xc0, 0xff],                   // add rax, -1
+            &[0x81, 0xc1, 0x78, 0x56, 0x34, 0x12],       // add ecx, 0x12345678
+            &[0x48, 0x81, 0xc1, 0xff, 0xff, 0xff, 0x7f], // add rcx, 0x7fffffff
+            &[0x05, 0x02, 0, 0, 0],                      // add eax, 2
+            &[0x48, 0x2d, 0x03, 0, 0, 0],                // sub rax, 3
+            &[0x83, 0xf8, 7],                            // cmp eax, 7
+            &[0x48, 0x83, 0xf9, 0x80],                   // cmp rcx, -128
+            &[0x11, 0xc8],                               // adc eax, ecx
+            &[0x48, 0x19, 0xc8],                         // sbb rax, rcx
+            &[0x83, 0xd0, 1],                            // adc eax, 1
+            &[0x48, 0x83, 0xd8, 1],                      // sbb rax, 1
+            &[0x83, 0xe0, 0x0f],                         // and eax, 15
+            &[0x48, 0x83, 0xc8, 0x10],                   // or rax, 16
+            &[0x83, 0xf0, 0xaa],                         // xor eax, -86
+            &[0xf7, 0xc0, 0xff, 0, 0, 0],                // test eax, 255
+            &[0x48, 0xa9, 1, 0, 0, 0],                   // test rax, 1
+            &[0xff, 0xc0],                               // inc eax
+            &[0x48, 0xff, 0xc8],                         // dec rax
+            &[0xf7, 0xd0],                               // not eax
+            &[0x48, 0xf7, 0xd8],                         // neg rax
+            &[0xd1, 0xe0],                               // shl eax, 1
+            &[0x41, 0xd1, 0xe0],                         // shl r8d, 1
+            &[0x49, 0xd1, 0xe0],                         // shl r8, 1
+            &[0x41, 0x83, 0xc0, 1],                      // add r8d, 1
+            &[0x49, 0x83, 0xc0, 1],                      // add r8, 1
+            &[0x48, 0xd1, 0xe8],                         // shr rax, 1
+            &[0xc1, 0xf8, 4],                            // sar eax, 4
+            &[0x48, 0xc1, 0xc0, 7],                      // rol rax, 7
+            &[0xd3, 0xc8],                               // ror eax, cl
+            &[0x48, 0xc1, 0xe0, 32],                     // shl rax, 32
+            &[0xc1, 0xe0, 32],                           // shl eax, 32 masks to 0
+            &[0x0f, 0xb6, 0xc1],                         // movzx eax, cl
+            &[0x0f, 0xb7, 0xc1],                         // movzx eax, cx
+            &[0x48, 0x0f, 0xb6, 0xc1],                   // movzx rax, cl
+            &[0x0f, 0xbe, 0xc1],                         // movsx eax, cl
+            &[0x48, 0x0f, 0xbf, 0xc1],                   // movsx rax, cx
+            &[0x48, 0x63, 0xc1],                         // movsxd rax, ecx
+            &[0x98],                                     // cwde
+            &[0x48, 0x98],                               // cdqe
+            &[0x99],                                     // cdq
+            &[0x48, 0x99],                               // cqo
+            &[0x0f, 0xaf, 0xc1],                         // imul eax, ecx
+            &[0x48, 0x0f, 0xaf, 0xc1],                   // imul rax, rcx
+            &[0x6b, 0xc1, 0xfd],                         // imul eax, ecx, -3
+            &[0x69, 0xc1, 0x00, 0x00, 0x01, 0x00],       // imul eax, ecx, 65536
+            &[0x87, 0xc8],                               // xchg eax, ecx
+            &[0x91],                                     // xchg eax, ecx
+            &[0x48, 0x87, 0xc8],                         // xchg rax, rcx
+            &[0x0f, 0xc8],                               // bswap eax
+            &[0x48, 0x0f, 0xc9],                         // bswap rcx
+            &[0x0f, 0x44, 0xc1],                         // cmove eax, ecx
+            &[0x90],                                     // nop
+            &[0x0f, 0x1f, 0x00],                         // nop dword [rax]
+            &[0xf3, 0x90],                               // pause
+        ];
+        for bytes in cases {
+            for flags in [0x202, 0x203, 0x8d7, 0x246] {
+                let mut state = ScalarState::new(0x1_2345_6000);
+                state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64 * 0x11);
+                state.regs[0] = 0xffff_ffff_8000_00f3;
+                state.regs[1] = 0x1111_2222_0000_0021;
+                state.rflags = flags;
+                state.xmm[0] = [0x5a; 16];
+                state.mxcsr = 0x2041;
+                let mut scalar = state.clone();
+                scalar.step_scalar(bytes).unwrap();
+                assert!(
+                    jit.step(&mut state, bytes).unwrap(),
+                    "declined {bytes:02x?}"
+                );
+                assert_eq!(state, scalar, "mismatch {bytes:02x?} flags {flags:#x}");
+            }
+        }
+        // The low word is negative while the low dword is positive.
+        for bytes in [
+            &[0x48, 0x0f, 0xbf, 0xc1][..], // movsx rax, cx
+            &[0x48, 0x63, 0xc1],           // movsxd rax, ecx
+        ] {
+            let mut state = ScalarState::new(0x1_2345_6000);
+            state.regs[1] = 0x0000_0000_0000_8000;
+            let mut scalar = state.clone();
+            scalar.step_scalar(bytes).unwrap();
+            assert!(jit.step(&mut state, bytes).unwrap());
+            assert_eq!(state, scalar, "mismatch {bytes:02x?}");
+        }
+        assert_ne!(
+            jit.extend_entries[7].unwrap(),
+            jit.extend_entries[8].unwrap()
+        );
+        let mut state = ScalarState::new(0x1_2345_6000);
+        state.regs[0] = 0x1234_5678_9abc_def0;
+        let before = state.clone();
+        for bytes in [
+            &[0x83, 0xc4, 1][..],    // add esp, 1
+            &[0x48, 0x83, 0xc0][..], // truncated add rax, imm8
+            &[0x00, 0xc1],           // add cl, al
+            &[0xd1, 0xd0],           // rcl eax, 1
+            &[0x48, 0xf7, 0xe1],     // mul rcx
+            &[0x0f, 0xaf, 0x01],     // imul eax, [rcx]
+            &[0x0f, 0xbe, 0xc4],     // movsx eax, ah
+            &[0x66, 0x98],           // cbw
+            &[0x40, 0xff, 0xc0],     // redundant REX on inc eax
+            &[0x44, 0xd1, 0xe0],     // redundant REX.R on shl eax, 1
+            &[0x4c, 0xd1, 0xe0],     // redundant REX.WR on shl rax, 1
+            &[0xd1, 0xf0],           // sal eax, 1 alias of shl
+        ] {
+            assert!(!jit.step(&mut state, bytes).unwrap(), "{bytes:02x?}");
+            assert_eq!(state, before);
+        }
     }
 
     // spec: A64-ISA-31 EXEC-AMD64-54
