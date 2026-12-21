@@ -19,6 +19,10 @@ pub(crate) enum RegisterOperand {
     SetZero {
         invert: bool,
     },
+    MoveZero {
+        source: usize,
+        invert: bool,
+    },
 }
 
 pub(crate) struct RegisterStep {
@@ -61,6 +65,15 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         }
         Code::Cmp_rm64_r64 if insn.len() == 3 => {
             RegisterOperand::Arithmetic(RegisterArithmetic::Cmp, gpr_index(insn.op1_register())?)
+        }
+        Code::Cmove_r64_rm64 | Code::Cmovne_r64_rm64
+            if insn.len() == 4
+                && matches!(bytes.first().copied(), Some(0x48 | 0x49 | 0x4c | 0x4d)) =>
+        {
+            RegisterOperand::MoveZero {
+                source: gpr_index(insn.op1_register())?,
+                invert: insn.code() == Code::Cmovne_r64_rm64,
+            }
         }
         Code::Je_rel8_64 | Code::Jne_rel8_64 if insn.len() == 2 => {
             return Some(DecodedStep::JumpZero {

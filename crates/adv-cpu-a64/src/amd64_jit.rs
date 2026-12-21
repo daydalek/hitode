@@ -7,7 +7,7 @@ use adv_cpu_core::{
 use crate::{
     asm::Asm,
     cache::CodeCache,
-    encode::{self, Reg, Shift, Size},
+    encode::{self, Cond, Reg, Shift, Size},
     translate::front::amd64::{DecodedStep, RegisterArithmetic, RegisterOperand, decode_step},
 };
 
@@ -18,6 +18,7 @@ pub struct RegisterJit {
     add_entries: [Option<usize>; 4],
     sub_entry: Option<usize>,
     zero_condition_entry: Option<usize>,
+    select_entry: Option<usize>,
 }
 
 impl RegisterJit {
@@ -28,6 +29,7 @@ impl RegisterJit {
             add_entries: [None; 4],
             sub_entry: None,
             zero_condition_entry: None,
+            select_entry: None,
         })
     }
 
@@ -62,6 +64,10 @@ impl RegisterJit {
             RegisterOperand::SetZero { invert } => {
                 let bit = self.zero_condition(state.rflags, invert)?;
                 Some((state.regs[op.dst] & !0xff) | bit)
+            }
+            RegisterOperand::MoveZero { source, invert } => {
+                let bit = self.zero_condition(state.rflags, invert)?;
+                Some(self.select(state.regs[op.dst], state.regs[source], bit)?)
             }
             RegisterOperand::Arithmetic(operation, source) => {
                 let lhs = state.regs[op.dst];
@@ -124,6 +130,26 @@ impl RegisterJit {
         let address = self.publish_leaf(asm)?;
         self.zero_condition_entry = Some(address);
         Ok(address)
+    }
+
+    // spec: A64-ISA-14
+    fn select(&mut self, old: u64, source: u64, bit: u64) -> Result<u64, String> {
+        let address = if let Some(address) = self.select_entry {
+            address
+        } else {
+            let x0 = Reg::new(0);
+            let x1 = Reg::new(1);
+            let mut asm = Asm::new();
+            asm.emit(encode::cmp_imm(Size::X, Reg::new(2), 0, false));
+            asm.emit(encode::csel(Size::X, x0, x1, x0, Cond::Ne));
+            let address = self.publish_leaf(asm)?;
+            self.select_entry = Some(address);
+            address
+        };
+        // SAFETY: the synchronized leaf is live in this cache and uses only
+        // the three integer argument registers and the C result register.
+        let leaf: extern "C" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(address) };
+        Ok(leaf(old, source, bit))
     }
 
     fn immediate(&mut self, value: u64) -> Result<u64, String> {
@@ -496,7 +522,34 @@ mod tests {
         );
     }
 
-    // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-12 A64-ISA-13
+    // spec: A64-ISA-14
+    #[test]
+    fn native_conditional_moves_preserve_full_false_values_and_flags() {
+        let mut jit = RegisterJit::new().unwrap();
+        for (dst, src, invert, bytes) in [
+            (0, 1, false, [0x48, 0x0f, 0x44, 0xc1]), // cmove rax, rcx
+            (9, 10, true, [0x4d, 0x0f, 0x45, 0xca]), // cmovne r9, r10
+            (9, 9, false, [0x4d, 0x0f, 0x44, 0xc9]), // cmove r9, r9
+            (0, 0, true, [0x48, 0x0f, 0x45, 0xc0]),  // cmovne rax, rax
+        ] {
+            for zero in [false, true] {
+                let mut state = ScalarState::new(0x1_2345_0000);
+                state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_dea0 + i as u64);
+                state.regs[src] = 0xfedc_ba98_7654_3210;
+                state.rflags = 0x893 | (u64::from(zero) << 6);
+                state.xmm[0] = [0x5a; 16];
+                let expected = state.regs[if zero ^ invert { src } else { dst }];
+                let mut reference = state.clone();
+                reference.step_scalar(&bytes).unwrap();
+                assert!(jit.step(&mut state, &bytes).unwrap());
+                assert_eq!(state, reference);
+                assert_eq!(state.regs[dst], expected);
+            }
+        }
+        assert_eq!(jit.cache.used(), 6 * 4);
+    }
+
+    // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-12 A64-ISA-13 A64-ISA-14
     #[test]
     fn other_valid_scalar_forms_leave_the_native_slice_untouched() {
         let mut jit = RegisterJit::new().unwrap();
@@ -534,6 +587,11 @@ mod tests {
             &[0x0f, 0x84, 4, 0, 0, 0],             // je rel32
             &[0x0f, 0x85, 4, 0, 0, 0],             // jne rel32
             &[0x72, 4],                            // jb rel8
+            &[0x0f, 0x44, 0xc1],                   // cmove eax, ecx
+            &[0x48, 0x0f, 0x44, 0xe1],             // cmove rsp, rcx
+            &[0x48, 0x0f, 0x44, 0xc4],             // cmove rax, rsp
+            &[0x48, 0x0f, 0x42, 0xc1],             // cmovb rax, rcx
+            &[0x4a, 0x0f, 0x44, 0xc1],             // redundant REX.X on cmove rax, rcx
         ] {
             let mut reference = before.clone();
             reference.step_scalar(bytes).unwrap();
@@ -544,6 +602,7 @@ mod tests {
         assert!(!jit.step(&mut state, &[0x48, 0x29, 0x08]).unwrap()); // sub [rax], rcx
         assert!(!jit.step(&mut state, &[0x48, 0x39, 0x08]).unwrap()); // cmp [rax], rcx
         assert!(!jit.step(&mut state, &[0x0f, 0x94, 0x00]).unwrap()); // sete [rax]
+        assert!(!jit.step(&mut state, &[0x48, 0x0f, 0x44, 0x01]).unwrap()); // cmove rax, [rcx]
         assert_eq!(state, before);
         assert_eq!(jit.cache.used(), 0);
     }
