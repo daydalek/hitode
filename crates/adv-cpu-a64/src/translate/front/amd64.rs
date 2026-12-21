@@ -776,9 +776,7 @@ fn decode_register_integer(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option
 }
 
 fn decode_immediate_alu(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterOperand> {
-    let body = strip_operand_rex(bytes, false).or_else(|| strip_operand_rex(bytes, true))?;
-    let wide =
-        bytes.len() != body.len() && matches!(bytes.first(), Some(0x48 | 0x49 | 0x4c | 0x4d));
+    let (wide, body) = group_body(bytes)?;
     let (group, imm, imm_len) = match body {
         [0x83, modrm @ 0xc0..=0xff, imm] => (*modrm, i64::from(*imm as i8) as u64, 1),
         [0x81, modrm @ 0xc0..=0xff, a, b, c, d] => {
@@ -897,7 +895,7 @@ fn immediate_group(
 }
 
 fn decode_unary(_insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterOperand> {
-    let (wide, body) = operand_body(bytes)?;
+    let (wide, body) = group_body(bytes)?;
     let op = match body {
         [0xff, modrm] if modrm & 0xf8 == 0xc0 => UnaryOp::Inc,
         [0xff, modrm] if modrm & 0xf8 == 0xc8 => UnaryOp::Dec,
@@ -909,7 +907,8 @@ fn decode_unary(_insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterO
 }
 
 fn decode_shift(_insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterOperand> {
-    let (wide, body) = operand_body(bytes)?;
+    // Group 2 uses ModRM.reg as an opcode extension, so REX.R is never required.
+    let (wide, body) = group_body(bytes)?;
     let (modrm, count) = match body {
         [0xd1, modrm @ 0xc0..=0xff] => (*modrm, ShiftCount::One),
         [0xc1, modrm @ 0xc0..=0xff, imm] => (*modrm, ShiftCount::Immediate(*imm)),
@@ -919,7 +918,7 @@ fn decode_shift(_insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterO
     let op = match (modrm >> 3) & 7 {
         0 => ShiftOp::Rol,
         1 => ShiftOp::Ror,
-        4 | 6 => ShiftOp::Shl,
+        4 => ShiftOp::Shl,
         5 => ShiftOp::Shr,
         7 => ShiftOp::Sar,
         _ => return None,
@@ -1059,27 +1058,21 @@ fn decode_exchange_or_swap(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option
     }
 }
 
+fn group_body(bytes: &[u8]) -> Option<(bool, &[u8])> {
+    match bytes {
+        [0x48 | 0x49, rest @ ..] => Some((true, rest)),
+        [0x41, rest @ ..] => Some((false, rest)),
+        [first, ..] if *first < 0x40 || *first > 0x4f => Some((false, bytes)),
+        _ => None,
+    }
+}
+
 fn operand_body(bytes: &[u8]) -> Option<(bool, &[u8])> {
     match bytes {
         [0x48 | 0x49 | 0x4c | 0x4d, rest @ ..] => Some((true, rest)),
         [0x41 | 0x44 | 0x45, rest @ ..] => Some((false, rest)),
         [first, ..] if *first != 0x40 && (*first < 0x40 || *first > 0x4f) => Some((false, bytes)),
         _ => None,
-    }
-}
-
-fn strip_operand_rex(bytes: &[u8], wide: bool) -> Option<&[u8]> {
-    if wide {
-        match bytes {
-            [0x48 | 0x49 | 0x4c | 0x4d, rest @ ..] => Some(rest),
-            _ => None,
-        }
-    } else {
-        match bytes {
-            [0x41 | 0x44 | 0x45, rest @ ..] => Some(rest),
-            [first, ..] if *first != 0x40 && (*first < 0x40 || *first > 0x4f) => Some(bytes),
-            _ => None,
-        }
     }
 }
 

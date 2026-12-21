@@ -1072,14 +1072,8 @@ fn shift_flags(
         }
         ShiftOp::Shl | ShiftOp::Shr | ShiftOp::Sar => {
             let carry = match operation {
-                ShiftOp::Shl if count < bits => (lhs >> (bits - count)) & 1,
-                ShiftOp::Shl if count == bits => lhs & 1,
-                ShiftOp::Shr if count < bits => (lhs >> (count - 1)) & 1,
-                ShiftOp::Shr if count == bits => (lhs >> (bits - 1)) & 1,
-                ShiftOp::Sar if count < u64::from(bits) => {
-                    (sign_extend(lhs, bits as u32) >> (count - 1)) as u64 & 1
-                }
-                ShiftOp::Sar => u64::from(lhs & sign != 0),
+                ShiftOp::Shl => (lhs >> (bits - count)) & 1,
+                ShiftOp::Shr | ShiftOp::Sar => (lhs >> (count - 1)) & 1,
                 _ => 0,
             };
             let mut defined = 0x0c5; // SF, ZF, PF and CF; AF and OF stay unless the count is 1.
@@ -1111,11 +1105,6 @@ fn multiply_flags(dword: bool, previous: u64, left: u64, right: u64) -> u64 {
     };
     let bits = u64::from(overflow);
     (previous & !0x801) | bits | (bits << 11)
-}
-
-fn sign_extend(value: u64, bits: u32) -> i64 {
-    let shift = 64 - bits;
-    ((value << shift) as i64) >> shift
 }
 
 // spec: A64-ISA-17 A64-ISA-23
@@ -3361,6 +3350,8 @@ mod tests {
             &[0xf7, 0xd0],                               // not eax
             &[0x48, 0xf7, 0xd8],                         // neg rax
             &[0xd1, 0xe0],                               // shl eax, 1
+            &[0x41, 0xd1, 0xe0],                         // shl r8d, 1
+            &[0x49, 0xd1, 0xe0],                         // shl r8, 1
             &[0x48, 0xd1, 0xe8],                         // shr rax, 1
             &[0xc1, 0xf8, 4],                            // sar eax, 4
             &[0x48, 0xc1, 0xc0, 7],                      // rol rax, 7
@@ -3422,6 +3413,9 @@ mod tests {
             &[0x0f, 0xbe, 0xc4],     // movsx eax, ah
             &[0x66, 0x98],           // cbw
             &[0x40, 0xff, 0xc0],     // redundant REX on inc eax
+            &[0x44, 0xd1, 0xe0],     // redundant REX.R on shl eax, 1
+            &[0x4c, 0xd1, 0xe0],     // redundant REX.WR on shl rax, 1
+            &[0xd1, 0xf0],           // sal eax, 1 alias of shl
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap(), "{bytes:02x?}");
             assert_eq!(state, before);
