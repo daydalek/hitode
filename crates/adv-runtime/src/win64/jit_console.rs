@@ -92,22 +92,32 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
             }
             Some(StepOutcome::Native) => native_instructions += 1,
             Some(StepOutcome::CheckedRead(read)) => {
-                let mut value = [0; 8];
-                memory
-                    .read(read.address(), &mut value)
-                    .map_err(ScalarStepError::Read)
-                    .map_err(runtime_error)?;
-                read.commit(&mut state, u64::from_le_bytes(value))
-                    .map_err(runtime_error)?;
+                let value = read_guest(&memory, read.address(), read.width())?;
+                read.commit(&mut state, value).map_err(runtime_error)?;
                 checked_read_instructions += 1;
             }
             Some(StepOutcome::CheckedWrite(write)) => {
-                memory
-                    .write(write.address(), &write.value().to_le_bytes())
-                    .map_err(ScalarStepError::Write)
-                    .map_err(runtime_error)?;
+                write_guest(&mut memory, write.address(), write.value(), write.width())?;
                 write.commit(&mut state);
                 checked_write_instructions += 1;
+            }
+            Some(StepOutcome::CheckedModify(modify)) => {
+                let value = read_guest(&memory, modify.address(), modify.width())?;
+                let native = jit.as_mut().ok_or_else(|| {
+                    unsupported("AMD64 JIT memory step ran before the translator started")
+                })?;
+                match native
+                    .finish_modify(&mut state, modify, value)
+                    .map_err(io::Error::other)?
+                {
+                    Some(write) => {
+                        write_guest(&mut memory, write.address(), write.value(), write.width())?;
+                        write.commit(&mut state);
+                        checked_read_instructions += 1;
+                        checked_write_instructions += 1;
+                    }
+                    None => checked_read_instructions += 1,
+                }
             }
             None => {
                 let step = state.step(&mut memory).map_err(runtime_error)?;
@@ -136,6 +146,27 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
         checked_read_instructions,
         checked_write_instructions,
     ))
+}
+
+fn read_guest(memory: &GuestAddressSpace, address: u64, width: usize) -> io::Result<u64> {
+    let mut value = [0; 8];
+    memory
+        .read(address, &mut value[..width])
+        .map_err(ScalarStepError::Read)
+        .map_err(runtime_error)?;
+    Ok(u64::from_le_bytes(value))
+}
+
+fn write_guest(
+    memory: &mut GuestAddressSpace,
+    address: u64,
+    value: u64,
+    width: usize,
+) -> io::Result<()> {
+    memory
+        .write(address, &value.to_le_bytes()[..width])
+        .map_err(ScalarStepError::Write)
+        .map_err(runtime_error)
 }
 
 fn require_freestanding(image: &Pe64Image<'_>) -> io::Result<()> {
