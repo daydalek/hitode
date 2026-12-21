@@ -188,6 +188,11 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
+    // Engines reset all four D3D9 slots before drawing. Secondary slots
+    // are always unbound on this single-target device.
+    if (1..=3).contains(&index) && surface.is_null() {
+        return 0;
+    }
     if index != 0 || surface.is_null() {
         return INVALID;
     }

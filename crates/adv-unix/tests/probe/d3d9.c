@@ -109,6 +109,12 @@ int main(void)
         printf("created=%#lx\n", created);
         return 3;
     }
+    /* Reset unused slots without disturbing the primary back buffer. */
+    for (DWORD slot = 1; slot <= 3; ++slot)
+        if (IDirect3DDevice9_SetRenderTarget(device, slot, NULL) != D3D_OK) return 11;
+    if (IDirect3DDevice9_SetRenderTarget(device, 0, NULL) != D3DERR_INVALIDCALL) return 12;
+    if (IDirect3DDevice9_SetRenderTarget(device, 4, NULL) != D3DERR_INVALIDCALL) return 13;
+
     made = IDirect3DDevice9_CreateOffscreenPlainSurface(device, WIDTH, HEIGHT, D3DFMT_X8R8G8B8,
                                                         D3DPOOL_SYSTEMMEM, &surface, NULL);
     if (FAILED(made)) return 4;
