@@ -2236,6 +2236,29 @@ mod tests {
         assert_eq!(result.checked_write_instructions, 0);
     }
 
+    // spec: A64-ISA-32 EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_console_mov_imm32_zero_extends_the_guest_exit_code() {
+        let mut file = console_image();
+        put(&mut file, 0x200, &[0xb8, 0x49, 0, 0, 0, 0xc3]); // mov eax, 73; ret
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(73));
+        assert_eq!(result.outcome.instructions, 2);
+        assert_eq!(result.native_instructions, 1);
+    }
+
     // spec: EXEC-AMD64-17
     #[test]
     fn bounded_console_reports_only_completed_instructions_at_each_limit() {

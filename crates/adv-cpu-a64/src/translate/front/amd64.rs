@@ -48,6 +48,7 @@ pub(crate) enum RegisterOperand {
         shift: usize,
     },
     Immediate(u64),
+    Immediate32(u64),
     Copy32(usize),
     Copy64(usize),
     ZeroExtend8(usize),
@@ -217,6 +218,14 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             shift: insn.memory_index_scale().trailing_zeros() as usize,
         },
         Code::Mov_r64_imm64 => RegisterOperand::Immediate(insn.immediate64()),
+        Code::Mov_r32_imm32
+            if matches!(
+                bytes.get(..insn.len())?,
+                [0xb8..=0xbf, _, _, _, _] | [0x41, 0xb8..=0xbf, _, _, _, _]
+            ) =>
+        {
+            RegisterOperand::Immediate32(u64::from(insn.immediate32()))
+        }
         Code::Mov_rm32_r32
             if matches!(
                 bytes.get(..insn.len())?,
@@ -391,9 +400,9 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
     };
     let dst = match &operand {
         RegisterOperand::SetCondition { .. } => low_gpr_index(insn.op0_register())?,
-        RegisterOperand::Copy32(_) | RegisterOperand::ZeroExtend8(_) => {
-            dword_gpr_index(insn.op0_register())?
-        }
+        RegisterOperand::Copy32(_)
+        | RegisterOperand::ZeroExtend8(_)
+        | RegisterOperand::Immediate32(_) => dword_gpr_index(insn.op0_register())?,
         RegisterOperand::Arithmetic(operation, _) if operation.is_dword() => {
             dword_gpr_index(insn.op0_register())?
         }

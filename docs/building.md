@@ -81,7 +81,7 @@ a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
 
 On supported AArch64 hosts, the import-free headless console accepts an
-explicit `--backend jit` for register-immediate MOV, canonical nonstack 32-bit or
+explicit `--backend jit` for 32-bit or 64-bit register-immediate MOV, canonical nonstack 32-bit or
 64-bit register MOV, scaled LEA,
 byte-to-dword register MOVZX,
 canonical register ADD, SUB, CMP, TEST or XOR at 32 or 64 bits,
