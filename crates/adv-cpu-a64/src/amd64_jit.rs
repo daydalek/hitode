@@ -26,7 +26,7 @@ pub struct RegisterJit {
     zero_extend8_entry: Option<usize>,
     sub_entry: Option<usize>,
     sub32_entry: Option<usize>,
-    logic_entries: [Option<usize>; 5],
+    logic_entries: [Option<usize>; RegisterLogic::LEAF_COUNT],
     condition_entries: [Option<usize>; 2],
     select_entry: Option<usize>,
     move_single_entry: Option<usize>,
@@ -125,7 +125,7 @@ impl RegisterJit {
             zero_extend8_entry: None,
             sub_entry: None,
             sub32_entry: None,
-            logic_entries: [None; 5],
+            logic_entries: [None; RegisterLogic::LEAF_COUNT],
             condition_entries: [None; 2],
             select_entry: None,
             move_single_entry: None,
@@ -434,11 +434,7 @@ impl RegisterJit {
 
     fn logic_entry(&mut self, operation: RegisterLogic) -> Result<usize, String> {
         // AND and TEST compute the same result; only guest writeback differs.
-        let slot = if matches!(operation, RegisterLogic::And) {
-            RegisterLogic::Test as usize
-        } else {
-            operation as usize
-        };
+        let slot = operation.leaf_slot();
         if let Some(address) = self.logic_entries[slot] {
             return Ok(address);
         }
@@ -451,13 +447,14 @@ impl RegisterJit {
         };
         let mut asm = Asm::new();
         asm.emit(match operation {
-            RegisterLogic::Test | RegisterLogic::Test32 | RegisterLogic::And => {
-                encode::and(size, x0, x0, x1, Shift::Lsl, 0)
-            }
+            RegisterLogic::Test
+            | RegisterLogic::Test32
+            | RegisterLogic::And
+            | RegisterLogic::And32 => encode::and(size, x0, x0, x1, Shift::Lsl, 0),
             RegisterLogic::Xor | RegisterLogic::Xor32 => {
                 encode::eor(size, x0, x0, x1, Shift::Lsl, 0)
             }
-            RegisterLogic::Or => encode::orr(size, x0, x0, x1, Shift::Lsl, 0),
+            RegisterLogic::Or | RegisterLogic::Or32 => encode::orr(size, x0, x0, x1, Shift::Lsl, 0),
         });
         let address = self.publish_leaf(asm)?;
         self.logic_entries[slot] = Some(address);
@@ -1518,7 +1515,7 @@ mod tests {
         let mut jit = RegisterJit::new().unwrap();
         let mut test_state = ScalarState::new(0x1_2345_6000);
         assert!(jit.step(&mut test_state, &[0x48, 0x85, 0xc8]).unwrap());
-        let and_leaf = jit.logic_entries[RegisterLogic::Test as usize].unwrap();
+        let and_leaf = jit.logic_entries[RegisterLogic::Test.leaf_slot()].unwrap();
         let inputs = [
             (0, 0),
             (0x8000_0000_0000_0003, u64::MAX),
@@ -1570,7 +1567,7 @@ mod tests {
         );
         assert_eq!(
             jit.cache
-                .word(jit.logic_entries[RegisterLogic::Or as usize].unwrap()),
+                .word(jit.logic_entries[RegisterLogic::Or.leaf_slot()].unwrap()),
             encode::orr(Size::X, x0, x0, x1, Shift::Lsl, 0)
         );
         assert_eq!(jit.cache.used(), 16);
@@ -1592,9 +1589,106 @@ mod tests {
             &[0x48, 0x0b, 0xc1],     // alternate or rax, rcx
             &[0x48, 0x83, 0xe0, 1],  // and rax, 1
             &[0x48, 0x83, 0xc8, 1],  // or rax, 1
-            &[0x21, 0xc8],           // and eax, ecx
-            &[0x09, 0xc8],           // or eax, ecx
             &[0x4a, 0x21, 0xc8],     // redundant REX.X
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-23
+    #[test]
+    fn native_and_and_or32_use_low_width_flags_and_keep_undefined_af() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut test_state = ScalarState::new(0x1_2345_6000);
+        assert!(jit.step(&mut test_state, &[0x85, 0xc8]).unwrap());
+        let and_leaf = jit.logic_entries[RegisterLogic::Test32.leaf_slot()].unwrap();
+        let pairs: [(u32, u32); 7] = [
+            (0, 0),
+            (0x8000_0000, 0x8000_0000),
+            (0x8000_0000, 0x4000_0000),
+            (0x8000_0003, u32::MAX),
+            (0x100, 0x200),
+            (0x1234_5678, 0x1234_5679),
+            (3, 1),
+        ];
+        for opcode in [0x21, 0x09] {
+            for (dst, src, rex, modrm) in [
+                (0, 1, 0, 0xc8),
+                (9, 2, 0x41, 0xd1),
+                (3, 10, 0x44, 0xd3),
+                (9, 10, 0x45, 0xd1),
+                (0, 0, 0, 0xc0),
+                (12, 1, 0x41, 0xcc),
+                (0, 12, 0x44, 0xe0),
+                (12, 12, 0x45, 0xe4),
+            ] {
+                let bytes = [rex, opcode, modrm];
+                let code = &bytes[usize::from(rex == 0)..];
+                for (lhs, rhs) in pairs {
+                    for flags in [0xe83, 0xed7] {
+                        let mut state = ScalarState::new(0x1_2345_6000);
+                        state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_dd00 + i as u64);
+                        state.regs[dst] = 0xfedc_ba98_0000_0000 | u64::from(lhs);
+                        state.regs[src] = 0x9876_5432_0000_0000 | u64::from(rhs);
+                        state.rflags = flags;
+                        state.xmm[0] = [0x5a; 16];
+                        let want = if opcode == 0x21 {
+                            u64::from((state.regs[dst] as u32) & (state.regs[src] as u32))
+                        } else {
+                            u64::from((state.regs[dst] as u32) | (state.regs[src] as u32))
+                        };
+                        let mut scalar = state.clone();
+                        scalar.step_scalar(code).unwrap();
+                        assert!(jit.step(&mut state, code).unwrap());
+                        assert_eq!(state, scalar);
+                        assert_eq!(state.rflags & 0x10, flags & 0x10);
+                        assert_eq!(state.regs[dst], want);
+                    }
+                }
+            }
+        }
+        let x0 = Reg::new(0);
+        let x1 = Reg::new(1);
+        assert_eq!(jit.logic_entry(RegisterLogic::And32).unwrap(), and_leaf);
+        assert_eq!(
+            jit.cache.word(and_leaf),
+            encode::and(Size::W, x0, x0, x1, Shift::Lsl, 0)
+        );
+        assert_eq!(
+            jit.cache
+                .word(jit.logic_entries[RegisterLogic::Or32.leaf_slot()].unwrap()),
+            encode::orr(Size::W, x0, x0, x1, Shift::Lsl, 0)
+        );
+        assert_eq!(jit.cache.used(), 16);
+    }
+
+    // spec: A64-ISA-23
+    #[test]
+    fn native_and_and_or32_decline_unadmitted_forms() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_6000);
+        state.regs[0] = 0xfedc_ba98_7654_3210;
+        let before = state.clone();
+        for bytes in [
+            &[0x21, 0x08][..],   // and [rax], ecx
+            &[0x09, 0x08],       // or [rax], ecx
+            &[0x21, 0xe0],       // and eax, esp
+            &[0x09, 0xc4],       // or esp, eax
+            &[0x23, 0xc1],       // alternate and eax, ecx
+            &[0x0b, 0xc1],       // alternate or eax, ecx
+            &[0x83, 0xe0, 1],    // and eax, 1
+            &[0x83, 0xc8, 1],    // or eax, 1
+            &[0x66, 0x21, 0xc8], // and ax, cx
+            &[0x40, 0x21, 0xc8], // redundant REX on and eax, ecx
+            &[0x42, 0x21, 0xc8], // redundant REX.X on and eax, ecx
+            &[0x66, 0x09, 0xc8], // or ax, cx
+            &[0x40, 0x09, 0xc8], // redundant REX on or eax, ecx
+            &[0x42, 0x09, 0xc8], // redundant REX.X on or eax, ecx
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
@@ -1655,12 +1749,12 @@ mod tests {
         let x1 = Reg::new(1);
         assert_eq!(
             jit.cache
-                .word(jit.logic_entries[RegisterLogic::Test32 as usize].unwrap()),
+                .word(jit.logic_entries[RegisterLogic::Test32.leaf_slot()].unwrap()),
             encode::and(Size::W, x0, x0, x1, Shift::Lsl, 0)
         );
         assert_eq!(
             jit.cache
-                .word(jit.logic_entries[RegisterLogic::Xor32 as usize].unwrap()),
+                .word(jit.logic_entries[RegisterLogic::Xor32.leaf_slot()].unwrap()),
             encode::eor(Size::W, x0, x0, x1, Shift::Lsl, 0)
         );
         assert_eq!(jit.cache.used(), 16);
@@ -1812,7 +1906,7 @@ mod tests {
                 }
             }
         }
-        let address = jit.logic_entries[RegisterLogic::Xor as usize].unwrap();
+        let address = jit.logic_entries[RegisterLogic::Xor.leaf_slot()].unwrap();
         assert_eq!(
             jit.cache.word(address),
             encode::eor(
@@ -1824,7 +1918,7 @@ mod tests {
                 0
             )
         );
-        let and_leaf = jit.logic_entries[RegisterLogic::Test as usize].unwrap();
+        let and_leaf = jit.logic_entries[RegisterLogic::Test.leaf_slot()].unwrap();
         assert_eq!(jit.logic_entry(RegisterLogic::And).unwrap(), and_leaf);
         assert_eq!(
             jit.cache.word(and_leaf),
@@ -1837,7 +1931,7 @@ mod tests {
                 0
             )
         );
-        let or_leaf = jit.logic_entries[RegisterLogic::Or as usize].unwrap();
+        let or_leaf = jit.logic_entries[RegisterLogic::Or.leaf_slot()].unwrap();
         assert_eq!(jit.logic_entry(RegisterLogic::Or).unwrap(), or_leaf);
         assert_eq!(
             jit.cache.word(or_leaf),

@@ -25,11 +25,27 @@ pub(crate) enum RegisterLogic {
     Xor32,
     Or,
     And,
+    And32,
+    Or32,
 }
 
 impl RegisterLogic {
+    pub(crate) const LEAF_COUNT: usize = 6;
+
     pub(crate) const fn is_dword(self) -> bool {
-        matches!(self, Self::Test32 | Self::Xor32)
+        matches!(self, Self::Test32 | Self::Xor32 | Self::And32 | Self::Or32)
+    }
+
+    /// Cache slot for the generated leaf. AND shares the TEST leaf at each width.
+    pub(crate) const fn leaf_slot(self) -> usize {
+        match self {
+            Self::Test | Self::And => 0,
+            Self::Xor => 1,
+            Self::Test32 | Self::And32 => 2,
+            Self::Xor32 => 3,
+            Self::Or => 4,
+            Self::Or32 => 5,
+        }
     }
 }
 
@@ -295,16 +311,18 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         Code::Cmp_rm64_r64 if insn.len() == 3 => {
             RegisterOperand::Arithmetic(RegisterArithmetic::Cmp, gpr_index(insn.op1_register())?)
         }
-        Code::Test_rm32_r32 | Code::Xor_rm32_r32
+        Code::Test_rm32_r32 | Code::Xor_rm32_r32 | Code::And_rm32_r32 | Code::Or_rm32_r32
             if matches!(
                 bytes.get(..insn.len())?,
-                [0x85 | 0x31, 0xc0..=0xff] | [0x41 | 0x44 | 0x45, 0x85 | 0x31, 0xc0..=0xff]
+                [0x85 | 0x31 | 0x21 | 0x09, 0xc0..=0xff]
+                    | [0x41 | 0x44 | 0x45, 0x85 | 0x31 | 0x21 | 0x09, 0xc0..=0xff]
             ) =>
         {
-            let operation = if insn.code() == Code::Test_rm32_r32 {
-                RegisterLogic::Test32
-            } else {
-                RegisterLogic::Xor32
+            let operation = match insn.code() {
+                Code::Test_rm32_r32 => RegisterLogic::Test32,
+                Code::Xor_rm32_r32 => RegisterLogic::Xor32,
+                Code::And_rm32_r32 => RegisterLogic::And32,
+                _ => RegisterLogic::Or32,
             };
             RegisterOperand::Logic(operation, dword_gpr_index(insn.op1_register())?)
         }
