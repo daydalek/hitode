@@ -33,6 +33,11 @@ pub(crate) struct RegisterStep {
 
 pub(crate) enum DecodedStep {
     Register(RegisterStep),
+    MoveSingle {
+        dst: usize,
+        source: usize,
+        next_rip: u64,
+    },
     ReadQword {
         dst: usize,
         base: usize,
@@ -48,6 +53,19 @@ pub(crate) enum DecodedStep {
 
 pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
     let insn = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE).decode();
+    // F3 is the mandatory MOVSS prefix, not a repeat mode for this exact form.
+    if insn.code() == Code::Movss_xmm_xmmm32
+        && matches!(
+            bytes.get(..insn.len())?,
+            [0xf3, 0x0f, 0x10, 0xc0..=0xff] | [0xf3, 0x41 | 0x44 | 0x45, 0x0f, 0x10, 0xc0..=0xff]
+        )
+    {
+        return Some(DecodedStep::MoveSingle {
+            dst: xmm_index(insn.op0_register())?,
+            source: xmm_index(insn.op1_register())?,
+            next_rip: insn.next_ip(),
+        });
+    }
     if insn.segment_prefix() != Register::None
         || insn.has_lock_prefix()
         || insn.has_rep_prefix()
@@ -139,6 +157,12 @@ fn low_gpr_index(register: Register) -> Option<usize> {
         return None;
     }
     gpr_index(register.full_register())
+}
+
+fn xmm_index(register: Register) -> Option<usize> {
+    (Register::XMM0..=Register::XMM15)
+        .contains(&register)
+        .then(|| register.number())
 }
 
 fn gpr_index(register: Register) -> Option<usize> {

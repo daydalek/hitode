@@ -19,6 +19,7 @@ pub struct RegisterJit {
     sub_entry: Option<usize>,
     zero_condition_entry: Option<usize>,
     select_entry: Option<usize>,
+    move_single_entry: Option<usize>,
 }
 
 /// Completion of a generated register/control step, or a read for the runtime to finish.
@@ -56,6 +57,7 @@ impl RegisterJit {
             sub_entry: None,
             zero_condition_entry: None,
             select_entry: None,
+            move_single_entry: None,
         })
     }
 
@@ -86,6 +88,20 @@ impl RegisterJit {
     ) -> Result<StepOutcome, String> {
         let op = match decode_step(state.rip, bytes) {
             Some(DecodedStep::Register(op)) => op,
+            Some(DecodedStep::MoveSingle {
+                dst,
+                source,
+                next_rip,
+            }) => {
+                // spec: A64-ISA-16
+                let entry = self.move_single_entry()?;
+                let old = u64::from_le_bytes(state.xmm[dst][..8].try_into().unwrap());
+                let source = u64::from_le_bytes(state.xmm[source][..8].try_into().unwrap());
+                let low = self.call_leaf(entry, old, source);
+                state.xmm[dst][..8].copy_from_slice(&low.to_le_bytes());
+                state.rip = next_rip;
+                return Ok(StepOutcome::Native);
+            }
             Some(DecodedStep::ReadQword {
                 dst,
                 base,
@@ -213,6 +229,17 @@ impl RegisterJit {
         // the three integer argument registers and the C result register.
         let leaf: extern "C" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(address) };
         Ok(leaf(old, source, bit))
+    }
+
+    fn move_single_entry(&mut self) -> Result<usize, String> {
+        if let Some(address) = self.move_single_entry {
+            return Ok(address);
+        }
+        let mut asm = Asm::new();
+        asm.emit(encode::bfi(Size::X, Reg::new(0), Reg::new(1), 0, 32));
+        let address = self.publish_leaf(asm)?;
+        self.move_single_entry = Some(address);
+        Ok(address)
     }
 
     fn immediate(&mut self, value: u64) -> Result<u64, String> {
@@ -610,6 +637,64 @@ mod tests {
             }
         }
         assert_eq!(jit.cache.used(), 6 * 4);
+    }
+
+    // spec: A64-ISA-16
+    #[test]
+    fn native_movss_merges_exact_low_bits_and_preserves_the_rest_of_the_guest() {
+        let mut jit = RegisterJit::new().unwrap();
+        for (dst, source, bytes) in [
+            (0, 1, &[0xf3, 0x0f, 0x10, 0xc1][..]),     // xmm0, xmm1
+            (4, 12, &[0xf3, 0x41, 0x0f, 0x10, 0xe4]),  // xmm4, xmm12
+            (9, 2, &[0xf3, 0x44, 0x0f, 0x10, 0xca]),   // xmm9, xmm2
+            (9, 10, &[0xf3, 0x45, 0x0f, 0x10, 0xca]),  // xmm9, xmm10
+            (15, 15, &[0xf3, 0x45, 0x0f, 0x10, 0xff]), // xmm15, xmm15
+        ] {
+            for low in [0x8000_0000_u32, 0x7f80_1234, 0x0123_4567, 0xffff_ffff] {
+                let mut state = ScalarState::new(0x1_2345_6000);
+                state.xmm =
+                    std::array::from_fn(|xmm| std::array::from_fn(|byte| (xmm * 16 + byte) as u8));
+                state.xmm[source][..4].copy_from_slice(&low.to_le_bytes());
+                state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64);
+                state.gs_base = 0x1_4321_0000;
+                state.rflags = 0x8d7;
+                state.mxcsr = 0x2041;
+                let mut want_xmm = state.xmm[dst];
+                want_xmm[..4].copy_from_slice(&low.to_le_bytes());
+                let mut scalar = state.clone();
+                scalar.step_scalar(bytes).unwrap();
+                assert!(jit.step(&mut state, bytes).unwrap());
+                assert_eq!(state.xmm[dst], want_xmm);
+                assert_eq!(state, scalar);
+            }
+        }
+        assert_eq!(jit.cache.used(), 8); // one generated BFI + RET leaf
+    }
+
+    // spec: A64-ISA-16
+    #[test]
+    fn native_movss_declines_other_moves_and_encodings_without_mutation() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_6000);
+        state.xmm[0] = [0x42; 16];
+        state.xmm[1] = [0xc7; 16];
+        let before = state.clone();
+        for bytes in [
+            &[0xf3, 0x0f, 0x10, 0x01][..],   // memory source
+            &[0xf3, 0x0f, 0x11, 0x01],       // memory destination
+            &[0xf3, 0x0f, 0x11, 0xc1],       // alternate register encoding
+            &[0xf2, 0x0f, 0x10, 0xc1],       // MOVSD
+            &[0xc5, 0xfa, 0x10, 0xc1],       // VEX VMOVSS
+            &[0x65, 0xf3, 0x0f, 0x10, 0xc1], // segment prefix
+            &[0xf3, 0x42, 0x0f, 0x10, 0xc1], // redundant REX.X
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
     }
 
     // spec: A64-ISA-15
