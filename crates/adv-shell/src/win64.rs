@@ -4636,4 +4636,430 @@ mod tests {
         assert!(!dir.join("wide2.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-50
+    #[test]
+    fn builtin_crt_setjmp_longjmp_posix_fs_and_stat_thunks() {
+        let imports: &[(&str, &[&str])] = &[
+            ("vcruntime140.dll", &["_setjmp", "longjmp"]),
+            (
+                "ucrtbase.dll",
+                &[
+                    "_mkdir",
+                    "_chdir",
+                    "_getcwd",
+                    "_fullpath",
+                    "_wfopen",
+                    "fputs",
+                    "_fileno",
+                    "_isatty",
+                    "_fstat64",
+                    "fclose",
+                    "_stat64",
+                    "_access",
+                    "_unlink",
+                    "_rmdir",
+                ],
+            ),
+        ];
+        // Slots: 0:_setjmp 1:longjmp 2:_mkdir 3:_chdir 4:_getcwd 5:_fullpath
+        // 6:_wfopen 7:fputs 8:_fileno 9:_isatty 10:_fstat64 11:fclose
+        // 12:_stat64 13:_access 14:_unlink 15:_rmdir
+        let mut exe = multi_import_exe(imports, |s| {
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x48, 0x83, 0xec, 0x48]); // sub rsp, 0x48
+            code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+            // 1. _setjmp + longjmp(42) restores r12 (0x55) and xmm6 ([0x2600]) (+10)
+            code.extend_from_slice(&[0x41, 0xbc, 0x55, 0, 0, 0]); // mov r12d, 0x55
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2600); // &0x1122334455667788
+            code.extend_from_slice(&[0xf3, 0x0f, 0x7e, 0x30]); // movq xmm6, [rax]
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000); // rcx = jmp_buf
+            code.extend_from_slice(&[0x48, 0x89, 0xe2]); // mov rdx, rsp
+            emit_call_rva(&mut code, s[0]); // _setjmp
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]); // test eax, eax; jnz after_jmp1
+            let j1_patch = code.len() - 1;
+            code.extend_from_slice(&[0x41, 0xbc, 0x99, 0, 0, 0]); // clobber r12
+            code.extend_from_slice(&[0x66, 0x0f, 0x57, 0xf6]); // xorpd xmm6, xmm6
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000); // rcx = jmp_buf
+            code.extend_from_slice(&[0xba, 42, 0, 0, 0]); // edx = 42
+            emit_call_rva(&mut code, s[1]); // longjmp
+            code[j1_patch] = (code.len() - (j1_patch + 1)) as u8;
+            // after_jmp1: check eax == 42, r12 == 0x55, xmm6 == [0x2600]
+            code.extend_from_slice(&[0x83, 0xf8, 42, 0x75, 0]);
+            let c1a = code.len() - 1;
+            code.extend_from_slice(&[0x41, 0x83, 0xfc, 0x55, 0x75, 0]);
+            let c1b = code.len() - 1;
+            code.extend_from_slice(&[0x66, 0x48, 0x0f, 0x7e, 0xf0]); // movq rax, xmm6
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2600);
+            code.extend_from_slice(&[0x48, 0x3b, 0x01, 0x75, 3, 0x83, 0xc3, 10]);
+            code[c1b] = (code.len() - (c1b + 1)) as u8;
+            code[c1a] = (code.len() - (c1a + 1)) as u8;
+
+            // 2. _setjmp + longjmp(0) maps return value 0 -> 1 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000);
+            code.extend_from_slice(&[0x48, 0x89, 0xe2]);
+            emit_call_rva(&mut code, s[0]); // _setjmp
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]);
+            let j2_patch = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000);
+            code.extend_from_slice(&[0x31, 0xd2]); // edx = 0
+            emit_call_rva(&mut code, s[1]); // longjmp(buf, 0)
+            code[j2_patch] = (code.len() - (j2_patch + 1)) as u8;
+            code.extend_from_slice(&[0x83, 0xf8, 1, 0x75, 3, 0x83, 0xc3, 10]);
+
+            // 3. _mkdir("sub") == 0, _chdir("sub") == 0, _getcwd -> "C:\\sub" (buf[3]=='s') (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2608); // "sub"
+            emit_call_rva(&mut code, s[2]); // _mkdir
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]);
+            let c3a = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2608); // "sub"
+            emit_call_rva(&mut code, s[3]); // _chdir
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]);
+            let c3b = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3100); // buf
+            code.extend_from_slice(&[0xba, 32, 0, 0, 0]);
+            emit_call_rva(&mut code, s[4]); // _getcwd
+            code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x74, 9]);
+            code.extend_from_slice(&[0x80, 0x78, 3, b's', 0x75, 3, 0x83, 0xc3, 10]);
+            code[c3b] = (code.len() - (c3b + 1)) as u8;
+            code[c3a] = (code.len() - (c3a + 1)) as u8;
+
+            // 4. _fullpath(buf, "a.txt", 32) -> "C:\\sub\\a.txt" (buf[7]=='a') (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3100);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2610); // "a.txt"
+            code.extend_from_slice(&[0x41, 0xb8, 32, 0, 0, 0]);
+            emit_call_rva(&mut code, s[5]); // _fullpath
+            code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x74, 9]);
+            code.extend_from_slice(&[0x80, 0x78, 7, b'a', 0x75, 3, 0x83, 0xc3, 10]);
+
+            // 5. _wfopen(L"a.txt", L"wb+") + fputs("hello", fp) + _fileno>=3 + _isatty(fd)==0 + _isatty(1)==1 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2618); // L"a.txt"
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2628); // L"wb+"
+            emit_call_rva(&mut code, s[6]); // _wfopen
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // fp
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2634); // "hello"
+            code.extend_from_slice(&[0x48, 0x8b, 0x54, 0x24, 0x20]);
+            emit_call_rva(&mut code, s[7]); // fputs
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+            emit_call_rva(&mut code, s[8]); // _fileno
+            code.extend_from_slice(&[0x89, 0x44, 0x24, 0x28]); // fd
+            code.extend_from_slice(&[0x83, 0xf8, 3, 0x7c, 0]);
+            let c5a = code.len() - 1;
+            code.extend_from_slice(&[0x89, 0xc1]); // ecx = fd
+            emit_call_rva(&mut code, s[9]); // _isatty(fd) -> 0
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]);
+            let c5b = code.len() - 1;
+            code.extend_from_slice(&[0xb9, 1, 0, 0, 0]);
+            emit_call_rva(&mut code, s[9]); // _isatty(1) -> 1
+            code.extend_from_slice(&[0x83, 0xf8, 1, 0x75, 3, 0x83, 0xc3, 10]);
+            code[c5b] = (code.len() - (c5b + 1)) as u8;
+            code[c5a] = (code.len() - (c5a + 1)) as u8;
+
+            // 6. _fstat64(fd, &st@0x3140) == 0 with st_size(+24) == 5 & S_IFREG, then fclose(fp) (+10)
+            code.extend_from_slice(&[0x8b, 0x4c, 0x24, 0x28]); // ecx = fd
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3140); // &st
+            emit_call_rva(&mut code, s[10]); // _fstat64
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]);
+            let c6a = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3140);
+            code.extend_from_slice(&[0x48, 0x83, 0x78, 24, 5, 0x75, 0]);
+            let c6b = code.len() - 1;
+            code.extend_from_slice(&[0x66, 0xf7, 0x40, 6, 0x00, 0x80, 0x74, 3, 0x83, 0xc3, 10]);
+            code[c6b] = (code.len() - (c6b + 1)) as u8;
+            code[c6a] = (code.len() - (c6a + 1)) as u8;
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+            emit_call_rva(&mut code, s[11]); // fclose
+
+            // 7. _stat64("a.txt", &st) == 0 (size==5) && _access("a.txt",0)==0 && _unlink("a.txt")==0 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2610); // "a.txt"
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3140);
+            emit_call_rva(&mut code, s[12]); // _stat64
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]);
+            let c7a = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2610);
+            code.extend_from_slice(&[0x31, 0xd2]); // mode = 0
+            emit_call_rva(&mut code, s[13]); // _access
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]);
+            let c7b = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2610);
+            emit_call_rva(&mut code, s[14]); // _unlink
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 3, 0x83, 0xc3, 10]);
+            code[c7b] = (code.len() - (c7b + 1)) as u8;
+            code[c7a] = (code.len() - (c7a + 1)) as u8;
+
+            // 8. _chdir("..") == 0 && _rmdir("sub") == 0 && _access("../../escape", 0) == -1 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x263c); // ".."
+            emit_call_rva(&mut code, s[3]); // _chdir
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]);
+            let c8a = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2608); // "sub"
+            emit_call_rva(&mut code, s[15]); // _rmdir
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]);
+            let c8b = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2640); // "../../escape"
+            code.extend_from_slice(&[0x31, 0xd2]);
+            emit_call_rva(&mut code, s[13]); // _access -> -1
+            code.extend_from_slice(&[0x83, 0xf8, 0xff, 0x75, 3, 0x83, 0xc3, 10]);
+            code[c8b] = (code.len() - (c8b + 1)) as u8;
+            code[c8a] = (code.len() - (c8a + 1)) as u8;
+
+            code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+            code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x48, 0xc3]);
+            code
+        });
+        let wbytes = |s: &str| -> Vec<u8> {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        put(&mut exe, 0xc00, &0x1122_3344_5566_7788_u64.to_le_bytes());
+        put(&mut exe, 0xc08, b"sub\0");
+        put(&mut exe, 0xc10, b"a.txt\0");
+        put(&mut exe, 0xc18, &wbytes("a.txt"));
+        put(&mut exe, 0xc28, &wbytes("wb+"));
+        put(&mut exe, 0xc34, b"hello\0");
+        put(&mut exe, 0xc3c, b"..\0");
+        put(&mut exe, 0xc40, b"../../escape\0");
+
+        let dir = temp_dir("crt-setjmp-posix");
+        let exe_path = dir.join("crt_setjmp_posix.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(80));
+        assert!(!dir.join("sub").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-51
+    #[test]
+    fn builtin_crt_strtok_strerror_wide_numbers_and_swscanf_thunks() {
+        let imports: &[(&str, &[&str])] = &[(
+            "ucrtbase.dll",
+            &[
+                "strtok",
+                "strtok_s",
+                "wcstok_s",
+                "strerror",
+                "strerror_s",
+                "perror",
+                "_wtoi",
+                "wcstol",
+                "wcstoul",
+                "wcstod",
+                "wcstof",
+                "swscanf",
+                "__stdio_common_vswscanf",
+                "strcmp",
+            ],
+        )];
+        // Slots: 0:strtok 1:strtok_s 2:wcstok_s 3:strerror 4:strerror_s 5:perror
+        // 6:_wtoi 7:wcstol 8:wcstoul 9:wcstod 10:wcstof 11:swscanf
+        // 12:__stdio_common_vswscanf 13:strcmp
+        let mut exe = multi_import_exe(imports, |s| {
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x48, 0x83, 0xec, 0x58]); // sub rsp, 0x58
+            code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+            // 1. strtok("a,b;c"@0x3000, ",;") -> "a", "b", "c", NULL (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2600); // ",;"
+            emit_call_rva(&mut code, s[0]);
+            code.extend_from_slice(&[0x80, 0x38, b'a', 0x75, 0]);
+            let c1a = code.len() - 1;
+            code.extend_from_slice(&[0x31, 0xc9]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2600);
+            emit_call_rva(&mut code, s[0]);
+            code.extend_from_slice(&[0x80, 0x38, b'b', 0x75, 0]);
+            let c1b = code.len() - 1;
+            code.extend_from_slice(&[0x31, 0xc9]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2600);
+            emit_call_rva(&mut code, s[0]);
+            code.extend_from_slice(&[0x80, 0x38, b'c', 0x75, 0]);
+            let c1c = code.len() - 1;
+            code.extend_from_slice(&[0x31, 0xc9]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2600);
+            emit_call_rva(&mut code, s[0]);
+            code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x75, 3, 0x83, 0xc3, 10]);
+            code[c1c] = (code.len() - (c1c + 1)) as u8;
+            code[c1b] = (code.len() - (c1b + 1)) as u8;
+            code[c1a] = (code.len() - (c1a + 1)) as u8;
+
+            // 2. strtok_s("x:y"@0x3010, ":", &ctx@0x3020) -> "x", "y", NULL (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3010);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2604); // ":"
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x3020);
+            emit_call_rva(&mut code, s[1]);
+            code.extend_from_slice(&[0x80, 0x38, b'x', 0x75, 0]);
+            let c2a = code.len() - 1;
+            code.extend_from_slice(&[0x31, 0xc9]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2604);
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x3020);
+            emit_call_rva(&mut code, s[1]);
+            code.extend_from_slice(&[0x80, 0x38, b'y', 0x75, 0]);
+            let c2b = code.len() - 1;
+            code.extend_from_slice(&[0x31, 0xc9]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2604);
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x3020);
+            emit_call_rva(&mut code, s[1]);
+            code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x75, 3, 0x83, 0xc3, 10]);
+            code[c2b] = (code.len() - (c2b + 1)) as u8;
+            code[c2a] = (code.len() - (c2a + 1)) as u8;
+
+            // 3. wcstok_s(L"p/q"@0x3030, L"/", &wctx@0x3040) -> L"p", L"q", NULL (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3030);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2608); // L"/"
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x3040);
+            emit_call_rva(&mut code, s[2]);
+            code.extend_from_slice(&[0x66, 0x83, 0x38, b'p', 0x75, 0]);
+            let c3a = code.len() - 1;
+            code.extend_from_slice(&[0x31, 0xc9]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2608);
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x3040);
+            emit_call_rva(&mut code, s[2]);
+            code.extend_from_slice(&[0x66, 0x83, 0x38, b'q', 0x75, 0]);
+            let c3b = code.len() - 1;
+            code.extend_from_slice(&[0x31, 0xc9]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2608);
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x3040);
+            emit_call_rva(&mut code, s[2]);
+            code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x75, 3, 0x83, 0xc3, 10]);
+            code[c3b] = (code.len() - (c3b + 1)) as u8;
+            code[c3a] = (code.len() - (c3a + 1)) as u8;
+
+            // 4. strerror(2) matches strerror_s(buf@0x3050, 48, 2) + perror("tag") (+10)
+            code.extend_from_slice(&[0xb9, 2, 0, 0, 0]);
+            emit_call_rva(&mut code, s[3]); // strerror(2)
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x30]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3050);
+            code.extend_from_slice(&[0xba, 48, 0, 0, 0, 0x41, 0xb8, 2, 0, 0, 0]);
+            emit_call_rva(&mut code, s[4]); // strerror_s
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0]);
+            let c4a = code.len() - 1;
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3050);
+            emit_call_rva(&mut code, s[13]); // strcmp
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 3, 0x83, 0xc3, 10]);
+            code[c4a] = (code.len() - (c4a + 1)) as u8;
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2610); // "tag"
+            emit_call_rva(&mut code, s[5]); // perror
+
+            // 5. _wtoi(L" -15") + wcstol(L"0x2aZ", &end, 0) + wcstoul(L"100", 0, 10) == 127 & *end=='Z' (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2618); // L" -15"
+            emit_call_rva(&mut code, s[6]); // _wtoi -> -15
+            code.extend_from_slice(&[0x89, 0x44, 0x24, 0x38]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2628); // L"0x2aZ"
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3080); // &end
+            code.extend_from_slice(&[0x45, 0x31, 0xc0]); // base=0
+            emit_call_rva(&mut code, s[7]); // wcstol -> 42
+            code.extend_from_slice(&[0x01, 0x44, 0x24, 0x38]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2638); // L"100"
+            code.extend_from_slice(&[0x31, 0xd2, 0x41, 0xb8, 10, 0, 0, 0]);
+            emit_call_rva(&mut code, s[8]); // wcstoul -> 100
+            code.extend_from_slice(&[0x03, 0x44, 0x24, 0x38]); // 127
+            code.extend_from_slice(&[0x83, 0xf8, 127, 0x75, 0]);
+            let c5a = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3080);
+            code.extend_from_slice(&[0x48, 0x8b, 0x00]);
+            code.extend_from_slice(&[0x66, 0x83, 0x38, b'Z', 0x75, 3, 0x83, 0xc3, 10]);
+            code[c5a] = (code.len() - (c5a + 1)) as u8;
+
+            // 6. wcstod(L"-3.5Z", &end) == -3.5 & wcstof(L"1.25", 0) == 1.25f (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2644); // L"-3.5Z"
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3080);
+            emit_call_rva(&mut code, s[9]); // wcstod
+            code.extend_from_slice(&[0xf2, 0x0f, 0x11, 0x44, 0x24, 0x40]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x40]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2660); // &-3.5_f64
+            code.extend_from_slice(&[0x48, 0x3b, 0x01, 0x75, 0]);
+            let c6a = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2654); // L"1.25"
+            code.extend_from_slice(&[0x31, 0xd2]);
+            emit_call_rva(&mut code, s[10]); // wcstof
+            code.extend_from_slice(&[0xf3, 0x0f, 0x11, 0x44, 0x24, 0x40]);
+            code.extend_from_slice(&[0x8b, 0x44, 0x24, 0x40]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2668); // &1.25_f32
+            code.extend_from_slice(&[0x3b, 0x01, 0x75, 3, 0x83, 0xc3, 10]);
+            code[c6a] = (code.len() - (c6a + 1)) as u8;
+
+            // 7. swscanf(L"k=-7 h=0x10 w=ab", L"k=%d h=%i w=%2ls", &v1, &v2, wbuf) == 3 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2670); // input
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2698); // fmt
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x3090); // &v1
+            emit_lea_reg_rva(&mut code, 0x4c, 0x0d, 0x3094); // &v2
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x30a0); // wbuf
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+            emit_call_rva(&mut code, s[11]); // swscanf -> 3
+            code.extend_from_slice(&[0x83, 0xf8, 3, 0x75, 0]);
+            let c7a = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3090);
+            code.extend_from_slice(&[0x83, 0x38, 0xf9, 0x75, 0]); // cmp [rax], -7
+            let c7b = code.len() - 1;
+            code.extend_from_slice(&[0x83, 0x78, 4, 0x10, 0x75, 0]); // cmp [rax+4], 0x10
+            let c7c = code.len() - 1;
+            code.extend_from_slice(&[0x66, 0x83, 0x78, 0x10, b'a', 0x75, 3, 0x83, 0xc3, 10]);
+            code[c7c] = (code.len() - (c7c + 1)) as u8;
+            code[c7b] = (code.len() - (c7b + 1)) as u8;
+            code[c7a] = (code.len() - (c7a + 1)) as u8;
+
+            // 8. __stdio_common_vswscanf(0, L"88", 2, L"%d", 0, &[&v3]) == 1 & v3 == 88 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3098); // &v3
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x30c0); // va_list
+            code.extend_from_slice(&[0x48, 0x89, 0x01]);
+            code.extend_from_slice(&[0x31, 0xc9]); // options=0
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x26c0); // L"88"
+            code.extend_from_slice(&[0x41, 0xb8, 2, 0, 0, 0]); // cap=2
+            emit_lea_reg_rva(&mut code, 0x4c, 0x0d, 0x26c8); // L"%d"
+            code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // locale=0
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x30c0);
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x28]); // va_list
+            emit_call_rva(&mut code, s[12]); // __stdio_common_vswscanf -> 1
+            code.extend_from_slice(&[0x83, 0xf8, 1, 0x75, 0]);
+            let c8a = code.len() - 1;
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3098);
+            code.extend_from_slice(&[0x83, 0x38, 88, 0x75, 3, 0x83, 0xc3, 10]);
+            code[c8a] = (code.len() - (c8a + 1)) as u8;
+
+            code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+            code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x58, 0xc3]);
+            code
+        });
+        let wbytes = |s: &str| -> Vec<u8> {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        put(&mut exe, 0xc00, b",;\0");
+        put(&mut exe, 0xc04, b":\0");
+        put(&mut exe, 0xc08, &wbytes("/"));
+        put(&mut exe, 0xc10, b"tag\0");
+        put(&mut exe, 0xc18, &wbytes(" -15"));
+        put(&mut exe, 0xc28, &wbytes("0x2aZ"));
+        put(&mut exe, 0xc38, &wbytes("100"));
+        put(&mut exe, 0xc44, &wbytes("-3.5Z"));
+        put(&mut exe, 0xc54, &wbytes("1.25"));
+        put(&mut exe, 0xc60, &(-3.5_f64).to_bits().to_le_bytes());
+        put(&mut exe, 0xc68, &1.25_f32.to_bits().to_le_bytes());
+        put(&mut exe, 0xc70, &wbytes("k=-7 h=0x10 w=ab"));
+        put(&mut exe, 0xc98, &wbytes("k=%d h=%i w=%2ls"));
+        put(&mut exe, 0xcc0, &wbytes("88"));
+        put(&mut exe, 0xcc8, &wbytes("%d"));
+        // Mutable token buffers in .data (raw 0xe00 -> RVA 0x3000)
+        put(&mut exe, 0xe00, b"a,b;c\0");
+        put(&mut exe, 0xe10, b"x:y\0");
+        put(&mut exe, 0xe30, &wbytes("p/q"));
+
+        let dir = temp_dir("crt-strtok-swscanf");
+        let exe_path = dir.join("crt_strtok_swscanf.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(80));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

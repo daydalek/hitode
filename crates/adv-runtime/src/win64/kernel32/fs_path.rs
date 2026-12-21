@@ -1018,7 +1018,7 @@ fn win32_wildcard_match(pattern: &str, text: &str) -> bool {
     pi == pat.len()
 }
 
-fn format_virtual_path(parts: &[String]) -> String {
+pub(super) fn format_virtual_path(parts: &[String]) -> String {
     if parts.is_empty() {
         "C:\\".to_string()
     } else {

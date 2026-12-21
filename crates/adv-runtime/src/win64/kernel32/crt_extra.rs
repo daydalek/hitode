@@ -532,7 +532,11 @@ pub(super) fn crt_ctype(thunk: Thunk, ch: i32) -> u64 {
     }
 }
 
-fn read_w_units(memory: &GuestAddressSpace, addr: u64, max_units: usize) -> io::Result<Vec<u16>> {
+pub(super) fn read_w_units(
+    memory: &GuestAddressSpace,
+    addr: u64,
+    max_units: usize,
+) -> io::Result<Vec<u16>> {
     let mut out = Vec::new();
     for i in 0..max_units {
         let mut b = [0u8; 2];
@@ -548,7 +552,11 @@ fn read_w_units(memory: &GuestAddressSpace, addr: u64, max_units: usize) -> io::
     Ok(out)
 }
 
-fn write_w_units(memory: &mut GuestAddressSpace, addr: u64, units: &[u16]) -> io::Result<()> {
+pub(super) fn write_w_units(
+    memory: &mut GuestAddressSpace,
+    addr: u64,
+    units: &[u16],
+) -> io::Result<()> {
     let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
     memory.write(addr, &bytes).map_err(runtime_error)
 }
@@ -576,7 +584,7 @@ fn unix_secs_to_tm(secs: u64) -> [i32; 9] {
     [sec, min, hour, mday, month - 1, year - 1900, wday, yday, 0]
 }
 
-fn parse_c_double(bytes: &[u8]) -> (f64, usize, bool) {
+pub(super) fn parse_c_double(bytes: &[u8]) -> (f64, usize, bool) {
     let mut i = 0usize;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
@@ -899,7 +907,7 @@ fn write_scan_int(
     }
 }
 
-fn scan_int_token(bytes: &[u8], base: i32) -> (u64, usize) {
+pub(super) fn scan_int_token(bytes: &[u8], base: i32) -> (u64, usize) {
     let mut i = 0usize;
     let mut neg = false;
     if i < bytes.len() {

@@ -25,15 +25,16 @@ pub(super) const CRT_WEOF: u64 = 0xffff;
 const CRT_NEG1_64: u64 = u64::MAX;
 
 pub(super) const CRT_ENOENT: u32 = 2;
-const CRT_EBADF: u32 = 9;
-const CRT_ENOMEM: u32 = 12;
-const CRT_EACCES: u32 = 13;
-const CRT_EEXIST: u32 = 17;
+pub(super) const CRT_EBADF: u32 = 9;
+pub(super) const CRT_ENOMEM: u32 = 12;
+pub(super) const CRT_EACCES: u32 = 13;
+pub(super) const CRT_EEXIST: u32 = 17;
 pub(super) const CRT_EINVAL: u32 = 22;
 pub(super) const CRT_ERANGE: u32 = 34;
 
 pub(super) struct CrtStream {
-    file: File,
+    pub(super) fd: i32,
+    pub(super) file: File,
     readable: bool,
     writable: bool,
     append: bool,
@@ -692,9 +693,12 @@ impl Kernel32Host {
             self.set_crt_errno(memory, CRT_ENOMEM)?;
             return Ok(0);
         }
+        let fd = self.next_crt_fd;
+        self.next_crt_fd = self.next_crt_fd.saturating_add(1);
         self.crt_streams.insert(
             file_va,
             CrtStream {
+                fd,
                 file,
                 readable,
                 writable,
@@ -1340,7 +1344,7 @@ fn parse_fopen_mode(mode: &str) -> Option<(bool, bool, bool, bool, bool, bool)> 
     }
 }
 
-fn win32_err_to_crt_errno(code: u32) -> u32 {
+pub(super) fn win32_err_to_crt_errno(code: u32) -> u32 {
     match code {
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => CRT_ENOENT,
         ERROR_ACCESS_DENIED => CRT_EACCES,
@@ -1350,7 +1354,7 @@ fn win32_err_to_crt_errno(code: u32) -> u32 {
     }
 }
 
-fn io_err_to_crt_errno(err: &io::Error) -> u32 {
+pub(super) fn io_err_to_crt_errno(err: &io::Error) -> u32 {
     match err.kind() {
         io::ErrorKind::NotFound => CRT_ENOENT,
         io::ErrorKind::PermissionDenied => CRT_EACCES,
@@ -1414,7 +1418,12 @@ fn parse_c_prefix(bytes: &[u8], base: i32) -> (usize, bool, u32, usize) {
     (i, neg, radix, i)
 }
 
-fn parse_c_signed(bytes: &[u8], base: i32, min_val: i64, max_val: i64) -> (i64, usize, bool) {
+pub(super) fn parse_c_signed(
+    bytes: &[u8],
+    base: i32,
+    min_val: i64,
+    max_val: i64,
+) -> (i64, usize, bool) {
     let (mut i, neg, radix, start_digits) = parse_c_prefix(bytes, base);
     let mut acc: u128 = 0;
     let mut overflow = false;
@@ -1449,7 +1458,7 @@ fn parse_c_signed(bytes: &[u8], base: i32, min_val: i64, max_val: i64) -> (i64, 
     (val, i, false)
 }
 
-fn parse_c_unsigned(bytes: &[u8], base: i32, max_val: u64) -> (u64, usize, bool) {
+pub(super) fn parse_c_unsigned(bytes: &[u8], base: i32, max_val: u64) -> (u64, usize, bool) {
     let (mut i, neg, radix, start_digits) = parse_c_prefix(bytes, base);
     let mut acc: u128 = 0;
     let mut overflow = false;

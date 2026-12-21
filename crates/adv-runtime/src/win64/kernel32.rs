@@ -5,6 +5,7 @@ mod crt;
 mod crt_extra;
 mod crt_fmt;
 mod crt_math;
+mod crt_sys;
 mod fs;
 mod fs_path;
 mod memory;
@@ -475,6 +476,49 @@ pub(super) enum Thunk {
     CrtFindclose,
     CrtFindfirst64i32,
     CrtFindnext64i32,
+    CrtSetjmp,
+    CrtLongjmp,
+    CrtStat64,
+    CrtStat64i32,
+    CrtWstat64,
+    CrtWstat64i32,
+    CrtFstat64,
+    CrtFstat64i32,
+    CrtFileno,
+    CrtIsatty,
+    CrtAccess,
+    CrtWaccess,
+    CrtMkdir,
+    CrtWmkdir,
+    CrtRmdir,
+    CrtWrmdir,
+    CrtChdir,
+    CrtWchdir,
+    CrtGetcwd,
+    CrtWgetcwd,
+    CrtUnlink,
+    CrtWunlink,
+    CrtFullpath,
+    CrtWfullpath,
+    CrtStrtok,
+    CrtStrtokS,
+    CrtWcstok,
+    CrtStrerror,
+    CrtStrerrorS,
+    CrtUnderscoreStrerror,
+    CrtPerror,
+    CrtWtoi,
+    CrtWtoll,
+    CrtWcstol,
+    CrtWcstoul,
+    CrtWcstoll,
+    CrtWcstoull,
+    CrtWcstod,
+    CrtWcstof,
+    CrtWtof,
+    CrtSwscanf,
+    CrtVswscanf,
+    CrtStdioCommonVswscanf,
 }
 
 pub(super) enum ThunkOutcome {
@@ -544,6 +588,10 @@ impl Thunk {
                 "wcschr" => Self::CrtWcschr,
                 "wcsrchr" => Self::CrtWcsrchr,
                 "wcsstr" => Self::CrtWcsstr,
+                "_setjmp" | "setjmp" | "__intrinsic_setjmp" | "__intrinsic_setjmpex" => {
+                    Self::CrtSetjmp
+                }
+                "longjmp" => Self::CrtLongjmp,
                 _ => return None,
             });
         }
@@ -749,6 +797,51 @@ impl Thunk {
                 "_findclose" => Self::CrtFindclose,
                 "_findfirst64i32" => Self::CrtFindfirst64i32,
                 "_findnext64i32" => Self::CrtFindnext64i32,
+                "_setjmp" | "setjmp" | "__intrinsic_setjmp" | "__intrinsic_setjmpex" => {
+                    Self::CrtSetjmp
+                }
+                "longjmp" => Self::CrtLongjmp,
+                "_stat64" => Self::CrtStat64,
+                "_stat64i32" => Self::CrtStat64i32,
+                "_wstat64" => Self::CrtWstat64,
+                "_wstat64i32" => Self::CrtWstat64i32,
+                "_fstat64" => Self::CrtFstat64,
+                "_fstat64i32" => Self::CrtFstat64i32,
+                "_fileno" | "fileno" => Self::CrtFileno,
+                "_isatty" | "isatty" => Self::CrtIsatty,
+                "_access" | "access" => Self::CrtAccess,
+                "_waccess" => Self::CrtWaccess,
+                "_mkdir" | "mkdir" => Self::CrtMkdir,
+                "_wmkdir" => Self::CrtWmkdir,
+                "_rmdir" | "rmdir" => Self::CrtRmdir,
+                "_wrmdir" => Self::CrtWrmdir,
+                "_chdir" | "chdir" => Self::CrtChdir,
+                "_wchdir" => Self::CrtWchdir,
+                "_getcwd" | "getcwd" => Self::CrtGetcwd,
+                "_wgetcwd" => Self::CrtWgetcwd,
+                "_unlink" | "unlink" => Self::CrtUnlink,
+                "_wunlink" => Self::CrtWunlink,
+                "_fullpath" => Self::CrtFullpath,
+                "_wfullpath" => Self::CrtWfullpath,
+                "strtok" => Self::CrtStrtok,
+                "strtok_s" => Self::CrtStrtokS,
+                "wcstok" | "wcstok_s" => Self::CrtWcstok,
+                "strerror" => Self::CrtStrerror,
+                "strerror_s" => Self::CrtStrerrorS,
+                "_strerror" => Self::CrtUnderscoreStrerror,
+                "perror" => Self::CrtPerror,
+                "_wtoi" | "_wtol" => Self::CrtWtoi,
+                "_wtoll" | "_wtoi64" => Self::CrtWtoll,
+                "wcstol" => Self::CrtWcstol,
+                "wcstoul" => Self::CrtWcstoul,
+                "wcstoll" | "_wcstoi64" => Self::CrtWcstoll,
+                "wcstoull" | "_wcstoui64" => Self::CrtWcstoull,
+                "wcstod" => Self::CrtWcstod,
+                "wcstof" => Self::CrtWcstof,
+                "_wtof" => Self::CrtWtof,
+                "swscanf" => Self::CrtSwscanf,
+                "vswscanf" => Self::CrtVswscanf,
+                "__stdio_common_vswscanf" => Self::CrtStdioCommonVswscanf,
                 _ => return None,
             });
         }
@@ -1081,6 +1174,9 @@ pub(super) struct Kernel32Host {
     crt_rand_state: u32,
     crt_stdin_eof: bool,
     crt_streams: HashMap<u64, crt::CrtStream>,
+    next_crt_fd: i32,
+    crt_strtok_pos: u64,
+    crt_strerror_cache: HashMap<i32, u64>,
     crt_env_cache: HashMap<String, (String, u64)>,
     atexit_handlers: Vec<u64>,
     onexit_tables: HashMap<u64, Vec<u64>>,
@@ -1149,6 +1245,9 @@ impl Kernel32Host {
             crt_rand_state: 1,
             crt_stdin_eof: false,
             crt_streams: HashMap::new(),
+            next_crt_fd: 3,
+            crt_strtok_pos: 0,
+            crt_strerror_cache: HashMap::new(),
             crt_env_cache: HashMap::new(),
             atexit_handlers: Vec::new(),
             onexit_tables: HashMap::new(),
@@ -2127,6 +2226,83 @@ impl Kernel32Host {
             Thunk::CrtFindclose => self.crt_findclose(memory, a1)?,
             Thunk::CrtFindfirst64i32 => self.crt_findfirst(memory, a1, a2, false)?,
             Thunk::CrtFindnext64i32 => self.crt_findnext(memory, a1, a2, false)?,
+            Thunk::CrtSetjmp => {
+                self.crt_setjmp(state, memory, a1, a2, old_rsp.wrapping_add(8), ret_addr)?
+            }
+            Thunk::CrtLongjmp => {
+                self.crt_longjmp(state, memory, a1, a2 as i32)?;
+                return Ok(ThunkOutcome::Continue);
+            }
+            Thunk::CrtStat64 => self.crt_stat(memory, a1, a2, false, true)?,
+            Thunk::CrtStat64i32 => self.crt_stat(memory, a1, a2, false, false)?,
+            Thunk::CrtWstat64 => self.crt_stat(memory, a1, a2, true, true)?,
+            Thunk::CrtWstat64i32 => self.crt_stat(memory, a1, a2, true, false)?,
+            Thunk::CrtFstat64 => self.crt_fstat(memory, a1 as i32, a2, true)?,
+            Thunk::CrtFstat64i32 => self.crt_fstat(memory, a1 as i32, a2, false)?,
+            Thunk::CrtFileno => self.crt_fileno(memory, a1)?,
+            Thunk::CrtIsatty => self.crt_isatty(a1 as i32),
+            Thunk::CrtAccess => self.crt_access(memory, a1, a2 as i32, false)?,
+            Thunk::CrtWaccess => self.crt_access(memory, a1, a2 as i32, true)?,
+            Thunk::CrtMkdir => self.crt_mkdir(memory, a1, false)?,
+            Thunk::CrtWmkdir => self.crt_mkdir(memory, a1, true)?,
+            Thunk::CrtRmdir => self.crt_rmdir(memory, a1, false)?,
+            Thunk::CrtWrmdir => self.crt_rmdir(memory, a1, true)?,
+            Thunk::CrtChdir => self.crt_chdir(memory, a1, false)?,
+            Thunk::CrtWchdir => self.crt_chdir(memory, a1, true)?,
+            Thunk::CrtGetcwd => self.crt_getcwd(memory, a1, a2 as i32, false)?,
+            Thunk::CrtWgetcwd => self.crt_getcwd(memory, a1, a2 as i32, true)?,
+            Thunk::CrtUnlink => self.crt_remove(memory, a1, false)?,
+            Thunk::CrtWunlink => self.crt_remove(memory, a1, true)?,
+            Thunk::CrtFullpath => self.crt_fullpath(memory, a1, a2, a3, false)?,
+            Thunk::CrtWfullpath => self.crt_fullpath(memory, a1, a2, a3, true)?,
+            Thunk::CrtStrtok => self.crt_strtok(memory, a1, a2, None)?,
+            Thunk::CrtStrtokS => self.crt_strtok(memory, a1, a2, Some(a3))?,
+            Thunk::CrtWcstok => self.crt_wcstok(memory, a1, a2, a3)?,
+            Thunk::CrtStrerror => self.crt_strerror(memory, a1 as i32)?,
+            Thunk::CrtStrerrorS => self.crt_strerror_s(memory, a1, a2, a3 as i32)?,
+            Thunk::CrtUnderscoreStrerror => {
+                let err_ptr = self.crt_errno_ptr(memory)?;
+                let err = read_u32(memory, err_ptr)? as i32;
+                self.crt_strerror(memory, err)?
+            }
+            Thunk::CrtPerror => self.crt_perror(memory, a1)?,
+            Thunk::CrtWtoi => self.crt_wtoi(memory, a1, false)?,
+            Thunk::CrtWtoll => self.crt_wtoi(memory, a1, true)?,
+            Thunk::CrtWcstol => self.crt_wcstol(memory, a1, a2, a3 as i32, false)?,
+            Thunk::CrtWcstoul => self.crt_wcstoul(memory, a1, a2, a3 as i32, false)?,
+            Thunk::CrtWcstoll => self.crt_wcstol(memory, a1, a2, a3 as i32, true)?,
+            Thunk::CrtWcstoull => self.crt_wcstoul(memory, a1, a2, a3 as i32, true)?,
+            Thunk::CrtWcstod => {
+                let val = self.crt_wcstod(memory, a1, a2)?;
+                state.xmm[0] = [0; 16];
+                state.xmm[0][..8].copy_from_slice(&val.to_bits().to_le_bytes());
+                0
+            }
+            Thunk::CrtWtof => {
+                let val = self.crt_wcstod(memory, a1, 0)?;
+                state.xmm[0] = [0; 16];
+                state.xmm[0][..8].copy_from_slice(&val.to_bits().to_le_bytes());
+                0
+            }
+            Thunk::CrtWcstof => {
+                let val = self.crt_wcstof(memory, a1, a2)?;
+                state.xmm[0] = [0; 16];
+                state.xmm[0][..4].copy_from_slice(&val.to_bits().to_le_bytes());
+                0
+            }
+            Thunk::CrtSwscanf => self.crt_swscanf(
+                memory,
+                a1,
+                a2,
+                crt_fmt::ArgSource::inline([a1, a2, a3, a4], 2, old_rsp),
+            )?,
+            Thunk::CrtVswscanf => {
+                self.crt_swscanf(memory, a1, a2, crt_fmt::ArgSource::va_list(a3))?
+            }
+            Thunk::CrtStdioCommonVswscanf => {
+                let va_list = read_u64(memory, old_rsp.wrapping_add(0x30))?;
+                self.crt_stdio_common_vswscanf(memory, a2, a3, a4, va_list)?
+            }
         };
 
         state.regs[0] = ret_val;

@@ -317,6 +317,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin CRT thunks MUST implement wide formatted output (`__stdio_common_vswprintf`, `__stdio_common_vfwprintf`, `swprintf`, `vswprintf`, `wprintf`, `fwprintf`, and `_snwprintf` variants). Builtin CRT thunks MUST implement wide file/stream operations (`_wfopen`, `_wfopen_s`, `_wremove`, `_wrename`, `fputws`, `fgetws`, `fputwc`, `fgetwc`) confined to the `C:\` app sandbox. Builtin CRT thunks MUST implement `_findfirst64`, `_findnext64`, `_findclose`, `_findfirst64i32`, and `_findnext64i32` over app-local wildcard matches.
 **Verification**: Test
 
+### EXEC-AMD64-50 Win64 CRT setjmp/longjmp, POSIX filesystem and stat thunks
+
+**Rule**: Builtin CRT thunks MUST implement `_setjmp`, `setjmp`, `__intrinsic_setjmp`, and `longjmp`, saving and restoring Win64 nonvolatile GPRs, `XMM6`-`XMM15`, `MXCSR`, `RSP`, and `RIP`. Builtin CRT thunks MUST implement `_stat64`, `_stat64i32`, `_wstat64`, `_wstat64i32`, `_fstat64`, `_fstat64i32`, `_fileno`, and `_isatty`. Builtin CRT thunks MUST implement `_access`, `_mkdir`, `_rmdir`, `_chdir`, `_getcwd`, `_unlink`, `_fullpath`, and their wide variants confined to `C:\`.
+**Verification**: Test
+
+### EXEC-AMD64-51 Win64 CRT strtok, strerror, wide number and swscanf thunks
+
+**Rule**: Builtin CRT thunks MUST implement `strtok`, `strtok_s`, `wcstok`, `wcstok_s`, `strerror`, `strerror_s`, `_strerror`, and `perror`. Builtin CRT thunks MUST implement `_wtoi`, `_wtol`, `_wtoll`, `wcstol`, `wcstoul`, `wcstoll`, `wcstoull`, `wcstod`, `wcstof`, and `_wtof`. Builtin CRT thunks MUST implement `swscanf`, `vswscanf`, and `__stdio_common_vswscanf` with width, suppression, length modifiers, and wide scansets.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
