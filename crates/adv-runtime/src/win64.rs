@@ -2503,6 +2503,42 @@ mod tests {
         assert_eq!(result.native_instructions, 10);
     }
 
+    // spec: A64-ISA-9 A64-ISA-33 A64-ISA-34 EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_console_register_integer_forms_reach_the_guest_exit() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0xb8, 5, 0, 0, 0, // mov eax, 5
+                0x83, 0xc0, 3, // add eax, 3
+                0xc1, 0xe0, 2, // shl eax, 2
+                0xff, 0xc0, // inc eax
+                0x6b, 0xc0, 2, // imul eax, eax, 2
+                0x0f, 0xc8, // bswap eax
+                0xc1, 0xe8, 24,   // shr eax, 24
+                0xc3, // ret
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(0x42));
+        assert_eq!(result.outcome.instructions, 8);
+        assert_eq!(result.native_instructions, 7);
+    }
+
     // spec: EXEC-AMD64-17
     #[test]
     fn bounded_console_reports_only_completed_instructions_at_each_limit() {

@@ -83,9 +83,11 @@ or emulate Windows guard-page exceptions.
 On supported AArch64 hosts, the import-free headless console accepts an
 explicit `--backend jit` for 32-bit or 64-bit register-immediate MOV, canonical nonstack 32-bit or
 64-bit register MOV, scaled LEA,
-byte-to-dword register MOVZX,
-canonical register ADD, SUB, CMP, TEST, XOR, AND or OR at 32 or 64 bits,
-64-bit register CMOVcc, low-byte register SETcc,
+register MOVZX, MOVSX and MOVSXD,
+canonical register ADD, ADC, SUB, SBB, CMP, TEST, XOR, AND, OR, INC, DEC, NOT or NEG at 32 or 64 bits,
+including sign-extended immediate forms, shifts and rotates by 1, CL or imm8,
+IMUL, XCHG, BSWAP, CWDE, CDQE, CDQ, CQO and NOP,
+32-bit or 64-bit register CMOVcc, low-byte register SETcc,
 direct Jcc or JMP with 8-bit or 32-bit displacements,
 legacy register MOVSS, PXOR, XORPS, XORPD, PAND, ANDPS, ANDPD, POR, ORPS, ORPD, PANDN, ANDNPS or ANDNPD,
 nonstack qword MOV with a simple `[gpr64+disp8]` operand and no SIB or segment override,
