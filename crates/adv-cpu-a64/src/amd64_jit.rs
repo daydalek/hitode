@@ -20,6 +20,7 @@ pub struct RegisterJit {
     add_entries: [Option<usize>; 4],
     add32_entry: Option<usize>,
     sub_entry: Option<usize>,
+    sub32_entry: Option<usize>,
     logic_entries: [Option<usize>; 2],
     zero_condition_entry: Option<usize>,
     select_entry: Option<usize>,
@@ -60,6 +61,7 @@ impl RegisterJit {
             add_entries: [None; 4],
             add32_entry: None,
             sub_entry: None,
+            sub32_entry: None,
             logic_entries: [None; 2],
             zero_condition_entry: None,
             select_entry: None,
@@ -179,10 +181,15 @@ impl RegisterJit {
                     RegisterArithmetic::Add => self.add_entry(0)?,
                     RegisterArithmetic::Add32 => self.add32_entry()?,
                     RegisterArithmetic::Sub | RegisterArithmetic::Cmp => self.sub_entry()?,
+                    RegisterArithmetic::Sub32 | RegisterArithmetic::Cmp32 => self.sub32_entry()?,
                 };
                 let result = self.call_leaf(address, lhs, rhs);
                 state.rflags = arithmetic_flags(operation, state.rflags, lhs, rhs, result);
-                (!matches!(operation, RegisterArithmetic::Cmp)).then_some(result)
+                (!matches!(
+                    operation,
+                    RegisterArithmetic::Cmp | RegisterArithmetic::Cmp32
+                ))
+                .then_some(result)
             }
         };
         if let Some(value) = value {
@@ -223,12 +230,26 @@ impl RegisterJit {
         if let Some(address) = self.sub_entry {
             return Ok(address);
         }
-        let x0 = Reg::new(0);
-        let mut asm = Asm::new();
-        asm.emit(encode::sub(Size::X, x0, x0, Reg::new(1), Shift::Lsl, 0));
-        let address = self.publish_leaf(asm)?;
+        let address = self.emit_sub_leaf(Size::X)?;
         self.sub_entry = Some(address);
         Ok(address)
+    }
+
+    // spec: A64-ISA-20
+    fn sub32_entry(&mut self) -> Result<usize, String> {
+        if let Some(address) = self.sub32_entry {
+            return Ok(address);
+        }
+        let address = self.emit_sub_leaf(Size::W)?;
+        self.sub32_entry = Some(address);
+        Ok(address)
+    }
+
+    fn emit_sub_leaf(&mut self, size: Size) -> Result<usize, String> {
+        let x0 = Reg::new(0);
+        let mut asm = Asm::new();
+        asm.emit(encode::sub(size, x0, x0, Reg::new(1), Shift::Lsl, 0));
+        self.publish_leaf(asm)
     }
 
     fn logic_entry(&mut self, operation: RegisterLogic) -> Result<usize, String> {
@@ -334,7 +355,7 @@ impl RegisterJit {
     }
 }
 
-// spec: A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-19
+// spec: A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-19 A64-ISA-20
 fn arithmetic_flags(
     operation: RegisterArithmetic,
     previous: u64,
@@ -344,7 +365,7 @@ fn arithmetic_flags(
 ) -> u64 {
     const ARITHMETIC_FLAGS: u64 = 0x8d5; // OF, SF, ZF, AF, PF and CF.
     let bit = |set, pos| u64::from(set) << pos;
-    let (lhs, rhs, sign) = if matches!(operation, RegisterArithmetic::Add32) {
+    let (lhs, rhs, sign) = if operation.is_dword() {
         (u64::from(lhs as u32), u64::from(rhs as u32), 1 << 31)
     } else {
         (lhs, rhs, 1 << 63)
@@ -353,9 +374,10 @@ fn arithmetic_flags(
         RegisterArithmetic::Add | RegisterArithmetic::Add32 => {
             (result < lhs, (lhs ^ result) & (rhs ^ result))
         }
-        RegisterArithmetic::Sub | RegisterArithmetic::Cmp => {
-            (lhs < rhs, (lhs ^ result) & (lhs ^ rhs))
-        }
+        RegisterArithmetic::Sub
+        | RegisterArithmetic::Sub32
+        | RegisterArithmetic::Cmp
+        | RegisterArithmetic::Cmp32 => (lhs < rhs, (lhs ^ result) & (lhs ^ rhs)),
     };
     (previous & !ARITHMETIC_FLAGS)
         | bit(carry, 0)
@@ -841,6 +863,97 @@ mod tests {
         assert_eq!(jit.cache.used(), 0);
     }
 
+    // spec: A64-ISA-20
+    #[test]
+    fn native_sub32_and_cmp32_share_width_flags_with_distinct_writeback() {
+        let mut jit = RegisterJit::new().unwrap();
+        let pairs: [(u32, u32); 8] = [
+            (0, 1),
+            (0x8000_0000, 1),
+            (0x7fff_ffff, u32::MAX),
+            (0x8000_0000, 0x8000_0000),
+            (0x0123_4567, 0x0123_4567),
+            (0x10, 1),
+            (0x200, 1),
+            (0x200, 3),
+        ];
+        for opcode in [0x29, 0x39] {
+            for (dst, src, rex, modrm) in [
+                (0, 1, 0, 0xc8),
+                (9, 2, 0x41, 0xd1),
+                (3, 10, 0x44, 0xd3),
+                (9, 10, 0x45, 0xd1),
+                (0, 0, 0, 0xc0),
+            ] {
+                let bytes = [rex, opcode, modrm];
+                let code = &bytes[usize::from(rex == 0)..];
+                for (lhs, rhs) in pairs {
+                    let mut state = ScalarState::new(0x1_2345_6000);
+                    state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_dd00 + i as u64);
+                    state.regs[dst] = 0xfedc_ba98_0000_0000 | u64::from(lhs);
+                    state.regs[src] = 0x9876_5432_0000_0000 | u64::from(rhs);
+                    state.rflags = 0xed7;
+                    state.xmm[0] = [0x5a; 16];
+                    let old = state.regs[dst];
+                    let difference = (old as u32).wrapping_sub(state.regs[src] as u32);
+                    let mut scalar = state.clone();
+                    scalar.step_scalar(code).unwrap();
+                    assert!(jit.step(&mut state, code).unwrap());
+                    assert_eq!(state, scalar);
+                    assert_eq!(
+                        state.regs[dst],
+                        if opcode == 0x39 {
+                            old
+                        } else {
+                            u64::from(difference)
+                        }
+                    );
+                }
+            }
+        }
+        let entry = jit.sub32_entry.unwrap();
+        assert_eq!(
+            jit.cache.word(entry),
+            encode::sub(
+                Size::W,
+                Reg::new(0),
+                Reg::new(0),
+                Reg::new(1),
+                Shift::Lsl,
+                0
+            )
+        );
+        assert_eq!(jit.cache.used(), 8);
+    }
+
+    // spec: A64-ISA-20
+    #[test]
+    fn native_sub32_and_cmp32_decline_unadmitted_forms() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_6000);
+        state.regs[0] = 0xfedc_ba98_7654_3210;
+        let before = state.clone();
+        for bytes in [
+            &[0x29, 0x08][..],   // sub [rax], ecx
+            &[0x39, 0x08],       // cmp [rax], ecx
+            &[0x29, 0xe0],       // sub eax, esp
+            &[0x39, 0xc4],       // cmp esp, eax
+            &[0x2b, 0xc1],       // alternate sub eax, ecx
+            &[0x3b, 0xc1],       // alternate cmp eax, ecx
+            &[0x83, 0xe8, 1],    // sub eax, 1
+            &[0x83, 0xf8, 1],    // cmp eax, 1
+            &[0x66, 0x29, 0xc8], // sub ax, cx
+            &[0x40, 0x39, 0xc8], // redundant REX on cmp eax, ecx
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
+    }
+
     // spec: A64-ISA-17
     #[test]
     fn native_test_and_xor_match_scalar_flags_and_writeback() {
@@ -1120,12 +1233,10 @@ mod tests {
             &[0x48, 0x01, 0xcc],                   // add rsp, rcx
             &[0x48, 0x01, 0xe0],                   // add rax, rsp
             &[0x66, 0x48, 0x01, 0xc8],             // redundant prefix on add rax, rcx
-            &[0x29, 0xc8],                         // sub eax, ecx
             &[0x48, 0x2b, 0xc1],                   // alternate encoding of sub rax, rcx
             &[0x48, 0x29, 0xcc],                   // sub rsp, rcx
             &[0x48, 0x29, 0xe0],                   // sub rax, rsp
             &[0x66, 0x48, 0x29, 0xc8],             // redundant prefix on sub rax, rcx
-            &[0x39, 0xc8],                         // cmp eax, ecx
             &[0x48, 0x3b, 0xc1],                   // alternate encoding of cmp rax, rcx
             &[0x48, 0x39, 0xcc],                   // cmp rsp, rcx
             &[0x48, 0x39, 0xe0],                   // cmp rax, rsp

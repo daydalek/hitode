@@ -82,7 +82,7 @@ or emulate Windows guard-page exceptions.
 
 On supported AArch64 hosts, the import-free headless console accepts an
 explicit `--backend jit` for register-immediate MOV, scaled LEA,
-canonical register ADD at 32 or 64 bits, 64-bit register SUB, CMP, TEST,
+canonical register ADD, SUB or CMP at 32 or 64 bits, 64-bit register TEST,
 XOR, CMOVE or CMOVNE, low-byte
 register SETE or SETNE, short direct JE, JNE or JMP, legacy register MOVSS,
 and nonstack `MOV r64,[gpr64+disp8]` without an index or segment override. A checked root

@@ -6,7 +6,15 @@ pub(crate) enum RegisterArithmetic {
     Add,
     Add32,
     Sub,
+    Sub32,
     Cmp,
+    Cmp32,
+}
+
+impl RegisterArithmetic {
+    pub(crate) const fn is_dword(self) -> bool {
+        matches!(self, Self::Add32 | Self::Sub32 | Self::Cmp32)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -107,16 +115,19 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 next_rip: insn.next_ip(),
             });
         }
-        Code::Add_rm32_r32
+        Code::Add_rm32_r32 | Code::Sub_rm32_r32 | Code::Cmp_rm32_r32
             if matches!(
                 bytes.get(..insn.len())?,
-                [0x01, 0xc0..=0xff] | [0x41 | 0x44 | 0x45, 0x01, 0xc0..=0xff]
+                [0x01 | 0x29 | 0x39, 0xc0..=0xff]
+                    | [0x41 | 0x44 | 0x45, 0x01 | 0x29 | 0x39, 0xc0..=0xff]
             ) =>
         {
-            RegisterOperand::Arithmetic(
-                RegisterArithmetic::Add32,
-                dword_gpr_index(insn.op1_register())?,
-            )
+            let operation = match insn.code() {
+                Code::Add_rm32_r32 => RegisterArithmetic::Add32,
+                Code::Sub_rm32_r32 => RegisterArithmetic::Sub32,
+                _ => RegisterArithmetic::Cmp32,
+            };
+            RegisterOperand::Arithmetic(operation, dword_gpr_index(insn.op1_register())?)
         }
         // One REX.W, opcode and register ModRM; no redundant legacy prefixes.
         Code::Add_rm64_r64 if insn.len() == 3 => {
@@ -173,7 +184,7 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
     };
     let dst = match &operand {
         RegisterOperand::SetZero { .. } => low_gpr_index(insn.op0_register())?,
-        RegisterOperand::Arithmetic(RegisterArithmetic::Add32, _) => {
+        RegisterOperand::Arithmetic(operation, _) if operation.is_dword() => {
             dword_gpr_index(insn.op0_register())?
         }
         _ => gpr_index(insn.op0_register())?,
