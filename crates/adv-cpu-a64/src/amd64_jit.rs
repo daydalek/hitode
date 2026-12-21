@@ -1515,6 +1515,10 @@ mod tests {
                 ] {
                     let mut state = ScalarState::new(0x1_2345_1000);
                     state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64);
+                    if bytes.starts_with(&[0x48, 0x0f]) {
+                        state.regs[0] = 0x1111_1111_1111_1111;
+                        state.regs[1] = 0x2222_2222_2222_2200;
+                    }
                     state.rflags = (0x893 & !0x8c5) | rflags;
                     state.xmm[0] = [0x5a; 16];
                     state.mxcsr = 0x2041;

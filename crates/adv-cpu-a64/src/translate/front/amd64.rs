@@ -531,16 +531,11 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         | Code::Setl_rm8
         | Code::Setge_rm8
         | Code::Setle_rm8
-        | Code::Setg_rm8
-            if canonical_setcc(bytes.get(..insn.len())?) =>
-        {
-            let opcode = match bytes.get(..insn.len())? {
-                [0x0f, opcode, _] | [0x40 | 0x41, 0x0f, opcode, _] => *opcode,
-                _ => return None,
+        | Code::Setg_rm8 => {
+            let Some(condition) = canonical_setcc(bytes.get(..insn.len())?) else {
+                return None;
             };
-            RegisterOperand::SetCondition {
-                condition: condition_from_nibble(opcode & 0x0f)?,
-            }
+            RegisterOperand::SetCondition { condition }
         }
         _ => return None,
     };
@@ -572,12 +567,15 @@ fn canonical_movzx8(bytes: &[u8]) -> bool {
     }
 }
 
-fn canonical_setcc(bytes: &[u8]) -> bool {
+fn canonical_setcc(bytes: &[u8]) -> Option<Condition> {
     // Register ModRM /0, with only the REX bit(s) required by the byte register.
-    matches!(
-        bytes,
-        [0x0f, _, 0xc0..=0xc7] | [0x40, 0x0f, _, 0xc4..=0xc7] | [0x41, 0x0f, _, 0xc0..=0xc7]
-    )
+    let opcode = match bytes {
+        [0x0f, opcode @ 0x90..=0x9f, 0xc0..=0xc7]
+        | [0x40, 0x0f, opcode @ 0x90..=0x9f, 0xc4..=0xc7]
+        | [0x41, 0x0f, opcode @ 0x90..=0x9f, 0xc0..=0xc7] => *opcode,
+        _ => return None,
+    };
+    condition_from_nibble(opcode & 0x0f)
 }
 
 fn low_gpr_index(register: Register) -> Option<usize> {
