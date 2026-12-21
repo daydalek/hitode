@@ -125,7 +125,7 @@ impl RegisterJit {
                     next_rip,
                 }));
             }
-            Some(DecodedStep::JumpShort {
+            Some(DecodedStep::JumpRelative {
                 displacement,
                 next_rip,
             }) => {
@@ -690,17 +690,21 @@ mod tests {
 
     // spec: A64-ISA-18
     #[test]
-    fn native_direct_short_jump_declines_other_jump_forms() {
+    fn native_direct_relative_jump_declines_other_jump_forms() {
         let mut jit = RegisterJit::new().unwrap();
         let mut state = ScalarState::new(0x1_2345_6789);
         let before = state.clone();
         for bytes in [
-            &[0xe9, 0, 0, 0, 0][..], // near rel32
-            &[0xff, 0xe0],           // indirect rax
-            &[0xff, 0x20],           // indirect [rax]
-            &[0x66, 0xeb, 0],        // operand-size prefix
-            &[0x40, 0xeb, 0],        // redundant REX
-            &[0xeb],                 // incomplete low displacement
+            &[0xff, 0xe0][..],               // indirect rax
+            &[0xff, 0x20],                   // indirect [rax]
+            &[0x66, 0xeb, 0],                // operand-size prefix
+            &[0x40, 0xeb, 0],                // redundant REX
+            &[0x40, 0xe9, 0, 0, 0, 0],       // prefixed direct rel32
+            &[0x66, 0x0f, 0x84, 0, 0, 0, 0], // prefixed conditional rel32
+            &[0x0f, 0x82, 0, 0, 0, 0],       // unsupported condition: carry
+            &[0xeb],                         // incomplete low displacement
+            &[0xe9, 0, 0, 0],                // incomplete wide displacement
+            &[0x0f, 0x85, 0, 0, 0],          // incomplete wide displacement
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap());
             assert_eq!(state, before);
@@ -710,7 +714,56 @@ mod tests {
 
     // spec: A64-ISA-13 A64-ISA-18
     #[test]
-    fn native_short_jumps_leave_the_target_to_the_existing_next_fetch() {
+    fn native_rel32_jumps_match_scalar_state_and_taken_target_errors() {
+        let mut jit = RegisterJit::new().unwrap();
+        for (rip, displacement) in [
+            (0x1_2345_1000, i32::MIN),
+            (0x1_2345_1000, i32::MAX),
+            (u64::MAX - 8, 0x4567),     // wraps to a canonical low address
+            (0x7fff_ffff_fff7, 0x4567), // enters the noncanonical gap
+        ] {
+            for (prefix, invert) in [
+                (&[0xe9][..], None),
+                (&[0x0f, 0x84], Some(false)),
+                (&[0x0f, 0x85], Some(true)),
+            ] {
+                let mut bytes = prefix.to_vec();
+                bytes.extend_from_slice(&displacement.to_le_bytes());
+                let next_rip = rip.wrapping_add(bytes.len() as u64);
+                for zero in [false, true] {
+                    let mut state = ScalarState::new(rip);
+                    state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64);
+                    state.rflags = 0x893 | (u64::from(zero) << 6);
+                    state.xmm[0] = [0x5a; 16];
+                    state.mxcsr = 0x2041;
+                    let mut scalar = state.clone();
+                    let reference = scalar.step_scalar(&bytes);
+                    let generated = jit.step(&mut state, &bytes);
+                    match reference {
+                        Ok(_) => {
+                            assert!(generated.unwrap());
+                            let delta = if invert.is_none_or(|invert| zero ^ invert) {
+                                i64::from(displacement)
+                            } else {
+                                0
+                            };
+                            assert_eq!(state.rip, next_rip.wrapping_add_signed(delta));
+                        }
+                        Err(error) => {
+                            assert_eq!(generated.unwrap_err(), format!("{error:?}"));
+                            assert_eq!(state.rip, rip);
+                        }
+                    }
+                    assert_eq!(state, scalar);
+                }
+            }
+        }
+        assert_eq!(jit.cache.used(), 8 + 12); // existing ADD and zero-condition leaves
+    }
+
+    // spec: A64-ISA-13 A64-ISA-18
+    #[test]
+    fn native_relative_jumps_leave_the_target_to_the_existing_next_fetch() {
         use adv_cpu_core::amd64::{GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions};
 
         let mut memory = GuestAddressSpace::new(1);
@@ -726,6 +779,8 @@ mod tests {
             )
             .unwrap();
         memory.write(0x1ffc, &[0x74, 3, 0xeb, 1]).unwrap();
+        memory.write(0x1fe0, &[0xe9, 0x1c, 0, 0, 0]).unwrap();
+        memory.write(0x1fe5, &[0x0f, 0x84, 0x16, 0, 0, 0]).unwrap();
         memory
             .protect(
                 0x1000,
@@ -737,7 +792,7 @@ mod tests {
                 },
             )
             .unwrap();
-        for rip in [0x1ffc, 0x1ffe] {
+        for rip in [0x1ffc, 0x1ffe, 0x1fe0, 0x1fe5] {
             let mut state = ScalarState::new(rip);
             state.rflags |= 0x40;
             let mut reference = state.clone();
@@ -1246,8 +1301,8 @@ mod tests {
             &[0x40, 0x0f, 0x94, 0xc4],             // sete spl (not ah)
             &[0x66, 0x0f, 0x94, 0xc0],             // redundant prefix on sete al
             &[0x0f, 0x9c, 0xc0],                   // setl al
-            &[0x0f, 0x84, 4, 0, 0, 0],             // je rel32
-            &[0x0f, 0x85, 4, 0, 0, 0],             // jne rel32
+            &[0x0f, 0x87, 4, 0, 0, 0],             // ja rel32
+            &[0x0f, 0x8c, 4, 0, 0, 0],             // jl rel32
             &[0x72, 4],                            // jb rel8
             &[0x0f, 0x44, 0xc1],                   // cmove eax, ecx
             &[0x48, 0x0f, 0x44, 0xe1],             // cmove rsp, rcx

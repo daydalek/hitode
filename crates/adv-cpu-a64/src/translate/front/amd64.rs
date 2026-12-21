@@ -60,8 +60,8 @@ pub(crate) enum DecodedStep {
         displacement: i8,
         next_rip: u64,
     },
-    JumpShort {
-        displacement: i8,
+    JumpRelative {
+        displacement: i64,
         next_rip: u64,
     },
     JumpZero {
@@ -159,18 +159,25 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 invert: insn.code() == Code::Cmovne_r64_rm64,
             }
         }
-        Code::Jmp_rel8_64 => {
-            let [0xeb, displacement] = bytes.get(..insn.len())? else {
-                return None;
+        Code::Jmp_rel8_64 | Code::Jmp_rel32_64 => {
+            let displacement = match bytes.get(..insn.len())? {
+                [0xeb, disp] => i64::from(*disp as i8),
+                [0xe9, a, b, c, d] => i64::from(i32::from_le_bytes([*a, *b, *c, *d])),
+                _ => return None,
             };
-            return Some(DecodedStep::JumpShort {
-                displacement: *displacement as i8,
+            return Some(DecodedStep::JumpRelative {
+                displacement,
                 next_rip: insn.next_ip(),
             });
         }
-        Code::Je_rel8_64 | Code::Jne_rel8_64 if insn.len() == 2 => {
+        Code::Je_rel8_64 | Code::Jne_rel8_64 | Code::Je_rel32_64 | Code::Jne_rel32_64
+            if matches!(
+                bytes.get(..insn.len())?,
+                [0x74 | 0x75, _] | [0x0f, 0x84 | 0x85, _, _, _, _]
+            ) =>
+        {
             return Some(DecodedStep::JumpZero {
-                invert: insn.code() == Code::Jne_rel8_64,
+                invert: matches!(insn.code(), Code::Jne_rel8_64 | Code::Jne_rel32_64),
                 target: insn.near_branch_target(),
                 next_rip: insn.next_ip(),
             });
