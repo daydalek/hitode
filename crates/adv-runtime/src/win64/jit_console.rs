@@ -72,11 +72,8 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
         let step = memory
             .with_executable_bytes(state.rip, |bytes| {
                 // This is the only interpreter step; it cannot run before a native leaf.
-                if native_instructions != 0
-                    && state.regs[4] == layout.rsp
-                    && bytes.first() == Some(&0xc3)
-                {
-                    return Ok(None);
+                if state.regs[4] == layout.rsp && bytes.first() == Some(&0xc3) {
+                    return Ok((native_instructions == 0).then_some(StepOutcome::Declined));
                 }
                 let native = match &mut jit {
                     Some(native) => native,
@@ -100,7 +97,8 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
                     .read(read.address(), &mut value)
                     .map_err(ScalarStepError::Read)
                     .map_err(runtime_error)?;
-                read.commit(&mut state, u64::from_le_bytes(value));
+                read.commit(&mut state, u64::from_le_bytes(value))
+                    .map_err(runtime_error)?;
                 checked_read_instructions += 1;
             }
             Some(StepOutcome::CheckedWrite(write)) => {

@@ -1,6 +1,6 @@
 //! Bounded native steps for the separate AMD64 scalar state.
 use adv_cpu_core::{
-    amd64::{ScalarState, check_target},
+    amd64::{ScalarState, ScalarStepError, check_target},
     virtual_memory::host_page_size,
 };
 
@@ -54,11 +54,15 @@ impl QwordResume {
     }
 }
 
+enum QwordReadResume {
+    Register { dst: usize, resume: QwordResume },
+    Return { next_sp: u64 },
+}
+
 /// A native effective address, without any guest state or memory access committed.
 pub struct PendingRead {
     address: u64,
-    dst: usize,
-    resume: QwordResume,
+    resume: QwordReadResume,
 }
 
 impl PendingRead {
@@ -66,10 +70,24 @@ impl PendingRead {
         self.address
     }
 
-    /// Commit this step's writeback only after reading the qword from guest memory.
-    pub fn commit(self, state: &mut ScalarState, value: u64) {
-        state.regs[self.dst] = value;
-        self.resume.commit(state);
+    /// Commit only after a checked guest read and, for a return, a canonical target.
+    pub fn commit(self, state: &mut ScalarState, value: u64) -> Result<(), ScalarStepError> {
+        match self.resume {
+            QwordReadResume::Register { dst, resume } => {
+                state.regs[dst] = value;
+                resume.commit(state);
+            }
+            QwordReadResume::Return { next_sp } => {
+                // spec: A64-ISA-30
+                check_target(value)?;
+                QwordResume {
+                    rip: value,
+                    rsp: Some(next_sp),
+                }
+                .commit(state);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -202,6 +220,34 @@ impl RegisterJit {
                     Some(next_sp),
                 ));
             }
+            Some(DecodedStep::CallRelative {
+                displacement,
+                next_rip,
+            }) if allow_memory => {
+                // spec: A64-ISA-30
+                let entry = self.add_entry(0)?;
+                let target = self.call_leaf(entry, next_rip, displacement as u64);
+                check_target(target).map_err(|error| format!("{error:?}"))?;
+                let sp = self.call_leaf(entry, state.regs[RSP], (-8i64) as u64);
+                return Ok(StepOutcome::CheckedWrite(PendingWrite {
+                    address: sp,
+                    value: next_rip,
+                    resume: QwordResume {
+                        rip: target,
+                        rsp: Some(sp),
+                    },
+                }));
+            }
+            Some(DecodedStep::Return) if allow_memory => {
+                // spec: A64-ISA-30
+                let entry = self.add_entry(0)?;
+                let sp = state.regs[RSP];
+                let next_sp = self.call_leaf(entry, sp, 8);
+                return Ok(StepOutcome::CheckedRead(PendingRead {
+                    address: sp,
+                    resume: QwordReadResume::Return { next_sp },
+                }));
+            }
             Some(DecodedStep::JumpRelative {
                 displacement,
                 next_rip,
@@ -229,9 +275,13 @@ impl RegisterJit {
                 state.rip = next;
                 return Ok(StepOutcome::Native);
             }
-            Some(DecodedStep::TransferQword { .. } | DecodedStep::StackQword { .. }) | None => {
-                return Ok(StepOutcome::Declined);
-            }
+            Some(
+                DecodedStep::TransferQword { .. }
+                | DecodedStep::StackQword { .. }
+                | DecodedStep::CallRelative { .. }
+                | DecodedStep::Return,
+            )
+            | None => return Ok(StepOutcome::Declined),
         };
         let value = match op.operand {
             RegisterOperand::ScaledAddress { base, index, shift } => {
@@ -499,8 +549,7 @@ fn pending_qword(
     match transfer {
         QwordTransfer::Read(dst) => StepOutcome::CheckedRead(PendingRead {
             address,
-            dst,
-            resume,
+            resume: QwordReadResume::Register { dst, resume },
         }),
         QwordTransfer::Write(src) => StepOutcome::CheckedWrite(PendingWrite {
             address,
@@ -1777,7 +1826,8 @@ mod tests {
                     Ok(()) => {
                         assert!(scalar_state.step(&mut memory).is_ok());
                         assert_eq!(u64::from_le_bytes(data_bytes), value);
-                        read.commit(&mut native_state, u64::from_le_bytes(data_bytes));
+                        read.commit(&mut native_state, u64::from_le_bytes(data_bytes))
+                            .unwrap();
                     }
                     Err(error) => assert_eq!(scalar_state.step(&mut memory), Err(error)),
                 }
@@ -1971,7 +2021,7 @@ mod tests {
                     assert_eq!(read.address(), address);
                     let mut bytes = [0; 8];
                     native.read(address, &mut bytes).unwrap();
-                    read.commit(&mut state, u64::from_le_bytes(bytes));
+                    read.commit(&mut state, u64::from_le_bytes(bytes)).unwrap();
                 }
                 _ => panic!("wrong pending stack transfer"),
             }
@@ -1998,15 +2048,121 @@ mod tests {
         let mut state = ScalarState::new(0x1000);
         let before = state.clone();
         for bytes in [
-            &[0x54][..],         // PUSH RSP
-            &[0x5c],             // POP RSP
-            &[0x66, 0x50],       // PUSH AX
-            &[0x40, 0x58],       // redundant REX
-            &[0x6a, 0x01],       // PUSH immediate
-            &[0xff, 0x30],       // PUSH [rax]
-            &[0x8f, 0x00],       // POP [rax]
-            &[0xe8, 0, 0, 0, 0], // CALL rel32
-            &[0xc3],             // raw RET stays outside this slice
+            &[0x54][..],   // PUSH RSP
+            &[0x5c],       // POP RSP
+            &[0x66, 0x50], // PUSH AX
+            &[0x40, 0x58], // redundant REX
+            &[0x6a, 0x01], // PUSH immediate
+            &[0xff, 0x30], // PUSH [rax]
+            &[0x8f, 0x00], // POP [rax]
+            &[0xff, 0x10], // CALL [rax]
+            &[0xc2, 8, 0], // RET imm16
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-30
+    #[test]
+    fn checked_direct_call_and_plain_return_match_scalar_state_after_access() {
+        use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions, ScalarStep};
+
+        let code = 0x1_2345_0000;
+        let stack = code + PAGE_SIZE as u64;
+        let top = stack + 128;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let instructions = [0xe8, 2, 0, 0, 0, 0x90, 0x90, 0xc3];
+        let make_space = || {
+            let mut space = GuestAddressSpace::new(2);
+            space.map_zeroed(code, 2 * PAGE_SIZE as u64, rw).unwrap();
+            space.write(code, &instructions).unwrap();
+            space
+                .protect(
+                    code,
+                    PAGE_SIZE as u64,
+                    Permissions {
+                        read: true,
+                        write: false,
+                        execute: true,
+                    },
+                )
+                .unwrap();
+            space
+        };
+        let (mut native, mut reference) = (make_space(), make_space());
+
+        let mut state = ScalarState::new(code);
+        state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_def0 + i as u64);
+        state.regs[RSP] = top;
+        state.rflags = 0x893;
+        state.xmm = std::array::from_fn(|i| [0x50 + i as u8; 16]);
+        state.mxcsr = 0x2041;
+        let mut scalar = state.clone();
+        let initial = state.clone();
+        let mut jit = RegisterJit::new().unwrap();
+        let call = native
+            .with_executable_bytes(state.rip, |bytes| {
+                assert!(!jit.step(&mut state, bytes).unwrap());
+                jit.step_or_prepare_memory(&mut state, bytes)
+            })
+            .unwrap()
+            .unwrap();
+        let StepOutcome::CheckedWrite(write) = call else {
+            panic!("no pending direct-call write")
+        };
+        assert_eq!(state, initial);
+        assert_eq!((write.address(), write.value()), (top - 8, code + 5));
+        native
+            .write(write.address(), &write.value().to_le_bytes())
+            .unwrap();
+        write.commit(&mut state);
+        assert_eq!(scalar.step(&mut reference), Ok(ScalarStep::Advanced));
+        assert_eq!(state, scalar);
+        assert_eq!((state.rip, state.regs[RSP]), (code + 7, top - 8));
+
+        let ret = native
+            .with_executable_bytes(state.rip, |bytes| {
+                assert!(!jit.step(&mut state, bytes).unwrap());
+                jit.step_or_prepare_memory(&mut state, bytes)
+            })
+            .unwrap()
+            .unwrap();
+        let StepOutcome::CheckedRead(read) = ret else {
+            panic!("no pending return read")
+        };
+        assert_eq!(state, scalar);
+        assert_eq!(read.address(), top - 8);
+        let mut value = [0; 8];
+        native.read(read.address(), &mut value).unwrap();
+        read.commit(&mut state, u64::from_le_bytes(value)).unwrap();
+        assert_eq!(scalar.step(&mut reference), Ok(ScalarStep::Returned));
+        assert_eq!(state, scalar);
+        assert_eq!((state.rip, state.regs[RSP]), (code + 5, top));
+        assert_eq!(jit.cache.used(), 8);
+    }
+
+    // spec: A64-ISA-30
+    #[test]
+    fn checked_direct_call_and_plain_return_decline_other_encodings() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1000);
+        let before = state.clone();
+        for bytes in [
+            &[0xff, 0xd0][..],         // CALL rax
+            &[0xff, 0x10],             // CALL [rax]
+            &[0x40, 0xe8, 0, 0, 0, 0], // prefixed CALL rel32
+            &[0xe8, 0, 0],             // incomplete relative displacement
+            &[0xc2, 8, 0],             // RET imm16
+            &[0x40, 0xc3],             // prefixed RET
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),

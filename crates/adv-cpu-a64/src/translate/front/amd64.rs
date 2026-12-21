@@ -92,6 +92,11 @@ pub(crate) enum DecodedStep {
         transfer: QwordTransfer,
         next_rip: u64,
     },
+    CallRelative {
+        displacement: i64,
+        next_rip: u64,
+    },
+    Return,
     JumpRelative {
         displacement: i64,
         next_rip: u64,
@@ -258,6 +263,18 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 transfer,
                 next_rip: insn.next_ip(),
             });
+        }
+        Code::Call_rel32_64 => {
+            let [0xe8, a, b, c, d] = bytes.get(..insn.len())? else {
+                return None;
+            };
+            return Some(DecodedStep::CallRelative {
+                displacement: i64::from(i32::from_le_bytes([*a, *b, *c, *d])),
+                next_rip: insn.next_ip(),
+            });
+        }
+        Code::Retnq if matches!(bytes.get(..insn.len())?, [0xc3]) => {
+            return Some(DecodedStep::Return);
         }
         Code::Jmp_rel8_64 | Code::Jmp_rel32_64 => {
             let displacement = match bytes.get(..insn.len())? {

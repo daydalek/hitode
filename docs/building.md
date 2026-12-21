@@ -89,7 +89,8 @@ canonical register ADD, SUB, CMP, TEST or XOR at 32 or 64 bits,
 direct JE, JNE or JMP with 8-bit or 32-bit displacements,
 short JB or JAE, legacy register MOVSS, PXOR, XORPS or XORPD,
 nonstack qword MOV with a simple `[gpr64+disp8]` operand and no SIB or segment override,
-and register PUSH or POP without an explicit RSP operand.
+register PUSH or POP without an explicit RSP operand, direct CALL with a 32-bit displacement,
+and plain non-root RET.
 A checked root return finishes execution. Unsupported instructions fail rather
 than falling back. `instructions` counts all retired guest instructions;
 `native_instructions` counts native register, vector and control steps. Memory transfers use native
