@@ -36,7 +36,39 @@ const ALLOC_GRANULARITY: u64 = 0x10000;
 const IMAGE_LIMIT: u64 = 128 << 20;
 const STACK_LIMIT: u64 = 16 << 20;
 const MAX_MODULES: usize = 64;
+const MAX_FORWARDER_DEPTH: usize = 16;
 const USER_END: u64 = 1 << 47;
+
+#[derive(Clone, Debug)]
+enum ExportLookup {
+    Name(String),
+    Ordinal(u16),
+}
+
+fn parse_forwarder(raw: &str) -> io::Result<(String, ExportLookup)> {
+    let Some((dll_part, sym_part)) = raw.rsplit_once('.') else {
+        return Err(unsupported("AMD64 forwarded export syntax is invalid"));
+    };
+    if dll_part.is_empty() || sym_part.is_empty() {
+        return Err(unsupported("AMD64 forwarded export syntax is invalid"));
+    }
+    let dll_lower = dll_part.to_ascii_lowercase();
+    let dll_name = if dll_lower.ends_with(".dll") {
+        dll_lower
+    } else {
+        format!("{dll_lower}.dll")
+    };
+    validate_dll_name(&dll_name)?;
+    let target = if let Some(ord_str) = sym_part.strip_prefix('#') {
+        let ord = ord_str
+            .parse::<u16>()
+            .map_err(|_| unsupported("AMD64 forwarded export ordinal is invalid"))?;
+        ExportLookup::Ordinal(ord)
+    } else {
+        ExportLookup::Name(sym_part.to_string())
+    };
+    Ok((dll_name, target))
+}
 const STACK_TOP: u64 = USER_END - PAGE;
 const ENTRY_FRAME: u64 = 8 + 32; // Return address and four home slots.
 const ROOT_RETURN: u64 = USER_END - 8; // Above the stack, never mapped.
@@ -223,17 +255,22 @@ impl Executable {
         let mut dll_bytes: Vec<Executable> = Vec::new();
         let mut dll_bases: Vec<u64> = Vec::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
-        let mut pending: Vec<String> = Vec::new();
+        let mut pending: Vec<(String, bool)> = Vec::new();
         for module in layout.image.imports().map_err(invalid_pe)? {
-            pending.push(module.dll);
+            pending.push((module.dll, true));
         }
 
         let mut builtin_dlls: Vec<String> = Vec::new();
         let mut cursor = 0;
         while cursor < pending.len() {
-            let dll_name = pending[cursor].clone();
+            let (dll_name, required) = pending[cursor].clone();
             cursor += 1;
-            validate_dll_name(&dll_name)?;
+            if let Err(err) = validate_dll_name(&dll_name) {
+                if required {
+                    return Err(err);
+                }
+                continue;
+            }
             let key = dll_name.to_ascii_lowercase();
             if by_name.contains_key(&key) || builtin_dlls.iter().any(|b| b == &key) {
                 continue;
@@ -244,6 +281,9 @@ impl Executable {
             let Some(dll_exe) = load_dll(&dll_name)? else {
                 if Thunk::is_builtin_dll(&key) {
                     builtin_dlls.push(key);
+                    continue;
+                }
+                if !required {
                     continue;
                 }
                 return Err(unsupported(
@@ -272,7 +312,14 @@ impl Executable {
                 let _ = dll_image.relocations_for(base).map_err(invalid_pe)?;
             }
             for import_module in dll_image.imports().map_err(invalid_pe)? {
-                pending.push(import_module.dll);
+                pending.push((import_module.dll, true));
+            }
+            for export in dll_image.exports().map_err(invalid_pe)? {
+                if let ExportTarget::Forwarder(fwd) = export.target
+                    && let Ok((fwd_dll, _)) = parse_forwarder(&fwd)
+                {
+                    pending.push((fwd_dll, false));
+                }
             }
             occupied.push(base..base + dll_size);
             let index = dll_bytes.len();
@@ -682,6 +729,32 @@ impl GuestExec<'_> {
                         }
                         state.regs[0] = 1;
                     }
+                    ThunkOutcome::RunCallbacks {
+                        callbacks,
+                        stop_on_nonzero,
+                        exit_after,
+                    } => {
+                        let sub_rsp =
+                            ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+                        let mut final_ret = 0u64;
+                        for cb in callbacks {
+                            match self.call_at(cb, [0, 0, 0, 0], sub_rsp)? {
+                                CallOutcome::Stopped(stop) => {
+                                    return Ok(CallOutcome::Stopped(stop));
+                                }
+                                CallOutcome::Returned(val) => {
+                                    if stop_on_nonzero && (val as i32) != 0 {
+                                        final_ret = u64::from(val as u32);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(code) = exit_after {
+                            return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(code)));
+                        }
+                        state.regs[0] = final_ret;
+                    }
                 }
                 continue;
             }
@@ -1055,18 +1128,22 @@ impl GuestExec<'_> {
         }
         let existing_count = all_bases.len();
 
-        let mut pending: Vec<(String, Option<Executable>)> =
-            vec![(key_with_dll.clone(), Some(first_exe))];
+        let mut pending: Vec<(String, Option<Executable>, bool)> =
+            vec![(key_with_dll.clone(), Some(first_exe), true)];
         let mut cursor = 0;
         while cursor < pending.len() {
             let dll_name = pending[cursor].0.clone();
             let preloaded = pending[cursor].1.take();
+            let required = pending[cursor].2;
             cursor += 1;
             if validate_dll_name(&dll_name).is_err() {
-                self.k32
-                    .set_last_error(self.memory, kernel32::ERROR_MOD_NOT_FOUND)?;
-                state.regs[0] = 0;
-                return Ok(None);
+                if required {
+                    self.k32
+                        .set_last_error(self.memory, kernel32::ERROR_MOD_NOT_FOUND)?;
+                    state.regs[0] = 0;
+                    return Ok(None);
+                }
+                continue;
             }
             let dep_key = dll_name.to_ascii_lowercase();
             if by_name.contains_key(&dep_key) {
@@ -1077,6 +1154,7 @@ impl GuestExec<'_> {
                 None => match (self.load_dll)(&dll_name)? {
                     Some(exe) => exe,
                     None if Thunk::is_builtin_dll(&dep_key) => continue,
+                    None if !required => continue,
                     None => {
                         self.k32
                             .set_last_error(self.memory, kernel32::ERROR_MOD_NOT_FOUND)?;
@@ -1115,9 +1193,16 @@ impl GuestExec<'_> {
                 let _ = dll_image.relocations_for(base).map_err(invalid_pe)?;
             }
             for import_module in dll_image.imports().map_err(invalid_pe)? {
-                pending.push((import_module.dll, None));
+                pending.push((import_module.dll, None, true));
             }
             let exports = dll_image.exports().map_err(invalid_pe)?;
+            for export in &exports {
+                if let ExportTarget::Forwarder(fwd) = &export.target
+                    && let Ok((fwd_dll, _)) = parse_forwarder(fwd)
+                {
+                    pending.push((fwd_dll, None, false));
+                }
+            }
             self.k32.occupied.push(base..base + dll_size);
             self.k32.total_mapped = next_total;
             by_name.insert(dep_key.clone(), all_bases.len());
@@ -1313,6 +1398,14 @@ fn dll_init_order(
         let mut list = Vec::new();
         for imp in image.imports().map_err(invalid_pe)? {
             if let Some(&dep) = by_name.get(&imp.dll.to_ascii_lowercase()) {
+                list.push(dep);
+            }
+        }
+        for exp in image.exports().map_err(invalid_pe)? {
+            if let ExportTarget::Forwarder(fwd) = exp.target
+                && let Ok((fwd_dll, _)) = parse_forwarder(&fwd)
+                && let Some(&dep) = by_name.get(&fwd_dll)
+            {
                 list.push(dep);
             }
         }
@@ -1587,6 +1680,57 @@ fn protect_image(
     Ok(())
 }
 
+fn resolve_export_target(
+    start_dll: &str,
+    start_sym: ExportLookup,
+    by_name: &HashMap<String, usize>,
+    dll_bases: &[u64],
+    dll_exports: &[Vec<Export>],
+    thunks: &mut ThunkTable,
+) -> io::Result<u64> {
+    let mut cur_dll = start_dll.to_string();
+    let mut cur_sym = start_sym;
+    for _ in 0..MAX_FORWARDER_DEPTH {
+        if let Some(&dll_index) = by_name.get(&cur_dll) {
+            let dll_base = dll_bases[dll_index];
+            let exports = &dll_exports[dll_index];
+            let export = match &cur_sym {
+                ExportLookup::Name(name) => exports
+                    .iter()
+                    .find(|entry| entry.name.as_deref() == Some(name.as_str())),
+                ExportLookup::Ordinal(ordinal) => {
+                    exports.iter().find(|entry| entry.ordinal == *ordinal)
+                }
+            }
+            .ok_or_else(|| unsupported("AMD64 imported symbol not found"))?;
+            match &export.target {
+                ExportTarget::Rva(rva) => return Ok(dll_base + u64::from(*rva)),
+                ExportTarget::Forwarder(fwd) => {
+                    let (next_dll, next_sym) = parse_forwarder(fwd)?;
+                    cur_dll = next_dll;
+                    cur_sym = next_sym;
+                }
+            }
+        } else if Thunk::is_builtin_dll(&cur_dll) {
+            let thunk = match &cur_sym {
+                ExportLookup::Name(name) => Thunk::resolve(&cur_dll, name)
+                    .ok_or_else(|| unsupported("AMD64 imported builtin symbol is not supported"))?,
+                ExportLookup::Ordinal(_) => {
+                    return Err(unsupported(
+                        "AMD64 builtin ordinal imports are not supported",
+                    ));
+                }
+            };
+            return thunks.register(thunk);
+        } else {
+            return Err(unsupported("AMD64 imported DLL not loaded"));
+        }
+    }
+    Err(unsupported(
+        "AMD64 forwarded export chain exceeded depth limit",
+    ))
+}
+
 fn bind_imports(
     memory: &mut GuestAddressSpace,
     image: &Pe64Image<'_>,
@@ -1598,56 +1742,22 @@ fn bind_imports(
 ) -> io::Result<()> {
     for import_module in image.imports().map_err(invalid_pe)? {
         let key = import_module.dll.to_ascii_lowercase();
-        if let Some(&dll_index) = by_name.get(&key) {
-            let dll_base = dll_bases[dll_index];
-            let exports = &dll_exports[dll_index];
-            for import in import_module.imports {
-                let export = match &import.name {
-                    ImportName::Name { name, .. } => exports
-                        .iter()
-                        .find(|entry| entry.name.as_deref() == Some(name.as_str())),
-                    ImportName::Ordinal(ordinal) => {
-                        exports.iter().find(|entry| entry.ordinal == *ordinal)
-                    }
-                }
-                .ok_or_else(|| unsupported("AMD64 imported symbol not found"))?;
-                let target_va = match &export.target {
-                    ExportTarget::Rva(rva) => dll_base + u64::from(*rva),
-                    ExportTarget::Forwarder(_) => {
-                        return Err(unsupported("AMD64 forwarded exports are not supported"));
-                    }
-                };
-                memory
-                    .write(
-                        module_base + u64::from(import.iat_rva),
-                        &target_va.to_le_bytes(),
-                    )
-                    .map_err(runtime_error)?;
-            }
-        } else if Thunk::is_builtin_dll(&key) {
-            for import in import_module.imports {
-                let thunk = match &import.name {
-                    ImportName::Name { name, .. } => {
-                        Thunk::resolve(&key, name).ok_or_else(|| {
-                            unsupported("AMD64 imported builtin symbol is not supported")
-                        })?
-                    }
-                    ImportName::Ordinal(_) => {
-                        return Err(unsupported(
-                            "AMD64 builtin ordinal imports are not supported",
-                        ));
-                    }
-                };
-                let target_va = thunks.register(thunk)?;
-                memory
-                    .write(
-                        module_base + u64::from(import.iat_rva),
-                        &target_va.to_le_bytes(),
-                    )
-                    .map_err(runtime_error)?;
-            }
-        } else {
+        if !by_name.contains_key(&key) && !Thunk::is_builtin_dll(&key) {
             return Err(unsupported("AMD64 imported DLL not loaded"));
+        }
+        for import in import_module.imports {
+            let lookup = match &import.name {
+                ImportName::Name { name, .. } => ExportLookup::Name(name.clone()),
+                ImportName::Ordinal(ordinal) => ExportLookup::Ordinal(*ordinal),
+            };
+            let target_va =
+                resolve_export_target(&key, lookup, by_name, dll_bases, dll_exports, thunks)?;
+            memory
+                .write(
+                    module_base + u64::from(import.iat_rva),
+                    &target_va.to_le_bytes(),
+                )
+                .map_err(runtime_error)?;
         }
     }
     Ok(())

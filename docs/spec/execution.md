@@ -164,7 +164,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-19 App-local AMD64 DLL binding
 
-**Rule**: The AMD64 console loader MUST resolve single-file app-local DLL imports by name and ordinal and apply DIR64 relocations when rebasing. Forwarded exports and path-traversal names MUST be rejected. Final section permissions MUST apply only after relocations and IAT writes complete.
+**Rule**: The AMD64 console loader MUST resolve single-file app-local DLL imports by name and ordinal and apply DIR64 relocations when rebasing. Path-traversal names and unresolved or cyclic forwarded exports MUST be rejected. Final section permissions MUST apply only after relocations and IAT writes complete.
 **Verification**: Test
 
 ### EXEC-AMD64-20 Extended AMD64 integer and condition set
@@ -275,6 +275,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-41 Win64 handle duplication, file locking and console mode thunks
 
 **Rule**: Builtin `kernel32.dll` thunks MUST implement `DuplicateHandle`, `LockFile`, `UnlockFile`, `LockFileEx`, `UnlockFileEx` and `SetConsoleMode`. `DuplicateHandle` MUST reject non-current process handles and honor `DUPLICATE_CLOSE_SOURCE`. Overlapping exclusive file locks MUST fail with `ERROR_LOCK_VIOLATION` until unlocked.
+**Verification**: Test
+
+### EXEC-AMD64-42 Win64 PE export forwarders and API-set redirection
+
+**Rule**: The AMD64 console loader and `GetProcAddress` MUST resolve PE export forwarder strings (`DLL.Symbol` and `DLL.#Ordinal`) across app-local and builtin modules. Forwarder traversal MUST enforce single-file DLL names and reject missing targets, traversal names, and chains exceeding 16 hops. Builtin `api-ms-win-core-*`, `kernelbase.dll`, and `api-ms-win-crt-*` names MUST redirect to their canonical builtin modules.
+**Verification**: Test
+
+### EXEC-AMD64-43 Win64 builtin dynamic CRT compatibility thunks
+
+**Rule**: Without app-local CRT DLLs, the AMD64 console loader MUST bind supported `ucrtbase.dll`, `vcruntime140.dll`, `msvcrt.dll`, and `api-ms-win-crt-*` imports to builtin thunks. Builtin CRT thunks MUST support heap, memory, string, standard-stream stdio, `errno`, `argv`, `_initterm`, `_initterm_e`, onexit tables, `atexit`, `exit`, `_exit`, and `abort`. `_execute_onexit_table`, `_cexit`, and `exit` MUST invoke registered callbacks in LIFO order before returning or exiting.
 **Verification**: Test
 
 ## Host calls

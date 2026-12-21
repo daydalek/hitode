@@ -52,36 +52,60 @@ impl Kernel32Host {
             return Ok(0);
         }
         let is_ordinal = (proc_name_or_ord >> 16) == 0;
+        let query = if is_ordinal {
+            super::super::ExportLookup::Ordinal(proc_name_or_ord as u16)
+        } else {
+            super::super::ExportLookup::Name(read_ascii_z(memory, proc_name_or_ord, 260)?)
+        };
         if let Some(builtin_dll) = builtin_dll_for_handle(hmodule) {
-            if is_ordinal {
-                self.set_last_error(memory, ERROR_PROC_NOT_FOUND)?;
-                return Ok(0);
-            }
-            let name = read_ascii_z(memory, proc_name_or_ord, 260)?;
-            if let Some(thunk) = Thunk::resolve(builtin_dll, &name) {
+            if let super::super::ExportLookup::Name(ref name) = query
+                && let Some(thunk) = Thunk::resolve(builtin_dll, name)
+            {
                 return thunks.register(thunk);
             }
             self.set_last_error(memory, ERROR_PROC_NOT_FOUND)?;
             return Ok(0);
         }
-        let Some(module) = self.modules.iter().find(|m| m.base == hmodule) else {
+        let Some(start_idx) = self.modules.iter().position(|m| m.base == hmodule) else {
             self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
             return Ok(0);
         };
-        let export = if is_ordinal {
-            let ordinal = proc_name_or_ord as u16;
-            module.exports.iter().find(|e| e.ordinal == ordinal)
-        } else {
-            let name = read_ascii_z(memory, proc_name_or_ord, 260)?;
-            module
-                .exports
-                .iter()
-                .find(|e| e.name.as_deref() == Some(name.as_str()))
-        };
-        if let Some(entry) = export
-            && let ExportTarget::Rva(rva) = entry.target
-        {
-            return Ok(module.base + u64::from(rva));
+        let mut cur_dll = self.modules[start_idx].name.clone();
+        let mut cur_sym = query;
+        for _ in 0..super::super::MAX_FORWARDER_DEPTH {
+            if let Some(module) = self.modules.iter().find(|m| m.name == cur_dll) {
+                let export = match &cur_sym {
+                    super::super::ExportLookup::Name(name) => module
+                        .exports
+                        .iter()
+                        .find(|e| e.name.as_deref() == Some(name.as_str())),
+                    super::super::ExportLookup::Ordinal(ord) => {
+                        module.exports.iter().find(|e| e.ordinal == *ord)
+                    }
+                };
+                let Some(entry) = export else {
+                    break;
+                };
+                match &entry.target {
+                    ExportTarget::Rva(rva) => return Ok(module.base + u64::from(*rva)),
+                    ExportTarget::Forwarder(fwd) => {
+                        let Ok((next_dll, next_sym)) = super::super::parse_forwarder(fwd) else {
+                            break;
+                        };
+                        cur_dll = next_dll;
+                        cur_sym = next_sym;
+                    }
+                }
+            } else if Thunk::is_builtin_dll(&cur_dll) {
+                if let super::super::ExportLookup::Name(ref name) = cur_sym
+                    && let Some(thunk) = Thunk::resolve(&cur_dll, name)
+                {
+                    return thunks.register(thunk);
+                }
+                break;
+            } else {
+                break;
+            }
         }
         self.set_last_error(memory, ERROR_PROC_NOT_FOUND)?;
         Ok(0)

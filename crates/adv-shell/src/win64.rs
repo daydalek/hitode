@@ -3140,4 +3140,529 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(70));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn forward_dll(name_fwd: &[u8], ord7_fwd: &[u8]) -> Vec<u8> {
+        let mut dll = linked_dll(0, false);
+        // Enlarge export directory to cover both forwarder strings (0x2070 and 0x20b0).
+        put(&mut dll, OPTIONAL + 112 + 4, &0x100u32.to_le_bytes());
+        put(&mut dll, 0x630, &0x2070u32.to_le_bytes()); // ord 1 -> 0x2070
+        put(&mut dll, 0x630 + 6 * 4, &0x20b0u32.to_le_bytes()); // ord 7 -> 0x20b0
+        put(&mut dll, 0x670, name_fwd);
+        put(&mut dll, 0x6b0, ord7_fwd);
+        dll
+    }
+
+    fn emit_call_rva(code: &mut Vec<u8>, target_rva: u32) {
+        let next_rip = 0x1000i32 + (code.len() as i32) + 6;
+        let disp = target_rva as i32 - next_rip;
+        code.extend_from_slice(&[0xff, 0x15]);
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    fn emit_lea_reg_rva(code: &mut Vec<u8>, rex: u8, modrm: u8, target_rva: u32) {
+        let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+        let disp = target_rva as i32 - next_rip;
+        code.extend_from_slice(&[rex, 0x8d, modrm]);
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    fn multi_import_exe(
+        imports: &[(&str, &[&str])],
+        build_code: impl FnOnce(&[u32]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        // Layout:
+        // .text  RVA 0x1000 raw 0x200..0x600 (0x400)
+        // .rdata RVA 0x2000 raw 0x600..0xe00 (0x800)
+        //   0x2000..0x20a0: import descriptors (up to 7 DLLs + null)
+        //   0x20a0..0x21c0: INT
+        //   0x21c0..0x22e0: IAT
+        //   0x22e0..0x2600: DLL names + Hint/Name entries
+        //   0x2600..0x2800: caller string/data area (raw 0xc00..0xe00)
+        // .data  RVA 0x3000 raw 0xe00..0x1000 (0x200)
+        let mut v = vec![0; 0x1000];
+        put(&mut v, 0, b"MZ");
+        put(&mut v, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut v, 0x80, b"PE\0\0\x64\x86\x03\0");
+        put(&mut v, 0x94, b"\xf0\0\x22\0");
+        put(&mut v, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut v, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 24, &BASE.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, 0x4000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut v, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut v, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut v, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+
+        write_section(
+            &mut v,
+            0,
+            SectionSpec {
+                name: b".text\0\0\0",
+                vsize: 0x400,
+                rva: 0x1000,
+                raw_size: 0x400,
+                raw_off: 0x200,
+                chars: MEM_READ | MEM_EXECUTE,
+            },
+        );
+        write_section(
+            &mut v,
+            1,
+            SectionSpec {
+                name: b".rdata\0\0",
+                vsize: 0x800,
+                rva: 0x2000,
+                raw_size: 0x800,
+                raw_off: 0x600,
+                chars: MEM_READ,
+            },
+        );
+        write_section(
+            &mut v,
+            2,
+            SectionSpec {
+                name: b".data\0\0\0",
+                vsize: 0x200,
+                rva: 0x3000,
+                raw_size: 0x200,
+                raw_off: 0xe00,
+                chars: MEM_READ | MEM_WRITE,
+            },
+        );
+
+        let desc_size = ((imports.len() + 1) * 20) as u32;
+        put(&mut v, OPTIONAL + 112 + 8, &0x2000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12, &desc_size.to_le_bytes());
+
+        let mut int_rva = 0x20a0u32;
+        let mut iat_rva = 0x21c0u32;
+        let mut str_rva = 0x22e0u32;
+        let mut slot_rvas = Vec::new();
+
+        for (dll_idx, (dll, syms)) in imports.iter().enumerate() {
+            let desc_raw = 0x600 + dll_idx * 20;
+            let dll_name_rva = str_rva;
+            let dll_raw = 0x600 + (dll_name_rva - 0x2000) as usize;
+            put(&mut v, dll_raw, dll.as_bytes());
+            v[dll_raw + dll.len()] = 0;
+            str_rva = (str_rva + dll.len() as u32 + 2) & !1;
+
+            put(&mut v, desc_raw, &int_rva.to_le_bytes());
+            put(&mut v, desc_raw + 12, &dll_name_rva.to_le_bytes());
+            put(&mut v, desc_raw + 16, &iat_rva.to_le_bytes());
+
+            for sym in *syms {
+                slot_rvas.push(iat_rva);
+                let hn_rva = str_rva;
+                let hn_raw = 0x600 + (hn_rva - 0x2000) as usize;
+                put(&mut v, hn_raw + 2, sym.as_bytes());
+                v[hn_raw + 2 + sym.len()] = 0;
+                str_rva = (str_rva + 2 + sym.len() as u32 + 2) & !1;
+
+                let int_raw = 0x600 + (int_rva - 0x2000) as usize;
+                let iat_raw = 0x600 + (iat_rva - 0x2000) as usize;
+                put(&mut v, int_raw, &u64::from(hn_rva).to_le_bytes());
+                put(&mut v, iat_raw, &u64::from(hn_rva).to_le_bytes());
+                int_rva += 8;
+                iat_rva += 8;
+            }
+            int_rva += 8;
+            iat_rva += 8;
+        }
+        assert!(str_rva <= 0x2600);
+        let iat_size = iat_rva - 0x21c0;
+        put(&mut v, OPTIONAL + 112 + 12 * 8, &0x21c0u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8 + 4, &iat_size.to_le_bytes());
+
+        let code = build_code(&slot_rvas);
+        assert!(code.len() <= 0x400);
+        put(&mut v, 0x200, &code);
+        v
+    }
+
+    // spec: EXEC-AMD64-42
+    #[test]
+    fn dll_export_forwarders_resolve_chains_ordinals_builtin_and_get_proc_address() {
+        // 1. Multi-hop app-local forwarder chain by name and ordinal:
+        //    hitodelink.dll -> mid.dll -> target.dll
+        let dir = temp_dir("forwarder-chain");
+        let exe_path = dir.join("win64_fwd.exe");
+        std::fs::write(&exe_path, importing_exe(b"hitodelink.dll\0")).unwrap();
+        std::fs::write(
+            dir.join("hitodelink.dll"),
+            forward_dll(b"MID.hitode_by_name\0", b"MID.#7\0"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mid.dll"),
+            forward_dll(b"target.hitode_by_name\0", b"target.#7\0"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("target.dll"), linked_dll(0, false)).unwrap();
+
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(47));
+
+        // 2. GetProcAddress across app-local forwarder to builtin kernel32 and to ordinal target.
+        std::fs::write(
+            dir.join("fwd_builtin.dll"),
+            forward_dll(b"KERNEL32.GetCurrentProcessId\0", b"target.#7\0"),
+        )
+        .unwrap();
+        let emit_lea_rcx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let emit_lea_rdx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x15]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x38]);
+        emit_lea_rcx(&mut code, 0x2300); // "fwd_builtin.dll"
+        emit_call_iat(&mut code, 0); // LoadLibraryA
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // save hMod
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]);
+        emit_lea_rdx(&mut code, 0x2320); // "hitode_by_name" -> KERNEL32.GetCurrentProcessId
+        emit_call_iat(&mut code, 1); // GetProcAddress
+        code.extend_from_slice(&[0xff, 0xd0]); // call GetCurrentProcessId -> 1
+        code.extend_from_slice(&[0x89, 0xc3]); // mov ebx, eax (1)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+        code.extend_from_slice(&[0xba, 7, 0, 0, 0]); // ordinal 7 -> target.#7
+        emit_call_iat(&mut code, 1); // GetProcAddress
+        code.extend_from_slice(&[0xb9, 10, 0, 0, 0]); // arg = 10
+        code.extend_from_slice(&[0xff, 0xd0]); // call target.#7(10) -> 16
+        code.extend_from_slice(&[0x01, 0xd8]); // add eax, ebx (17)
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x38, 0xc3]);
+
+        let mut exe = kernel32_exe(&["LoadLibraryA", "GetProcAddress"], &code);
+        put(&mut exe, 0x700, b"fwd_builtin.dll\0");
+        put(&mut exe, 0x720, b"hitode_by_name\0");
+        let gpa_path = dir.join("fwd_gpa.exe");
+        std::fs::write(&gpa_path, exe).unwrap();
+        let mut gpa_opts = Options::new(gpa_path, dir.clone());
+        gpa_opts.headless = true;
+        gpa_opts.jit = false;
+        assert_eq!(run(&gpa_opts).unwrap(), Some(17));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-42
+    #[test]
+    fn dll_export_forwarders_reject_cycles_and_traversal() {
+        // Case 1: cyclic forwarder hitodelink -> loopb -> hitodelink
+        let dir = temp_dir("forwarder-cycle");
+        let exe_path = dir.join("win64_cycle.exe");
+        std::fs::write(&exe_path, importing_exe(b"hitodelink.dll\0")).unwrap();
+        std::fs::write(
+            dir.join("hitodelink.dll"),
+            forward_dll(b"loopb.hitode_by_name\0", b"loopb.#7\0"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("loopb.dll"),
+            forward_dll(b"hitodelink.hitode_by_name\0", b"hitodelink.#7\0"),
+        )
+        .unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert!(run(&options).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Case 2: path-traversal forwarder target
+        let dir = temp_dir("forwarder-traversal");
+        let exe_path = dir.join("win64_trav.exe");
+        std::fs::write(&exe_path, importing_exe(b"hitodelink.dll\0")).unwrap();
+        std::fs::write(
+            dir.join("hitodelink.dll"),
+            forward_dll(b"../target.hitode_by_name\0", b"target.#7\0"),
+        )
+        .unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert!(run(&options).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-43
+    #[test]
+    fn builtin_crt_api_sets_heap_memory_string_and_stdio_thunks() {
+        let imports: &[(&str, &[&str])] = &[
+            (
+                "api-ms-win-crt-heap-l1-1-0.dll",
+                &["malloc", "calloc", "realloc", "free"],
+            ),
+            (
+                "vcruntime140.dll",
+                &["memcpy", "memmove", "memset", "memcmp"],
+            ),
+            (
+                "api-ms-win-crt-string-l1-1-0.dll",
+                &["strlen", "strcmp", "strchr", "wcslen"],
+            ),
+            (
+                "api-ms-win-crt-stdio-l1-1-0.dll",
+                &["__acrt_iob_func", "fwrite", "fflush"],
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                &["GetCurrentProcessId"],
+            ),
+        ];
+        // Slot map:
+        // 0:malloc 1:calloc 2:realloc 3:free
+        // 4:memcpy 5:memmove 6:memset 7:memcmp
+        // 8:strlen 9:strcmp 10:strchr 11:wcslen
+        // 12:__acrt_iob_func 13:fwrite 14:fflush
+        // 15:GetCurrentProcessId
+        let mut exe = multi_import_exe(imports, |s| {
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x48, 0x83, 0xec, 0x48]); // sub rsp, 0x48
+            code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+            // 1. calloc(1, 16) -> memset(p, 'A', 4) -> realloc(p, 32) -> memcpy(p+4, "BC", 3) -> strlen == 6 (+10)
+            code.extend_from_slice(&[0xb9, 1, 0, 0, 0, 0xba, 16, 0, 0, 0]);
+            emit_call_rva(&mut code, s[1]); // calloc
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // p
+            code.extend_from_slice(&[
+                0x48, 0x89, 0xc1, 0xba, b'A', 0, 0, 0, 0x41, 0xb8, 4, 0, 0, 0,
+            ]);
+            emit_call_rva(&mut code, s[6]); // memset
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20, 0xba, 32, 0, 0, 0]);
+            emit_call_rva(&mut code, s[2]); // realloc
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // p
+            code.extend_from_slice(&[0x48, 0x8d, 0x48, 4]); // lea rcx, [rax+4]
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2600); // lea rdx, "BC\0"
+            code.extend_from_slice(&[0x41, 0xb8, 3, 0, 0, 0]);
+            emit_call_rva(&mut code, s[4]); // memcpy
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+            emit_call_rva(&mut code, s[8]); // strlen -> 6
+            code.extend_from_slice(&[0x83, 0xf8, 6, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+            // 2. Overlapping memmove(p+1, p, 4) + memcmp(p, "AAAA", 4) == 0 (+10)
+            code.extend_from_slice(&[0x48, 0x8b, 0x54, 0x24, 0x20]); // rdx = p
+            code.extend_from_slice(&[0x48, 0x8d, 0x4a, 1]); // rcx = p + 1
+            code.extend_from_slice(&[0x41, 0xb8, 4, 0, 0, 0]);
+            emit_call_rva(&mut code, s[5]); // memmove
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2610); // "AAAA"
+            code.extend_from_slice(&[0x41, 0xb8, 4, 0, 0, 0]);
+            emit_call_rva(&mut code, s[7]); // memcmp -> 0
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+            // 3. strcmp("hi", "hi") == 0, strchr("abc", 'b') != 0, wcslen(L"hello") == 5 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2620); // "hi"
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2620); // "hi"
+            emit_call_rva(&mut code, s[9]); // strcmp
+            code.extend_from_slice(&[0x89, 0x44, 0x24, 0x28]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2630); // "abc"
+            code.extend_from_slice(&[0xba, b'b', 0, 0, 0]);
+            emit_call_rva(&mut code, s[10]); // strchr
+            code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x74, 21]); // jz skip
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2640); // L"hello" (7B)
+            emit_call_rva(&mut code, s[11]); // wcslen (6B)
+            code.extend_from_slice(&[0x83, 0xf8, 5, 0x75, 0x03, 0x83, 0xc3, 10]); // (8B -> 7+6+8=21)
+
+            // 4. free(p) + malloc(8) != 0 + free (+10)
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+            emit_call_rva(&mut code, s[3]); // free
+            code.extend_from_slice(&[0xb9, 8, 0, 0, 0]);
+            emit_call_rva(&mut code, s[0]); // malloc
+            code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x74, 0x03, 0x83, 0xc3, 10]);
+            code.extend_from_slice(&[0x48, 0x89, 0xc1]);
+            emit_call_rva(&mut code, s[3]); // free
+
+            // 5. __acrt_iob_func(1) + fwrite("hi", 1, 2, stdout) == 2 + fflush(stdout) == 0 (+10)
+            code.extend_from_slice(&[0xb9, 1, 0, 0, 0]);
+            emit_call_rva(&mut code, s[12]); // __acrt_iob_func(1)
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x30]); // stdout
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2620); // "hi"
+            code.extend_from_slice(&[0xba, 1, 0, 0, 0, 0x41, 0xb8, 2, 0, 0, 0]);
+            code.extend_from_slice(&[0x4c, 0x8b, 0x4c, 0x24, 0x30]); // r9 = stdout
+            emit_call_rva(&mut code, s[13]); // fwrite -> 2
+            code.extend_from_slice(&[0x83, 0xf8, 2, 0x75, 16]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]); // (5B)
+            emit_call_rva(&mut code, s[14]); // fflush -> 0 (6B)
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03]); // (4B? wait 5+6+4+3=18)
+            code.extend_from_slice(&[0x83, 0xc3, 10]);
+            // Fix jump displacement above: 5 + 6 + 4 + 3 = 18 -> patch byte at code.len() - 19
+            let jz_off = code.len() - 19;
+            code[jz_off] = 18;
+
+            // 6. GetCurrentProcessId via api-ms-win-core-processthreads-l1-1-0.dll -> 1 (+10)
+            emit_call_rva(&mut code, s[15]);
+            code.extend_from_slice(&[0x83, 0xf8, 1, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+            code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+            code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x48, 0xc3]);
+            code
+        });
+        put(&mut exe, 0xc00, b"BC\0");
+        put(&mut exe, 0xc10, b"AAAA\0");
+        put(&mut exe, 0xc20, b"hi\0");
+        put(&mut exe, 0xc30, b"abc\0");
+        let hello_w: Vec<u8> = "hello\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        put(&mut exe, 0xc40, &hello_w);
+
+        let dir = temp_dir("crt-apisets");
+        let exe_path = dir.join("crt_apisets.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(60));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-43
+    #[test]
+    fn builtin_crt_startup_initterm_onexit_atexit_and_exit() {
+        let imports: &[(&str, &[&str])] = &[(
+            "ucrtbase.dll",
+            &[
+                "_errno",
+                "_configure_narrow_argv",
+                "__p___argc",
+                "__p___argv",
+                "_initterm",
+                "_initterm_e",
+                "_initialize_onexit_table",
+                "_register_onexit_function",
+                "_execute_onexit_table",
+                "_crt_atexit",
+                "exit",
+                "_exit",
+            ],
+        )];
+        let exe = multi_import_exe(imports, |s| {
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x48, 0x83, 0xec, 0x68]); // sub rsp, 0x68
+            code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+            // 1. _configure_narrow_argv(1) == 0, *__p___argc() == 1, **__p___argv() == 'C' (+10)
+            code.extend_from_slice(&[0xb9, 1, 0, 0, 0]);
+            emit_call_rva(&mut code, s[1]);
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 29]); // jne skip (6+5+6+4+3+2+3=29)
+            emit_call_rva(&mut code, s[2]); // __p___argc (6B)
+            code.extend_from_slice(&[0x83, 0x38, 1, 0x75, 18]); // cmp dword [rax], 1; jne +18 (5B)
+            emit_call_rva(&mut code, s[3]); // __p___argv (6B)
+            code.extend_from_slice(&[0x48, 0x8b, 0x00, 0x48, 0x8b, 0x00]); // rax = **argv (6B)
+            code.extend_from_slice(&[0x80, 0x38, b'C', 0x75, 0x03, 0x83, 0xc3, 10]); // (8B)
+            // Fix jump displacements: 6+5+6+6+8 = 31 (outer), 6+6+8 = 20 (inner)
+            let inner_pos = code.len() - 21;
+            code[inner_pos] = 20;
+            let outer_pos = code.len() - 32;
+            code[outer_pos] = 31;
+
+            // 2. _errno() read/write (+10)
+            emit_call_rva(&mut code, s[0]);
+            code.extend_from_slice(&[0xc7, 0x00, 7, 0, 0, 0]); // *errno = 7
+            emit_call_rva(&mut code, s[0]);
+            code.extend_from_slice(&[0x83, 0x38, 7, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+            // 3. _initterm([cb_init=0x1200]) -> [0x3000] = 1
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x1200); // lea rax, cb_init
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // tbl[0]
+            code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]); // rcx = &tbl[0]
+            code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x28]); // rdx = &tbl[1]
+            emit_call_rva(&mut code, s[4]); // _initterm
+
+            // 4. _initterm_e([cb_inite=0x1220]) -> [0x3000] += 2 (= 3), returns 0
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x1220); // lea rax, cb_inite
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+            code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+            code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x28]);
+            emit_call_rva(&mut code, s[5]); // _initterm_e
+
+            // 5. onexit table LIFO: register cb_on1 (0x1240: += 10), then cb_on2 (0x1260: *= 2)
+            //    LIFO order: 3 * 2 = 6, then 6 + 10 = 16!
+            code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x30]); // &onexit_tbl
+            emit_call_rva(&mut code, s[6]); // _initialize_onexit_table
+            code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x30]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x1240); // cb_on1
+            emit_call_rva(&mut code, s[7]); // _register_onexit_function
+            code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x30]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x1260); // cb_on2
+            emit_call_rva(&mut code, s[7]); // _register_onexit_function
+            code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x30]);
+            emit_call_rva(&mut code, s[8]); // _execute_onexit_table
+
+            // 6. _crt_atexit LIFO: register cb_at1 (0x1280), then cb_at2 (0x12a0)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x1280); // cb_at1
+            emit_call_rva(&mut code, s[9]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x12a0); // cb_at2
+            emit_call_rva(&mut code, s[9]);
+
+            // 7. exit(ebx + [0x3000]) = exit(20 + 16) = exit(36)
+            //    During exit, cb_at2 runs first and sets [0x3004] = 2; cb_at1 checks [0x3004] == 2,
+            //    otherwise calls _exit(99).
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3000);
+            code.extend_from_slice(&[0x8b, 0x08]); // mov ecx, [rax] (16)
+            code.extend_from_slice(&[0x01, 0xd9]); // add ecx, ebx (36)
+            emit_call_rva(&mut code, s[10]); // exit(36)
+            code.push(0xc3);
+
+            assert!(code.len() <= 0x200);
+            code.resize(0x200, 0x90);
+
+            // 0x1200: cb_init -> [0x3000] = 1
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3000);
+            code.extend_from_slice(&[0xc7, 0x00, 1, 0, 0, 0, 0xc3]);
+            code.resize(0x220, 0x90);
+
+            // 0x1220: cb_inite -> [0x3000] += 2, return 0
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3000);
+            code.extend_from_slice(&[0x83, 0x00, 2, 0x31, 0xc0, 0xc3]);
+            code.resize(0x240, 0x90);
+
+            // 0x1240: cb_on1 -> [0x3000] += 10, return 0
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3000);
+            code.extend_from_slice(&[0x83, 0x00, 10, 0x31, 0xc0, 0xc3]);
+            code.resize(0x260, 0x90);
+
+            // 0x1260: cb_on2 -> [0x3000] *= 2, return 0
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3000);
+            code.extend_from_slice(&[0xd1, 0x20, 0x31, 0xc0, 0xc3]); // shl dword [rax], 1
+            code.resize(0x280, 0x90);
+
+            // 0x1280: cb_at1 -> if [0x3004] != 2 { _exit(99) }
+            code.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3004);
+            code.extend_from_slice(&[0x83, 0x38, 2, 0x74, 11]); // cmp dword [rax], 2; je +11 (5+6=11)
+            code.extend_from_slice(&[0xb9, 99, 0, 0, 0]);
+            emit_call_rva(&mut code, s[11]); // _exit(99)
+            code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+            code.resize(0x2a0, 0x90);
+
+            // 0x12a0: cb_at2 -> [0x3004] = 2
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3004);
+            code.extend_from_slice(&[0xc7, 0x00, 2, 0, 0, 0, 0xc3]);
+            code
+        });
+
+        let dir = temp_dir("crt-lifecycle");
+        let exe_path = dir.join("crt_lifecycle.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(36));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

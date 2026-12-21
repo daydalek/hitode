@@ -1,6 +1,7 @@
 //! Minimal builtin Win64 `kernel32.dll` host thunks for freestanding AMD64
 //! console executables. Unsupported symbols are rejected at import binding.
 
+mod crt;
 mod fs;
 mod fs_path;
 mod memory;
@@ -31,6 +32,8 @@ const R9: usize = 9;
 const PROCESS_HEAP_HANDLE: u64 = 0x0001_0000;
 pub(super) const KERNEL32_HANDLE: u64 = 0x0000_7ff0_0001_0000;
 pub(super) const NTDLL_HANDLE: u64 = 0x0000_7ff0_0002_0000;
+pub(super) const UCRTBASE_HANDLE: u64 = 0x0000_7ff0_0003_0000;
+pub(super) const VCRUNTIME140_HANDLE: u64 = 0x0000_7ff0_0004_0000;
 const STD_INPUT_HANDLE: u32 = (-10_i32) as u32;
 const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
 const STD_ERROR_HANDLE: u32 = (-12_i32) as u32;
@@ -269,6 +272,58 @@ pub(super) enum Thunk {
     SetUnhandledExceptionFilter,
     UnhandledExceptionFilter,
     RaiseException,
+    CrtMalloc,
+    CrtCalloc,
+    CrtRealloc,
+    CrtFree,
+    CrtMsize,
+    CrtMemcpy,
+    CrtMemmove,
+    CrtMemset,
+    CrtMemcmp,
+    CrtMemchr,
+    CrtStrlen,
+    CrtStrnlen,
+    CrtStrcmp,
+    CrtStrncmp,
+    CrtStrchr,
+    CrtStrrchr,
+    CrtWcslen,
+    CrtWcscmp,
+    CrtAcrtIobFunc,
+    CrtIobFunc,
+    CrtFwrite,
+    CrtFputs,
+    CrtPuts,
+    CrtPutchar,
+    CrtFflush,
+    CrtErrno,
+    CrtConfigureNarrowArgv,
+    CrtConfigureWideArgv,
+    CrtInitializeNarrowEnvironment,
+    CrtInitializeWideEnvironment,
+    CrtGetInitialNarrowEnvironment,
+    CrtGetInitialWideEnvironment,
+    CrtPArgc,
+    CrtPArgv,
+    CrtPWargv,
+    CrtSetAppType,
+    CrtSetFmode,
+    CrtGetFmode,
+    CrtSetUserMathErr,
+    CrtConfigThreadLocale,
+    CrtSetNewMode,
+    CrtAtexit,
+    CrtInitOnexitTable,
+    CrtRegisterOnexitFunction,
+    CrtExecuteOnexitTable,
+    CrtInitterm,
+    CrtInittermE,
+    CrtExit,
+    CrtQuickExit,
+    CrtAbort,
+    CrtCexit,
+    CrtCExit,
 }
 
 pub(super) enum ThunkOutcome {
@@ -298,16 +353,88 @@ pub(super) enum ThunkOutcome {
         callback: u64,
         value: u64,
     },
+    RunCallbacks {
+        callbacks: Vec<u64>,
+        stop_on_nonzero: bool,
+        exit_after: Option<u32>,
+    },
 }
 
 impl Thunk {
     pub(super) fn is_builtin_dll(dll_lower: &str) -> bool {
-        matches!(dll_lower, "kernel32.dll" | "ntdll.dll")
+        canonical_builtin_dll(dll_lower).is_some()
     }
 
     pub(super) fn resolve(dll_lower: &str, name: &str) -> Option<Self> {
-        if !Self::is_builtin_dll(dll_lower) {
-            return None;
+        let canonical = canonical_builtin_dll(dll_lower)?;
+        if canonical == "vcruntime140.dll" {
+            return Some(match name {
+                "memcpy" => Self::CrtMemcpy,
+                "memmove" => Self::CrtMemmove,
+                "memset" => Self::CrtMemset,
+                "memcmp" => Self::CrtMemcmp,
+                "memchr" => Self::CrtMemchr,
+                "strchr" => Self::CrtStrchr,
+                "strrchr" => Self::CrtStrrchr,
+                _ => return None,
+            });
+        }
+        if canonical == "ucrtbase.dll" {
+            return Some(match name {
+                "malloc" => Self::CrtMalloc,
+                "calloc" => Self::CrtCalloc,
+                "realloc" => Self::CrtRealloc,
+                "free" => Self::CrtFree,
+                "_msize" => Self::CrtMsize,
+                "memcpy" => Self::CrtMemcpy,
+                "memmove" => Self::CrtMemmove,
+                "memset" => Self::CrtMemset,
+                "memcmp" => Self::CrtMemcmp,
+                "memchr" => Self::CrtMemchr,
+                "strlen" => Self::CrtStrlen,
+                "strnlen" => Self::CrtStrnlen,
+                "strcmp" => Self::CrtStrcmp,
+                "strncmp" => Self::CrtStrncmp,
+                "strchr" => Self::CrtStrchr,
+                "strrchr" => Self::CrtStrrchr,
+                "wcslen" => Self::CrtWcslen,
+                "wcscmp" => Self::CrtWcscmp,
+                "__acrt_iob_func" => Self::CrtAcrtIobFunc,
+                "__iob_func" => Self::CrtIobFunc,
+                "fwrite" => Self::CrtFwrite,
+                "fputs" => Self::CrtFputs,
+                "puts" => Self::CrtPuts,
+                "putchar" => Self::CrtPutchar,
+                "fflush" => Self::CrtFflush,
+                "_errno" => Self::CrtErrno,
+                "_configure_narrow_argv" => Self::CrtConfigureNarrowArgv,
+                "_configure_wide_argv" => Self::CrtConfigureWideArgv,
+                "_initialize_narrow_environment" => Self::CrtInitializeNarrowEnvironment,
+                "_initialize_wide_environment" => Self::CrtInitializeWideEnvironment,
+                "_get_initial_narrow_environment" => Self::CrtGetInitialNarrowEnvironment,
+                "_get_initial_wide_environment" => Self::CrtGetInitialWideEnvironment,
+                "__p___argc" => Self::CrtPArgc,
+                "__p___argv" => Self::CrtPArgv,
+                "__p___wargv" => Self::CrtPWargv,
+                "_set_app_type" => Self::CrtSetAppType,
+                "_set_fmode" => Self::CrtSetFmode,
+                "_get_fmode" => Self::CrtGetFmode,
+                "__setusermatherr" => Self::CrtSetUserMathErr,
+                "_configthreadlocale" => Self::CrtConfigThreadLocale,
+                "_set_new_mode" => Self::CrtSetNewMode,
+                "_crt_atexit" | "atexit" => Self::CrtAtexit,
+                "_initialize_onexit_table" => Self::CrtInitOnexitTable,
+                "_register_onexit_function" => Self::CrtRegisterOnexitFunction,
+                "_execute_onexit_table" => Self::CrtExecuteOnexitTable,
+                "_initterm" => Self::CrtInitterm,
+                "_initterm_e" => Self::CrtInittermE,
+                "exit" => Self::CrtExit,
+                "_exit" | "_Exit" => Self::CrtQuickExit,
+                "abort" => Self::CrtAbort,
+                "_cexit" => Self::CrtCexit,
+                "_c_exit" => Self::CrtCExit,
+                _ => return None,
+            });
         }
         if let Some(rtl) = match name {
             "RtlLookupFunctionEntry" => Some(Self::RtlLookupFunctionEntry),
@@ -322,7 +449,7 @@ impl Thunk {
         } {
             return Some(rtl);
         }
-        if dll_lower != "kernel32.dll" {
+        if canonical != "kernel32.dll" {
             return None;
         }
         Some(match name {
@@ -633,6 +760,10 @@ pub(super) struct Kernel32Host {
     fls_slots: [Option<FlsSlot>; 128],
     std_handles: [u64; 3],
     crt_strings_page: u64,
+    crt_state_page: u64,
+    crt_fmode: u32,
+    atexit_handlers: Vec<u64>,
+    onexit_tables: HashMap<u64, Vec<u64>>,
     started: Instant,
     pub(super) pdata: FunctionTableRegistry,
     pub(super) unhandled_filter: u64,
@@ -693,6 +824,10 @@ impl Kernel32Host {
             fls_slots: [None; 128],
             std_handles: [HANDLE_STDIN, HANDLE_STDOUT, HANDLE_STDERR],
             crt_strings_page: 0,
+            crt_state_page: 0,
+            crt_fmode: 0x4000,
+            atexit_handlers: Vec::new(),
+            onexit_tables: HashMap::new(),
             started,
             pdata,
             unhandled_filter: 0,
@@ -1267,6 +1402,114 @@ impl Kernel32Host {
                     params,
                 });
             }
+            Thunk::CrtMalloc => self.crt_malloc(memory, a1)?,
+            Thunk::CrtCalloc => self.crt_calloc(memory, a1, a2)?,
+            Thunk::CrtRealloc => self.crt_realloc(memory, a1, a2)?,
+            Thunk::CrtFree => self.crt_free(memory, a1)?,
+            Thunk::CrtMsize => self.heap_size(PROCESS_HEAP_HANDLE, a1),
+            Thunk::CrtMemcpy | Thunk::CrtMemmove => self.crt_memcpy(memory, a1, a2, a3)?,
+            Thunk::CrtMemset => self.crt_memset(memory, a1, a2 as u32, a3)?,
+            Thunk::CrtMemcmp => self.crt_memcmp(memory, a1, a2, a3)?,
+            Thunk::CrtMemchr => self.crt_memchr(memory, a1, a2 as u32, a3)?,
+            Thunk::CrtStrlen => self.crt_strlen(memory, a1, usize::MAX)?,
+            Thunk::CrtStrnlen => self.crt_strlen(memory, a1, a2 as usize)?,
+            Thunk::CrtStrcmp => self.crt_strcmp(memory, a1, a2, usize::MAX)?,
+            Thunk::CrtStrncmp => self.crt_strcmp(memory, a1, a2, a3 as usize)?,
+            Thunk::CrtStrchr => self.crt_strchr(memory, a1, a2 as u32, false)?,
+            Thunk::CrtStrrchr => self.crt_strchr(memory, a1, a2 as u32, true)?,
+            Thunk::CrtWcslen => self.crt_wcslen(memory, a1)?,
+            Thunk::CrtWcscmp => self.crt_wcscmp(memory, a1, a2)?,
+            Thunk::CrtAcrtIobFunc => self.crt_iob_func(memory, a1 as u32)?,
+            Thunk::CrtIobFunc => self.crt_iob_func(memory, 0)?,
+            Thunk::CrtFwrite => self.crt_fwrite(memory, a1, a2, a3, a4)?,
+            Thunk::CrtFputs => self.crt_fputs(memory, a1, a2)?,
+            Thunk::CrtPuts => self.crt_puts(memory, a1)?,
+            Thunk::CrtPutchar => self.crt_putchar(a1 as u32),
+            Thunk::CrtFflush => self.crt_fflush(a1),
+            Thunk::CrtErrno => self.crt_errno_ptr(memory)?,
+            Thunk::CrtConfigureNarrowArgv | Thunk::CrtConfigureWideArgv => {
+                self.ensure_crt_state(memory)?;
+                0
+            }
+            Thunk::CrtInitializeNarrowEnvironment | Thunk::CrtInitializeWideEnvironment => 0,
+            Thunk::CrtGetInitialNarrowEnvironment | Thunk::CrtGetInitialWideEnvironment => {
+                self.crt_initial_env(memory)?
+            }
+            Thunk::CrtPArgc => self.crt_p_argc(memory)?,
+            Thunk::CrtPArgv => self.crt_p_argv(memory)?,
+            Thunk::CrtPWargv => self.crt_p_wargv(memory)?,
+            Thunk::CrtSetAppType
+            | Thunk::CrtSetUserMathErr
+            | Thunk::CrtConfigThreadLocale
+            | Thunk::CrtSetNewMode
+            | Thunk::CrtCExit => 0,
+            Thunk::CrtSetFmode => {
+                self.crt_fmode = a1 as u32;
+                0
+            }
+            Thunk::CrtGetFmode => {
+                if a1 != 0 {
+                    write_u32(memory, a1, self.crt_fmode)?;
+                    0
+                } else {
+                    22
+                }
+            }
+            Thunk::CrtAtexit => self.crt_register_atexit(a1),
+            Thunk::CrtInitOnexitTable => self.crt_init_onexit_table(memory, a1)?,
+            Thunk::CrtRegisterOnexitFunction => self.crt_register_onexit_function(a1, a2),
+            Thunk::CrtExecuteOnexitTable => {
+                let callbacks = self.crt_take_onexit_table(a1);
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::RunCallbacks {
+                    callbacks,
+                    stop_on_nonzero: false,
+                    exit_after: None,
+                });
+            }
+            Thunk::CrtInitterm => {
+                let callbacks = self.crt_read_initterm_callbacks(memory, a1, a2)?;
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::RunCallbacks {
+                    callbacks,
+                    stop_on_nonzero: false,
+                    exit_after: None,
+                });
+            }
+            Thunk::CrtInittermE => {
+                let callbacks = self.crt_read_initterm_callbacks(memory, a1, a2)?;
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::RunCallbacks {
+                    callbacks,
+                    stop_on_nonzero: true,
+                    exit_after: None,
+                });
+            }
+            Thunk::CrtExit => {
+                let callbacks = self.crt_take_atexit();
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::RunCallbacks {
+                    callbacks,
+                    stop_on_nonzero: false,
+                    exit_after: Some(a1 as u32),
+                });
+            }
+            Thunk::CrtQuickExit => return Ok(ThunkOutcome::Exit(a1 as u32)),
+            Thunk::CrtAbort => return Ok(ThunkOutcome::Exit(3)),
+            Thunk::CrtCexit => {
+                let callbacks = self.crt_take_atexit();
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::RunCallbacks {
+                    callbacks,
+                    stop_on_nonzero: false,
+                    exit_after: None,
+                });
+            }
         };
 
         state.regs[0] = ret_val;
@@ -1353,10 +1596,25 @@ fn read_utf16_z(memory: &GuestAddressSpace, addr: u64, max_chars: usize) -> io::
     Ok(String::from_utf16_lossy(&units))
 }
 
+pub(super) fn canonical_builtin_dll(dll_lower: &str) -> Option<&'static str> {
+    let stem = dll_lower.strip_suffix(".dll").unwrap_or(dll_lower);
+    match stem {
+        "kernel32" | "kernelbase" => Some("kernel32.dll"),
+        "ntdll" => Some("ntdll.dll"),
+        "ucrtbase" | "msvcrt" => Some("ucrtbase.dll"),
+        "vcruntime140" | "vcruntime140_1" => Some("vcruntime140.dll"),
+        _ if stem.starts_with("api-ms-win-core-") => Some("kernel32.dll"),
+        _ if stem.starts_with("api-ms-win-crt-") => Some("ucrtbase.dll"),
+        _ => None,
+    }
+}
+
 pub(super) fn builtin_module_handle(dll_lower_with_ext: &str) -> Option<u64> {
-    match dll_lower_with_ext {
+    match canonical_builtin_dll(dll_lower_with_ext)? {
         "kernel32.dll" => Some(KERNEL32_HANDLE),
         "ntdll.dll" => Some(NTDLL_HANDLE),
+        "ucrtbase.dll" => Some(UCRTBASE_HANDLE),
+        "vcruntime140.dll" => Some(VCRUNTIME140_HANDLE),
         _ => None,
     }
 }
@@ -1365,6 +1623,8 @@ pub(super) fn builtin_dll_for_handle(handle: u64) -> Option<&'static str> {
     match handle {
         KERNEL32_HANDLE => Some("kernel32.dll"),
         NTDLL_HANDLE => Some("ntdll.dll"),
+        UCRTBASE_HANDLE => Some("ucrtbase.dll"),
+        VCRUNTIME140_HANDLE => Some("vcruntime140.dll"),
         _ => None,
     }
 }
