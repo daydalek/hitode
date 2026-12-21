@@ -164,7 +164,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-19 App-local AMD64 DLL binding
 
-**Rule**: The AMD64 console loader MUST resolve single-file app-local DLL imports by name and ordinal and apply DIR64 relocations when rebasing. Forwarded exports, DLL entry points and path-traversal names MUST be rejected. Final section permissions MUST apply only after relocations and IAT writes complete.
+**Rule**: The AMD64 console loader MUST resolve single-file app-local DLL imports by name and ordinal and apply DIR64 relocations when rebasing. Forwarded exports and path-traversal names MUST be rejected. Final section permissions MUST apply only after relocations and IAT writes complete.
 **Verification**: Test
 
 ### EXEC-AMD64-20 Extended AMD64 integer and condition set
@@ -200,6 +200,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-26 Explicit import-free native console
 
 **Rule**: The AMD64 native console MUST require an explicit backend request and reject executable imports. It MUST retire admitted native instructions from executable guest bytes and report their count separately. It MUST reject unsupported instructions except a checked plain root return after native execution.
+**Verification**: Test
+
+### EXEC-AMD64-27 Win64 static TLS and DllMain initialization
+
+**Rule**: The AMD64 console loader MUST allocate static TLS blocks, publish the TLS array at `TEB+0x58`, and run TLS callbacks before entry. App-local DLLs with executable entry points MUST run `DllMain` in dependency order with `DLL_PROCESS_ATTACH`. A `FALSE` return from `DllMain` MUST abort startup before the executable entry runs.
 **Verification**: Test
 
 ## Host calls

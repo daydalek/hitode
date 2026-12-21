@@ -243,8 +243,8 @@ impl Executable {
             if !dll_image.is_dll() {
                 return Err(unsupported("AMD64 imported module is not a DLL"));
             }
-            if dll_headers.entry_rva != 0 {
-                return Err(unsupported("AMD64 DLL entry points are not supported"));
+            if dll_headers.entry_rva != 0 && !is_executable_rva(&dll_image, dll_headers.entry_rva) {
+                return Err(unsupported("AMD64 DLL entry is not executable"));
             }
             validate_loader_directories(dll_headers)?;
             validate_page_aligned_regions(&dll_image)?;
@@ -321,6 +321,33 @@ impl Executable {
             )?;
         }
 
+        let init_order = dll_init_order(&dll_images, &by_name)?;
+        let mut tls_array_base = 0u64;
+        let mut tls_slot_count = 0u32;
+        let mut dll_tls_callbacks: Vec<Vec<u64>> = vec![Vec::new(); dll_images.len()];
+        for &idx in &init_order {
+            dll_tls_callbacks[idx] = setup_module_tls(
+                &mut memory,
+                &dll_images[idx],
+                dll_bases[idx],
+                module_limit,
+                &mut occupied,
+                &mut total_image_bytes,
+                &mut tls_array_base,
+                &mut tls_slot_count,
+            )?;
+        }
+        let exe_tls_callbacks = setup_module_tls(
+            &mut memory,
+            &layout.image,
+            exe_base,
+            module_limit,
+            &mut occupied,
+            &mut total_image_bytes,
+            &mut tls_array_base,
+            &mut tls_slot_count,
+        )?;
+
         protect_image(&mut memory, &layout.image, exe_base)?;
         for (image, &base) in dll_images.iter().zip(&dll_bases) {
             protect_image(&mut memory, image, base)?;
@@ -333,21 +360,18 @@ impl Executable {
                 map_write,
             )
             .map_err(runtime_error)?;
-        memory
-            .write(layout.rsp, &ROOT_RETURN.to_le_bytes())
-            .map_err(runtime_error)?;
         // Map minimal Win64 TEB and PEB pages below the stack guard.
         memory
             .map_zeroed(teb_base, 2 * PAGE, map_write)
             .map_err(runtime_error)?;
-        let mut committed_low = layout.stack.start;
         init_teb_peb(
             &mut memory,
             teb_base,
             peb_base,
             exe_base,
             layout.stack.end,
-            committed_low,
+            layout.stack.start,
+            tls_array_base,
         )?;
 
         let loaded_modules: Vec<(String, u64)> = by_name
@@ -364,11 +388,6 @@ impl Executable {
             started,
         );
 
-        let mut state = ScalarState::new(layout.entry);
-        const RSP: usize = 4;
-        state.regs[RSP] = layout.rsp;
-        state.gs_base = teb_base;
-
         let finish = |stop, instructions| {
             Ok(ConsoleResult {
                 stop,
@@ -376,45 +395,52 @@ impl Executable {
                 entry: layout.entry,
             })
         };
-        for instructions in 1..=retire_limit {
-            if started.elapsed() >= limit {
-                return finish(ConsoleStop::TimeLimit, instructions - 1);
-            }
-            let previous_rsp = state.regs[RSP];
-            let step = state.step(&mut memory).map_err(runtime_error)?;
-            if state.rip == ROOT_RETURN {
-                if step != ScalarStep::Returned || state.regs[RSP] != layout.rsp + 8 {
-                    return Err(unsupported(
-                        "AMD64 guest did not return from its root entry",
-                    ));
+        let mut exec = GuestExec {
+            memory: &mut memory,
+            thunks: &thunks,
+            k32: &mut k32,
+            teb_base,
+            stack_end: layout.stack.end,
+            stack_reserve_low: layout.stack_reserve_low,
+            committed_low: layout.stack.start,
+            root_rsp: layout.rsp,
+            started,
+            limit,
+            retire_limit,
+            retired: 0,
+        };
+
+        const DLL_PROCESS_ATTACH: u64 = 1;
+        for &idx in &init_order {
+            let dll_base = dll_bases[idx];
+            for &cb in &dll_tls_callbacks[idx] {
+                if let CallOutcome::Stopped(stop) =
+                    exec.call(cb, [dll_base, DLL_PROCESS_ATTACH, 0])?
+                {
+                    return finish(stop, exec.retired);
                 }
-                return finish(ConsoleStop::GuestExit(state.regs[0] as u32), instructions);
             }
-            if let Some(thunk) = thunks.lookup(state.rip) {
-                if let Some(exit_code) = k32.dispatch(thunk, &mut state, &mut memory)? {
-                    return finish(ConsoleStop::GuestExit(exit_code), instructions);
+            let entry_rva = dll_images[idx].headers().entry_rva;
+            if entry_rva != 0 {
+                let entry = dll_base + u64::from(entry_rva);
+                match exec.call(entry, [dll_base, DLL_PROCESS_ATTACH, 0])? {
+                    CallOutcome::Returned(val) if val as u32 == 0 => {
+                        return Err(runtime_error("AMD64 DLL entry point returned FALSE"));
+                    }
+                    CallOutcome::Returned(_) => {}
+                    CallOutcome::Stopped(stop) => return finish(stop, exec.retired),
                 }
-                continue;
-            }
-            // A completed stack-pointer decrement may open one reserved page.
-            // Existing data accesses are never retried to grow the stack.
-            let rsp = state.regs[RSP];
-            if rsp < committed_low
-                && (committed_low..layout.stack.end).contains(&previous_rsp)
-                && let Some(adjacent) = committed_low.checked_sub(PAGE)
-                && rsp >= adjacent
-                && adjacent >= layout.stack_reserve_low
-            {
-                memory
-                    .map_zeroed(adjacent, PAGE, map_write)
-                    .map_err(runtime_error)?;
-                committed_low = adjacent;
-                memory
-                    .write(teb_base + 0x10, &committed_low.to_le_bytes())
-                    .map_err(runtime_error)?;
             }
         }
-        finish(ConsoleStop::InstructionLimit, retire_limit)
+        for &cb in &exe_tls_callbacks {
+            if let CallOutcome::Stopped(stop) = exec.call(cb, [exe_base, DLL_PROCESS_ATTACH, 0])? {
+                return finish(stop, exec.retired);
+            }
+        }
+        match exec.call(layout.entry, [0, 0, 0])? {
+            CallOutcome::Returned(val) => finish(ConsoleStop::GuestExit(val as u32), exec.retired),
+            CallOutcome::Stopped(stop) => finish(stop, exec.retired),
+        }
     }
 
     /// Validate layout for the bounded console startup path. The caller must
@@ -444,11 +470,7 @@ impl Executable {
         }
 
         validate_page_aligned_regions(&image)?;
-        if !image.regions().iter().any(|r| {
-            r.characteristics & scn::MEM_EXECUTE != 0
-                && h.entry_rva >= r.rva
-                && h.entry_rva - r.rva < r.virtual_size
-        }) {
+        if !is_executable_rva(&image, h.entry_rva) {
             return Err(unsupported("AMD64 entry is not executable"));
         }
 
@@ -462,24 +484,225 @@ impl Executable {
     }
 }
 
+fn is_executable_rva(image: &Pe64Image<'_>, rva: u32) -> bool {
+    image.regions().iter().any(|r| {
+        r.characteristics & scn::MEM_EXECUTE != 0 && rva >= r.rva && rva - r.rva < r.virtual_size
+    })
+}
+
+enum CallOutcome {
+    Returned(u64),
+    Stopped(ConsoleStop),
+}
+
+struct GuestExec<'a> {
+    memory: &'a mut GuestAddressSpace,
+    thunks: &'a ThunkTable,
+    k32: &'a mut Kernel32Host,
+    teb_base: u64,
+    stack_end: u64,
+    stack_reserve_low: u64,
+    committed_low: u64,
+    root_rsp: u64,
+    started: Instant,
+    limit: Duration,
+    retire_limit: u64,
+    retired: u64,
+}
+
+impl GuestExec<'_> {
+    fn call(&mut self, entry: u64, args: [u64; 3]) -> io::Result<CallOutcome> {
+        const RCX: usize = 1;
+        const RDX: usize = 2;
+        const RSP: usize = 4;
+        const R8: usize = 8;
+        let map_write = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        self.memory
+            .write(self.root_rsp, &ROOT_RETURN.to_le_bytes())
+            .map_err(runtime_error)?;
+        let mut state = ScalarState::new(entry);
+        state.regs[RSP] = self.root_rsp;
+        state.regs[RCX] = args[0];
+        state.regs[RDX] = args[1];
+        state.regs[R8] = args[2];
+        state.gs_base = self.teb_base;
+
+        while self.retired < self.retire_limit {
+            if self.started.elapsed() >= self.limit {
+                return Ok(CallOutcome::Stopped(ConsoleStop::TimeLimit));
+            }
+            let previous_rsp = state.regs[RSP];
+            let step = state.step(self.memory).map_err(runtime_error)?;
+            self.retired += 1;
+            if state.rip == ROOT_RETURN {
+                if step != ScalarStep::Returned || state.regs[RSP] != self.root_rsp + 8 {
+                    return Err(unsupported(
+                        "AMD64 guest did not return from its root entry",
+                    ));
+                }
+                return Ok(CallOutcome::Returned(state.regs[0]));
+            }
+            if let Some(thunk) = self.thunks.lookup(state.rip) {
+                if let Some(exit_code) = self.k32.dispatch(thunk, &mut state, self.memory)? {
+                    return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(exit_code)));
+                }
+                continue;
+            }
+            // A completed stack-pointer decrement may open one reserved page.
+            // Existing data accesses are never retried to grow the stack.
+            let rsp = state.regs[RSP];
+            if rsp < self.committed_low
+                && (self.committed_low..self.stack_end).contains(&previous_rsp)
+                && let Some(adjacent) = self.committed_low.checked_sub(PAGE)
+                && rsp >= adjacent
+                && adjacent >= self.stack_reserve_low
+            {
+                self.memory
+                    .map_zeroed(adjacent, PAGE, map_write)
+                    .map_err(runtime_error)?;
+                self.committed_low = adjacent;
+                self.memory
+                    .write(self.teb_base + 0x10, &self.committed_low.to_le_bytes())
+                    .map_err(runtime_error)?;
+            }
+        }
+        Ok(CallOutcome::Stopped(ConsoleStop::InstructionLimit))
+    }
+}
+
+fn dll_init_order(
+    dll_images: &[Pe64Image<'_>],
+    by_name: &HashMap<String, usize>,
+) -> io::Result<Vec<usize>> {
+    let mut deps = Vec::with_capacity(dll_images.len());
+    for image in dll_images {
+        let mut list = Vec::new();
+        for imp in image.imports().map_err(invalid_pe)? {
+            if let Some(&dep) = by_name.get(&imp.dll.to_ascii_lowercase()) {
+                list.push(dep);
+            }
+        }
+        deps.push(list);
+    }
+    fn visit(idx: usize, deps: &[Vec<usize>], visited: &mut [bool], out: &mut Vec<usize>) {
+        if visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        for &dep in &deps[idx] {
+            visit(dep, deps, visited, out);
+        }
+        out.push(idx);
+    }
+    let mut visited = vec![false; dll_images.len()];
+    let mut order = Vec::with_capacity(dll_images.len());
+    for i in 0..dll_images.len() {
+        visit(i, &deps, &mut visited, &mut order);
+    }
+    Ok(order)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_module_tls(
+    memory: &mut GuestAddressSpace,
+    image: &Pe64Image<'_>,
+    actual_base: u64,
+    module_limit: u64,
+    occupied: &mut Vec<Range<u64>>,
+    total_image_bytes: &mut u64,
+    tls_array_base: &mut u64,
+    tls_slot_count: &mut u32,
+) -> io::Result<Vec<u64>> {
+    let Some(tls) = image.tls().map_err(invalid_pe)? else {
+        return Ok(Vec::new());
+    };
+    let rw = Permissions {
+        read: true,
+        write: true,
+        execute: false,
+    };
+    if *tls_array_base == 0 {
+        *total_image_bytes = total_image_bytes
+            .checked_add(PAGE)
+            .filter(|&total| total <= IMAGE_LIMIT)
+            .ok_or_else(|| unsupported("AMD64 TLS array exceeds the memory limit"))?;
+        let array_base = allocate_module_base(ALLOC_GRANULARITY, PAGE, module_limit, occupied)?;
+        memory
+            .map_zeroed(array_base, PAGE, rw)
+            .map_err(runtime_error)?;
+        occupied.push(array_base..array_base + PAGE);
+        *tls_array_base = array_base;
+    }
+    let slot = *tls_slot_count;
+    if u64::from(slot) * 8 + 8 > PAGE {
+        return Err(unsupported("AMD64 static TLS slot limit exceeded"));
+    }
+    *tls_slot_count += 1;
+
+    let delta = actual_base.wrapping_sub(image.headers().image_base);
+    if tls.index_va != 0 {
+        memory
+            .write(tls.index_va.wrapping_add(delta), &slot.to_le_bytes())
+            .map_err(runtime_error)?;
+    }
+
+    let raw_len = tls.raw_end_va.saturating_sub(tls.raw_start_va);
+    let total_len = raw_len
+        .checked_add(u64::from(tls.zero_fill))
+        .ok_or_else(|| unsupported("AMD64 static TLS block size overflows"))?;
+    let block_size = total_len
+        .max(PAGE)
+        .checked_next_multiple_of(PAGE)
+        .ok_or_else(|| unsupported("AMD64 static TLS block size overflows"))?;
+    *total_image_bytes = total_image_bytes
+        .checked_add(block_size)
+        .filter(|&total| total <= IMAGE_LIMIT)
+        .ok_or_else(|| unsupported("AMD64 static TLS block exceeds the memory limit"))?;
+    let block_base = allocate_module_base(ALLOC_GRANULARITY, block_size, module_limit, occupied)?;
+    memory
+        .map_zeroed(block_base, block_size, rw)
+        .map_err(runtime_error)?;
+    occupied.push(block_base..block_base + block_size);
+
+    if raw_len > 0 {
+        let mut template = vec![0u8; raw_len as usize];
+        memory
+            .read(tls.raw_start_va.wrapping_add(delta), &mut template)
+            .map_err(runtime_error)?;
+        memory.write(block_base, &template).map_err(runtime_error)?;
+    }
+    memory
+        .write(
+            *tls_array_base + u64::from(slot) * 8,
+            &block_base.to_le_bytes(),
+        )
+        .map_err(runtime_error)?;
+
+    let callbacks = image.tls_callbacks(&tls).map_err(invalid_pe)?;
+    Ok(callbacks
+        .into_iter()
+        .map(|cb| cb.wrapping_add(delta))
+        .collect())
+}
+
 fn validate_loader_directories(headers: &Pe64Headers) -> io::Result<()> {
-    // Import RVAs can carry real entries even when their advisory size is
-    // zero. Reject one-sided import directories and unsupported loader tables.
+    // Import and TLS RVAs can carry real entries even when their advisory size
+    // is zero. Reject one-sided directories and unsupported loader tables.
     let imports = headers.dirs[dir::IMPORT];
+    let tls = headers.dirs[dir::TLS];
     const CLR: usize = 14;
     if (imports.rva == 0) != (imports.size == 0)
-        || [
-            dir::TLS,
-            dir::LOAD_CONFIG,
-            dir::BOUND_IMPORT,
-            dir::DELAY_IMPORT,
-            CLR,
-        ]
-        .iter()
-        .any(|&i| {
-            let directory = headers.dirs[i];
-            directory.rva != 0 || directory.size != 0
-        })
+        || (tls.rva == 0) != (tls.size == 0)
+        || [dir::LOAD_CONFIG, dir::BOUND_IMPORT, dir::DELAY_IMPORT, CLR]
+            .iter()
+            .any(|&i| {
+                let directory = headers.dirs[i];
+                directory.rva != 0 || directory.size != 0
+            })
     {
         return Err(unsupported(
             "AMD64 console image requires Windows loader services",
@@ -707,15 +930,17 @@ fn init_teb_peb(
     image_base: u64,
     stack_base: u64,
     stack_limit: u64,
+    tls_array_base: u64,
 ) -> io::Result<()> {
     for (offset, value) in [
-        (0x00u64, u64::MAX), // NT_TIB64.ExceptionList
-        (0x08, stack_base),  // NT_TIB64.StackBase
-        (0x10, stack_limit), // NT_TIB64.StackLimit
-        (0x30, teb_base),    // NT_TIB64.Self
-        (0x40, 1),           // ClientId.UniqueProcess
-        (0x48, 1),           // ClientId.UniqueThread
-        (0x60, peb_base),    // TEB64.ProcessEnvironmentBlock
+        (0x00u64, u64::MAX),    // NT_TIB64.ExceptionList
+        (0x08, stack_base),     // NT_TIB64.StackBase
+        (0x10, stack_limit),    // NT_TIB64.StackLimit
+        (0x30, teb_base),       // NT_TIB64.Self
+        (0x40, 1),              // ClientId.UniqueProcess
+        (0x48, 1),              // ClientId.UniqueThread
+        (0x58, tls_array_base), // TEB64.ThreadLocalStoragePointer
+        (0x60, peb_base),       // TEB64.ProcessEnvironmentBlock
     ] {
         memory
             .write(teb_base + offset, &value.to_le_bytes())

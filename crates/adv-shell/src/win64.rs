@@ -503,15 +503,10 @@ mod tests {
 
     // spec: EXEC-AMD64-19
     #[test]
-    fn app_local_dll_loader_rejects_traversal_entrypoints_and_forwarders() {
+    fn app_local_dll_loader_rejects_traversal_and_forwarders() {
         let cases = [
             ("traversal", b"../hitodelink.dll\0".as_slice(), None),
             ("missing", b"hitodelink.dll\0".as_slice(), None),
-            (
-                "entrypoint",
-                b"hitodelink.dll\0".as_slice(),
-                Some(linked_dll(0x1000, false)),
-            ),
             (
                 "forwarder",
                 b"hitodelink.dll\0".as_slice(),
@@ -755,6 +750,177 @@ mod tests {
         options.headless = true;
         options.jit = false;
         assert!(run(&options).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-27
+    #[test]
+    fn dll_main_runs_with_process_attach_and_false_aborts_startup() {
+        // Build a DLL whose DllMain at RVA 0x1020 writes 30 to .data+8 (RVA 0x3008)
+        // when edx == 1 (DLL_PROCESS_ATTACH) and returns `ret_val`.
+        let make_dll = |ret_val: u32| {
+            let mut dll = linked_dll(0x1020, false);
+            // Enlarge .text vsize to cover RVA 0x1020..0x1050.
+            put(&mut dll, SECTION + 8, &0x60u32.to_le_bytes());
+            // Override hitode_by_name (RVA 0x1000) to return [rip + 0x2001] (RVA 0x3008) + rcx.
+            put(
+                &mut dll,
+                0x400,
+                &[
+                    0x48, 0x8b, 0x05, 0x01, 0x20, 0, 0, // mov rax, [rip+0x2001] -> 0x3008
+                    0x48, 0x01, 0xc8, // add rax, rcx
+                    0xc3, // ret
+                ],
+            );
+            // DllMain at raw 0x420 -> RVA 0x1020:
+            // cmp edx, 1; jne +11; mov qword ptr [rip + 0x1fd8], 30 -> RVA 0x3008; mov eax, ret_val; ret
+            let mut dm = vec![
+                0x83, 0xfa, 0x01, // cmp edx, 1 (0x1020..0x1023)
+                0x75, 0x0b, // jne +11    (0x1023..0x1025)
+                0x48, 0xc7, 0x05, 0xd8, 0x1f, 0, 0, 30, 0, 0,
+                0,    // mov qword [rip+0x1fd8], 30 (next=0x1030, target=0x3008)
+                0xb8, // mov eax, imm32
+            ];
+            dm.extend_from_slice(&ret_val.to_le_bytes());
+            dm.push(0xc3); // ret
+            put(&mut dll, 0x420, &dm);
+            dll
+        };
+
+        // Case 1: DllMain returns TRUE (1) -> hitode_by_name(20)=50, hitode_by_ordinal(5)=11 -> 61.
+        let dir = temp_dir("dllmain-true");
+        let exe_path = dir.join("win64_imports.exe");
+        std::fs::write(&exe_path, importing_exe(b"hitodelink.dll\0")).unwrap();
+        std::fs::write(dir.join("hitodelink.dll"), make_dll(1)).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(61));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Case 2: DllMain returns FALSE (0) -> startup aborts before EXE entry.
+        let dir = temp_dir("dllmain-false");
+        let exe_path = dir.join("win64_imports.exe");
+        std::fs::write(&exe_path, importing_exe(b"hitodelink.dll\0")).unwrap();
+        std::fs::write(dir.join("hitodelink.dll"), make_dll(0)).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert!(run(&options).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-27
+    #[test]
+    fn static_tls_populates_teb_slot_and_runs_callbacks_before_entry() {
+        let mut exe = vec![0; 0x800];
+        put(&mut exe, 0, b"MZ");
+        put(&mut exe, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut exe, 0x80, b"PE\0\0\x64\x86\x03\0");
+        put(&mut exe, 0x94, b"\xf0\0\x22\0");
+        put(&mut exe, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 24, &BASE.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, 0x4000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut exe, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut exe, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut exe, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        // TLS directory (index 9) at RVA 0x2000, size 40.
+        put(&mut exe, OPTIONAL + 112 + 9 * 8, &0x2000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 9 * 8 + 4, &40u32.to_le_bytes());
+        write_section(
+            &mut exe,
+            0,
+            SectionSpec {
+                name: b".text\0\0\0",
+                vsize: 0x100,
+                rva: 0x1000,
+                raw_size: 0x200,
+                raw_off: 0x200,
+                chars: MEM_READ | MEM_EXECUTE,
+            },
+        );
+        write_section(
+            &mut exe,
+            1,
+            SectionSpec {
+                name: b".rdata\0\0",
+                vsize: 0x100,
+                rva: 0x2000,
+                raw_size: 0x200,
+                raw_off: 0x400,
+                chars: MEM_READ,
+            },
+        );
+        write_section(
+            &mut exe,
+            2,
+            SectionSpec {
+                name: b".data\0\0\0",
+                vsize: 0x100,
+                rva: 0x3000,
+                raw_size: 0x200,
+                raw_off: 0x600,
+                chars: MEM_READ | MEM_WRITE,
+            },
+        );
+        // .rdata (raw 0x400 -> RVA 0x2000): TLS directory (40 bytes), template at 0x2040, callbacks at 0x2060.
+        put(&mut exe, 0x400, &(BASE + 0x2040).to_le_bytes()); // RawDataStart
+        put(&mut exe, 0x408, &(BASE + 0x2044).to_le_bytes()); // RawDataEnd (4 bytes)
+        put(&mut exe, 0x410, &(BASE + 0x3000).to_le_bytes()); // AddressOfIndex (.data)
+        put(&mut exe, 0x418, &(BASE + 0x2060).to_le_bytes()); // AddressOfCallBacks
+        put(&mut exe, 0x440, &19u32.to_le_bytes()); // TLS template initial value = 19
+        put(&mut exe, 0x460, &(BASE + 0x1040).to_le_bytes()); // callback[0] = 0x1040
+
+        // Entry at RVA 0x1000 (raw 0x200):
+        // mov rax, gs:[0x58]; mov ecx, [rip + 0x1ff1] (0x3000); mov rax, [rax + rcx*8];
+        // mov eax, [rax]; add eax, 12; ret
+        put(
+            &mut exe,
+            0x200,
+            &[
+                0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0,
+                0, // mov rax, gs:[0x58] (0x1000..0x1009)
+                0x8b, 0x0d, 0xf1, 0x1f, 0,
+                0, // mov ecx, [rip+0x1ff1] -> 0x3000 (0x1009..0x100f)
+                0x48, 0x8b, 0x04, 0xc8, // mov rax, [rax + rcx*8]
+                0x8b, 0x00, // mov eax, [rax]
+                0x83, 0xc0, 12,   // add eax, 12
+                0xc3, // ret
+            ],
+        );
+        // TLS callback at RVA 0x1040 (raw 0x240):
+        // Reads TLS slot value (19), adds edx (DLL_PROCESS_ATTACH=1) + 10 -> 30, writes back.
+        put(
+            &mut exe,
+            0x240,
+            &[
+                0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0,
+                0, // mov rax, gs:[0x58] (0x1040..0x1049)
+                0x8b, 0x0d, 0xb1, 0x1f, 0,
+                0, // mov ecx, [rip+0x1fb1] -> 0x3000 (0x1049..0x104f)
+                0x48, 0x8b, 0x04, 0xc8, // mov rax, [rax + rcx*8]
+                0x01, 0x10, // add [rax], edx (19 + 1 = 20)
+                0x83, 0x00, 10,   // add dword [rax], 10 (20 + 10 = 30)
+                0xc3, // ret
+            ],
+        );
+
+        let dir = temp_dir("static-tls");
+        let exe_path = dir.join("tls_test.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(42));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
