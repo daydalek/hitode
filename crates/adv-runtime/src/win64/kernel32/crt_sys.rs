@@ -154,10 +154,15 @@ impl Kernel32Host {
             return Ok(0);
         }
         let meta_res = self
-            .crt_streams
-            .values()
-            .find(|s| s.fd == fd)
-            .map(|s| s.file.metadata());
+            .crt_fds
+            .get(&fd)
+            .map(|f| f.file.metadata())
+            .or_else(|| {
+                self.crt_streams
+                    .values()
+                    .find(|s| s.fd == fd)
+                    .map(|s| s.file.metadata())
+            });
         let Some(res) = meta_res else {
             self.set_crt_errno(memory, CRT_EBADF)?;
             return Ok(CRT_EOF);

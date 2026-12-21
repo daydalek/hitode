@@ -6,8 +6,8 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
 };
 
-const CRT_MAX_BYTES: usize = 16 << 20;
-const CRT_FILE_SIZE: u64 = 0x40;
+pub(super) const CRT_MAX_BYTES: usize = 16 << 20;
+pub(super) const CRT_FILE_SIZE: u64 = 0x40;
 const CRT_OFF_STDIN: u64 = 0x000;
 const CRT_OFF_STDOUT: u64 = 0x040;
 const CRT_OFF_STDERR: u64 = 0x080;
@@ -22,7 +22,7 @@ const CRT_OFF_ARG0_A: u64 = 0x200;
 const CRT_OFF_ARG0_W: u64 = 0x300;
 pub(super) const CRT_EOF: u64 = (-1_i32 as u32) as u64;
 pub(super) const CRT_WEOF: u64 = 0xffff;
-const CRT_NEG1_64: u64 = u64::MAX;
+pub(super) const CRT_NEG1_64: u64 = u64::MAX;
 
 pub(super) const CRT_ENOENT: u32 = 2;
 pub(super) const CRT_EBADF: u32 = 9;
@@ -35,12 +35,12 @@ pub(super) const CRT_ERANGE: u32 = 34;
 pub(super) struct CrtStream {
     pub(super) fd: i32,
     pub(super) file: File,
-    readable: bool,
-    writable: bool,
-    append: bool,
-    eof: bool,
-    error: bool,
-    unget_buf: Option<u8>,
+    pub(super) readable: bool,
+    pub(super) writable: bool,
+    pub(super) append: bool,
+    pub(super) eof: bool,
+    pub(super) error: bool,
+    pub(super) unget_buf: Option<u8>,
 }
 
 impl Kernel32Host {
@@ -528,7 +528,7 @@ impl Kernel32Host {
         }
     }
 
-    fn write_host_stream(&self, is_stderr: bool, bytes: &[u8]) -> bool {
+    pub(super) fn write_host_stream(&self, is_stderr: bool, bytes: &[u8]) -> bool {
         if is_stderr {
             let mut err = io::stderr().lock();
             err.write_all(bytes).and_then(|()| err.flush()).is_ok()
@@ -1331,7 +1331,7 @@ pub(super) fn read_c_bytes(
     Ok(out)
 }
 
-fn parse_fopen_mode(mode: &str) -> Option<(bool, bool, bool, bool, bool, bool)> {
+pub(super) fn parse_fopen_mode(mode: &str) -> Option<(bool, bool, bool, bool, bool, bool)> {
     let bytes = mode.as_bytes();
     let base = *bytes.first()?;
     let plus = bytes[1..].contains(&b'+');

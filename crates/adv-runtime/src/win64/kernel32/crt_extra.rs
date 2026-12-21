@@ -561,7 +561,7 @@ pub(super) fn write_w_units(
     memory.write(addr, &bytes).map_err(runtime_error)
 }
 
-fn unix_secs_to_tm(secs: u64) -> [i32; 9] {
+pub(super) fn unix_secs_to_tm(secs: u64) -> [i32; 9] {
     let sec = (secs % 60) as i32;
     let min = ((secs / 60) % 60) as i32;
     let hour = ((secs / 3600) % 24) as i32;

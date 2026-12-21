@@ -5062,4 +5062,482 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(80));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-52
+    #[test]
+    fn builtin_crt_low_level_fd_and_handle_interop_thunks() {
+        let mut exe = multi_import_exe(
+            &[
+                (
+                    "ucrtbase.dll",
+                    &[
+                        "_open",
+                        "_write",
+                        "_commit",
+                        "_filelengthi64",
+                        "_lseeki64",
+                        "_tell",
+                        "_read",
+                        "_eof",
+                        "_chsize_s",
+                        "_setmode",
+                        "_dup",
+                        "_dup2",
+                        "_get_osfhandle",
+                        "_open_osfhandle",
+                        "_fdopen",
+                        "fgetc",
+                        "fclose",
+                        "_sopen_s",
+                        "_close",
+                    ],
+                ),
+                ("kernel32.dll", &["GetFileSizeEx"]),
+            ],
+            |slots| {
+                let mut code = Vec::new();
+                let jcc_placeholder = |c: &mut Vec<u8>, op: u8| -> usize {
+                    c.extend_from_slice(&[op, 0x00]);
+                    c.len() - 1
+                };
+                let patch = |c: &mut Vec<u8>, pos: usize| {
+                    c[pos] = u8::try_from(c.len() - pos - 1).unwrap();
+                };
+                // push r12..r15; sub rsp, 0x38 (keeps 16-byte stack alignment)
+                code.extend_from_slice(&[0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+                code.extend_from_slice(&[0x48, 0x83, 0xec, 0x38]);
+                code.extend_from_slice(&[0x45, 0x31, 0xe4]); // xor r12d, r12d
+
+                // 1) _open("fd_test.bin", 0x0302, 0x0180)
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2600);
+                code.extend_from_slice(&[0xba, 0x02, 0x03, 0x00, 0x00]);
+                code.extend_from_slice(&[0x41, 0xb8, 0x80, 0x01, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[0]);
+                code.extend_from_slice(&[0x49, 0x89, 0xc5]); // mov r13, rax
+                code.extend_from_slice(&[0x83, 0xf8, 0x03, 0x7c, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+
+                // 2) _write(fd1, "ABCDEF", 6) == 6
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2610);
+                code.extend_from_slice(&[0x41, 0xb8, 0x06, 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[1]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x06, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+
+                // 3) _commit(fd1) == 0
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                emit_call_rva(&mut code, slots[2]);
+                code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+
+                // 4) _filelengthi64(fd1) == 6
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                emit_call_rva(&mut code, slots[3]);
+                code.extend_from_slice(&[
+                    0x48, 0x83, 0xf8, 0x06, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01,
+                ]);
+
+                // 5) _lseeki64(fd1, 2, 0) == 2
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                code.extend_from_slice(&[0xba, 0x02, 0x00, 0x00, 0x00]);
+                code.extend_from_slice(&[0x45, 0x31, 0xc0]);
+                emit_call_rva(&mut code, slots[4]);
+                code.extend_from_slice(&[
+                    0x48, 0x83, 0xf8, 0x02, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01,
+                ]);
+
+                // 6) _tell(fd1) == 2
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                emit_call_rva(&mut code, slots[5]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x02, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+
+                // 7) _read(fd1, buf@0x3000, 4) == 4 && [0x3000] == "CDEF"
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3000);
+                code.extend_from_slice(&[0x41, 0xb8, 0x04, 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[6]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x04]);
+                let p = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3000);
+                code.extend_from_slice(&[0x81, 0x38, b'C', b'D', b'E', b'F']);
+                code.extend_from_slice(&[0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+                patch(&mut code, p);
+
+                // 8) _eof(fd1) == 1
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                emit_call_rva(&mut code, slots[7]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x01, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+
+                // 9) _chsize_s(fd1, 3) == 0 && _filelengthi64(fd1) == 3
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                code.extend_from_slice(&[0xba, 0x03, 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[8]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p = jcc_placeholder(&mut code, 0x75);
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                emit_call_rva(&mut code, slots[3]);
+                code.extend_from_slice(&[
+                    0x48, 0x83, 0xf8, 0x03, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01,
+                ]);
+                patch(&mut code, p);
+
+                // 10) _setmode(fd1, 0x8000) == 0x4000
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                code.extend_from_slice(&[0xba, 0x00, 0x80, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[9]);
+                code.extend_from_slice(&[
+                    0x3d, 0x00, 0x40, 0x00, 0x00, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01,
+                ]);
+
+                // 11) _dup(fd1) -> r14, _dup2(fd1, 10) == 0
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                emit_call_rva(&mut code, slots[10]);
+                code.extend_from_slice(&[0x49, 0x89, 0xc6]); // mov r14, rax
+                code.extend_from_slice(&[0x83, 0xf8, 0x03]);
+                let p = jcc_placeholder(&mut code, 0x7c);
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                code.extend_from_slice(&[0xba, 0x0a, 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[11]);
+                code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+                patch(&mut code, p);
+
+                // 12) _get_osfhandle(fd1) -> r15; GetFileSizeEx(r15, &size@0x3020) == 1 && [0x3020] == 3
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                emit_call_rva(&mut code, slots[12]);
+                code.extend_from_slice(&[0x49, 0x89, 0xc7]); // mov r15, rax
+                code.extend_from_slice(&[0x4c, 0x89, 0xf9]);
+                emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3020);
+                emit_call_rva(&mut code, slots[19]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x01]);
+                let p = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3020);
+                code.extend_from_slice(&[
+                    0x48, 0x83, 0x38, 0x03, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01,
+                ]);
+                patch(&mut code, p);
+
+                // 13) seek fd1 to 0, then _open_osfhandle(r15, 0) -> _fdopen(fd, "rb") -> fgetc == 'A' -> fclose == 0
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                code.extend_from_slice(&[0x31, 0xd2, 0x45, 0x31, 0xc0]); // xor edx, edx; xor r8d, r8d
+                emit_call_rva(&mut code, slots[4]);
+                code.extend_from_slice(&[0x4c, 0x89, 0xf9]);
+                code.extend_from_slice(&[0x31, 0xd2]);
+                emit_call_rva(&mut code, slots[13]);
+                code.extend_from_slice(&[0x48, 0x89, 0xc1]);
+                emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2620);
+                emit_call_rva(&mut code, slots[14]);
+                code.extend_from_slice(&[0x49, 0x89, 0xc7]); // mov r15, rax (FILE*)
+                code.extend_from_slice(&[0x4c, 0x89, 0xf9]);
+                emit_call_rva(&mut code, slots[15]);
+                code.extend_from_slice(&[0x83, 0xf8, b'A']);
+                let p = jcc_placeholder(&mut code, 0x75);
+                code.extend_from_slice(&[0x4c, 0x89, 0xf9]);
+                emit_call_rva(&mut code, slots[16]);
+                code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+                patch(&mut code, p);
+
+                // 14) _close(fd1), _close(r14), _close(10)
+                code.extend_from_slice(&[0x4c, 0x89, 0xe9]);
+                emit_call_rva(&mut code, slots[18]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p1 = jcc_placeholder(&mut code, 0x75);
+                code.extend_from_slice(&[0x4c, 0x89, 0xf1]);
+                emit_call_rva(&mut code, slots[18]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p2 = jcc_placeholder(&mut code, 0x75);
+                code.extend_from_slice(&[0xb9, 0x0a, 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[18]);
+                code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+                patch(&mut code, p1);
+                patch(&mut code, p2);
+
+                // 15) _sopen_s(&out_fd@0x3030, "fd_test.bin", 0, 0x40, 0) == 0 && _close(out_fd) == 0
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3030);
+                emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2600);
+                code.extend_from_slice(&[0x45, 0x31, 0xc0]);
+                code.extend_from_slice(&[0x41, 0xb9, 0x40, 0x00, 0x00, 0x00]);
+                code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[17]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3030);
+                code.extend_from_slice(&[0x8b, 0x08]);
+                emit_call_rva(&mut code, slots[18]);
+                code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+                patch(&mut code, p);
+
+                // 16) _open("../escape.bin", 0x0302, 0x0180) == -1
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2630);
+                code.extend_from_slice(&[0xba, 0x02, 0x03, 0x00, 0x00]);
+                code.extend_from_slice(&[0x41, 0xb8, 0x80, 0x01, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[0]);
+                code.extend_from_slice(&[0x83, 0xf8, 0xff, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+
+                // return r12d
+                code.extend_from_slice(&[0x44, 0x89, 0xe0]);
+                code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x38]);
+                code.extend_from_slice(&[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0xc3]);
+                code
+            },
+        );
+        let put = |buf: &mut [u8], off: usize, bytes: &[u8]| {
+            buf[off..off + bytes.len()].copy_from_slice(bytes);
+        };
+        put(&mut exe, 0xc00, b"fd_test.bin\0");
+        put(&mut exe, 0xc10, b"ABCDEF\0");
+        put(&mut exe, 0xc20, b"rb\0");
+        put(&mut exe, 0xc30, b"../escape.bin\0");
+
+        let dir = temp_dir("crt-fd-interop");
+        let exe_path = dir.join("crt_fd_interop.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(16));
+        assert_eq!(std::fs::read(dir.join("fd_test.bin")).unwrap(), b"ABC");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-53
+    #[test]
+    fn builtin_crt_secure_strings_wide_ctype_and_calendar_thunks() {
+        let mut exe = multi_import_exe(
+            &[(
+                "ucrtbase.dll",
+                &[
+                    "memcpy_s",
+                    "strcpy_s",
+                    "strncpy_s",
+                    "strcat_s",
+                    "strncat",
+                    "strspn",
+                    "strcspn",
+                    "strpbrk",
+                    "wcscpy_s",
+                    "wcscat_s",
+                    "_wcsicmp",
+                    "iswalpha",
+                    "iswdigit",
+                    "towlower",
+                    "towupper",
+                    "_mktime64",
+                    "_difftime64",
+                    "strftime",
+                    "wcsftime",
+                ],
+            )],
+            |slots| {
+                let mut code = Vec::new();
+                let jcc_placeholder = |c: &mut Vec<u8>, op: u8| -> usize {
+                    c.extend_from_slice(&[op, 0x00]);
+                    c.len() - 1
+                };
+                let patch = |c: &mut Vec<u8>, pos: usize| {
+                    c[pos] = u8::try_from(c.len() - pos - 1).unwrap();
+                };
+                code.extend_from_slice(&[0x41, 0x54, 0x48, 0x83, 0xec, 0x20]);
+                code.extend_from_slice(&[0x45, 0x31, 0xe4]); // xor r12d, r12d
+
+                // 1) memcpy_s success + ERANGE zeroing
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000);
+                code.extend_from_slice(&[0xba, 0x04, 0x00, 0x00, 0x00]);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x2600);
+                code.extend_from_slice(&[0x41, 0xb9, 0x04, 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[0]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p1 = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000);
+                code.extend_from_slice(&[0xba, 0x02, 0x00, 0x00, 0x00]);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x2600);
+                code.extend_from_slice(&[0x41, 0xb9, 0x04, 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[0]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x22]);
+                let p2 = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3000);
+                code.extend_from_slice(&[0x80, 0x38, 0x00, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+                patch(&mut code, p1);
+                patch(&mut code, p2);
+
+                // 2) strcpy_s + strcat_s + strncat -> "hi!XY"
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3010);
+                code.extend_from_slice(&[0xba, 0x08, 0x00, 0x00, 0x00]);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x2608);
+                emit_call_rva(&mut code, slots[1]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p1 = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3010);
+                code.extend_from_slice(&[0xba, 0x08, 0x00, 0x00, 0x00]);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x260c);
+                emit_call_rva(&mut code, slots[3]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p2 = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3010);
+                emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2610);
+                code.extend_from_slice(&[0x41, 0xb8, 0x02, 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[4]);
+                code.extend_from_slice(&[
+                    0x80, 0x78, 0x04, b'Y', 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01,
+                ]);
+                patch(&mut code, p1);
+                patch(&mut code, p2);
+
+                // 3) strncpy_s(buf@0x3020, 4, "abcdef", _TRUNCATE) == 80 && "abc\0"
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3020);
+                code.extend_from_slice(&[0xba, 0x04, 0x00, 0x00, 0x00]);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x2618);
+                code.extend_from_slice(&[0x49, 0xc7, 0xc1, 0xff, 0xff, 0xff, 0xff]);
+                emit_call_rva(&mut code, slots[2]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x50]);
+                let p = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3020);
+                code.extend_from_slice(&[
+                    0x81, 0x38, b'a', b'b', b'c', 0x00, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01,
+                ]);
+                patch(&mut code, p);
+
+                // 4) strspn + strcspn + strpbrk
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2620);
+                emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2628);
+                emit_call_rva(&mut code, slots[5]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x04]);
+                let p1 = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2630);
+                emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2638);
+                emit_call_rva(&mut code, slots[6]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x05]);
+                let p2 = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2630);
+                emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2644);
+                emit_call_rva(&mut code, slots[7]);
+                code.extend_from_slice(&[0x80, 0x38, b'4', 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+                patch(&mut code, p1);
+                patch(&mut code, p2);
+
+                // 5) wcscpy_s + wcscat_s + _wcsicmp == 0
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3040);
+                code.extend_from_slice(&[0xba, 0x08, 0x00, 0x00, 0x00]);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x2650);
+                emit_call_rva(&mut code, slots[8]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p1 = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3040);
+                code.extend_from_slice(&[0xba, 0x08, 0x00, 0x00, 0x00]);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x2658);
+                emit_call_rva(&mut code, slots[9]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p2 = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3040);
+                emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2660);
+                emit_call_rva(&mut code, slots[10]);
+                code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+                patch(&mut code, p1);
+                patch(&mut code, p2);
+
+                // 6) iswalpha('Z') && iswdigit('7') && towlower('Q')=='q' && towupper('m')=='M'
+                code.extend_from_slice(&[0xb9, b'Z', 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[11]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p1 = jcc_placeholder(&mut code, 0x74);
+                code.extend_from_slice(&[0xb9, b'7', 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[12]);
+                code.extend_from_slice(&[0x85, 0xc0]);
+                let p2 = jcc_placeholder(&mut code, 0x74);
+                code.extend_from_slice(&[0xb9, b'Q', 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[13]);
+                code.extend_from_slice(&[0x83, 0xf8, b'q']);
+                let p3 = jcc_placeholder(&mut code, 0x75);
+                code.extend_from_slice(&[0xb9, b'm', 0x00, 0x00, 0x00]);
+                emit_call_rva(&mut code, slots[14]);
+                code.extend_from_slice(&[0x83, 0xf8, b'M', 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+                patch(&mut code, p1);
+                patch(&mut code, p2);
+                patch(&mut code, p3);
+
+                // 7) _mktime64(&tm@0x3080) == 1577836800 && tm_wday == 3
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3080);
+                emit_call_rva(&mut code, slots[15]);
+                code.extend_from_slice(&[0x3d, 0x00, 0xe1, 0x0b, 0x5e]);
+                let p = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3080);
+                code.extend_from_slice(&[
+                    0x83, 0x78, 0x18, 0x03, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01,
+                ]);
+                patch(&mut code, p);
+
+                // 8) _difftime64(1577836900, 1577836800) == 100.0
+                code.extend_from_slice(&[0xb9, 0x64, 0xe1, 0x0b, 0x5e]);
+                code.extend_from_slice(&[0xba, 0x00, 0xe1, 0x0b, 0x5e]);
+                emit_call_rva(&mut code, slots[16]);
+                code.extend_from_slice(&[0xf2, 0x0f, 0x2c, 0xc0]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x64, 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01]);
+
+                // 9) strftime(buf@0x30c0, 32, "%Y-%m-%d", &tm@0x3080) == 10 && [0x30c0] == "2020"
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x30c0);
+                code.extend_from_slice(&[0xba, 0x20, 0x00, 0x00, 0x00]);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x2670);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x0d, 0x3080);
+                emit_call_rva(&mut code, slots[17]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x0a]);
+                let p = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x30c0);
+                code.extend_from_slice(&[
+                    0x81, 0x38, b'2', b'0', b'2', b'0', 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01,
+                ]);
+                patch(&mut code, p);
+
+                // 10) wcsftime(wbuf@0x3100, 32, L"%Y", &tm@0x3080) == 4 && [0x3100] == '2'
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3100);
+                code.extend_from_slice(&[0xba, 0x20, 0x00, 0x00, 0x00]);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x2680);
+                emit_lea_reg_rva(&mut code, 0x4c, 0x0d, 0x3080);
+                emit_call_rva(&mut code, slots[18]);
+                code.extend_from_slice(&[0x83, 0xf8, 0x04]);
+                let p = jcc_placeholder(&mut code, 0x75);
+                emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3100);
+                code.extend_from_slice(&[
+                    0x66, 0x83, 0x38, b'2', 0x75, 0x04, 0x41, 0x83, 0xc4, 0x01,
+                ]);
+                patch(&mut code, p);
+
+                code.extend_from_slice(&[0x44, 0x89, 0xe0]);
+                code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x20, 0x41, 0x5c, 0xc3]);
+                code
+            },
+        );
+        let put = |buf: &mut [u8], off: usize, bytes: &[u8]| {
+            buf[off..off + bytes.len()].copy_from_slice(bytes);
+        };
+        let wbytes = |s: &str| -> Vec<u8> {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        put(&mut exe, 0xc00, b"ABCD\0");
+        put(&mut exe, 0xc08, b"hi\0");
+        put(&mut exe, 0xc0c, b"!\0");
+        put(&mut exe, 0xc10, b"XYZ\0");
+        put(&mut exe, 0xc18, b"abcdef\0");
+        put(&mut exe, 0xc20, b"aaab12\0");
+        put(&mut exe, 0xc28, b"ab\0");
+        put(&mut exe, 0xc30, b"hello42\0");
+        put(&mut exe, 0xc38, b"0123456789\0");
+        put(&mut exe, 0xc44, b"49\0");
+        put(&mut exe, 0xc50, &wbytes("Ab"));
+        put(&mut exe, 0xc58, &wbytes("C"));
+        put(&mut exe, 0xc60, &wbytes("abc"));
+        put(&mut exe, 0xc70, b"%Y-%m-%d\0");
+        put(&mut exe, 0xc80, &wbytes("%Y"));
+        // Initial struct tm at .data+0x80 (RVA 0x3080, raw 0xe80): 2020-01-01 00:00:00
+        put(&mut exe, 0xe80 + 12, &1_i32.to_le_bytes()); // tm_mday = 1
+        put(&mut exe, 0xe80 + 20, &120_i32.to_le_bytes()); // tm_year = 120 (2020)
+
+        let dir = temp_dir("crt-secure-calendar");
+        let exe_path = dir.join("crt_secure_calendar.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

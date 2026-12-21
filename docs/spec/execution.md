@@ -327,6 +327,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin CRT thunks MUST implement `strtok`, `strtok_s`, `wcstok`, `wcstok_s`, `strerror`, `strerror_s`, `_strerror`, and `perror`. Builtin CRT thunks MUST implement `_wtoi`, `_wtol`, `_wtoll`, `wcstol`, `wcstoul`, `wcstoll`, `wcstoull`, `wcstod`, `wcstof`, and `_wtof`. Builtin CRT thunks MUST implement `swscanf`, `vswscanf`, and `__stdio_common_vswscanf` with width, suppression, length modifiers, and wide scansets.
 **Verification**: Test
 
+### EXEC-AMD64-52 Win64 CRT low-level file descriptor and handle interop thunks
+
+**Rule**: Builtin CRT thunks MUST implement `_open`, `_wopen`, `_sopen_s`, `_wsopen_s`, `_creat`, `_read`, `_write`, `_close`, `_lseek`, `_lseeki64`, `_tell`, `_telli64`, `_eof`, `_filelength`, `_chsize`, and `_commit`. Builtin CRT thunks MUST implement `_dup`, `_dup2`, `_setmode`, `_get_osfhandle`, `_open_osfhandle`, `_fdopen`, and `_wfdopen` with `C:\` sandbox confinement.
+**Verification**: Test
+
+### EXEC-AMD64-53 Win64 CRT secure string, wide ctype and calendar formatting thunks
+
+**Rule**: Builtin CRT thunks MUST implement `memcpy_s`, `memmove_s`, `strcpy_s`, `strncpy_s`, `strcat_s`, `strncat_s`, `strncat`, `strspn`, `strcspn`, `strpbrk`, and their wide variants, plus `_wcsicmp` and `_wcsnicmp`. Builtin CRT thunks MUST implement ASCII wide `ctype` classification and case conversion functions (`iswalpha` through `towupper`). Builtin CRT thunks MUST implement `_mktime64`, `mktime`, `_mkgmtime64`, `_difftime64`, `difftime`, `strftime`, and `wcsftime`.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
