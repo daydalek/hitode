@@ -287,6 +287,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Without app-local CRT DLLs, the AMD64 console loader MUST bind supported `ucrtbase.dll`, `vcruntime140.dll`, `msvcrt.dll`, and `api-ms-win-crt-*` imports to builtin thunks. Builtin CRT thunks MUST support heap, memory, string, standard-stream stdio, `errno`, `argv`, `_initterm`, `_initterm_e`, onexit tables, `atexit`, `exit`, `_exit`, and `abort`. `_execute_onexit_table`, `_cexit`, and `exit` MUST invoke registered callbacks in LIFO order before returning or exiting.
 **Verification**: Test
 
+### EXEC-AMD64-44 Win64 CRT formatted output thunks
+
+**Rule**: Builtin CRT thunks MUST implement `__stdio_common_vfprintf`, `__stdio_common_vsprintf`, `printf`, `fprintf`, `sprintf`, `snprintf`, `_snprintf`, `vprintf`, `vfprintf`, `vsprintf`, `vsnprintf`, and `_vsnprintf`. Format parsing MUST support flags, literal or `*` width and precision, length modifiers, and integer, pointer, string, character, and float specifiers. `snprintf` and `vsnprintf` MUST return the full untruncated length, while legacy `_snprintf` and `_vsnprintf` MUST return `-1` on truncation.
+**Verification**: Test
+
+### EXEC-AMD64-45 Win64 CRT file streams and string conversion thunks
+
+**Rule**: Builtin CRT thunks MUST implement app-local `FILE*` streams for `fopen`, `fopen_s`, `fclose`, `fread`, `fwrite`, `fputs`, `fputc`, `fgetc`, `fgets`, `ungetc`, `fseek`, `ftell`, and `rewind`. Stream operations MUST enforce `C:\` sandbox confinement, track EOF and error flags for `feof`, `ferror`, and `clearerr`, and support `fflush`, `remove`, and `rename`. Builtin CRT string and conversion thunks MUST implement `strcpy`, `strncpy`, `strcat`, `strstr`, `atoi`, `atol`, `atoll`, `strtol`, `strtoul`, `strtoll`, and `strtoull`.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
