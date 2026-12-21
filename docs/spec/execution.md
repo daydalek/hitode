@@ -207,6 +207,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: The AMD64 console loader MUST allocate static TLS blocks, publish the TLS array at `TEB+0x58`, and run TLS callbacks before entry. App-local DLLs with executable entry points MUST run `DllMain` in dependency order with `DLL_PROCESS_ATTACH`. A `FALSE` return from `DllMain` MUST abort startup before the executable entry runs.
 **Verification**: Test
 
+### EXEC-AMD64-28 Win64 .pdata unwinding and SEH dispatch
+
+**Rule**: The AMD64 console loader MUST index static `.pdata` tables and expose `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlRestoreContext` and dynamic function table thunks. `RaiseException` MUST unwind frames via `UNWIND_INFO`, invoke language handlers or `SetUnhandledExceptionFilter`, and exit with the exception code when unhandled.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

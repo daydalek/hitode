@@ -3,10 +3,12 @@
 
 #[path = "win64_kernel32.rs"]
 mod kernel32;
+#[path = "win64_seh.rs"]
+mod seh;
 
 use adv_cpu::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions, ScalarState, ScalarStep};
 use adv_pe::{Export, ExportTarget, ImportName, Pe64Headers, Pe64Image, dir, scn};
-use kernel32::{Kernel32Host, Thunk, ThunkTable};
+use kernel32::{Kernel32Host, Thunk, ThunkOutcome, ThunkTable};
 use std::{
     collections::HashMap,
     fs::{self, File, Metadata},
@@ -216,22 +218,22 @@ impl Executable {
             pending.push(module.dll);
         }
 
-        let mut builtin_kernel32 = false;
+        let mut builtin_dlls: Vec<String> = Vec::new();
         let mut cursor = 0;
         while cursor < pending.len() {
             let dll_name = pending[cursor].clone();
             cursor += 1;
             validate_dll_name(&dll_name)?;
             let key = dll_name.to_ascii_lowercase();
-            if by_name.contains_key(&key) || (builtin_kernel32 && key == "kernel32.dll") {
+            if by_name.contains_key(&key) || builtin_dlls.iter().any(|b| b == &key) {
                 continue;
             }
             if by_name.len() >= MAX_MODULES {
                 return Err(unsupported("AMD64 image exceeds the module limit"));
             }
             let Some(dll_exe) = load_dll(&dll_name)? else {
-                if key == "kernel32.dll" {
-                    builtin_kernel32 = true;
+                if Thunk::is_builtin_dll(&key) {
+                    builtin_dlls.push(key);
                     continue;
                 }
                 return Err(unsupported(
@@ -374,6 +376,12 @@ impl Executable {
             tls_array_base,
         )?;
 
+        let mut pdata = seh::FunctionTableRegistry::default();
+        register_module_pdata(&mut pdata, &layout.image, exe_base)?;
+        for (image, &base) in dll_images.iter().zip(&dll_bases) {
+            register_module_pdata(&mut pdata, image, base)?;
+        }
+
         let loaded_modules: Vec<(String, u64)> = by_name
             .iter()
             .map(|(name, &index)| (name.clone(), dll_bases[index]))
@@ -386,6 +394,7 @@ impl Executable {
             occupied,
             total_image_bytes,
             started,
+            pdata,
         );
 
         let finish = |stop, instructions| {
@@ -512,23 +521,30 @@ struct GuestExec<'a> {
 
 impl GuestExec<'_> {
     fn call(&mut self, entry: u64, args: [u64; 3]) -> io::Result<CallOutcome> {
+        self.call_at(entry, [args[0], args[1], args[2], 0], self.root_rsp)
+    }
+
+    fn call_at(&mut self, entry: u64, args: [u64; 4], frame_rsp: u64) -> io::Result<CallOutcome> {
         const RCX: usize = 1;
         const RDX: usize = 2;
         const RSP: usize = 4;
         const R8: usize = 8;
+        const R9: usize = 9;
         let map_write = Permissions {
             read: true,
             write: true,
             execute: false,
         };
+        self.ensure_stack_committed(frame_rsp)?;
         self.memory
-            .write(self.root_rsp, &ROOT_RETURN.to_le_bytes())
+            .write(frame_rsp, &ROOT_RETURN.to_le_bytes())
             .map_err(runtime_error)?;
         let mut state = ScalarState::new(entry);
-        state.regs[RSP] = self.root_rsp;
+        state.regs[RSP] = frame_rsp;
         state.regs[RCX] = args[0];
         state.regs[RDX] = args[1];
         state.regs[R8] = args[2];
+        state.regs[R9] = args[3];
         state.gs_base = self.teb_base;
 
         while self.retired < self.retire_limit {
@@ -539,7 +555,7 @@ impl GuestExec<'_> {
             let step = state.step(self.memory).map_err(runtime_error)?;
             self.retired += 1;
             if state.rip == ROOT_RETURN {
-                if step != ScalarStep::Returned || state.regs[RSP] != self.root_rsp + 8 {
+                if step != ScalarStep::Returned || state.regs[RSP] != frame_rsp + 8 {
                     return Err(unsupported(
                         "AMD64 guest did not return from its root entry",
                     ));
@@ -547,8 +563,23 @@ impl GuestExec<'_> {
                 return Ok(CallOutcome::Returned(state.regs[0]));
             }
             if let Some(thunk) = self.thunks.lookup(state.rip) {
-                if let Some(exit_code) = self.k32.dispatch(thunk, &mut state, self.memory)? {
-                    return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(exit_code)));
+                match self.k32.dispatch(thunk, &mut state, self.memory)? {
+                    ThunkOutcome::Continue => {}
+                    ThunkOutcome::Exit(exit_code) => {
+                        return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(exit_code)));
+                    }
+                    ThunkOutcome::RaiseException {
+                        code,
+                        flags,
+                        address,
+                        params,
+                    } => {
+                        if let Some(stop) =
+                            self.dispatch_exception(&mut state, code, flags, address, &params)?
+                        {
+                            return Ok(CallOutcome::Stopped(stop));
+                        }
+                    }
                 }
                 continue;
             }
@@ -571,6 +602,151 @@ impl GuestExec<'_> {
             }
         }
         Ok(CallOutcome::Stopped(ConsoleStop::InstructionLimit))
+    }
+
+    fn ensure_stack_committed(&mut self, target_rsp: u64) -> io::Result<()> {
+        let map_write = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        while target_rsp < self.committed_low {
+            let Some(adjacent) = self.committed_low.checked_sub(PAGE) else {
+                return Err(runtime_error("AMD64 guest stack overflow"));
+            };
+            if adjacent < self.stack_reserve_low {
+                return Err(runtime_error("AMD64 guest stack overflow"));
+            }
+            self.memory
+                .map_zeroed(adjacent, PAGE, map_write)
+                .map_err(runtime_error)?;
+            self.committed_low = adjacent;
+            self.memory
+                .write(self.teb_base + 0x10, &self.committed_low.to_le_bytes())
+                .map_err(runtime_error)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_exception(
+        &mut self,
+        state: &mut ScalarState,
+        code: u32,
+        flags: u32,
+        address: u64,
+        params: &[u64],
+    ) -> io::Result<Option<ConsoleStop>> {
+        const RSP: usize = 4;
+        const MAX_FRAMES: usize = 64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let scratch = if self.k32.exception_scratch != 0 {
+            self.k32.exception_scratch
+        } else {
+            let base = self
+                .k32
+                .alloc_pages(self.memory, ALLOC_GRANULARITY, PAGE, rw)?
+                .ok_or_else(|| runtime_error("AMD64 exception scratch allocation failed"))?;
+            self.k32.exception_scratch = base;
+            base
+        };
+        let exc_rec_va = scratch;
+        let live_ctx_va = scratch + 0x100;
+        let unwind_ctx_va = scratch + 0x600;
+        let disp_ctx_va = scratch + 0xb00;
+        let exc_ptrs_va = scratch + 0xb80;
+
+        seh::write_exception_record(self.memory, exc_rec_va, code, flags, address, params)?;
+        seh::write_context(self.memory, live_ctx_va, state)?;
+        seh::write_context(self.memory, unwind_ctx_va, state)?;
+
+        let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+
+        for _ in 0..MAX_FRAMES {
+            let mut probe = ScalarState::new(0);
+            seh::read_context(self.memory, unwind_ctx_va, &mut probe)?;
+            let control_pc = probe.rip;
+            if control_pc == 0 || control_pc == ROOT_RETURN {
+                break;
+            }
+            if let Some((image_base, entry_va, _)) =
+                self.k32.pdata.lookup(self.memory, control_pc)?
+            {
+                let res = seh::virtual_unwind(
+                    self.memory,
+                    1,
+                    image_base,
+                    control_pc,
+                    entry_va,
+                    unwind_ctx_va,
+                )?;
+                if res.handler_va != 0 {
+                    seh::write_dispatcher_context(
+                        self.memory,
+                        disp_ctx_va,
+                        control_pc,
+                        image_base,
+                        entry_va,
+                        res.establisher_frame,
+                        live_ctx_va,
+                        res.handler_va,
+                        res.handler_data_va,
+                    )?;
+                    match self.call_at(
+                        res.handler_va,
+                        [exc_rec_va, res.establisher_frame, live_ctx_va, disp_ctx_va],
+                        sub_rsp,
+                    )? {
+                        CallOutcome::Stopped(stop) => return Ok(Some(stop)),
+                        CallOutcome::Returned(disp) => match disp as u32 {
+                            0 => {
+                                seh::read_context(self.memory, live_ctx_va, state)?;
+                                return Ok(None);
+                            }
+                            1 => {}
+                            _ => {
+                                return Err(runtime_error(
+                                    "unsupported Win64 SEH handler disposition",
+                                ));
+                            }
+                        },
+                    }
+                }
+            } else {
+                // Leaf function without .pdata: pop return address.
+                let mut ret_buf = [0u8; 8];
+                if probe.regs[RSP] >= self.stack_end
+                    || self.memory.read(probe.regs[RSP], &mut ret_buf).is_err()
+                {
+                    break;
+                }
+                probe.rip = u64::from_le_bytes(ret_buf);
+                probe.regs[RSP] = probe.regs[RSP].wrapping_add(8);
+                seh::write_context(self.memory, unwind_ctx_va, &probe)?;
+            }
+        }
+
+        if self.k32.unhandled_filter != 0 {
+            self.memory
+                .write(exc_ptrs_va, &exc_rec_va.to_le_bytes())
+                .map_err(runtime_error)?;
+            self.memory
+                .write(exc_ptrs_va + 8, &live_ctx_va.to_le_bytes())
+                .map_err(runtime_error)?;
+            match self.call_at(self.k32.unhandled_filter, [exc_ptrs_va, 0, 0, 0], sub_rsp)? {
+                CallOutcome::Stopped(stop) => return Ok(Some(stop)),
+                CallOutcome::Returned(val) if val as i32 == -1 => {
+                    seh::read_context(self.memory, live_ctx_va, state)?;
+                    return Ok(None);
+                }
+                CallOutcome::Returned(_) => {}
+            }
+        }
+
+        Ok(Some(ConsoleStop::GuestExit(code)))
     }
 }
 
@@ -894,17 +1070,17 @@ fn bind_imports(
                     )
                     .map_err(runtime_error)?;
             }
-        } else if key == "kernel32.dll" {
+        } else if Thunk::is_builtin_dll(&key) {
             for import in import_module.imports {
                 let thunk = match &import.name {
                     ImportName::Name { name, .. } => {
                         Thunk::resolve(&key, name).ok_or_else(|| {
-                            unsupported("AMD64 imported kernel32 symbol is not supported")
+                            unsupported("AMD64 imported builtin symbol is not supported")
                         })?
                     }
                     ImportName::Ordinal(_) => {
                         return Err(unsupported(
-                            "AMD64 builtin kernel32 ordinal imports are not supported",
+                            "AMD64 builtin ordinal imports are not supported",
                         ));
                     }
                 };
@@ -919,6 +1095,24 @@ fn bind_imports(
         } else {
             return Err(unsupported("AMD64 imported DLL not loaded"));
         }
+    }
+    Ok(())
+}
+
+fn register_module_pdata(
+    pdata: &mut seh::FunctionTableRegistry,
+    image: &Pe64Image<'_>,
+    base: u64,
+) -> io::Result<()> {
+    let functions = image.runtime_functions().map_err(invalid_pe)?;
+    if !functions.is_empty() {
+        let pdata_rva = image.headers().dirs[dir::EXCEPTION].rva;
+        pdata.add_static(seh::StaticModulePdata {
+            image_base: base,
+            image_size: u64::from(image.mapped_size()),
+            pdata_va: base + u64::from(pdata_rva),
+            functions,
+        });
     }
     Ok(())
 }

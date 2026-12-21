@@ -923,4 +923,148 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(42));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-28
+    #[test]
+    fn seh_pdata_handler_catches_raise_exception_and_resumes() {
+        let mut code = Vec::new();
+        code.push(0x53); // push rbx
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x20]); // sub rsp, 0x20
+        code.extend_from_slice(&[0xb9, 0x34, 0x12, 0x00, 0x00]); // mov ecx, 0x1234
+        code.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]); // xor r8d, r8d
+        code.extend_from_slice(&[0x45, 0x31, 0xc9]); // xor r9d, r9d
+        emit_call_iat(&mut code, 0); // RaiseException
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x20]); // add rsp, 0x20
+        code.push(0x5b); // pop rbx
+        code.push(0xc3); // ret
+
+        let mut exe = kernel32_exe(&["RaiseException"], &code);
+        // Exception directory (index 3) at RVA 0x2200, size 12.
+        put(&mut exe, OPTIONAL + 112 + 3 * 8, &0x2200u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 3 * 8 + 4, &12u32.to_le_bytes());
+        // RUNTIME_FUNCTION at .rdata+0x200 (raw 0x600): Begin=0x1000, End=0x1040, Unwind=0x2220.
+        put(&mut exe, 0x600, &0x1000u32.to_le_bytes());
+        put(&mut exe, 0x604, &0x1040u32.to_le_bytes());
+        put(&mut exe, 0x608, &0x2220u32.to_le_bytes());
+        // UNWIND_INFO at .rdata+0x220 (raw 0x620): v1 | UNW_FLAG_EHANDLER (0x09),
+        // prolog=5, codes=2, frame=0, UWOP_ALLOC_SMALL(0x20), UWOP_PUSH_NONVOL(rbx), handler=0x1040.
+        put(
+            &mut exe,
+            0x620,
+            &[0x09, 0x05, 0x02, 0x00, 0x05, 0x32, 0x01, 0x30],
+        );
+        put(&mut exe, 0x628, &0x1040u32.to_le_bytes());
+
+        // Exception handler at RVA 0x1040 (raw 0x240):
+        // if ExceptionRecord->ExceptionCode == 0x1234 { Context->Rax = 77; return 0; }
+        // else { return 1; }
+        put(
+            &mut exe,
+            0x240,
+            &[
+                0x81, 0x39, 0x34, 0x12, 0x00, 0x00, // cmp dword ptr [rcx], 0x1234
+                0x75, 0x0e, // jne +14
+                0x49, 0xc7, 0x80, 0x78, 0x00, 0x00, 0x00, 77, 0, 0,
+                0, // mov qword ptr [r8+0x78], 77
+                0x31, 0xc0, // xor eax, eax (ExceptionContinueExecution)
+                0xc3, // ret
+                0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (ExceptionContinueSearch)
+                0xc3, // ret
+            ],
+        );
+
+        let dir = temp_dir("seh-handler");
+        let exe_path = dir.join("seh_handler.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(77));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-28
+    #[test]
+    fn seh_rtl_lookup_and_unhandled_exception_filter_resume_execution() {
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]); // sub rsp, 0x28
+        code.extend_from_slice(&[0x48, 0x8d, 0x0d, 0, 0, 0, 0]); // lea rcx, [rip]
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x20]); // lea rdx, [rsp+0x20]
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]); // xor r8d, r8d
+        emit_call_iat(&mut code, 0); // RtlLookupFunctionEntry
+        code.extend_from_slice(&[0x48, 0x85, 0xc0]); // test rax, rax
+        code.extend_from_slice(&[0x75, 0x0a]); // jnz +10
+        code.extend_from_slice(&[0xb8, 0x01, 0, 0, 0]); // mov eax, 1
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28]); // add rsp, 0x28
+        code.push(0xc3); // ret
+        code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x20]); // mov rax, [rsp+0x20]
+        code.extend_from_slice(&[0x48, 0xba]); // movabs rdx, BASE
+        code.extend_from_slice(&BASE.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x39, 0xd0]); // cmp rax, rdx
+        code.extend_from_slice(&[0x74, 0x0a]); // je +10
+        code.extend_from_slice(&[0xb8, 0x02, 0, 0, 0]); // mov eax, 2
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28]); // add rsp, 0x28
+        code.push(0xc3); // ret
+        // lea rcx, [rip + disp_to_0x1080]
+        let filter_rva = 0x1080i32;
+        let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+        let disp = filter_rva - next_rip;
+        code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+        code.extend_from_slice(&disp.to_le_bytes());
+        emit_call_iat(&mut code, 1); // SetUnhandledExceptionFilter
+        code.extend_from_slice(&[0xb9, 55, 0, 0, 0]); // mov ecx, 55
+        code.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]); // xor r8d, r8d
+        code.extend_from_slice(&[0x45, 0x31, 0xc9]); // xor r9d, r9d
+        emit_call_iat(&mut code, 2); // RaiseException
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28]); // add rsp, 0x28
+        code.push(0xc3); // ret
+        assert!(code.len() <= 0x80);
+
+        let mut exe = kernel32_exe(
+            &[
+                "RtlLookupFunctionEntry",
+                "SetUnhandledExceptionFilter",
+                "RaiseException",
+            ],
+            &code,
+        );
+        // Exception directory (index 3) at RVA 0x2200, size 12.
+        put(&mut exe, OPTIONAL + 112 + 3 * 8, &0x2200u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 3 * 8 + 4, &12u32.to_le_bytes());
+        put(&mut exe, 0x600, &0x1000u32.to_le_bytes());
+        put(&mut exe, 0x604, &0x1080u32.to_le_bytes());
+        put(&mut exe, 0x608, &0x2220u32.to_le_bytes());
+        // UNWIND_INFO without EHANDLER: v1, prolog=4, codes=1, UWOP_ALLOC_SMALL(0x28).
+        put(&mut exe, 0x620, &[0x01, 0x04, 0x01, 0x00, 0x04, 0x42]);
+
+        // Unhandled exception filter at RVA 0x1080 (raw 0x280):
+        // Checks ExceptionCode == 55, sets Context->Rax = 88, returns -1 (CONTINUE_EXECUTION).
+        put(
+            &mut exe,
+            0x280,
+            &[
+                0x48, 0x8b, 0x01, // mov rax, [rcx] (ExceptionRecord)
+                0x83, 0x38, 55, // cmp dword ptr [rax], 55
+                0x75, 0x15, // jne +21
+                0x48, 0x8b, 0x51, 0x08, // mov rdx, [rcx+8] (ContextRecord)
+                0x48, 0xc7, 0x82, 0x78, 0x00, 0x00, 0x00, 88, 0, 0,
+                0, // mov qword ptr [rdx+0x78], 88
+                0xb8, 0xff, 0xff, 0xff, 0xff, // mov eax, -1 (EXCEPTION_CONTINUE_EXECUTION)
+                0xc3, // ret
+                0x31, 0xc0, // xor eax, eax
+                0xc3, // ret
+            ],
+        );
+
+        let dir = temp_dir("seh-unhandled");
+        let exe_path = dir.join("seh_unhandled.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(88));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

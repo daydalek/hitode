@@ -1,7 +1,10 @@
 //! Minimal builtin Win64 `kernel32.dll` host thunks for freestanding AMD64
 //! console executables. Unsupported symbols are rejected at import binding.
 
-use super::{ALLOC_GRANULARITY, IMAGE_LIMIT, PAGE, allocate_module_base, runtime_error};
+use super::{
+    ALLOC_GRANULARITY, IMAGE_LIMIT, PAGE, allocate_module_base, runtime_error,
+    seh::{FunctionTableRegistry, read_context, virtual_unwind, write_context},
+};
 use adv_cpu::amd64::{GuestAddressSpace, Permissions, ScalarState};
 use std::{
     collections::HashMap,
@@ -66,10 +69,48 @@ pub(super) enum Thunk {
     QueryPerformanceFrequency,
     QueryPerformanceCounter,
     IsProcessorFeaturePresent,
+    RtlLookupFunctionEntry,
+    RtlVirtualUnwind,
+    RtlCaptureContext,
+    RtlRestoreContext,
+    RtlAddFunctionTable,
+    RtlDeleteFunctionTable,
+    SetUnhandledExceptionFilter,
+    UnhandledExceptionFilter,
+    RaiseException,
+}
+
+pub(super) enum ThunkOutcome {
+    Continue,
+    Exit(u32),
+    RaiseException {
+        code: u32,
+        flags: u32,
+        address: u64,
+        params: Vec<u64>,
+    },
 }
 
 impl Thunk {
+    pub(super) fn is_builtin_dll(dll_lower: &str) -> bool {
+        matches!(dll_lower, "kernel32.dll" | "ntdll.dll")
+    }
+
     pub(super) fn resolve(dll_lower: &str, name: &str) -> Option<Self> {
+        if !Self::is_builtin_dll(dll_lower) {
+            return None;
+        }
+        if let Some(rtl) = match name {
+            "RtlLookupFunctionEntry" => Some(Self::RtlLookupFunctionEntry),
+            "RtlVirtualUnwind" => Some(Self::RtlVirtualUnwind),
+            "RtlCaptureContext" => Some(Self::RtlCaptureContext),
+            "RtlRestoreContext" => Some(Self::RtlRestoreContext),
+            "RtlAddFunctionTable" => Some(Self::RtlAddFunctionTable),
+            "RtlDeleteFunctionTable" => Some(Self::RtlDeleteFunctionTable),
+            _ => None,
+        } {
+            return Some(rtl);
+        }
         if dll_lower != "kernel32.dll" {
             return None;
         }
@@ -100,6 +141,9 @@ impl Thunk {
             "QueryPerformanceFrequency" => Self::QueryPerformanceFrequency,
             "QueryPerformanceCounter" => Self::QueryPerformanceCounter,
             "IsProcessorFeaturePresent" => Self::IsProcessorFeaturePresent,
+            "SetUnhandledExceptionFilter" => Self::SetUnhandledExceptionFilter,
+            "UnhandledExceptionFilter" => Self::UnhandledExceptionFilter,
+            "RaiseException" => Self::RaiseException,
             _ => return None,
         })
     }
@@ -159,9 +203,13 @@ pub(super) struct Kernel32Host {
     heap_end: u64,
     tls_slots: [Option<u64>; 64],
     started: Instant,
+    pub(super) pdata: FunctionTableRegistry,
+    pub(super) unhandled_filter: u64,
+    pub(super) exception_scratch: u64,
 }
 
 impl Kernel32Host {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         exe_base: u64,
         teb_base: u64,
@@ -170,6 +218,7 @@ impl Kernel32Host {
         occupied: Vec<Range<u64>>,
         total_mapped: u64,
         started: Instant,
+        pdata: FunctionTableRegistry,
     ) -> Self {
         Self {
             exe_base,
@@ -184,6 +233,9 @@ impl Kernel32Host {
             heap_end: 0,
             tls_slots: [None; 64],
             started,
+            pdata,
+            unhandled_filter: 0,
+            exception_scratch: 0,
         }
     }
 
@@ -192,10 +244,10 @@ impl Kernel32Host {
         thunk: Thunk,
         state: &mut ScalarState,
         memory: &mut GuestAddressSpace,
-    ) -> io::Result<Option<u32>> {
+    ) -> io::Result<ThunkOutcome> {
         let a1 = state.regs[RCX];
         if thunk == Thunk::ExitProcess {
-            return Ok(Some(a1 as u32));
+            return Ok(ThunkOutcome::Exit(a1 as u32));
         }
         let old_rsp = state.regs[RSP];
         let ret_addr = read_u64(memory, old_rsp)?;
@@ -267,12 +319,89 @@ impl Kernel32Host {
                 // Report only SSE (6), SSE2 (10), and NX (12).
                 u64::from(matches!(a1 as u32, 6 | 10 | 12))
             }
+            Thunk::RtlLookupFunctionEntry => {
+                if let Some((base, va, _)) = self.pdata.lookup(memory, a1)? {
+                    if a2 != 0 {
+                        write_u64(memory, a2, base)?;
+                    }
+                    va
+                } else {
+                    if a2 != 0 {
+                        write_u64(memory, a2, 0)?;
+                    }
+                    0
+                }
+            }
+            Thunk::RtlVirtualUnwind => {
+                let context_va = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                let handler_data_ptr = read_u64(memory, old_rsp.wrapping_add(0x30))?;
+                let establisher_ptr = read_u64(memory, old_rsp.wrapping_add(0x38))?;
+                let res = virtual_unwind(memory, a1 as u32, a2, a3, a4, context_va)?;
+                if handler_data_ptr != 0 {
+                    write_u64(memory, handler_data_ptr, res.handler_data_va)?;
+                }
+                if establisher_ptr != 0 {
+                    write_u64(memory, establisher_ptr, res.establisher_frame)?;
+                }
+                res.handler_va
+            }
+            Thunk::RtlCaptureContext => {
+                if a1 != 0 {
+                    let mut captured = state.clone();
+                    captured.regs[RSP] = old_rsp.wrapping_add(8);
+                    captured.rip = ret_addr;
+                    write_context(memory, a1, &captured)?;
+                }
+                0
+            }
+            Thunk::RtlRestoreContext => {
+                if a1 == 0 {
+                    return Err(runtime_error("RtlRestoreContext called with null CONTEXT"));
+                }
+                read_context(memory, a1, state)?;
+                if !is_canonical(state.rip) {
+                    return Err(runtime_error("non-canonical RtlRestoreContext RIP"));
+                }
+                return Ok(ThunkOutcome::Continue);
+            }
+            Thunk::RtlAddFunctionTable => {
+                if a1 == 0 || a2 == 0 {
+                    0
+                } else {
+                    self.pdata.add_dynamic(a1, a2 as u32, a3);
+                    1
+                }
+            }
+            Thunk::RtlDeleteFunctionTable => u64::from(self.pdata.delete_dynamic(a1)),
+            Thunk::SetUnhandledExceptionFilter => {
+                let prev = self.unhandled_filter;
+                self.unhandled_filter = a1;
+                prev
+            }
+            Thunk::UnhandledExceptionFilter => 0,
+            Thunk::RaiseException => {
+                let count = (a3 as usize).min(15);
+                let mut params = Vec::with_capacity(count);
+                if count > 0 && a4 != 0 {
+                    for i in 0..count {
+                        params.push(read_u64(memory, a4 + (i as u64) * 8)?);
+                    }
+                }
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::RaiseException {
+                    code: a1 as u32,
+                    flags: a2 as u32,
+                    address: ret_addr,
+                    params,
+                });
+            }
         };
 
         state.regs[0] = ret_val;
         state.regs[RSP] = old_rsp.wrapping_add(8);
         state.rip = ret_addr;
-        Ok(None)
+        Ok(ThunkOutcome::Continue)
     }
 
     fn write_file(
@@ -343,7 +472,7 @@ impl Kernel32Host {
         Ok(0)
     }
 
-    fn alloc_pages(
+    pub(super) fn alloc_pages(
         &mut self,
         memory: &mut GuestAddressSpace,
         preferred: u64,
