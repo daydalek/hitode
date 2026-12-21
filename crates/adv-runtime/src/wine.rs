@@ -68,7 +68,12 @@ const DDRAW_EXPORTS: [&str; 7] = [
     "DirectDrawEnumerateW",
 ];
 #[cfg(feature = "gpu")]
-const D3D9_EXPORTS: [&str; 3] = ["Direct3DCreate9", "Direct3DCreate9Ex", "DebugSetMute"];
+const D3D9_EXPORTS: [&str; 4] = [
+    "Direct3DCreate9",
+    "Direct3DCreate9Ex",
+    "DebugSetMute",
+    "D3DPERF_SetOptions",
+];
 /// Direct3D 8 is a dialect of the Direct3D 9 front, which owns its objects
 /// and their device contexts, so its image only exports the factory.
 #[cfg(feature = "gpu")]
