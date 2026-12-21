@@ -1271,14 +1271,19 @@ mod tests {
         assert!(jit.step(&mut warm, &[0x77, 0]).unwrap());
         let published = jit.cache.used();
         assert!(published > 0);
-        for (rip, opcode, displacement) in [
-            (0x1_2345_1000, &[0x77][..], &[13][..]),
-            (0x1_2345_1000, &[0x76], &[0xef]), // -17
-            (0x1_2345_1000, &[0x0f, 0x87], &i32::MIN.to_le_bytes()),
-            (0x1_2345_1000, &[0x0f, 0x86], &i32::MAX.to_le_bytes()),
-            (u64::MAX - 8, &[0x0f, 0x87], &0x4567i32.to_le_bytes()),
-            (0x7fff_ffff_fffb, &[0x77], &[4]),
-            (0x7fff_ffff_fff7, &[0x0f, 0x86], &0x4567i32.to_le_bytes()),
+        for (rip, opcode, displacement, noncanonical_target) in [
+            (0x1_2345_1000, &[0x77][..], &[13][..], false),
+            (0x1_2345_1000, &[0x76], &[0xef], false), // -17
+            (0x1_2345_1000, &[0x0f, 0x87], &i32::MIN.to_le_bytes(), false),
+            (0x1_2345_1000, &[0x0f, 0x86], &i32::MAX.to_le_bytes(), false),
+            (u64::MAX - 8, &[0x0f, 0x87], &0x4567i32.to_le_bytes(), false),
+            (0x7fff_ffff_fffb, &[0x77], &[4], true),
+            (
+                0x7fff_ffff_fff7,
+                &[0x0f, 0x86],
+                &0x4567i32.to_le_bytes(),
+                true,
+            ),
         ] {
             let mut bytes = opcode.to_vec();
             bytes.extend_from_slice(displacement);
@@ -1297,15 +1302,16 @@ mod tests {
                 state.mxcsr = 0x2041;
                 let above = flags & 0x41 == 0;
                 let taken = above ^ invert;
+                let expect_error = taken && noncanonical_target;
                 let mut scalar = state.clone();
                 let reference = scalar.step_scalar(&bytes);
                 let generated = jit.step(&mut state, &bytes);
-                if rip == 0x7fff_ffff_fffb || rip == 0x7fff_ffff_fff7 {
+                assert_eq!(reference.is_err(), expect_error);
+                assert_eq!(generated.is_err(), expect_error);
+                if noncanonical_target {
                     if taken {
-                        assert!(reference.is_err());
                         assert_eq!(state.rip, rip);
                     } else {
-                        assert!(reference.is_ok());
                         assert_eq!(state.rip, next_rip);
                     }
                 }
