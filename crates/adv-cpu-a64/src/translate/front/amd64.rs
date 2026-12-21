@@ -40,6 +40,7 @@ pub(crate) enum RegisterOperand {
         shift: usize,
     },
     Immediate(u64),
+    Copy32(usize),
     Arithmetic(RegisterArithmetic, usize),
     Logic(RegisterLogic, usize),
     SetZero {
@@ -141,6 +142,14 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             shift: insn.memory_index_scale().trailing_zeros() as usize,
         },
         Code::Mov_r64_imm64 => RegisterOperand::Immediate(insn.immediate64()),
+        Code::Mov_rm32_r32
+            if matches!(
+                bytes.get(..insn.len())?,
+                [0x89, 0xc0..=0xff] | [0x41 | 0x44 | 0x45, 0x89, 0xc0..=0xff]
+            ) =>
+        {
+            RegisterOperand::Copy32(dword_gpr_index(insn.op1_register())?)
+        }
         Code::Mov_r64_rm64 if insn.op1_kind() == OpKind::Memory && insn.len() == 4 => {
             // A single REX.W (optional R/B), ModRM base + disp8, no SIB.
             let [0x48 | 0x49 | 0x4c | 0x4d, 0x8b, modrm, displacement] = bytes.get(..4)? else {
@@ -254,6 +263,7 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
     };
     let dst = match &operand {
         RegisterOperand::SetZero { .. } => low_gpr_index(insn.op0_register())?,
+        RegisterOperand::Copy32(_) => dword_gpr_index(insn.op0_register())?,
         RegisterOperand::Arithmetic(operation, _) if operation.is_dword() => {
             dword_gpr_index(insn.op0_register())?
         }

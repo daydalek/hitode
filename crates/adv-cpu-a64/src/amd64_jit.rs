@@ -19,6 +19,7 @@ pub struct RegisterJit {
     cache: CodeCache,
     add_entries: [Option<usize>; 4],
     add32_entry: Option<usize>,
+    copy32_entry: Option<usize>,
     sub_entry: Option<usize>,
     sub32_entry: Option<usize>,
     logic_entries: [Option<usize>; 5],
@@ -60,6 +61,7 @@ impl RegisterJit {
             cache: CodeCache::with_limit(page, page, page)?,
             add_entries: [None; 4],
             add32_entry: None,
+            copy32_entry: None,
             sub_entry: None,
             sub32_entry: None,
             logic_entries: [None; 5],
@@ -178,6 +180,7 @@ impl RegisterJit {
                 Some(self.call_leaf(address, state.regs[base], state.regs[index]))
             }
             RegisterOperand::Immediate(value) => Some(self.immediate(value)?),
+            RegisterOperand::Copy32(source) => Some(self.copy32(state.regs[source])?),
             RegisterOperand::SetZero { invert } => {
                 let bit = self.flag_condition(ConditionFlag::Zero, state.rflags, invert)?;
                 Some((state.regs[op.dst] & !0xff) | bit)
@@ -270,6 +273,20 @@ impl RegisterJit {
         let mut asm = Asm::new();
         asm.emit(encode::sub(size, x0, x0, Reg::new(1), Shift::Lsl, 0));
         self.publish_leaf(asm)
+    }
+
+    // spec: A64-ISA-27
+    fn copy32(&mut self, source: u64) -> Result<u64, String> {
+        let address = if let Some(address) = self.copy32_entry {
+            address
+        } else {
+            let mut asm = Asm::new();
+            asm.emit(encode::mov(Size::W, Reg::new(0), Reg::new(1)));
+            let address = self.publish_leaf(asm)?;
+            self.copy32_entry = Some(address);
+            address
+        };
+        Ok(self.call_leaf(address, 0, source))
     }
 
     fn logic_entry(&mut self, operation: RegisterLogic) -> Result<usize, String> {
@@ -503,6 +520,61 @@ mod tests {
         assert!(jit.step(&mut state, &lea).unwrap());
         assert_eq!(state, reference);
         assert_eq!(jit.add_entries[2], Some(entry));
+    }
+
+    // spec: A64-ISA-27
+    #[test]
+    fn native_copy32_zero_extends_and_leaves_other_state_unchanged() {
+        let mut jit = RegisterJit::new().unwrap();
+        for (bytes, dst, source) in [
+            (&[0x89, 0xc8][..], 0, 1),
+            (&[0x41, 0x89, 0xc8], 8, 1),
+            (&[0x44, 0x89, 0xc8], 0, 9),
+            (&[0x45, 0x89, 0xc8], 8, 9),
+            (&[0x45, 0x89, 0xc9], 9, 9),
+        ] {
+            for value in [0x1234_5678_0000_0000, 0xabcd_efab_8000_0000, u64::MAX] {
+                let mut state = ScalarState::new(0x1_2345_0000);
+                state.regs[dst] = 0xabcd_0123_4567_89ff;
+                state.regs[source] = value;
+                state.xmm[0] = [0x5a; 16];
+                state.rflags = 0xed7;
+                let mut reference = state.clone();
+                reference.step_scalar(bytes).unwrap();
+
+                assert!(jit.step(&mut state, bytes).unwrap());
+                assert_eq!(state.regs[dst], value & 0xffff_ffff);
+                assert_eq!(state, reference);
+            }
+        }
+        let entry = jit.copy32_entry.unwrap();
+        assert_eq!(jit.cache.word(entry), 0x2a01_03e0); // mov w0, w1
+        assert_eq!(jit.cache.word(entry + 4), encode::ret(Reg::LR));
+        assert_eq!(jit.cache.used(), 8);
+    }
+
+    // spec: A64-ISA-27
+    #[test]
+    fn native_copy32_declines_other_move_encodings_unchanged() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_0000);
+        state.regs[0] = 0x9876_5432_0123_4567;
+        state.regs[1] = 0x1234_5678_abcdefab;
+        let initial = state.clone();
+        for bytes in [
+            &[0x89, 0xe0][..],   // ESP source
+            &[0x89, 0xc4],       // ESP destination
+            &[0x89, 0x08],       // memory
+            &[0x8b, 0xc1],       // reverse opcode
+            &[0x40, 0x89, 0xc8], // redundant REX
+            &[0x42, 0x89, 0xc8], // redundant REX.X
+            &[0x66, 0x89, 0xc8], // 16-bit
+            &[0x48, 0x89, 0xc8], // 64-bit
+        ] {
+            assert!(!jit.step(&mut state, bytes).unwrap());
+            assert_eq!(state, initial);
+        }
+        assert_eq!(jit.cache.used(), 0);
     }
 
     // spec: A64-ISA-9
