@@ -30,6 +30,7 @@ pub struct RegisterJit {
     condition_entries: [Option<usize>; 2],
     select_entry: Option<usize>,
     move_single_entry: Option<usize>,
+    packed_and_not_entry: Option<usize>,
 }
 
 /// A generated register/control step, or a guest transfer for the runtime to finish.
@@ -128,6 +129,7 @@ impl RegisterJit {
             condition_entries: [None; 2],
             select_entry: None,
             move_single_entry: None,
+            packed_and_not_entry: None,
         })
     }
 
@@ -179,11 +181,12 @@ impl RegisterJit {
                 next_rip,
             }) => {
                 // spec: A64-ISA-22
-                let entry = self.logic_entry(match operation {
-                    PackedLogic::Xor => RegisterLogic::Xor,
-                    PackedLogic::And => RegisterLogic::And,
-                    PackedLogic::Or => RegisterLogic::Or,
-                })?;
+                let entry = match operation {
+                    PackedLogic::Xor => self.logic_entry(RegisterLogic::Xor),
+                    PackedLogic::And => self.logic_entry(RegisterLogic::And),
+                    PackedLogic::Or => self.logic_entry(RegisterLogic::Or),
+                    PackedLogic::AndNot => self.packed_and_not_entry(),
+                }?;
                 let mut result = state.xmm[dst];
                 let source = state.xmm[source];
                 for (lane, input) in result.chunks_exact_mut(8).zip(source.chunks_exact(8)) {
@@ -504,6 +507,20 @@ impl RegisterJit {
         asm.emit(encode::bfi(Size::X, Reg::new(0), Reg::new(1), 0, 32));
         let address = self.publish_leaf(asm)?;
         self.move_single_entry = Some(address);
+        Ok(address)
+    }
+
+    fn packed_and_not_entry(&mut self) -> Result<usize, String> {
+        if let Some(address) = self.packed_and_not_entry {
+            return Ok(address);
+        }
+        let old = Reg::new(0);
+        let source = Reg::new(1);
+        let mut asm = Asm::new();
+        // x86 clears source bits set in the old destination.
+        asm.emit(encode::bic(Size::X, old, source, old, Shift::Lsl, 0));
+        let address = self.publish_leaf(asm)?;
+        self.packed_and_not_entry = Some(address);
         Ok(address)
     }
 
@@ -1673,6 +1690,9 @@ mod tests {
                     (true, 0xeb, PackedLogic::Or),
                     (false, 0x56, PackedLogic::Or),
                     (true, 0x56, PackedLogic::Or),
+                    (true, 0xdf, PackedLogic::AndNot),
+                    (false, 0x55, PackedLogic::AndNot),
+                    (true, 0x55, PackedLogic::AndNot),
                 ] {
                     let extended = [0x66, 0x40 | rex as u8, 0x0f, opcode, modrm];
                     let unextended = [0x66, 0x0f, opcode, modrm];
@@ -1701,6 +1721,7 @@ mod tests {
                             PackedLogic::Xor => state.xmm[dst][i] ^ state.xmm[source][i],
                             PackedLogic::And => state.xmm[dst][i] & state.xmm[source][i],
                             PackedLogic::Or => state.xmm[dst][i] | state.xmm[source][i],
+                            PackedLogic::AndNot => state.xmm[source][i] & !state.xmm[dst][i],
                         });
                         expected.rip += bytes.len() as u64;
                         let mut reference = state.clone();
@@ -1750,7 +1771,18 @@ mod tests {
                 0
             )
         );
-        assert_eq!(jit.cache.used(), 24); // one existing EOR, AND and ORR leaf each
+        assert_eq!(
+            jit.cache.word(jit.packed_and_not_entry.unwrap()),
+            encode::bic(
+                Size::X,
+                Reg::new(0),
+                Reg::new(1),
+                Reg::new(0),
+                Shift::Lsl,
+                0
+            )
+        );
+        assert_eq!(jit.cache.used(), 32); // one EOR, AND, ORR and BIC leaf each
     }
 
     // spec: A64-ISA-22
@@ -1808,6 +1840,21 @@ mod tests {
             &[0x66, 0x48, 0x0f, 0xeb, 0xc1], // unnecessary REX.W on POR
             &[0x65, 0x66, 0x0f, 0xeb, 0xc1], // segment prefix
             &[0x66, 0x0f, 0xeb],             // truncated
+            &[0x66, 0x0f, 0xdf, 0x01],       // PANDN memory source
+            &[0x0f, 0xdf, 0xc1],             // MMX PANDN
+            &[0x0f, 0x55, 0x01],             // ANDNPS memory source
+            &[0x66, 0x0f, 0x55, 0x01],       // ANDNPD memory source
+            &[0xc5, 0xf1, 0xdf, 0xc2],       // VEX VPANDN
+            &[0xc5, 0xf0, 0x55, 0xc2],       // VEX VANDNPS
+            &[0xc5, 0xf1, 0x55, 0xc2],       // VEX VANDNPD
+            // EVEX VANDNPS
+            &[0x62, 0xf1, 0x74, 0x08, 0x55, 0xc2],
+            &[0xf3, 0x0f, 0x55, 0xc1],       // unsupported prefix
+            &[0x40, 0x0f, 0x55, 0xc1],       // redundant REX on ANDNPS
+            &[0x66, 0x42, 0x0f, 0x55, 0xc1], // redundant REX.X on ANDNPD
+            &[0x66, 0x48, 0x0f, 0xdf, 0xc1], // unnecessary REX.W on PANDN
+            &[0x65, 0x66, 0x0f, 0xdf, 0xc1], // segment prefix
+            &[0x66, 0x0f, 0xdf],             // truncated
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
