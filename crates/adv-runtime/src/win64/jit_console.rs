@@ -6,7 +6,7 @@ use super::{
 };
 use adv_cpu::{
     amd64::{GuestAddressSpace, Permissions, ScalarState, ScalarStep, ScalarStepError},
-    amd64_jit::{RegisterJit, StepOutcome},
+    amd64_jit::{ReadFollow, RegisterJit, StepOutcome},
 };
 use adv_pe::{Pe64Image, dir};
 use std::{
@@ -92,9 +92,9 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
             }
             Some(StepOutcome::Native) => native_instructions += 1,
             Some(StepOutcome::CheckedRead(read)) => {
-                let value = read_guest(&memory, read.address(), read.width())?;
-                read.commit(&mut state, value).map_err(runtime_error)?;
-                checked_read_instructions += 1;
+                let (reads, writes) = finish_read(&mut memory, &mut state, read)?;
+                checked_read_instructions += reads;
+                checked_write_instructions += writes;
             }
             Some(StepOutcome::CheckedWrite(write)) => {
                 write_guest(&mut memory, write.address(), write.value(), write.width())?;
@@ -146,6 +146,29 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
         checked_read_instructions,
         checked_write_instructions,
     ))
+}
+
+fn finish_read(
+    memory: &mut GuestAddressSpace,
+    state: &mut ScalarState,
+    mut read: adv_cpu::amd64_jit::PendingRead,
+) -> io::Result<(u64, u64)> {
+    let mut reads = 0;
+    let mut writes = 0;
+    loop {
+        let value = read_guest(memory, read.address(), read.width())?;
+        reads += 1;
+        match read.finish(state, value).map_err(runtime_error)? {
+            ReadFollow::Done => return Ok((reads, writes)),
+            ReadFollow::Read(next) => read = next,
+            ReadFollow::Write(write) => {
+                write_guest(memory, write.address(), write.value(), write.width())?;
+                write.commit(state);
+                writes += 1;
+                return Ok((reads, writes));
+            }
+        }
+    }
 }
 
 fn read_guest(memory: &GuestAddressSpace, address: u64, width: usize) -> io::Result<u64> {
