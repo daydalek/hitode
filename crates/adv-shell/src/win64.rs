@@ -5540,4 +5540,62 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(10));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn builtin_thunk_tail_call_returns_cleanly_from_root_and_callbacks() {
+        let emit_jmp_rva = |code: &mut Vec<u8>, target_rva: u32| {
+            let next_rva = 0x1000u32 + code.len() as u32 + 6;
+            let disp = (target_rva as i64 - next_rva as i64) as i32;
+            code.extend_from_slice(&[0xff, 0x25]);
+            code.extend_from_slice(&disp.to_le_bytes());
+        };
+        let put = |buf: &mut [u8], off: usize, bytes: &[u8]| {
+            buf[off..off + bytes.len()].copy_from_slice(bytes);
+        };
+
+        // 1) Root entry tail-calls strlen("hello") directly via jmp [iat].
+        let mut exe_root = multi_import_exe(&[("ucrtbase.dll", &["strlen"])], |slots| {
+            let mut code = Vec::new();
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2600);
+            emit_jmp_rva(&mut code, slots[0]);
+            code
+        });
+        put(&mut exe_root, 0xc00, b"hello\0");
+
+        let dir = temp_dir("thunk-tail-call");
+        let root_path = dir.join("root_tail.exe");
+        std::fs::write(&root_path, exe_root).unwrap();
+        let mut options = Options::new(root_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(5));
+
+        // 2) atexit callback tail-calls strlen("ok") via jmp [iat] before exit(42).
+        let mut exe_cb = multi_import_exe(
+            &[("ucrtbase.dll", &["atexit", "exit", "strlen"])],
+            |slots| {
+                let mut code = Vec::new();
+                code.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]); // sub rsp, 0x28
+                // Callback placed at offset 0x40 (RVA 0x1040).
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x1040);
+                emit_call_rva(&mut code, slots[0]); // atexit(cb)
+                code.extend_from_slice(&[0xb9, 42, 0, 0, 0]); // mov ecx, 42
+                emit_call_rva(&mut code, slots[1]); // exit(42)
+                code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+                code.resize(0x40, 0x90);
+                emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2600);
+                emit_jmp_rva(&mut code, slots[2]); // tail-call strlen("ok")
+                code
+            },
+        );
+        put(&mut exe_cb, 0xc00, b"ok\0");
+
+        let cb_path = dir.join("cb_tail.exe");
+        std::fs::write(&cb_path, exe_cb).unwrap();
+        let mut cb_options = Options::new(cb_path, dir.clone());
+        cb_options.headless = true;
+        cb_options.jit = false;
+        assert_eq!(run(&cb_options).unwrap(), Some(42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -782,6 +782,14 @@ impl GuestExec<'_> {
                         }
                     }
                 }
+                if state.rip == ROOT_RETURN {
+                    if state.regs[RSP] != frame_rsp + 8 {
+                        return Err(unsupported(
+                            "AMD64 guest did not return from its root entry",
+                        ));
+                    }
+                    return Ok(CallOutcome::Returned(state.regs[0]));
+                }
                 continue;
             }
             // A completed stack-pointer decrement may open one reserved page.
