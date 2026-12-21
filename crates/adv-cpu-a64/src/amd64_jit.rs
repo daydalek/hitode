@@ -6081,12 +6081,21 @@ mod tests {
                 }
             }
             let target = code + 0x40;
+            let dest_first = if matches!(bytes, [0xa4 | 0xa5 | 0xaa | 0xab]
+                | [0x48 | 0x65 | 0x66 | 0xf3, 0xa4 | 0xa5 | 0xaa | 0xab])
+            {
+                0xa5
+            } else {
+                1
+            };
             for space in [&mut native, &mut reference] {
                 space.write(data + 0x20, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
                 space.write(data + 0x28, &7u64.to_le_bytes()).unwrap();
                 space.write(data + 0x30, &data.to_le_bytes()).unwrap();
                 space.write(data + 0x40, &target.to_le_bytes()).unwrap();
-                space.write(data + 0x60, &[1, 2, 9, 4, 5, 6, 7, 8]).unwrap();
+                space
+                    .write(data + 0x60, &[dest_first, 2, 9, 4, 5, 6, 7, 8])
+                    .unwrap();
                 space.write(state.regs[4], &target.to_le_bytes()).unwrap();
                 space
                     .write(state.regs[4] + 8, &(data + 0x70).to_le_bytes())
@@ -6101,6 +6110,9 @@ mod tests {
             native.read(data + 0x20, &mut left).unwrap();
             reference.read(data + 0x20, &mut right).unwrap();
             assert_eq!(left, right, "data {bytes:02x?}");
+            native.read(data + 0x60, &mut left[..8]).unwrap();
+            reference.read(data + 0x60, &mut right[..8]).unwrap();
+            assert_eq!(&left[..8], &right[..8], "string destination {bytes:02x?}");
             native.read(stack + 0x70, &mut left[..16]).unwrap();
             reference.read(stack + 0x70, &mut right[..16]).unwrap();
             assert_eq!(&left[..16], &right[..16], "stack {bytes:02x?}");

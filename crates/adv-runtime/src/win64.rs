@@ -2575,14 +2575,17 @@ mod tests {
     }
 
     // spec: EXEC-AMD64-26 A64-ISA-15 A64-ISA-30 A64-ISA-34
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
     ))]
     #[test]
-    fn jit_console_div_call_and_string_forms_reach_the_guest_exit() {
+    fn jit_console_div_and_indirect_call_reach_the_guest_exit() {
         let mut file = console_image();
         put(
             &mut file,
@@ -2593,8 +2596,8 @@ mod tests {
                 0xb9, 7, 0, 0, 0, // mov ecx, 7
                 0xf7, 0xf1, // div ecx
                 0x6b, 0xc0, 3, // imul eax, eax, 3
-                0x48, 0x8d, 0x05, 0x0b, 0, 0, 0, // lea rax, [rip+0x0b]
-                0xff, 0x10, // call [rax]
+                0x48, 0x8d, 0x0d, 0x0b, 0, 0, 0, // lea rcx, [rip+0x0b]
+                0xff, 0x11, // call [rcx]
                 0xc3, // ret
                 0, 0, 0, 0, 0, 0, 0, 0, // padding before the pointer
             ],
@@ -2611,7 +2614,7 @@ mod tests {
             &mut file,
             callee,
             &[
-                0xb8, 42, 0, 0, 0,    // mov eax, 42
+                0x83, 0xc0, 1, // add eax, 1
                 0xc3, // ret
             ],
         );
@@ -2619,7 +2622,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
-        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(42));
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(43));
         assert_eq!(result.outcome.instructions, 10);
         assert_eq!(result.native_instructions, 7);
         assert_eq!(result.checked_read_instructions, 2);
