@@ -6,6 +6,7 @@ use super::{
     seh::{FunctionTableRegistry, read_context, virtual_unwind, write_context},
 };
 use adv_cpu::amd64::{GuestAddressSpace, Permissions, ScalarState};
+use adv_pe::{Export, ExportTarget};
 use std::{
     collections::HashMap,
     io::{self, Write},
@@ -20,6 +21,8 @@ const R8: usize = 8;
 const R9: usize = 9;
 
 const PROCESS_HEAP_HANDLE: u64 = 0x0001_0000;
+pub(super) const KERNEL32_HANDLE: u64 = 0x0000_7ff0_0001_0000;
+pub(super) const NTDLL_HANDLE: u64 = 0x0000_7ff0_0002_0000;
 const STD_INPUT_HANDLE: u32 = (-10_i32) as u32;
 const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
 const STD_ERROR_HANDLE: u32 = (-12_i32) as u32;
@@ -28,10 +31,11 @@ const HANDLE_STDOUT: u64 = 0x14;
 const HANDLE_STDERR: u64 = 0x18;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 
-const ERROR_INVALID_HANDLE: u32 = 6;
+pub(super) const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_MOD_NOT_FOUND: u32 = 126;
+pub(super) const ERROR_INVALID_PARAMETER: u32 = 87;
+pub(super) const ERROR_MOD_NOT_FOUND: u32 = 126;
+pub(super) const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -40,6 +44,15 @@ const MEM_RELEASE: u32 = 0x8000;
 const HEAP_ZERO_MEMORY: u32 = 0x8;
 const MAX_WRITE_CHUNK: usize = 1 << 20;
 const HEAP_CHUNK_SIZE: u64 = ALLOC_GRANULARITY;
+
+pub(super) struct LoadedModule {
+    pub(super) name: String,
+    pub(super) base: u64,
+    pub(super) entry_va: u64,
+    pub(super) exports: Vec<Export>,
+    pub(super) ref_count: u32,
+    pub(super) pinned: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Thunk {
@@ -54,6 +67,12 @@ pub(super) enum Thunk {
     WriteFile,
     GetModuleHandleA,
     GetModuleHandleW,
+    LoadLibraryA,
+    LoadLibraryW,
+    LoadLibraryExA,
+    LoadLibraryExW,
+    GetProcAddress,
+    FreeLibrary,
     GetProcessHeap,
     HeapAlloc,
     HeapReAlloc,
@@ -98,6 +117,13 @@ pub(super) enum ThunkOutcome {
         return_value: u64,
         context_record: u64,
     },
+    LoadLibrary {
+        name: String,
+        flags: u32,
+    },
+    FreeLibrary {
+        handle: u64,
+    },
 }
 
 impl Thunk {
@@ -137,6 +163,12 @@ impl Thunk {
             "WriteFile" => Self::WriteFile,
             "GetModuleHandleA" => Self::GetModuleHandleA,
             "GetModuleHandleW" => Self::GetModuleHandleW,
+            "LoadLibraryA" => Self::LoadLibraryA,
+            "LoadLibraryW" => Self::LoadLibraryW,
+            "LoadLibraryExA" => Self::LoadLibraryExA,
+            "LoadLibraryExW" => Self::LoadLibraryExW,
+            "GetProcAddress" => Self::GetProcAddress,
+            "FreeLibrary" => Self::FreeLibrary,
             "GetProcessHeap" => Self::GetProcessHeap,
             "HeapAlloc" => Self::HeapAlloc,
             "HeapReAlloc" => Self::HeapReAlloc,
@@ -202,12 +234,12 @@ impl ThunkTable {
 }
 
 pub(super) struct Kernel32Host {
-    exe_base: u64,
+    pub(super) exe_base: u64,
     teb_base: u64,
-    module_limit: u64,
-    modules: Vec<(String, u64)>,
-    occupied: Vec<Range<u64>>,
-    total_mapped: u64,
+    pub(super) module_limit: u64,
+    pub(super) modules: Vec<LoadedModule>,
+    pub(super) occupied: Vec<Range<u64>>,
+    pub(super) total_mapped: u64,
     virtual_allocs: HashMap<u64, u64>,
     heap_allocs: HashMap<u64, u64>,
     heap_cursor: u64,
@@ -225,7 +257,7 @@ impl Kernel32Host {
         exe_base: u64,
         teb_base: u64,
         module_limit: u64,
-        modules: Vec<(String, u64)>,
+        modules: Vec<LoadedModule>,
         occupied: Vec<Range<u64>>,
         total_mapped: u64,
         started: Instant,
@@ -250,11 +282,20 @@ impl Kernel32Host {
         }
     }
 
+    pub(super) fn set_last_error(
+        &self,
+        memory: &mut GuestAddressSpace,
+        code: u32,
+    ) -> io::Result<()> {
+        write_u32(memory, self.teb_base + 0x68, code)
+    }
+
     pub(super) fn dispatch(
         &mut self,
         thunk: Thunk,
         state: &mut ScalarState,
         memory: &mut GuestAddressSpace,
+        thunks: &mut ThunkTable,
     ) -> io::Result<ThunkOutcome> {
         let a1 = state.regs[RCX];
         if thunk == Thunk::ExitProcess {
@@ -295,6 +336,45 @@ impl Kernel32Host {
             }
             Thunk::GetModuleHandleA => self.get_module_handle(memory, a1, false)?,
             Thunk::GetModuleHandleW => self.get_module_handle(memory, a1, true)?,
+            Thunk::LoadLibraryA | Thunk::LoadLibraryW => {
+                if a1 == 0 {
+                    self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                    0
+                } else {
+                    let name = if thunk == Thunk::LoadLibraryW {
+                        read_utf16_z(memory, a1, 260)?
+                    } else {
+                        read_ascii_z(memory, a1, 260)?
+                    };
+                    state.regs[RSP] = old_rsp.wrapping_add(8);
+                    state.rip = ret_addr;
+                    return Ok(ThunkOutcome::LoadLibrary { name, flags: 0 });
+                }
+            }
+            Thunk::LoadLibraryExA | Thunk::LoadLibraryExW => {
+                if a1 == 0 || a2 != 0 {
+                    self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                    0
+                } else {
+                    let name = if thunk == Thunk::LoadLibraryExW {
+                        read_utf16_z(memory, a1, 260)?
+                    } else {
+                        read_ascii_z(memory, a1, 260)?
+                    };
+                    state.regs[RSP] = old_rsp.wrapping_add(8);
+                    state.rip = ret_addr;
+                    return Ok(ThunkOutcome::LoadLibrary {
+                        name,
+                        flags: a3 as u32,
+                    });
+                }
+            }
+            Thunk::GetProcAddress => self.get_proc_address(memory, thunks, a1, a2)?,
+            Thunk::FreeLibrary => {
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::FreeLibrary { handle: a1 });
+            }
             Thunk::GetProcessHeap => PROCESS_HEAP_HANDLE,
             Thunk::HeapAlloc => self.heap_alloc(memory, a1, a2 as u32, a3)?,
             Thunk::HeapReAlloc => self.heap_realloc(memory, a1, a2 as u32, a3, a4)?,
@@ -497,12 +577,62 @@ impl Kernel32Host {
         } else {
             format!("{query}.dll")
         };
-        for (name, base) in &self.modules {
-            if *name == query || *name == with_dll {
-                return Ok(*base);
+        for module in &self.modules {
+            if module.name == query || module.name == with_dll {
+                return Ok(module.base);
             }
         }
+        if let Some(handle) = builtin_module_handle(&with_dll) {
+            return Ok(handle);
+        }
         write_u32(memory, self.teb_base + 0x68, ERROR_MOD_NOT_FOUND)?;
+        Ok(0)
+    }
+
+    fn get_proc_address(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        thunks: &mut ThunkTable,
+        hmodule: u64,
+        proc_name_or_ord: u64,
+    ) -> io::Result<u64> {
+        if proc_name_or_ord == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let is_ordinal = (proc_name_or_ord >> 16) == 0;
+        if let Some(builtin_dll) = builtin_dll_for_handle(hmodule) {
+            if is_ordinal {
+                self.set_last_error(memory, ERROR_PROC_NOT_FOUND)?;
+                return Ok(0);
+            }
+            let name = read_ascii_z(memory, proc_name_or_ord, 260)?;
+            if let Some(thunk) = Thunk::resolve(builtin_dll, &name) {
+                return thunks.register(thunk);
+            }
+            self.set_last_error(memory, ERROR_PROC_NOT_FOUND)?;
+            return Ok(0);
+        }
+        let Some(module) = self.modules.iter().find(|m| m.base == hmodule) else {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        };
+        let export = if is_ordinal {
+            let ordinal = proc_name_or_ord as u16;
+            module.exports.iter().find(|e| e.ordinal == ordinal)
+        } else {
+            let name = read_ascii_z(memory, proc_name_or_ord, 260)?;
+            module
+                .exports
+                .iter()
+                .find(|e| e.name.as_deref() == Some(name.as_str()))
+        };
+        if let Some(entry) = export
+            && let ExportTarget::Rva(rva) = entry.target
+        {
+            return Ok(module.base + u64::from(rva));
+        }
+        self.set_last_error(memory, ERROR_PROC_NOT_FOUND)?;
         Ok(0)
     }
 
@@ -859,4 +989,20 @@ fn read_utf16_z(memory: &GuestAddressSpace, addr: u64, max_chars: usize) -> io::
         units.push(u);
     }
     Ok(String::from_utf16_lossy(&units))
+}
+
+pub(super) fn builtin_module_handle(dll_lower_with_ext: &str) -> Option<u64> {
+    match dll_lower_with_ext {
+        "kernel32.dll" => Some(KERNEL32_HANDLE),
+        "ntdll.dll" => Some(NTDLL_HANDLE),
+        _ => None,
+    }
+}
+
+pub(super) fn builtin_dll_for_handle(handle: u64) -> Option<&'static str> {
+    match handle {
+        KERNEL32_HANDLE => Some("kernel32.dll"),
+        NTDLL_HANDLE => Some("ntdll.dll"),
+        _ => None,
+    }
 }

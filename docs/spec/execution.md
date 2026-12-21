@@ -217,6 +217,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin `RtlUnwindEx` and `RtlUnwind` MUST unwind frames via `UNWIND_INFO`, invoke `UNW_FLAG_UHANDLER` handlers with `EXCEPTION_UNWINDING`, and resume at the target IP with the return value. Architectural divide, access-violation, misaligned-SIMD and SIMD faults MUST route through SEH dispatch and return a host error when unhandled.
 **Verification**: Test
 
+### EXEC-AMD64-30 Win64 dynamic DLL loading and GetProcAddress
+
+**Rule**: Builtin `LoadLibraryA`, `LoadLibraryW`, `LoadLibraryExA` and `LoadLibraryExW` MUST load app-local DLLs, apply relocations, bind imports, and run `DllMain` with `DLL_PROCESS_ATTACH`. `GetModuleHandleA`, `GetModuleHandleW`, `LoadLibraryA`, `LoadLibraryW` and `GetProcAddress` MUST resolve builtin `kernel32.dll` and `ntdll.dll` thunks and loaded DLL exports. `FreeLibrary` MUST decrement dynamic reference counts and run `DllMain` with `DLL_PROCESS_DETACH` on zero.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

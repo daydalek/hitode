@@ -1332,4 +1332,164 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(91));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-30
+    #[test]
+    fn dynamic_load_library_get_proc_address_and_free_library_lifecycle() {
+        let mut dll = linked_dll(0x1020, false);
+        put(&mut dll, SECTION + 8, &0x80u32.to_le_bytes());
+        // hitode_by_name (RVA 0x1000): returns [RVA 0x3008] + rcx.
+        put(
+            &mut dll,
+            0x400,
+            &[
+                0x48, 0x8b, 0x05, 0x01, 0x20, 0, 0, // mov rax, [rip+0x2001] -> 0x3008
+                0x48, 0x01, 0xc8, // add rax, rcx
+                0xc3, // ret
+            ],
+        );
+        // DllMain (RVA 0x1020):
+        // - DLL_PROCESS_ATTACH (edx == 1): [RVA 0x3008] = 20
+        // - DLL_PROCESS_DETACH (edx == 0): gs:[0x68] (LastError) = 15
+        put(
+            &mut dll,
+            0x420,
+            &[
+                0x83, 0xfa, 0x01, // cmp edx, 1
+                0x75, 0x0b, // jne +11
+                0x48, 0xc7, 0x05, 0xd8, 0x1f, 0, 0, 20, 0, 0, 0, // mov qword [rip+0x1fd8], 20
+                0x85, 0xd2, // test edx, edx
+                0x75, 0x0c, // jne +12
+                0x65, 0xc7, 0x04, 0x25, 0x68, 0, 0, 0, 15, 0, 0, 0, // mov dword gs:[0x68], 15
+                0xb8, 0x01, 0, 0, 0,    // mov eax, 1
+                0xc3, // ret
+            ],
+        );
+
+        let emit_lea_rcx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let emit_lea_rdx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x15]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+
+        let symbols = [
+            "LoadLibraryA",
+            "GetProcAddress",
+            "FreeLibrary",
+            "GetLastError",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x38]); // sub rsp, 0x38
+        emit_lea_rcx(&mut code, 0x2300); // "hitodelink.dll"
+        emit_call_iat(&mut code, 0); // LoadLibraryA -> rax
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // mov [rsp+0x20], rax
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+        emit_lea_rdx(&mut code, 0x2320); // "hitode_by_name"
+        emit_call_iat(&mut code, 1); // GetProcAddress -> rax
+        code.extend_from_slice(&[0xb9, 10, 0, 0, 0]); // mov ecx, 10
+        code.extend_from_slice(&[0xff, 0xd0]); // call rax -> 20 + 10 = 30
+        code.extend_from_slice(&[0x89, 0xc3]); // mov ebx, eax
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]); // mov rcx, [rsp+0x20]
+        code.extend_from_slice(&[0xba, 7, 0, 0, 0]); // mov edx, 7 (ordinal)
+        emit_call_iat(&mut code, 1); // GetProcAddress -> rax
+        code.extend_from_slice(&[0xb9, 5, 0, 0, 0]); // mov ecx, 5
+        code.extend_from_slice(&[0xff, 0xd0]); // call rax -> 5 + 6 = 11
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (41)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]); // mov rcx, [rsp+0x20]
+        emit_call_iat(&mut code, 2); // FreeLibrary -> 1, triggers DLL_PROCESS_DETACH (LastError=15)
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (42)
+        emit_call_iat(&mut code, 3); // GetLastError -> 15
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (57)
+        code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x38]); // add rsp, 0x38
+        code.push(0xc3); // ret
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        put(&mut exe, 0x700, b"hitodelink.dll\0");
+        put(&mut exe, 0x720, b"hitode_by_name\0");
+
+        let dir = temp_dir("dynamic-loadlib");
+        let exe_path = dir.join("dyn_load.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        std::fs::write(dir.join("hitodelink.dll"), dll).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(57));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-30
+    #[test]
+    fn get_module_handle_and_get_proc_address_resolve_builtin_thunks() {
+        let emit_lea_rcx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let emit_lea_rdx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x15]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+
+        let symbols = [
+            "GetModuleHandleA",
+            "LoadLibraryW",
+            "GetProcAddress",
+            "GetLastError",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x38]); // sub rsp, 0x38
+        emit_lea_rcx(&mut code, 0x2300); // "kernel32.dll"
+        emit_call_iat(&mut code, 0); // GetModuleHandleA -> k32 handle
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // mov [rsp+0x20], rax
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+        emit_lea_rdx(&mut code, 0x2320); // "GetCurrentProcessId"
+        emit_call_iat(&mut code, 2); // GetProcAddress -> thunk VA
+        code.extend_from_slice(&[0xff, 0xd0]); // call rax -> 1
+        code.extend_from_slice(&[0x89, 0xc3]); // mov ebx, eax (1)
+        emit_lea_rcx(&mut code, 0x2340); // L"ntdll.dll"
+        emit_call_iat(&mut code, 1); // LoadLibraryW -> ntdll handle
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+        emit_lea_rdx(&mut code, 0x2360); // "RtlLookupFunctionEntry"
+        emit_call_iat(&mut code, 2); // GetProcAddress -> non-zero thunk VA
+        code.extend_from_slice(&[0x48, 0x85, 0xc0]); // test rax, rax
+        code.extend_from_slice(&[0x0f, 0x95, 0xc0]); // setne al
+        code.extend_from_slice(&[0x0f, 0xb6, 0xc0]); // movzx eax, al
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (2)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]); // mov rcx, [rsp+0x20]
+        emit_lea_rdx(&mut code, 0x2380); // "NoSuchSymbol"
+        emit_call_iat(&mut code, 2); // GetProcAddress -> 0, LastError = 127
+        emit_call_iat(&mut code, 3); // GetLastError -> 127
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (129)
+        code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x38]); // add rsp, 0x38
+        code.push(0xc3); // ret
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        put(&mut exe, 0x700, b"kernel32.dll\0");
+        put(&mut exe, 0x720, b"GetCurrentProcessId\0");
+        let ntdll_w: Vec<u8> = "ntdll.dll\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        put(&mut exe, 0x740, &ntdll_w);
+        put(&mut exe, 0x760, b"RtlLookupFunctionEntry\0");
+        put(&mut exe, 0x780, b"NoSuchSymbol\0");
+
+        let dir = temp_dir("builtin-getproc");
+        let exe_path = dir.join("builtin_getproc.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(129));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

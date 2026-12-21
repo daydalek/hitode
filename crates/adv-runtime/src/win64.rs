@@ -11,7 +11,7 @@ use adv_cpu::amd64::{
     ScalarStepError,
 };
 use adv_pe::{Export, ExportTarget, ImportName, Pe64Headers, Pe64Image, dir, scn};
-use kernel32::{Kernel32Host, Thunk, ThunkOutcome, ThunkTable};
+use kernel32::{Kernel32Host, LoadedModule, Thunk, ThunkOutcome, ThunkTable};
 use std::{
     collections::HashMap,
     fs::{self, File, Metadata},
@@ -386,10 +386,31 @@ impl Executable {
             register_module_pdata(&mut pdata, image, base)?;
         }
 
-        let loaded_modules: Vec<(String, u64)> = by_name
+        let mut loaded_modules: Vec<LoadedModule> = Vec::with_capacity(dll_images.len());
+        let mut name_by_idx = vec![String::new(); dll_images.len()];
+        for (name, &index) in &by_name {
+            name_by_idx[index] = name.clone();
+        }
+        for (index, ((image, &base), exports)) in dll_images
             .iter()
-            .map(|(name, &index)| (name.clone(), dll_bases[index]))
-            .collect();
+            .zip(&dll_bases)
+            .zip(dll_exports)
+            .enumerate()
+        {
+            let entry_rva = image.headers().entry_rva;
+            loaded_modules.push(LoadedModule {
+                name: std::mem::take(&mut name_by_idx[index]),
+                base,
+                entry_va: if entry_rva != 0 {
+                    base + u64::from(entry_rva)
+                } else {
+                    0
+                },
+                exports,
+                ref_count: 1,
+                pinned: true,
+            });
+        }
         let mut k32 = Kernel32Host::new(
             exe_base,
             teb_base,
@@ -410,9 +431,12 @@ impl Executable {
         };
         let mut exec = GuestExec {
             memory: &mut memory,
-            thunks: &thunks,
+            thunks: &mut thunks,
             k32: &mut k32,
+            load_dll: &mut load_dll,
             teb_base,
+            tls_array_base,
+            tls_slot_count,
             stack_end: layout.stack.end,
             stack_reserve_low: layout.stack_reserve_low,
             committed_low: layout.stack.start,
@@ -517,9 +541,12 @@ enum DispatchResult {
 
 struct GuestExec<'a> {
     memory: &'a mut GuestAddressSpace,
-    thunks: &'a ThunkTable,
+    thunks: &'a mut ThunkTable,
     k32: &'a mut Kernel32Host,
+    load_dll: &'a mut dyn FnMut(&str) -> io::Result<Option<Executable>>,
     teb_base: u64,
+    tls_array_base: u64,
+    tls_slot_count: u32,
     stack_end: u64,
     stack_reserve_low: u64,
     committed_low: u64,
@@ -588,7 +615,10 @@ impl GuestExec<'_> {
                 return Ok(CallOutcome::Returned(state.regs[0]));
             }
             if let Some(thunk) = self.thunks.lookup(state.rip) {
-                match self.k32.dispatch(thunk, &mut state, self.memory)? {
+                match self
+                    .k32
+                    .dispatch(thunk, &mut state, self.memory, self.thunks)?
+                {
                     ThunkOutcome::Continue => {}
                     ThunkOutcome::Exit(exit_code) => {
                         return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(exit_code)));
@@ -622,6 +652,16 @@ impl GuestExec<'_> {
                             return_value,
                             context_record,
                         )? {
+                            return Ok(CallOutcome::Stopped(stop));
+                        }
+                    }
+                    ThunkOutcome::LoadLibrary { name, flags } => {
+                        if let Some(stop) = self.load_library(&mut state, &name, flags)? {
+                            return Ok(CallOutcome::Stopped(stop));
+                        }
+                    }
+                    ThunkOutcome::FreeLibrary { handle } => {
+                        if let Some(stop) = self.free_library(&mut state, handle)? {
                             return Ok(CallOutcome::Stopped(stop));
                         }
                     }
@@ -923,6 +963,304 @@ impl GuestExec<'_> {
         if target_ip != 0 {
             state.rip = target_ip;
         }
+        Ok(None)
+    }
+
+    fn load_library(
+        &mut self,
+        state: &mut ScalarState,
+        name: &str,
+        flags: u32,
+    ) -> io::Result<Option<ConsoleStop>> {
+        const RSP: usize = 4;
+        const DLL_PROCESS_ATTACH: u64 = 1;
+        const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x200;
+        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+        const ALLOWED_FLAGS: u32 =
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+
+        if flags & !ALLOWED_FLAGS != 0 {
+            self.k32
+                .set_last_error(self.memory, kernel32::ERROR_INVALID_PARAMETER)?;
+            state.regs[0] = 0;
+            return Ok(None);
+        }
+        if validate_dll_name(name).is_err() {
+            self.k32
+                .set_last_error(self.memory, kernel32::ERROR_MOD_NOT_FOUND)?;
+            state.regs[0] = 0;
+            return Ok(None);
+        }
+
+        let key = name.to_ascii_lowercase();
+        let key_with_dll = if key.ends_with(".dll") {
+            key.clone()
+        } else {
+            format!("{key}.dll")
+        };
+        if let Some(existing) = self
+            .k32
+            .modules
+            .iter_mut()
+            .find(|m| m.name == key || m.name == key_with_dll)
+        {
+            existing.ref_count = existing.ref_count.saturating_add(1);
+            state.regs[0] = existing.base;
+            return Ok(None);
+        }
+
+        let first_exe = match (self.load_dll)(name)? {
+            Some(exe) => Some(exe),
+            None if key != key_with_dll => (self.load_dll)(&key_with_dll)?,
+            None => None,
+        };
+        let Some(first_exe) = first_exe else {
+            if let Some(handle) = kernel32::builtin_module_handle(&key_with_dll) {
+                state.regs[0] = handle;
+                return Ok(None);
+            }
+            self.k32
+                .set_last_error(self.memory, kernel32::ERROR_MOD_NOT_FOUND)?;
+            state.regs[0] = 0;
+            return Ok(None);
+        };
+
+        let mut new_bytes: Vec<Executable> = Vec::new();
+        let mut new_bases: Vec<u64> = Vec::new();
+        let mut new_names: Vec<String> = Vec::new();
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+        let mut all_bases: Vec<u64> = Vec::new();
+        let mut all_exports: Vec<Vec<Export>> = Vec::new();
+        for m in &self.k32.modules {
+            by_name.insert(m.name.clone(), all_bases.len());
+            all_bases.push(m.base);
+            all_exports.push(m.exports.clone());
+        }
+        let existing_count = all_bases.len();
+
+        let mut pending: Vec<(String, Option<Executable>)> =
+            vec![(key_with_dll.clone(), Some(first_exe))];
+        let mut cursor = 0;
+        while cursor < pending.len() {
+            let dll_name = pending[cursor].0.clone();
+            let preloaded = pending[cursor].1.take();
+            cursor += 1;
+            if validate_dll_name(&dll_name).is_err() {
+                self.k32
+                    .set_last_error(self.memory, kernel32::ERROR_MOD_NOT_FOUND)?;
+                state.regs[0] = 0;
+                return Ok(None);
+            }
+            let dep_key = dll_name.to_ascii_lowercase();
+            if by_name.contains_key(&dep_key) {
+                continue;
+            }
+            let dll_exe = match preloaded {
+                Some(exe) => exe,
+                None => match (self.load_dll)(&dll_name)? {
+                    Some(exe) => exe,
+                    None if Thunk::is_builtin_dll(&dep_key) => continue,
+                    None => {
+                        self.k32
+                            .set_last_error(self.memory, kernel32::ERROR_MOD_NOT_FOUND)?;
+                        state.regs[0] = 0;
+                        return Ok(None);
+                    }
+                },
+            };
+            if self.k32.modules.len() + new_bytes.len() >= MAX_MODULES {
+                return Err(unsupported("AMD64 image exceeds the module limit"));
+            }
+            let dll_image = Pe64Image::parse(&dll_exe.0).map_err(invalid_pe)?;
+            let dll_headers = dll_image.headers();
+            if !dll_image.is_dll() {
+                return Err(unsupported("AMD64 imported module is not a DLL"));
+            }
+            if dll_headers.entry_rva != 0 && !is_executable_rva(&dll_image, dll_headers.entry_rva) {
+                return Err(unsupported("AMD64 DLL entry is not executable"));
+            }
+            validate_loader_directories(dll_headers)?;
+            validate_page_aligned_regions(&dll_image)?;
+            let dll_size = u64::from(dll_image.mapped_size());
+            let next_total = self
+                .k32
+                .total_mapped
+                .checked_add(dll_size)
+                .filter(|&total| total <= IMAGE_LIMIT)
+                .ok_or_else(|| unsupported("AMD64 loaded images exceed the memory limit"))?;
+            let base = allocate_module_base(
+                dll_headers.image_base,
+                dll_size,
+                self.k32.module_limit,
+                &self.k32.occupied,
+            )?;
+            if base != dll_headers.image_base {
+                let _ = dll_image.relocations_for(base).map_err(invalid_pe)?;
+            }
+            for import_module in dll_image.imports().map_err(invalid_pe)? {
+                pending.push((import_module.dll, None));
+            }
+            let exports = dll_image.exports().map_err(invalid_pe)?;
+            self.k32.occupied.push(base..base + dll_size);
+            self.k32.total_mapped = next_total;
+            by_name.insert(dep_key.clone(), all_bases.len());
+            all_bases.push(base);
+            all_exports.push(exports);
+            new_names.push(dep_key);
+            new_bases.push(base);
+            new_bytes.push(dll_exe);
+        }
+
+        let new_images: Vec<Pe64Image<'_>> = new_bytes
+            .iter()
+            .map(|exe| Pe64Image::parse(&exe.0).map_err(invalid_pe))
+            .collect::<io::Result<_>>()?;
+        let map_write = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        for (image, &base) in new_images.iter().zip(&new_bases) {
+            map_image_writable(self.memory, image, base, map_write)?;
+            if base != image.headers().image_base {
+                for fixup in image.relocations_for(base).map_err(invalid_pe)? {
+                    self.memory
+                        .write(base + u64::from(fixup.rva), &fixup.value.to_le_bytes())
+                        .map_err(runtime_error)?;
+                }
+            }
+        }
+        for (image, &base) in new_images.iter().zip(&new_bases) {
+            bind_imports(
+                self.memory,
+                image,
+                base,
+                &by_name,
+                &all_bases,
+                &all_exports,
+                self.thunks,
+            )?;
+        }
+
+        let mut local_by_name = HashMap::new();
+        for (i, n) in new_names.iter().enumerate() {
+            local_by_name.insert(n.clone(), i);
+        }
+        let init_order = dll_init_order(&new_images, &local_by_name)?;
+        let prev_tls_array = self.tls_array_base;
+        let mut tls_callbacks: Vec<Vec<u64>> = vec![Vec::new(); new_images.len()];
+        for &idx in &init_order {
+            tls_callbacks[idx] = setup_module_tls(
+                self.memory,
+                &new_images[idx],
+                new_bases[idx],
+                self.k32.module_limit,
+                &mut self.k32.occupied,
+                &mut self.k32.total_mapped,
+                &mut self.tls_array_base,
+                &mut self.tls_slot_count,
+            )?;
+        }
+        if prev_tls_array == 0 && self.tls_array_base != 0 {
+            self.memory
+                .write(self.teb_base + 0x58, &self.tls_array_base.to_le_bytes())
+                .map_err(runtime_error)?;
+        }
+
+        for (image, &base) in new_images.iter().zip(&new_bases) {
+            protect_image(self.memory, image, base)?;
+            register_module_pdata(&mut self.k32.pdata, image, base)?;
+        }
+
+        let new_entries: Vec<(u64, u64)> = new_images
+            .iter()
+            .zip(&new_bases)
+            .map(|(img, &base)| {
+                let rva = img.headers().entry_rva;
+                (base, if rva != 0 { base + u64::from(rva) } else { 0 })
+            })
+            .collect();
+        for (i, (name, (base, entry_va))) in new_names
+            .into_iter()
+            .zip(new_entries.iter().copied())
+            .enumerate()
+        {
+            self.k32.modules.push(LoadedModule {
+                name,
+                base,
+                entry_va,
+                exports: std::mem::take(&mut all_exports[existing_count + i]),
+                ref_count: 1,
+                pinned: false,
+            });
+        }
+
+        let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+        for &idx in &init_order {
+            let (base, entry_va) = new_entries[idx];
+            for &cb in &tls_callbacks[idx] {
+                if let CallOutcome::Stopped(stop) =
+                    self.call_at(cb, [base, DLL_PROCESS_ATTACH, 0, 0], sub_rsp)?
+                {
+                    return Ok(Some(stop));
+                }
+            }
+            if entry_va != 0 {
+                match self.call_at(entry_va, [base, DLL_PROCESS_ATTACH, 0, 0], sub_rsp)? {
+                    CallOutcome::Returned(val) if val as u32 == 0 => {
+                        self.k32.modules.retain(|m| m.base != base);
+                        self.k32
+                            .set_last_error(self.memory, kernel32::ERROR_MOD_NOT_FOUND)?;
+                        state.regs[0] = 0;
+                        return Ok(None);
+                    }
+                    CallOutcome::Returned(_) => {}
+                    CallOutcome::Stopped(stop) => return Ok(Some(stop)),
+                }
+            }
+        }
+
+        state.regs[0] = new_bases[0];
+        Ok(None)
+    }
+
+    fn free_library(
+        &mut self,
+        state: &mut ScalarState,
+        handle: u64,
+    ) -> io::Result<Option<ConsoleStop>> {
+        const RSP: usize = 4;
+        const DLL_PROCESS_DETACH: u64 = 0;
+
+        if handle == self.k32.exe_base || kernel32::builtin_dll_for_handle(handle).is_some() {
+            state.regs[0] = 1;
+            return Ok(None);
+        }
+        let Some(idx) = self.k32.modules.iter().position(|m| m.base == handle) else {
+            self.k32
+                .set_last_error(self.memory, kernel32::ERROR_INVALID_HANDLE)?;
+            state.regs[0] = 0;
+            return Ok(None);
+        };
+        if self.k32.modules[idx].pinned {
+            state.regs[0] = 1;
+            return Ok(None);
+        }
+        self.k32.modules[idx].ref_count = self.k32.modules[idx].ref_count.saturating_sub(1);
+        if self.k32.modules[idx].ref_count == 0 {
+            let removed = self.k32.modules.remove(idx);
+            if removed.entry_va != 0 {
+                let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+                if let CallOutcome::Stopped(stop) = self.call_at(
+                    removed.entry_va,
+                    [removed.base, DLL_PROCESS_DETACH, 0, 0],
+                    sub_rsp,
+                )? {
+                    return Ok(Some(stop));
+                }
+            }
+        }
+        state.regs[0] = 1;
         Ok(None)
     }
 }
