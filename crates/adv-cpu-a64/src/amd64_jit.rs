@@ -14,6 +14,8 @@ use crate::{
     },
 };
 
+const RSP: usize = 4;
+
 /// An explicit native step for a small AMD64 instruction slice. It does not
 /// participate in the existing interpreter or i386 dispatch paths.
 pub struct RegisterJit {
@@ -37,11 +39,25 @@ pub enum StepOutcome {
     CheckedWrite(PendingWrite),
 }
 
+struct QwordResume {
+    rip: u64,
+    rsp: Option<u64>,
+}
+
+impl QwordResume {
+    fn commit(self, state: &mut ScalarState) {
+        if let Some(rsp) = self.rsp {
+            state.regs[RSP] = rsp;
+        }
+        state.rip = self.rip;
+    }
+}
+
 /// A native effective address, without any guest state or memory access committed.
 pub struct PendingRead {
     address: u64,
     dst: usize,
-    next_rip: u64,
+    resume: QwordResume,
 }
 
 impl PendingRead {
@@ -52,7 +68,7 @@ impl PendingRead {
     /// Commit this step's writeback only after reading the qword from guest memory.
     pub fn commit(self, state: &mut ScalarState, value: u64) {
         state.regs[self.dst] = value;
-        state.rip = self.next_rip;
+        self.resume.commit(state);
     }
 }
 
@@ -60,7 +76,7 @@ impl PendingRead {
 pub struct PendingWrite {
     address: u64,
     value: u64,
-    next_rip: u64,
+    resume: QwordResume,
 }
 
 impl PendingWrite {
@@ -72,9 +88,9 @@ impl PendingWrite {
         self.value
     }
 
-    /// Commit RIP only after the runtime completed the guest write.
+    /// Commit register updates only after the runtime completed the guest write.
     pub fn commit(self, state: &mut ScalarState) {
-        state.rip = self.next_rip;
+        self.resume.commit(state);
     }
 }
 
@@ -163,18 +179,26 @@ impl RegisterJit {
                 // spec: A64-ISA-15
                 let entry = self.add_entry(0)?;
                 let address = self.call_leaf(entry, state.regs[base], displacement as u64);
-                return Ok(match transfer {
-                    QwordTransfer::Read(dst) => StepOutcome::CheckedRead(PendingRead {
-                        address,
-                        dst,
-                        next_rip,
-                    }),
-                    QwordTransfer::Write(src) => StepOutcome::CheckedWrite(PendingWrite {
-                        address,
-                        value: state.regs[src],
-                        next_rip,
-                    }),
-                });
+                return Ok(pending_qword(state, transfer, address, next_rip, None));
+            }
+            Some(DecodedStep::StackQword { transfer, next_rip }) if allow_memory => {
+                // spec: A64-ISA-28
+                let entry = self.add_entry(0)?;
+                let sp = state.regs[RSP];
+                let (address, next_sp) = match &transfer {
+                    QwordTransfer::Read(_) => (sp, self.call_leaf(entry, sp, 8)),
+                    QwordTransfer::Write(_) => {
+                        let next_sp = self.call_leaf(entry, sp, (-8i64) as u64);
+                        (next_sp, next_sp)
+                    }
+                };
+                return Ok(pending_qword(
+                    state,
+                    transfer,
+                    address,
+                    next_rip,
+                    Some(next_sp),
+                ));
             }
             Some(DecodedStep::JumpRelative {
                 displacement,
@@ -203,7 +227,9 @@ impl RegisterJit {
                 state.rip = next;
                 return Ok(StepOutcome::Native);
             }
-            Some(DecodedStep::TransferQword { .. }) | None => return Ok(StepOutcome::Declined),
+            Some(DecodedStep::TransferQword { .. } | DecodedStep::StackQword { .. }) | None => {
+                return Ok(StepOutcome::Declined);
+            }
         };
         let value = match op.operand {
             RegisterOperand::ScaledAddress { base, index, shift } => {
@@ -442,6 +468,28 @@ impl RegisterJit {
         // live cache. Each follows the C register ABI and touches no memory.
         let leaf: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(address) };
         leaf(lhs, rhs)
+    }
+}
+
+fn pending_qword(
+    state: &ScalarState,
+    transfer: QwordTransfer,
+    address: u64,
+    rip: u64,
+    rsp: Option<u64>,
+) -> StepOutcome {
+    let resume = QwordResume { rip, rsp };
+    match transfer {
+        QwordTransfer::Read(dst) => StepOutcome::CheckedRead(PendingRead {
+            address,
+            dst,
+            resume,
+        }),
+        QwordTransfer::Write(src) => StepOutcome::CheckedWrite(PendingWrite {
+            address,
+            value: state.regs[src],
+            resume,
+        }),
     }
 }
 
@@ -1779,6 +1827,119 @@ mod tests {
             assert_eq!(state, scalar);
         }
         assert_eq!(jit.cache.used(), 8);
+    }
+
+    // spec: A64-ISA-28
+    #[test]
+    fn checked_stack_register_moves_match_scalar_full_state_after_access() {
+        use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions};
+
+        let code = 0x1_2345_0000;
+        let stack = code + PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let instructions = [0x41, 0x54, 0x52, 0x41, 0x5c, 0x59]; // push r12; push rdx; pop r12; pop rcx
+        let mut spaces = [GuestAddressSpace::new(2), GuestAddressSpace::new(2)];
+        for space in &mut spaces {
+            space.map_zeroed(code, 2 * PAGE_SIZE as u64, rw).unwrap();
+            space.write(code, &instructions).unwrap();
+            space
+                .protect(
+                    code,
+                    PAGE_SIZE as u64,
+                    Permissions {
+                        read: true,
+                        write: false,
+                        execute: true,
+                    },
+                )
+                .unwrap();
+        }
+        let top = stack + 128;
+        let mut state = ScalarState::new(code);
+        state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_def0 + i as u64);
+        state.regs[RSP] = top;
+        state.rflags = 0x893;
+        state.xmm = std::array::from_fn(|i| [0x50 + i as u8; 16]);
+        state.mxcsr = 0x2041;
+        let mut scalar = state.clone();
+        let mut jit = RegisterJit::new().unwrap();
+        let old_r12 = state.regs[12];
+        let old_rdx = state.regs[2];
+        for (address, value, len) in [
+            (top - 8, Some(old_r12), 2),
+            (top - 16, Some(old_rdx), 1),
+            (top - 16, None, 2),
+            (top - 8, None, 1),
+        ] {
+            let before = state.clone();
+            let (native, reference) = spaces.split_at_mut(1);
+            let (native, reference) = (&mut native[0], &mut reference[0]);
+            let step = native
+                .with_executable_bytes(state.rip, |bytes| {
+                    assert!(!jit.step(&mut state, bytes).unwrap());
+                    jit.step_or_prepare_memory(&mut state, bytes)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(state, before);
+            match (step, value) {
+                (StepOutcome::CheckedWrite(write), Some(value)) => {
+                    assert_eq!((write.address(), write.value()), (address, value));
+                    native.write(address, &value.to_le_bytes()).unwrap();
+                    write.commit(&mut state);
+                }
+                (StepOutcome::CheckedRead(read), None) => {
+                    assert_eq!(read.address(), address);
+                    let mut bytes = [0; 8];
+                    native.read(address, &mut bytes).unwrap();
+                    read.commit(&mut state, u64::from_le_bytes(bytes));
+                }
+                _ => panic!("wrong pending stack transfer"),
+            }
+            scalar.step(reference).unwrap();
+            assert_eq!(state, scalar);
+            assert_eq!(state.rip, before.rip + len);
+            let mut actual = [0; 16];
+            let mut expected = [0; 16];
+            native.read(top - 16, &mut actual).unwrap();
+            reference.read(top - 16, &mut expected).unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(
+            (state.regs[RSP], state.regs[12], state.regs[1]),
+            (top, old_rdx, old_r12)
+        );
+        assert_eq!(jit.cache.used(), 8);
+    }
+
+    // spec: A64-ISA-28
+    #[test]
+    fn checked_stack_register_moves_decline_other_forms() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1000);
+        let before = state.clone();
+        for bytes in [
+            &[0x54][..],         // PUSH RSP
+            &[0x5c],             // POP RSP
+            &[0x66, 0x50],       // PUSH AX
+            &[0x40, 0x58],       // redundant REX
+            &[0x6a, 0x01],       // PUSH immediate
+            &[0xff, 0x30],       // PUSH [rax]
+            &[0x8f, 0x00],       // POP [rax]
+            &[0xe8, 0, 0, 0, 0], // CALL rel32
+            &[0xc3],             // raw RET stays outside this slice
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
     }
 
     // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-12 A64-ISA-13 A64-ISA-14

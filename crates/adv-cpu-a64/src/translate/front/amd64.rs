@@ -87,6 +87,10 @@ pub(crate) enum DecodedStep {
         displacement: i8,
         next_rip: u64,
     },
+    StackQword {
+        transfer: QwordTransfer,
+        next_rip: u64,
+    },
     JumpRelative {
         displacement: i64,
         next_rip: u64,
@@ -238,6 +242,18 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 source: gpr_index(insn.op1_register())?,
                 invert: insn.code() == Code::Cmovne_r64_rm64,
             }
+        }
+        Code::Push_r64 | Code::Pop_r64 => {
+            let register = gpr_index(insn.op0_register())?;
+            let transfer = match bytes.get(..insn.len())? {
+                [0x50..=0x57] | [0x41, 0x50..=0x57] => QwordTransfer::Write(register),
+                [0x58..=0x5f] | [0x41, 0x58..=0x5f] => QwordTransfer::Read(register),
+                _ => return None,
+            };
+            return Some(DecodedStep::StackQword {
+                transfer,
+                next_rip: insn.next_ip(),
+            });
         }
         Code::Jmp_rel8_64 | Code::Jmp_rel32_64 => {
             let displacement = match bytes.get(..insn.len())? {
