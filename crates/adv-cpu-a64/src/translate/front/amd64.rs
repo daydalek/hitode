@@ -54,6 +54,11 @@ pub(crate) enum DecodedStep {
         source: usize,
         next_rip: u64,
     },
+    XorPacked {
+        dst: usize,
+        source: usize,
+        next_rip: u64,
+    },
     ReadQword {
         dst: usize,
         base: usize,
@@ -81,6 +86,18 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         )
     {
         return Some(DecodedStep::MoveSingle {
+            dst: xmm_index(insn.op0_register())?,
+            source: xmm_index(insn.op1_register())?,
+            next_rip: insn.next_ip(),
+        });
+    }
+    if insn.code() == Code::Pxor_xmm_xmmm128
+        && matches!(
+            bytes.get(..insn.len())?,
+            [0x66, 0x0f, 0xef, 0xc0..=0xff] | [0x66, 0x41 | 0x44 | 0x45, 0x0f, 0xef, 0xc0..=0xff]
+        )
+    {
+        return Some(DecodedStep::XorPacked {
             dst: xmm_index(insn.op0_register())?,
             source: xmm_index(insn.op1_register())?,
             next_rip: insn.next_ip(),

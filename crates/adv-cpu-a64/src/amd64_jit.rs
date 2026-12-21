@@ -110,6 +110,24 @@ impl RegisterJit {
                 state.rip = next_rip;
                 return Ok(StepOutcome::Native);
             }
+            Some(DecodedStep::XorPacked {
+                dst,
+                source,
+                next_rip,
+            }) => {
+                // spec: A64-ISA-22
+                let entry = self.logic_entry(RegisterLogic::Xor)?;
+                let mut result = state.xmm[dst];
+                let source = state.xmm[source];
+                for (lane, input) in result.chunks_exact_mut(8).zip(source.chunks_exact(8)) {
+                    let lhs = u64::from_le_bytes((&*lane).try_into().unwrap());
+                    let rhs = u64::from_le_bytes(input.try_into().unwrap());
+                    lane.copy_from_slice(&self.call_leaf(entry, lhs, rhs).to_le_bytes());
+                }
+                state.xmm[dst] = result;
+                state.rip = next_rip;
+                return Ok(StepOutcome::Native);
+            }
             Some(DecodedStep::ReadQword {
                 dst,
                 base,
@@ -1128,6 +1146,91 @@ mod tests {
             &[0xc5, 0xfa, 0x10, 0xc1],       // VEX VMOVSS
             &[0x65, 0xf3, 0x0f, 0x10, 0xc1], // segment prefix
             &[0xf3, 0x42, 0x0f, 0x10, 0xc1], // redundant REX.X
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-22
+    #[test]
+    fn native_pxor_matches_full_xmm_and_scalar_state_for_all_register_pairs() {
+        let mut jit = RegisterJit::new().unwrap();
+        for dst in 0..16 {
+            for source in 0..16 {
+                let rex = ((dst >> 3) << 2) | (source >> 3);
+                let hex = [
+                    0x66,
+                    0x40 | rex as u8,
+                    0x0f,
+                    0xef,
+                    0xc0 | (((dst & 7) << 3) | (source & 7)) as u8,
+                ];
+                let unextended = [hex[0], hex[2], hex[3], hex[4]];
+                let bytes = if rex == 0 { &unextended[..] } else { &hex[..] };
+                for seed in [0_u8, 75, 255] {
+                    let mut state = ScalarState::new(0x1_2345_6000);
+                    state.xmm = std::array::from_fn(|reg| {
+                        std::array::from_fn(|i| {
+                            (reg as u8)
+                                .wrapping_mul(23)
+                                .wrapping_add((i as u8).wrapping_mul(17))
+                                .wrapping_add(seed)
+                        })
+                    });
+                    state.mxcsr = 0x1f80 | u32::from(seed & 0x3f);
+                    state.rflags = 0x202 | u64::from(seed);
+                    state.gs_base = 0x1_4321_0000;
+                    state.regs = std::array::from_fn(|i| 0x1234_5678_0000_0040 + i as u64);
+                    let expected =
+                        std::array::from_fn(|i| state.xmm[dst][i] ^ state.xmm[source][i]);
+                    let mut reference = state.clone();
+                    reference.step_scalar(bytes).unwrap();
+                    assert!(jit.step(&mut state, bytes).unwrap());
+                    assert_eq!(state.xmm[dst], expected);
+                    assert_eq!(state, reference);
+                }
+            }
+        }
+        let address = jit.logic_entries[RegisterLogic::Xor as usize].unwrap();
+        assert_eq!(
+            jit.cache.word(address),
+            encode::eor(
+                Size::X,
+                Reg::new(0),
+                Reg::new(0),
+                Reg::new(1),
+                Shift::Lsl,
+                0
+            )
+        );
+        assert_eq!(jit.cache.used(), 8); // one shared EOR + RET leaf
+    }
+
+    // spec: A64-ISA-22
+    #[test]
+    fn native_pxor_declines_noncanonical_forms_without_mutation() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_6000);
+        state.xmm[0] = [0x46; 16];
+        state.xmm[1] = [0xf2; 16];
+        state.rflags = 0x8d7;
+        state.mxcsr = 0x2041;
+        let before = state.clone();
+        for bytes in [
+            &[0x66, 0x0f, 0xef, 0x01][..],   // memory source
+            &[0x0f, 0xef, 0xc1],             // MMX PXOR
+            &[0xc5, 0xf1, 0xef, 0xc2],       // VEX VPXOR
+            &[0x66, 0x0f, 0x57, 0xc1],       // XORPD
+            &[0x66, 0x40, 0x0f, 0xef, 0xc1], // redundant REX
+            &[0x66, 0x42, 0x0f, 0xef, 0xc1], // redundant REX.X
+            &[0x66, 0x48, 0x0f, 0xef, 0xc1], // unnecessary REX.W
+            &[0x65, 0x66, 0x0f, 0xef, 0xc1], // segment prefix
+            &[0x66, 0x0f, 0xef],             // truncated
         ] {
             assert!(matches!(
                 jit.step_or_prepare_read(&mut state, bytes).unwrap(),

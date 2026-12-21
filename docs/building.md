@@ -85,11 +85,11 @@ explicit `--backend jit` for register-immediate MOV, scaled LEA,
 canonical register ADD, SUB or CMP at 32 or 64 bits, 64-bit register TEST,
 XOR, CMOVE or CMOVNE, low-byte
 register SETE or SETNE, direct JE, JNE or JMP with 8-bit or 32-bit
-displacements, legacy register MOVSS,
+displacements, legacy register MOVSS or PXOR,
 and nonstack `MOV r64,[gpr64+disp8]` without an index or segment override. A checked root
 return finishes execution. Unsupported instructions fail rather than falling
 back. `instructions` counts all retired guest instructions;
-`native_instructions` counts native register/control steps. Reads use native
+`native_instructions` counts native register, vector and control steps. Reads use native
 address calculation followed by a checked guest read, and appear separately
 as `checked_read_instructions` when nonzero. The interpreter and default
 routing remain unchanged.
