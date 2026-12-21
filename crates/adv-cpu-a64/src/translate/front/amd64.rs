@@ -41,6 +41,7 @@ pub(crate) enum RegisterOperand {
     },
     Immediate(u64),
     Copy32(usize),
+    ZeroExtend8(usize),
     Arithmetic(RegisterArithmetic, usize),
     Logic(RegisterLogic, usize),
     SetZero {
@@ -158,6 +159,9 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             ) =>
         {
             RegisterOperand::Copy32(dword_gpr_index(insn.op1_register())?)
+        }
+        Code::Movzx_r32_rm8 if canonical_movzx8(bytes.get(..insn.len())?) => {
+            RegisterOperand::ZeroExtend8(low_gpr_index(insn.op1_register())?)
         }
         Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if insn.len() == 4 => {
             // A single REX.W (optional R/B), ModRM base + disp8, no SIB.
@@ -295,7 +299,9 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
     };
     let dst = match &operand {
         RegisterOperand::SetZero { .. } => low_gpr_index(insn.op0_register())?,
-        RegisterOperand::Copy32(_) => dword_gpr_index(insn.op0_register())?,
+        RegisterOperand::Copy32(_) | RegisterOperand::ZeroExtend8(_) => {
+            dword_gpr_index(insn.op0_register())?
+        }
         RegisterOperand::Arithmetic(operation, _) if operation.is_dword() => {
             dword_gpr_index(insn.op0_register())?
         }
@@ -309,6 +315,14 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         operand,
         next_rip: insn.next_ip(),
     }))
+}
+
+fn canonical_movzx8(bytes: &[u8]) -> bool {
+    match bytes {
+        [0x0f, 0xb6, 0xc0..=0xff] | [0x41 | 0x44 | 0x45, 0x0f, 0xb6, 0xc0..=0xff] => true,
+        [0x40, 0x0f, 0xb6, modrm @ 0xc0..=0xff] => modrm & 7 >= 5, // BPL/SIL/DIL
+        _ => false,
+    }
 }
 
 fn canonical_setcc(bytes: &[u8]) -> bool {

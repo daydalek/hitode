@@ -23,6 +23,7 @@ pub struct RegisterJit {
     add_entries: [Option<usize>; 4],
     add32_entry: Option<usize>,
     copy32_entry: Option<usize>,
+    zero_extend8_entry: Option<usize>,
     sub_entry: Option<usize>,
     sub32_entry: Option<usize>,
     logic_entries: [Option<usize>; 5],
@@ -102,6 +103,7 @@ impl RegisterJit {
             add_entries: [None; 4],
             add32_entry: None,
             copy32_entry: None,
+            zero_extend8_entry: None,
             sub_entry: None,
             sub32_entry: None,
             logic_entries: [None; 5],
@@ -238,6 +240,7 @@ impl RegisterJit {
             }
             RegisterOperand::Immediate(value) => Some(self.immediate(value)?),
             RegisterOperand::Copy32(source) => Some(self.copy32(state.regs[source])?),
+            RegisterOperand::ZeroExtend8(source) => Some(self.zero_extend8(state.regs[source])?),
             RegisterOperand::SetZero { invert } => {
                 let bit = self.flag_condition(ConditionFlag::Zero, state.rflags, invert)?;
                 Some((state.regs[op.dst] & !0xff) | bit)
@@ -341,6 +344,20 @@ impl RegisterJit {
             asm.emit(encode::mov(Size::W, Reg::new(0), Reg::new(1)));
             let address = self.publish_leaf(asm)?;
             self.copy32_entry = Some(address);
+            address
+        };
+        Ok(self.call_leaf(address, 0, source))
+    }
+
+    // spec: A64-ISA-29
+    fn zero_extend8(&mut self, source: u64) -> Result<u64, String> {
+        let address = if let Some(address) = self.zero_extend8_entry {
+            address
+        } else {
+            let mut asm = Asm::new();
+            asm.emit(encode::ubfx(Size::W, Reg::new(0), Reg::new(1), 0, 8));
+            let address = self.publish_leaf(asm)?;
+            self.zero_extend8_entry = Some(address);
             address
         };
         Ok(self.call_leaf(address, 0, source))
@@ -652,6 +669,64 @@ mod tests {
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap());
             assert_eq!(state, initial);
+        }
+        assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-29
+    #[test]
+    fn native_movzx8_extracts_the_low_byte_without_touching_other_state() {
+        let mut jit = RegisterJit::new().unwrap();
+        for (bytes, dst, source) in [
+            (&[0x0f, 0xb6, 0xc1][..], 0, 1),    // CL to EAX
+            (&[0x0f, 0xb6, 0xc0], 0, 0),        // AL to EAX
+            (&[0x40, 0x0f, 0xb6, 0xcd], 1, 5),  // BPL to ECX
+            (&[0x40, 0x0f, 0xb6, 0xce], 1, 6),  // SIL to ECX
+            (&[0x44, 0x0f, 0xb6, 0xcf], 9, 7),  // DIL to R9D
+            (&[0x41, 0x0f, 0xb6, 0xc4], 0, 12), // R12B to EAX
+            (&[0x45, 0x0f, 0xb6, 0xca], 9, 10), // R10B to R9D
+        ] {
+            for low in [0, 0x7f, 0x80, 0xff] {
+                let mut state = ScalarState::new(0x1_2345_0000);
+                state.regs[dst] = 0xabcd_0123_4567_89ff;
+                state.regs[source] = 0x1234_abcd_9876_5400 | low;
+                state.rflags = 0xed7;
+                state.xmm[0] = [0x5a; 16];
+                state.mxcsr = 0x2041;
+                let mut scalar = state.clone();
+                scalar.step_scalar(bytes).unwrap();
+                assert!(jit.step(&mut state, bytes).unwrap());
+                assert_eq!(state.regs[dst], low);
+                assert_eq!(state, scalar);
+            }
+        }
+        let entry = jit.zero_extend8_entry.unwrap();
+        assert_eq!(jit.cache.word(entry), 0x5300_1c20); // ubfx w0, w1, #0, #8
+        assert_eq!(jit.cache.word(entry + 4), encode::ret(Reg::LR));
+        assert_eq!(jit.cache.used(), 8);
+    }
+
+    // spec: A64-ISA-29
+    #[test]
+    fn native_movzx8_declines_other_ordinary_forms_unchanged() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_0000);
+        state.regs[0] = 0x9876_5432_0123_4567;
+        state.regs[1] = 0x1234_5678_abcdefab;
+        let original = state.clone();
+        for bytes in [
+            &[0x0f, 0xb6, 0xc4][..],   // AH
+            &[0x44, 0x0f, 0xb6, 0xcc], // SPL
+            &[0x0f, 0xb6, 0xe1],       // ESP destination
+            &[0x0f, 0xb6, 0x01],       // memory
+            &[0x40, 0x0f, 0xb6, 0xc1], // redundant REX
+            &[0x42, 0x0f, 0xb6, 0xc1], // redundant REX.X
+            &[0x66, 0x0f, 0xb6, 0xc1], // 16-bit destination
+            &[0x48, 0x0f, 0xb6, 0xc1], // 64-bit destination
+            &[0x0f, 0xb7, 0xc1],       // word source
+        ] {
+            assert!(!jit.step(&mut state, bytes).unwrap());
+            assert_eq!(state, original);
         }
         assert_eq!(jit.cache.used(), 0);
     }
