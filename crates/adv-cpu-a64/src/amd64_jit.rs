@@ -303,7 +303,9 @@ impl RegisterJit {
                 let address = self.add_entry(shift)?;
                 Some(self.call_leaf(address, state.regs[base], state.regs[index]))
             }
-            RegisterOperand::Immediate(value) => Some(self.immediate(value)?),
+            RegisterOperand::Immediate(value) | RegisterOperand::Immediate32(value) => {
+                Some(self.immediate(value)?)
+            }
             RegisterOperand::Copy32(source) => Some(self.copy(Size::W, state.regs[source])?),
             RegisterOperand::Copy64(source) => Some(self.copy(Size::X, state.regs[source])?),
             RegisterOperand::ZeroExtend8(source) => Some(self.zero_extend8(state.regs[source])?),
@@ -696,6 +698,52 @@ mod tests {
         assert!(jit.step(&mut state, &lea).unwrap());
         assert_eq!(state, reference);
         assert_eq!(jit.add_entries[2], Some(entry));
+    }
+
+    // spec: A64-ISA-32
+    #[test]
+    fn native_mov_imm32_zero_extends_and_matches_the_scalar_step() {
+        let mut jit = RegisterJit::new().unwrap();
+        for dst in (0u8..16).filter(|&reg| reg != 4) {
+            for value in [0u32, 9, 0x8000_0000, u32::MAX] {
+                let rex = 0x40 | (dst >> 3);
+                let mut bytes = vec![rex, 0xb8 | (dst & 7)];
+                if rex == 0x40 {
+                    bytes.remove(0);
+                }
+                bytes.extend_from_slice(&value.to_le_bytes());
+                let mut state = ScalarState::new(0x1_2345_0000);
+                state.regs[usize::from(dst)] = 0xabcd_0123_4567_89ff;
+                state.xmm[0] = [0x5a; 16];
+                state.rflags = 0xed7;
+                let mut reference = state.clone();
+                reference.step_scalar(&bytes).unwrap();
+                assert!(jit.step(&mut state, &bytes).unwrap());
+                assert_eq!(state.regs[usize::from(dst)], u64::from(value));
+                assert_eq!(state, reference);
+            }
+        }
+        assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-32
+    #[test]
+    fn native_mov_imm32_declines_stack_memory_and_other_widths() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_0000);
+        state.regs[0] = 0x9876_5432_0123_4567;
+        let before = state.clone();
+        for bytes in [
+            &[0xbc, 1, 0, 0, 0][..],   // mov esp, 1
+            &[0x66, 0xb8, 1, 0],       // mov ax, 1
+            &[0xc7, 0xc0, 1, 0, 0, 0], // mov eax, 1 via C7
+            &[0xc7, 0x00, 1, 0, 0, 0], // mov dword [rax], 1
+            &[0x40, 0xb8, 1, 0, 0, 0], // empty REX
+        ] {
+            assert!(!jit.step(&mut state, bytes).unwrap());
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
     }
 
     // spec: A64-ISA-27
@@ -2335,39 +2383,38 @@ mod tests {
         state.regs[1] = 59;
         let before = state.clone();
         for bytes in [
-            &[0xb8, 9, 0, 0, 0][..],               // mov eax, 9
-            &[0x48, 0xbc, 0, 0, 0, 0, 1, 0, 0, 0], // mov rsp, imm64
-            &[0x48, 0x8d, 0x44, 0x48, 1],          // lea rax, [rax + rcx*2 + 1]
-            &[0x48, 0x8d, 0x04, 0x4c],             // lea rax, [rsp + rcx*2]
-            &[0x67, 0x48, 0x8d, 0x04, 0x48],       // lea rax, [eax + ecx*2]
-            &[0x48, 0x03, 0xc1],                   // alternate encoding of add rax, rcx
-            &[0x48, 0x01, 0xcc],                   // add rsp, rcx
-            &[0x48, 0x01, 0xe0],                   // add rax, rsp
-            &[0x66, 0x48, 0x01, 0xc8],             // redundant prefix on add rax, rcx
-            &[0x48, 0x2b, 0xc1],                   // alternate encoding of sub rax, rcx
-            &[0x48, 0x29, 0xcc],                   // sub rsp, rcx
-            &[0x48, 0x29, 0xe0],                   // sub rax, rsp
-            &[0x66, 0x48, 0x29, 0xc8],             // redundant prefix on sub rax, rcx
-            &[0x48, 0x3b, 0xc1],                   // alternate encoding of cmp rax, rcx
-            &[0x48, 0x39, 0xcc],                   // cmp rsp, rcx
-            &[0x48, 0x39, 0xe0],                   // cmp rax, rsp
-            &[0x66, 0x48, 0x39, 0xc8],             // redundant prefix on cmp rax, rcx
-            &[0x0f, 0x94, 0xc4],                   // sete ah (not spl)
-            &[0x0f, 0x95, 0xc7],                   // setne bh (not dil)
-            &[0x40, 0x0f, 0x94, 0xc4],             // sete spl (not ah)
-            &[0x66, 0x0f, 0x94, 0xc0],             // redundant prefix on sete al
-            &[0x0f, 0x92, 0xc4],                   // setb ah
-            &[0x40, 0x0f, 0x93, 0xc4],             // setae spl
-            &[0x42, 0x0f, 0x92, 0xc0],             // redundant REX.X on setb al
-            &[0x0f, 0x9c, 0xc0],                   // setl al
-            &[0x0f, 0x87, 4, 0, 0, 0],             // ja rel32
-            &[0x0f, 0x8c, 4, 0, 0, 0],             // jl rel32
-            &[0x7c, 4],                            // jl rel8
-            &[0x0f, 0x44, 0xc1],                   // cmove eax, ecx
-            &[0x48, 0x0f, 0x44, 0xe1],             // cmove rsp, rcx
-            &[0x48, 0x0f, 0x44, 0xc4],             // cmove rax, rsp
-            &[0x48, 0x0f, 0x42, 0xc1],             // cmovb rax, rcx
-            &[0x4a, 0x0f, 0x44, 0xc1],             // redundant REX.X on cmove rax, rcx
+            &[0x48, 0xbc, 0, 0, 0, 0, 1, 0, 0, 0][..], // mov rsp, imm64
+            &[0x48, 0x8d, 0x44, 0x48, 1],              // lea rax, [rax + rcx*2 + 1]
+            &[0x48, 0x8d, 0x04, 0x4c],                 // lea rax, [rsp + rcx*2]
+            &[0x67, 0x48, 0x8d, 0x04, 0x48],           // lea rax, [eax + ecx*2]
+            &[0x48, 0x03, 0xc1],                       // alternate encoding of add rax, rcx
+            &[0x48, 0x01, 0xcc],                       // add rsp, rcx
+            &[0x48, 0x01, 0xe0],                       // add rax, rsp
+            &[0x66, 0x48, 0x01, 0xc8],                 // redundant prefix on add rax, rcx
+            &[0x48, 0x2b, 0xc1],                       // alternate encoding of sub rax, rcx
+            &[0x48, 0x29, 0xcc],                       // sub rsp, rcx
+            &[0x48, 0x29, 0xe0],                       // sub rax, rsp
+            &[0x66, 0x48, 0x29, 0xc8],                 // redundant prefix on sub rax, rcx
+            &[0x48, 0x3b, 0xc1],                       // alternate encoding of cmp rax, rcx
+            &[0x48, 0x39, 0xcc],                       // cmp rsp, rcx
+            &[0x48, 0x39, 0xe0],                       // cmp rax, rsp
+            &[0x66, 0x48, 0x39, 0xc8],                 // redundant prefix on cmp rax, rcx
+            &[0x0f, 0x94, 0xc4],                       // sete ah (not spl)
+            &[0x0f, 0x95, 0xc7],                       // setne bh (not dil)
+            &[0x40, 0x0f, 0x94, 0xc4],                 // sete spl (not ah)
+            &[0x66, 0x0f, 0x94, 0xc0],                 // redundant prefix on sete al
+            &[0x0f, 0x92, 0xc4],                       // setb ah
+            &[0x40, 0x0f, 0x93, 0xc4],                 // setae spl
+            &[0x42, 0x0f, 0x92, 0xc0],                 // redundant REX.X on setb al
+            &[0x0f, 0x9c, 0xc0],                       // setl al
+            &[0x0f, 0x87, 4, 0, 0, 0],                 // ja rel32
+            &[0x0f, 0x8c, 4, 0, 0, 0],                 // jl rel32
+            &[0x7c, 4],                                // jl rel8
+            &[0x0f, 0x44, 0xc1],                       // cmove eax, ecx
+            &[0x48, 0x0f, 0x44, 0xe1],                 // cmove rsp, rcx
+            &[0x48, 0x0f, 0x44, 0xc4],                 // cmove rax, rsp
+            &[0x48, 0x0f, 0x42, 0xc1],                 // cmovb rax, rcx
+            &[0x4a, 0x0f, 0x44, 0xc1],                 // redundant REX.X on cmove rax, rcx
         ] {
             let mut reference = before.clone();
             reference.step_scalar(bytes).unwrap();
