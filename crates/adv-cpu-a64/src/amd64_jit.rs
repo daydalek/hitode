@@ -9,8 +9,8 @@ use crate::{
     cache::CodeCache,
     encode::{self, Cond, Reg, Shift, Size},
     translate::front::amd64::{
-        ConditionFlag, DecodedStep, PackedLogic, QwordTransfer, RegisterArithmetic, RegisterLogic,
-        RegisterOperand, decode_step,
+        ConditionFlag, DecodedStep, JumpPredicate, PackedLogic, QwordTransfer, RegisterArithmetic,
+        RegisterLogic, RegisterOperand, decode_step,
     },
 };
 
@@ -268,13 +268,24 @@ impl RegisterJit {
                 return Ok(StepOutcome::Native);
             }
             Some(DecodedStep::JumpCondition {
-                flag,
-                invert,
+                predicate,
                 target,
                 next_rip,
             }) => {
                 // spec: A64-ISA-13
-                let next = if self.flag_condition(flag, state.rflags, invert)? != 0 {
+                let taken = match predicate {
+                    JumpPredicate::Flag { flag, invert } => {
+                        self.flag_condition(flag, state.rflags, invert)? != 0
+                    }
+                    JumpPredicate::Above { invert } => {
+                        let carry =
+                            self.flag_condition(ConditionFlag::Carry, state.rflags, false)? != 0;
+                        let zero =
+                            self.flag_condition(ConditionFlag::Zero, state.rflags, false)? != 0;
+                        (!carry && !zero) ^ invert
+                    }
+                };
+                let next = if taken {
                     check_target(target).map_err(|error| format!("{error:?}"))?;
                     target
                 } else {
@@ -1131,10 +1142,16 @@ mod tests {
             &[0x66, 0x0f, 0x84, 0, 0, 0, 0], // prefixed conditional rel32
             &[0x40, 0x0f, 0x82, 0, 0, 0, 0], // prefixed carry rel32
             &[0x66, 0x0f, 0x83, 0, 0, 0, 0], // operand-size carry rel32
+            &[0x40, 0x77, 0],                // prefixed JA rel8
+            &[0x66, 0x76, 0],                // operand-size JBE rel8
+            &[0x40, 0x0f, 0x87, 0, 0, 0, 0], // prefixed JA rel32
+            &[0x66, 0x0f, 0x86, 0, 0, 0, 0], // operand-size JBE rel32
             &[0xeb],                         // incomplete low displacement
             &[0xe9, 0, 0, 0],                // incomplete wide displacement
             &[0x0f, 0x85, 0, 0, 0],          // incomplete wide displacement
             &[0x0f, 0x82, 0, 0, 0],          // incomplete carry rel32
+            &[0x77],                         // incomplete JA rel8
+            &[0x0f, 0x86, 0, 0, 0],          // incomplete JBE rel32
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap());
             assert_eq!(state, before);
@@ -1241,6 +1258,69 @@ mod tests {
                     }
                     assert_eq!(state, scalar);
                 }
+            }
+        }
+        assert_eq!(jit.cache.used(), published);
+    }
+
+    // spec: A64-ISA-13
+    #[test]
+    fn native_unsigned_above_jumps_match_scalar_state_and_taken_target_errors() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut warm = ScalarState::new(0x1_2345_1000);
+        assert!(jit.step(&mut warm, &[0x77, 0]).unwrap());
+        let published = jit.cache.used();
+        assert!(published > 0);
+        for (rip, opcode, displacement) in [
+            (0x1_2345_1000, &[0x77][..], &[13][..]),
+            (0x1_2345_1000, &[0x76], &[0xef]), // -17
+            (0x1_2345_1000, &[0x0f, 0x87], &i32::MIN.to_le_bytes()),
+            (0x1_2345_1000, &[0x0f, 0x86], &i32::MAX.to_le_bytes()),
+            (u64::MAX - 8, &[0x0f, 0x87], &0x4567i32.to_le_bytes()),
+            (0x7fff_ffff_fffb, &[0x77], &[4]),
+            (0x7fff_ffff_fff7, &[0x0f, 0x86], &0x4567i32.to_le_bytes()),
+        ] {
+            let mut bytes = opcode.to_vec();
+            bytes.extend_from_slice(displacement);
+            let next_rip = rip.wrapping_add(bytes.len() as u64);
+            let invert = matches!(opcode, [0x76] | [0x0f, 0x86]);
+            let delta = if displacement.len() == 1 {
+                i64::from(displacement[0] as i8)
+            } else {
+                i64::from(i32::from_le_bytes(displacement.try_into().unwrap()))
+            };
+            for flags in [0, 1, 0x40, 0x41] {
+                let mut state = ScalarState::new(rip);
+                state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64);
+                state.rflags = (0x893 & !0x41) | flags;
+                state.xmm[0] = [0x5a; 16];
+                state.mxcsr = 0x2041;
+                let above = flags & 0x41 == 0;
+                let taken = above ^ invert;
+                let mut scalar = state.clone();
+                let reference = scalar.step_scalar(&bytes);
+                let generated = jit.step(&mut state, &bytes);
+                if rip == 0x7fff_ffff_fffb || rip == 0x7fff_ffff_fff7 {
+                    if taken {
+                        assert!(reference.is_err());
+                        assert_eq!(state.rip, rip);
+                    } else {
+                        assert!(reference.is_ok());
+                        assert_eq!(state.rip, next_rip);
+                    }
+                }
+                match reference {
+                    Ok(_) => {
+                        assert!(generated.unwrap());
+                        let relative = if taken { delta } else { 0 };
+                        assert_eq!(state.rip, next_rip.wrapping_add_signed(relative));
+                    }
+                    Err(error) => {
+                        assert_eq!(generated.unwrap_err(), format!("{error:?}"));
+                        assert_eq!(state.rip, rip);
+                    }
+                }
+                assert_eq!(state, scalar);
             }
         }
         assert_eq!(jit.cache.used(), published);
@@ -2558,7 +2638,6 @@ mod tests {
             &[0x40, 0x0f, 0x93, 0xc4],                 // setae spl
             &[0x42, 0x0f, 0x92, 0xc0],                 // redundant REX.X on setb al
             &[0x0f, 0x9c, 0xc0],                       // setl al
-            &[0x0f, 0x87, 4, 0, 0, 0],                 // ja rel32
             &[0x0f, 0x8c, 4, 0, 0, 0],                 // jl rel32
             &[0x7c, 4],                                // jl rel8
             &[0x0f, 0x44, 0xc1],                       // cmove eax, ecx

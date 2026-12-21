@@ -2337,6 +2337,47 @@ mod tests {
         assert_eq!(result.native_instructions, 6);
     }
 
+    // spec: A64-ISA-13 EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_console_unsigned_above_branches_on_carry_and_zero() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0xb8, 5, 0, 0, 0, // mov eax, 5
+                0xb9, 3, 0, 0, 0, // mov ecx, 3
+                0x39, 0xc8, // cmp eax, ecx
+                0x0f, 0x87, 0x06, 0, 0, 0, // ja success
+                0xb8, 0, 0, 0, 0,    // mov eax, 0
+                0xc3, // ret
+                0xb8, 0x49, 0, 0, 0, // success: mov eax, 73
+                0xb9, 0x49, 0, 0, 0, // mov ecx, 73
+                0x39, 0xc8, // cmp eax, ecx
+                0x0f, 0x86, 0x06, 0, 0, 0, // jbe done
+                0xb8, 0, 0, 0, 0,    // mov eax, 0
+                0xc3, // ret
+                0xc3, // done: ret
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(73));
+        assert_eq!(result.outcome.instructions, 9);
+        assert_eq!(result.native_instructions, 8);
+    }
+
     // spec: EXEC-AMD64-17
     #[test]
     fn bounded_console_reports_only_completed_instructions_at_each_limit() {
