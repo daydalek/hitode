@@ -5,6 +5,7 @@ use iced_x86::{Code, Decoder, DecoderOptions, Register};
 pub(crate) enum RegisterArithmetic {
     Add,
     Sub,
+    Cmp,
 }
 
 pub(crate) enum RegisterOperand {
@@ -45,6 +46,9 @@ pub(crate) fn register_step(rip: u64, bytes: &[u8]) -> Option<RegisterStep> {
         }
         Code::Sub_rm64_r64 if insn.len() == 3 => {
             RegisterOperand::Arithmetic(RegisterArithmetic::Sub, gpr_index(insn.op1_register())?)
+        }
+        Code::Cmp_rm64_r64 if insn.len() == 3 => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Cmp, gpr_index(insn.op1_register())?)
         }
         _ => return None,
     };

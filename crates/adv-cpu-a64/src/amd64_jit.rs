@@ -35,22 +35,24 @@ impl RegisterJit {
         let value = match op.operand {
             RegisterOperand::ScaledAddress { base, index, shift } => {
                 let address = self.add_entry(shift)?;
-                self.call_leaf(address, state.regs[base], state.regs[index])
+                Some(self.call_leaf(address, state.regs[base], state.regs[index]))
             }
-            RegisterOperand::Immediate(value) => self.immediate(value)?,
+            RegisterOperand::Immediate(value) => Some(self.immediate(value)?),
             RegisterOperand::Arithmetic(operation, source) => {
                 let lhs = state.regs[op.dst];
                 let rhs = state.regs[source];
                 let address = match operation {
                     RegisterArithmetic::Add => self.add_entry(0)?,
-                    RegisterArithmetic::Sub => self.sub_entry()?,
+                    RegisterArithmetic::Sub | RegisterArithmetic::Cmp => self.sub_entry()?,
                 };
                 let result = self.call_leaf(address, lhs, rhs);
                 state.rflags = arithmetic_flags(operation, state.rflags, lhs, rhs, result);
-                result
+                (!matches!(operation, RegisterArithmetic::Cmp)).then_some(result)
             }
         };
-        state.regs[op.dst] = value;
+        if let Some(value) = value {
+            state.regs[op.dst] = value;
+        }
         state.rip = op.next_rip;
         Ok(true)
     }
@@ -116,7 +118,7 @@ impl RegisterJit {
     }
 }
 
-// spec: A64-ISA-9 A64-ISA-10
+// spec: A64-ISA-9 A64-ISA-10 A64-ISA-11
 fn arithmetic_flags(
     operation: RegisterArithmetic,
     previous: u64,
@@ -128,7 +130,9 @@ fn arithmetic_flags(
     let bit = |set, pos| u64::from(set) << pos;
     let (carry, overflow) = match operation {
         RegisterArithmetic::Add => (result < lhs, (lhs ^ result) & (rhs ^ result)),
-        RegisterArithmetic::Sub => (lhs < rhs, (lhs ^ result) & (lhs ^ rhs)),
+        RegisterArithmetic::Sub | RegisterArithmetic::Cmp => {
+            (lhs < rhs, (lhs ^ result) & (lhs ^ rhs))
+        }
     };
     (previous & !ARITHMETIC_FLAGS)
         | bit(carry, 0)
@@ -278,7 +282,48 @@ mod tests {
         assert_eq!(jit.cache.used(), 2 * 4);
     }
 
-    // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10
+    // spec: A64-ISA-11
+    #[test]
+    fn native_cmp_matches_scalar_flags_without_any_register_write() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_0000);
+        state.regs = std::array::from_fn(|i| 0x1_2345_0000 + i as u64);
+        state.xmm[0] = [0x5a; 16];
+        let sign = 1u64 << 63;
+        for (lhs, rhs, defined) in [
+            (0, 0, 0x44),
+            (0, 1, 0x95),
+            (sign, 1, 0x814),
+            (sign - 1, u64::MAX, 0x885),
+            (16, 1, 0x14),
+            (3, 2, 0),
+            (0x1_0000_002c, 17, 0x04),
+        ] {
+            let bytes = [0x48, 0x39, 0xc8]; // cmp rax, rcx
+            state.regs[0] = lhs;
+            state.regs[1] = rhs;
+            state.rflags = u64::MAX;
+            let before_regs = state.regs;
+            let mut reference = state.clone();
+            reference.step_scalar(&bytes).unwrap();
+            assert!(jit.step(&mut state, &bytes).unwrap());
+            assert_eq!(state, reference, "{lhs:#x} cmp {rhs:#x}");
+            assert_eq!(state.regs, before_regs);
+            assert_eq!(state.rflags, !0x8d5u64 | defined);
+        }
+
+        let bytes = [0x4d, 0x39, 0xc9]; // cmp r9, r9
+        state.regs[9] = sign;
+        state.rflags = 2;
+        let mut reference = state.clone();
+        reference.step_scalar(&bytes).unwrap();
+        assert!(jit.step(&mut state, &bytes).unwrap());
+        assert_eq!(state, reference);
+        assert_eq!((state.regs[9], state.rflags), (sign, 0x46));
+        assert_eq!(jit.cache.used(), 2 * 4);
+    }
+
+    // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10 A64-ISA-11
     #[test]
     fn other_valid_scalar_forms_leave_the_native_slice_untouched() {
         let mut jit = RegisterJit::new().unwrap();
@@ -303,6 +348,11 @@ mod tests {
             &[0x48, 0x29, 0xcc],                   // sub rsp, rcx
             &[0x48, 0x29, 0xe0],                   // sub rax, rsp
             &[0x66, 0x48, 0x29, 0xc8],             // redundant prefix on sub rax, rcx
+            &[0x39, 0xc8],                         // cmp eax, ecx
+            &[0x48, 0x3b, 0xc1],                   // alternate encoding of cmp rax, rcx
+            &[0x48, 0x39, 0xcc],                   // cmp rsp, rcx
+            &[0x48, 0x39, 0xe0],                   // cmp rax, rsp
+            &[0x66, 0x48, 0x39, 0xc8],             // redundant prefix on cmp rax, rcx
         ] {
             let mut reference = before.clone();
             reference.step_scalar(bytes).unwrap();
@@ -311,6 +361,7 @@ mod tests {
         }
         assert!(!jit.step(&mut state, &[0x48, 0x01, 0x08]).unwrap()); // add [rax], rcx
         assert!(!jit.step(&mut state, &[0x48, 0x29, 0x08]).unwrap()); // sub [rax], rcx
+        assert!(!jit.step(&mut state, &[0x48, 0x39, 0x08]).unwrap()); // cmp [rax], rcx
         assert_eq!(state, before);
         assert_eq!(jit.cache.used(), 0);
     }
