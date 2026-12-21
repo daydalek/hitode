@@ -1277,41 +1277,43 @@ mod tests {
 
     // spec: A64-ISA-22
     #[test]
-    fn native_pxor_matches_full_xmm_and_scalar_state_for_all_register_pairs() {
+    fn native_packed_xor_matches_full_xmm_and_scalar_state_for_all_register_pairs() {
         let mut jit = RegisterJit::new().unwrap();
         for dst in 0..16 {
             for source in 0..16 {
                 let rex = ((dst >> 3) << 2) | (source >> 3);
-                let hex = [
-                    0x66,
-                    0x40 | rex as u8,
-                    0x0f,
-                    0xef,
-                    0xc0 | (((dst & 7) << 3) | (source & 7)) as u8,
-                ];
-                let unextended = [hex[0], hex[2], hex[3], hex[4]];
-                let bytes = if rex == 0 { &unextended[..] } else { &hex[..] };
-                for seed in [0_u8, 75, 255] {
-                    let mut state = ScalarState::new(0x1_2345_6000);
-                    state.xmm = std::array::from_fn(|reg| {
-                        std::array::from_fn(|i| {
-                            (reg as u8)
-                                .wrapping_mul(23)
-                                .wrapping_add((i as u8).wrapping_mul(17))
-                                .wrapping_add(seed)
-                        })
-                    });
-                    state.mxcsr = 0x1f80 | u32::from(seed & 0x3f);
-                    state.rflags = 0x202 | u64::from(seed);
-                    state.gs_base = 0x1_4321_0000;
-                    state.regs = std::array::from_fn(|i| 0x1234_5678_0000_0040 + i as u64);
-                    let expected =
-                        std::array::from_fn(|i| state.xmm[dst][i] ^ state.xmm[source][i]);
-                    let mut reference = state.clone();
-                    reference.step_scalar(bytes).unwrap();
-                    assert!(jit.step(&mut state, bytes).unwrap());
-                    assert_eq!(state.xmm[dst], expected);
-                    assert_eq!(state, reference);
+                let modrm = 0xc0 | (((dst & 7) << 3) | (source & 7)) as u8;
+                for (prefixed, opcode) in [(true, 0xef), (false, 0x57), (true, 0x57)] {
+                    let extended = [0x66, 0x40 | rex as u8, 0x0f, opcode, modrm];
+                    let unextended = [0x66, 0x0f, opcode, modrm];
+                    let bytes = if rex == 0 {
+                        &unextended[..]
+                    } else {
+                        &extended[..]
+                    };
+                    let bytes = if prefixed { bytes } else { &bytes[1..] };
+                    for seed in [0_u8, 75, 255] {
+                        let mut state = ScalarState::new(0x1_2345_6000);
+                        state.xmm = std::array::from_fn(|reg| {
+                            std::array::from_fn(|i| {
+                                (reg as u8)
+                                    .wrapping_mul(23)
+                                    .wrapping_add((i as u8).wrapping_mul(17))
+                                    .wrapping_add(seed)
+                            })
+                        });
+                        state.mxcsr = 0x1f80 | u32::from(seed & 0x3f);
+                        state.rflags = 0x202 | u64::from(seed);
+                        state.gs_base = 0x1_4321_0000;
+                        state.regs = std::array::from_fn(|i| 0x1234_5678_0000_0040 + i as u64);
+                        let expected =
+                            std::array::from_fn(|i| state.xmm[dst][i] ^ state.xmm[source][i]);
+                        let mut reference = state.clone();
+                        reference.step_scalar(bytes).unwrap();
+                        assert!(jit.step(&mut state, bytes).unwrap());
+                        assert_eq!(state.xmm[dst], expected);
+                        assert_eq!(state, reference);
+                    }
                 }
             }
         }
@@ -1332,7 +1334,7 @@ mod tests {
 
     // spec: A64-ISA-22
     #[test]
-    fn native_pxor_declines_noncanonical_forms_without_mutation() {
+    fn native_packed_xor_declines_noncanonical_forms_without_mutation() {
         let mut jit = RegisterJit::new().unwrap();
         let mut state = ScalarState::new(0x1_2345_6000);
         state.xmm[0] = [0x46; 16];
@@ -1344,7 +1346,13 @@ mod tests {
             &[0x66, 0x0f, 0xef, 0x01][..],   // memory source
             &[0x0f, 0xef, 0xc1],             // MMX PXOR
             &[0xc5, 0xf1, 0xef, 0xc2],       // VEX VPXOR
-            &[0x66, 0x0f, 0x57, 0xc1],       // XORPD
+            &[0x0f, 0x57, 0x01],             // XORPS memory source
+            &[0x66, 0x0f, 0x57, 0x01],       // XORPD memory source
+            &[0xc5, 0xf0, 0x57, 0xc2],       // VEX VXORPS
+            &[0xc5, 0xf1, 0x57, 0xc2],       // VEX VXORPD
+            &[0xf3, 0x0f, 0x57, 0xc1],       // unsupported prefix
+            &[0x40, 0x0f, 0x57, 0xc1],       // redundant REX on XORPS
+            &[0x66, 0x42, 0x0f, 0x57, 0xc1], // redundant REX.X on XORPD
             &[0x66, 0x40, 0x0f, 0xef, 0xc1], // redundant REX
             &[0x66, 0x42, 0x0f, 0xef, 0xc1], // redundant REX.X
             &[0x66, 0x48, 0x0f, 0xef, 0xc1], // unnecessary REX.W

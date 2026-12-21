@@ -85,7 +85,7 @@ explicit `--backend jit` for register-immediate MOV, scaled LEA,
 canonical register ADD, SUB, CMP, TEST or XOR at 32 or 64 bits,
 64-bit register CMOVE or CMOVNE, low-byte register SETE or SETNE,
 direct JE, JNE or JMP with 8-bit or 32-bit displacements,
-short JB or JAE, legacy register MOVSS or PXOR,
+short JB or JAE, legacy register MOVSS, PXOR, XORPS or XORPD,
 and nonstack `MOV r64,[gpr64+disp8]` without an index or segment override. A checked root
 return finishes execution. Unsupported instructions fail rather than falling
 back. `instructions` counts all retired guest instructions;
