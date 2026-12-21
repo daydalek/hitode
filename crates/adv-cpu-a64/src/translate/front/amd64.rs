@@ -21,6 +21,14 @@ impl RegisterArithmetic {
 pub(crate) enum RegisterLogic {
     Test,
     Xor,
+    Test32,
+    Xor32,
+}
+
+impl RegisterLogic {
+    pub(crate) const fn is_dword(self) -> bool {
+        matches!(self, Self::Test32 | Self::Xor32)
+    }
 }
 
 pub(crate) enum RegisterOperand {
@@ -156,6 +164,19 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         Code::Cmp_rm64_r64 if insn.len() == 3 => {
             RegisterOperand::Arithmetic(RegisterArithmetic::Cmp, gpr_index(insn.op1_register())?)
         }
+        Code::Test_rm32_r32 | Code::Xor_rm32_r32
+            if matches!(
+                bytes.get(..insn.len())?,
+                [0x85 | 0x31, 0xc0..=0xff] | [0x41 | 0x44 | 0x45, 0x85 | 0x31, 0xc0..=0xff]
+            ) =>
+        {
+            let operation = if insn.code() == Code::Test_rm32_r32 {
+                RegisterLogic::Test32
+            } else {
+                RegisterLogic::Xor32
+            };
+            RegisterOperand::Logic(operation, dword_gpr_index(insn.op1_register())?)
+        }
         Code::Test_rm64_r64 | Code::Xor_rm64_r64
             if insn.len() == 3
                 && matches!(bytes.first().copied(), Some(0x48 | 0x49 | 0x4c | 0x4d)) =>
@@ -209,6 +230,9 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
     let dst = match &operand {
         RegisterOperand::SetZero { .. } => low_gpr_index(insn.op0_register())?,
         RegisterOperand::Arithmetic(operation, _) if operation.is_dword() => {
+            dword_gpr_index(insn.op0_register())?
+        }
+        RegisterOperand::Logic(operation, _) if operation.is_dword() => {
             dword_gpr_index(insn.op0_register())?
         }
         _ => gpr_index(insn.op0_register())?,

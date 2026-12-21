@@ -21,7 +21,7 @@ pub struct RegisterJit {
     add32_entry: Option<usize>,
     sub_entry: Option<usize>,
     sub32_entry: Option<usize>,
-    logic_entries: [Option<usize>; 2],
+    logic_entries: [Option<usize>; 4],
     zero_condition_entry: Option<usize>,
     select_entry: Option<usize>,
     move_single_entry: Option<usize>,
@@ -62,7 +62,7 @@ impl RegisterJit {
             add32_entry: None,
             sub_entry: None,
             sub32_entry: None,
-            logic_entries: [None; 2],
+            logic_entries: [None; 4],
             zero_condition_entry: None,
             select_entry: None,
             move_single_entry: None,
@@ -186,11 +186,11 @@ impl RegisterJit {
                 Some(self.select(state.regs[op.dst], state.regs[source], bit)?)
             }
             RegisterOperand::Logic(operation, source) => {
-                // spec: A64-ISA-17
+                // spec: A64-ISA-17 A64-ISA-23
                 let address = self.logic_entry(operation)?;
                 let result = self.call_leaf(address, state.regs[op.dst], state.regs[source]);
-                state.rflags = logic_flags(state.rflags, result);
-                matches!(operation, RegisterLogic::Xor).then_some(result)
+                state.rflags = logic_flags(operation, state.rflags, result);
+                matches!(operation, RegisterLogic::Xor | RegisterLogic::Xor32).then_some(result)
             }
             RegisterOperand::Arithmetic(operation, source) => {
                 let lhs = state.regs[op.dst];
@@ -277,10 +277,19 @@ impl RegisterJit {
         }
         let x0 = Reg::new(0);
         let x1 = Reg::new(1);
+        let size = if operation.is_dword() {
+            Size::W
+        } else {
+            Size::X
+        };
         let mut asm = Asm::new();
         asm.emit(match operation {
-            RegisterLogic::Test => encode::and(Size::X, x0, x0, x1, Shift::Lsl, 0),
-            RegisterLogic::Xor => encode::eor(Size::X, x0, x0, x1, Shift::Lsl, 0),
+            RegisterLogic::Test | RegisterLogic::Test32 => {
+                encode::and(size, x0, x0, x1, Shift::Lsl, 0)
+            }
+            RegisterLogic::Xor | RegisterLogic::Xor32 => {
+                encode::eor(size, x0, x0, x1, Shift::Lsl, 0)
+            }
         });
         let address = self.publish_leaf(asm)?;
         self.logic_entries[slot] = Some(address);
@@ -406,14 +415,19 @@ fn arithmetic_flags(
         | bit(overflow & sign != 0, 11)
 }
 
-// spec: A64-ISA-17
-fn logic_flags(previous: u64, result: u64) -> u64 {
+// spec: A64-ISA-17 A64-ISA-23
+fn logic_flags(operation: RegisterLogic, previous: u64, result: u64) -> u64 {
     // CF/OF clear; AF is undefined and kept, as in the interpreter.
     const LOGIC_FLAGS: u64 = 0x8c5; // OF, SF, ZF, PF and CF.
+    let sign = if operation.is_dword() {
+        1 << 31
+    } else {
+        1 << 63
+    };
     (previous & !LOGIC_FLAGS)
         | (u64::from((result as u8).count_ones() % 2 == 0) << 2)
         | (u64::from(result == 0) << 6)
-        | (u64::from(result >> 63 != 0) << 7)
+        | (u64::from(result & sign != 0) << 7)
 }
 
 #[cfg(test)]
@@ -1081,13 +1095,101 @@ mod tests {
         for bytes in [
             &[0x48, 0x85, 0x01][..],   // test [rcx], rax
             &[0x48, 0x31, 0x01],       // xor [rcx], rax
-            &[0x85, 0xc8],             // test eax, ecx
-            &[0x31, 0xc8],             // xor eax, ecx
+            &[0x84, 0xc8],             // test al, cl
+            &[0x30, 0xc8],             // xor al, cl
             &[0x48, 0x85, 0xe0],       // test rax, rsp
             &[0x48, 0x31, 0xc4],       // xor rsp, rax
             &[0x48, 0x33, 0xc1],       // alternate encoding xor rax, rcx
             &[0x4a, 0x85, 0xc8],       // redundant REX.X
             &[0x48, 0xa9, 1, 0, 0, 0], // test rax, 1
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
+        assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-23
+    #[test]
+    fn native_test_and_xor32_use_low_width_flags_and_keep_undefined_af() {
+        let mut jit = RegisterJit::new().unwrap();
+        let pairs: [(u32, u32); 7] = [
+            (0, 0),
+            (0x8000_0000, 0x8000_0000),
+            (0x8000_0000, 0x4000_0000),
+            (0x8000_0003, u32::MAX),
+            (0x100, 0x200),
+            (0x1234_5678, 0x1234_5679),
+            (3, 1),
+        ];
+        for opcode in [0x85, 0x31] {
+            for (dst, src, rex, modrm) in [
+                (0, 1, 0, 0xc8),
+                (9, 2, 0x41, 0xd1),
+                (3, 10, 0x44, 0xd3),
+                (9, 10, 0x45, 0xd1),
+                (0, 0, 0, 0xc0),
+            ] {
+                let bytes = [rex, opcode, modrm];
+                let code = &bytes[usize::from(rex == 0)..];
+                for (lhs, rhs) in pairs {
+                    for flags in [0xe83, 0xed7] {
+                        let mut state = ScalarState::new(0x1_2345_6000);
+                        state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_dd00 + i as u64);
+                        state.regs[dst] = 0xfedc_ba98_0000_0000 | u64::from(lhs);
+                        state.regs[src] = 0x9876_5432_0000_0000 | u64::from(rhs);
+                        state.rflags = flags;
+                        state.xmm[0] = [0x5a; 16];
+                        let old = state.regs[dst];
+                        let xor = (old as u32) ^ (state.regs[src] as u32);
+                        let mut scalar = state.clone();
+                        scalar.step_scalar(code).unwrap();
+                        assert!(jit.step(&mut state, code).unwrap());
+                        assert_eq!(state, scalar);
+                        assert_eq!(state.rflags & 0x10, flags & 0x10);
+                        assert_eq!(
+                            state.regs[dst],
+                            if opcode == 0x85 { old } else { u64::from(xor) }
+                        );
+                    }
+                }
+            }
+        }
+        let x0 = Reg::new(0);
+        let x1 = Reg::new(1);
+        assert_eq!(
+            jit.cache
+                .word(jit.logic_entries[RegisterLogic::Test32 as usize].unwrap()),
+            encode::and(Size::W, x0, x0, x1, Shift::Lsl, 0)
+        );
+        assert_eq!(
+            jit.cache
+                .word(jit.logic_entries[RegisterLogic::Xor32 as usize].unwrap()),
+            encode::eor(Size::W, x0, x0, x1, Shift::Lsl, 0)
+        );
+        assert_eq!(jit.cache.used(), 16);
+    }
+
+    // spec: A64-ISA-23
+    #[test]
+    fn native_test_and_xor32_decline_unadmitted_operand_forms() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_6000);
+        state.regs[0] = 0xfedc_ba98_7654_3210;
+        let before = state.clone();
+        for bytes in [
+            &[0x85, 0x08][..],         // test [rax], ecx
+            &[0x31, 0x08],             // xor [rax], ecx
+            &[0x85, 0xe0],             // test eax, esp
+            &[0x31, 0xc4],             // xor esp, eax
+            &[0x33, 0xc1],             // alternate xor eax, ecx
+            &[0xf7, 0xc0, 1, 0, 0, 0], // test eax, 1
+            &[0x83, 0xf0, 1],          // xor eax, 1
+            &[0x66, 0x85, 0xc8],       // test ax, cx
+            &[0x40, 0x31, 0xc8],       // redundant REX on xor eax, ecx
         ] {
             assert!(matches!(
                 jit.step_or_prepare_read(&mut state, bytes).unwrap(),
