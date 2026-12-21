@@ -2888,4 +2888,231 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(70));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-40
+    #[test]
+    fn env_vars_expand_version_and_locale_thunks() {
+        let emit_lea_rcx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let emit_lea_rdx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x15]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let symbols = [
+            "SetEnvironmentVariableA",
+            "GetEnvironmentVariableA",
+            "ExpandEnvironmentStringsA",
+            "GetVersionExA",
+            "GetUserDefaultLCID",
+            "GetLocaleInfoA",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0x18, 0x01, 0x00, 0x00]); // sub rsp, 0x118
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. SetEnvironmentVariableA("Hitode_Test", "ok") + GetEnvironmentVariableA("HITODE_TEST") -> 2 (+10)
+        emit_lea_rcx(&mut code, 0x2300);
+        emit_lea_rdx(&mut code, 0x2310);
+        emit_call_iat(&mut code, 0);
+        emit_lea_rcx(&mut code, 0x2320);
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x40, 0x41, 0xb8, 32, 0, 0, 0]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[
+            0x83, 0xf8, 2, 0x75, 0x0a, 0x80, 0x7c, 0x24, 0x40, b'o', 0x75, 0x03, 0x83, 0xc3, 10,
+        ]);
+
+        // 2. ExpandEnvironmentStringsA("%hitode_test%/x") -> 5 ("ok/x\0") (+10)
+        emit_lea_rcx(&mut code, 0x2330);
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x40, 0x41, 0xb8, 32, 0, 0, 0]);
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x83, 0xf8, 5, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 3. Delete with NULL -> GetEnvironmentVariableA returns 0 (+10)
+        emit_lea_rcx(&mut code, 0x2320);
+        code.extend_from_slice(&[0x31, 0xd2]);
+        emit_call_iat(&mut code, 0);
+        emit_lea_rcx(&mut code, 0x2320);
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x40, 0x41, 0xb8, 32, 0, 0, 0]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 4. GetVersionExA(size=148) -> 1 & dwMajorVersion == 10 (+10)
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x60, 148, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x60]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[
+            0x85, 0xc0, 0x74, 0x0a, 0x83, 0x7c, 0x24, 0x64, 10, 0x75, 0x03, 0x83, 0xc3, 10,
+        ]);
+
+        // 5. GetUserDefaultLCID() == 0x0409 (+10)
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x3d, 0x09, 0x04, 0x00, 0x00, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 6. GetLocaleInfoA(0x0409, LOCALE_SNAME=0x5c) -> 6 ("en-US\0") (+10)
+        code.extend_from_slice(&[
+            0xb9, 0x09, 0x04, 0x00, 0x00, 0xba, 0x5c, 0x00, 0x00, 0x00, 0x4c, 0x8d, 0x44, 0x24,
+            0x40, 0x41, 0xb9, 32, 0, 0, 0,
+        ]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x83, 0xf8, 6, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        code.extend_from_slice(&[0x89, 0xd8]);
+        code.extend_from_slice(&[0x48, 0x81, 0xc4, 0x18, 0x01, 0x00, 0x00]);
+        code.push(0xc3);
+        assert!(code.len() <= 0x200);
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        put(&mut exe, 0x700, b"Hitode_Test\0");
+        put(&mut exe, 0x710, b"ok\0");
+        put(&mut exe, 0x720, b"HITODE_TEST\0");
+        put(&mut exe, 0x730, b"%hitode_test%/x\0");
+
+        let dir = temp_dir("env-ver-locale");
+        let exe_path = dir.join("env_ver_locale.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(60));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-41
+    #[test]
+    fn duplicate_handle_file_locks_and_console_mode_thunks() {
+        let emit_lea_rcx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let symbols = [
+            "CreateFileA",
+            "DuplicateHandle",
+            "LockFile",
+            "UnlockFile",
+            "LockFileEx",
+            "UnlockFileEx",
+            "GetLastError",
+            "CloseHandle",
+            "GetStdHandle",
+            "SetConsoleMode",
+            "GetConsoleMode",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00]); // sub rsp, 0xc8
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. CreateFileA("lock.bin", RW, CREATE_ALWAYS=2) -> h1
+        emit_lea_rcx(&mut code, 0x2300);
+        code.extend_from_slice(&[
+            0xba, 0x00, 0x00, 0x00, 0xc0, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+        ]);
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x20, 2, 0, 0, 0]);
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // h1
+
+        // 2. DuplicateHandle(-1, h1, -1, &h2, 0, 0, 0) -> 1 (+10)
+        code.extend_from_slice(&[0x48, 0x83, 0xc9, 0xff]); // or rcx, -1
+        code.extend_from_slice(&[0x48, 0x8b, 0x54, 0x24, 0x40]);
+        code.extend_from_slice(&[0x49, 0x83, 0xc8, 0xff]); // or r8, -1
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x48]);
+        code.extend_from_slice(&[
+            0x31, 0xc0, 0x48, 0x89, 0x44, 0x24, 0x20, 0x48, 0x89, 0x44, 0x24, 0x28, 0x48, 0x89,
+            0x44, 0x24, 0x30,
+        ]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x85, 0xc0, 0x74, 0x03, 0x83, 0xc3, 10]);
+
+        // 3. LockFile(h1, 0, 0, 16, 0) -> 1 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40, 0x31, 0xd2, 0x45, 0x31, 0xc0]);
+        code.extend_from_slice(&[0x41, 0xb9, 16, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x85, 0xc0, 0x74, 0x03, 0x83, 0xc3, 10]);
+
+        // 4. Overlapping LockFile(h2, 8, 0, 8, 0) -> 0 & ERROR_LOCK_VIOLATION (33) (+10)
+        code.extend_from_slice(&[
+            0x48, 0x8b, 0x4c, 0x24, 0x48, 0xba, 8, 0, 0, 0, 0x45, 0x31, 0xc0,
+        ]);
+        code.extend_from_slice(&[0x41, 0xb9, 8, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 2);
+        emit_call_iat(&mut code, 6);
+        code.extend_from_slice(&[0x83, 0xf8, 33, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 5. UnlockFile(h1, 0, 0, 16, 0) -> 1 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40, 0x31, 0xd2, 0x45, 0x31, 0xc0]);
+        code.extend_from_slice(&[0x41, 0xb9, 16, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x85, 0xc0, 0x74, 0x03, 0x83, 0xc3, 10]);
+
+        // 6. LockFileEx + UnlockFileEx at offset 8 via OVERLAPPED at [rsp+0x60] (+10)
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x70, 8, 0, 0, 0]); // ov.Offset = 8
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x74, 0, 0, 0, 0]); // ov.OffsetHigh = 0
+        code.extend_from_slice(&[
+            0x48, 0x8b, 0x4c, 0x24, 0x48, 0xba, 2, 0, 0, 0, 0x45, 0x31, 0xc0,
+        ]);
+        code.extend_from_slice(&[0x41, 0xb9, 8, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x44, 0x24, 0x60, 0x48, 0x89, 0x44, 0x24, 0x28]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[
+            0x48, 0x8b, 0x4c, 0x24, 0x48, 0x31, 0xd2, 0x41, 0xb8, 8, 0, 0, 0, 0x45, 0x31, 0xc9,
+        ]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x44, 0x24, 0x60, 0x48, 0x89, 0x44, 0x24, 0x20]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x85, 0xc0, 0x74, 0x03, 0x83, 0xc3, 10]);
+
+        // 7. DuplicateHandle(DUPLICATE_CLOSE_SOURCE=1) closes h2 and returns h3 (+10)
+        code.extend_from_slice(&[0x48, 0xc7, 0xc1, 0xff, 0xff, 0xff, 0xff]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x54, 0x24, 0x48]);
+        code.extend_from_slice(&[0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x50]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 1, 0, 0, 0]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x48]);
+        emit_call_iat(&mut code, 7); // CloseHandle(h2) -> 0
+        code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x50]);
+        emit_call_iat(&mut code, 7); // CloseHandle(h3)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 7); // CloseHandle(h1)
+
+        // 8. SetConsoleMode(stdout, 7) + GetConsoleMode -> 7 (+10)
+        code.extend_from_slice(&[0xb9, 0xf5, 0xff, 0xff, 0xff]); // STD_OUTPUT_HANDLE (-11)
+        emit_call_iat(&mut code, 8);
+        code.extend_from_slice(&[
+            0x48, 0x89, 0x44, 0x24, 0x58, 0x48, 0x89, 0xc1, 0xba, 7, 0, 0, 0,
+        ]);
+        emit_call_iat(&mut code, 9);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x58, 0x48, 0x8d, 0x54, 0x24, 0x80]);
+        emit_call_iat(&mut code, 10);
+        code.extend_from_slice(&[0x83, 0x7c, 0x24, 0x80, 7, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        code.extend_from_slice(&[0x89, 0xd8]);
+        code.extend_from_slice(&[0x48, 0x81, 0xc4, 0xc8, 0x00, 0x00, 0x00]);
+        code.push(0xc3);
+        assert!(code.len() <= 0x200);
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        put(&mut exe, 0x700, b"lock.bin\0");
+
+        let dir = temp_dir("dup-lock-console");
+        let exe_path = dir.join("dup_lock_console.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(70));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

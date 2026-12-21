@@ -267,6 +267,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin `kernel32.dll` thunks MUST implement `CreateMutexA`, `CreateMutexW`, `ReleaseMutex`, `CreateSemaphoreA`, `CreateSemaphoreW`, `ReleaseSemaphore`, `WaitForMultipleObjects`, `GetSystemInfo` and `GetNativeSystemInfo`. `CloseHandle` MUST release mutex and semaphore handles. `WaitForMultipleObjects` MUST check all handles atomically for `bWaitAll` and return `WAIT_OBJECT_0 + index` otherwise.
 **Verification**: Test
 
+### EXEC-AMD64-40 Win64 environment variable, version and locale thunks
+
+**Rule**: Builtin `kernel32.dll` thunks MUST implement `GetEnvironmentVariableA`, `GetEnvironmentVariableW`, `SetEnvironmentVariableA`, `SetEnvironmentVariableW`, `ExpandEnvironmentStringsA`, `ExpandEnvironmentStringsW`, `GetVersionExA`, `GetVersionExW`, `GetUserDefaultLCID`, `GetLocaleInfoA` and `GetLocaleInfoW`. Environment lookups MUST be case-insensitive, and `SetEnvironmentVariable` with a null value MUST delete the entry.
+**Verification**: Test
+
+### EXEC-AMD64-41 Win64 handle duplication, file locking and console mode thunks
+
+**Rule**: Builtin `kernel32.dll` thunks MUST implement `DuplicateHandle`, `LockFile`, `UnlockFile`, `LockFileEx`, `UnlockFileEx` and `SetConsoleMode`. `DuplicateHandle` MUST reject non-current process handles and honor `DUPLICATE_CLOSE_SOURCE`. Overlapping exclusive file locks MUST fail with `ERROR_LOCK_VIOLATION` until unlocked.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

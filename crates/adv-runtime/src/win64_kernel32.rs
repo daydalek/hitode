@@ -69,11 +69,17 @@ const VOLUME_SERIAL: u32 = 0x4854_4431;
 const WAIT_OBJECT_0: u64 = 0;
 const WAIT_TIMEOUT: u64 = 0x102;
 const WAIT_FAILED: u64 = u32::MAX as u64;
+const ERROR_LOCK_VIOLATION: u32 = 33;
+const ERROR_NOT_LOCKED: u32 = 158;
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 const ERROR_NOT_OWNER: u32 = 288;
 const ERROR_TOO_MANY_POSTS: u32 = 298;
+const ERROR_INVALID_FLAGS: u32 = 1004;
 const FILE_MAP_COPY: u32 = 0x0001;
 const FILE_MAP_WRITE: u32 = 0x0002;
 const FILE_MAP_ALL_ACCESS: u32 = 0x000f_001f;
+const DUPLICATE_CLOSE_SOURCE: u32 = 0x0001;
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0002;
 const DEFAULT_EXE_PATH: &str = "C:\\app.exe";
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -222,6 +228,23 @@ pub(super) enum Thunk {
     WaitForMultipleObjects,
     GetSystemInfo,
     GetNativeSystemInfo,
+    GetEnvironmentVariableA,
+    GetEnvironmentVariableW,
+    SetEnvironmentVariableA,
+    SetEnvironmentVariableW,
+    ExpandEnvironmentStringsA,
+    ExpandEnvironmentStringsW,
+    GetVersionExA,
+    GetVersionExW,
+    GetUserDefaultLCID,
+    GetLocaleInfoA,
+    GetLocaleInfoW,
+    DuplicateHandle,
+    LockFile,
+    UnlockFile,
+    LockFileEx,
+    UnlockFileEx,
+    SetConsoleMode,
     GetCPInfo,
     MultiByteToWideChar,
     WideCharToMultiByte,
@@ -425,6 +448,23 @@ impl Thunk {
             "WaitForMultipleObjects" => Self::WaitForMultipleObjects,
             "GetSystemInfo" => Self::GetSystemInfo,
             "GetNativeSystemInfo" => Self::GetNativeSystemInfo,
+            "GetEnvironmentVariableA" => Self::GetEnvironmentVariableA,
+            "GetEnvironmentVariableW" => Self::GetEnvironmentVariableW,
+            "SetEnvironmentVariableA" => Self::SetEnvironmentVariableA,
+            "SetEnvironmentVariableW" => Self::SetEnvironmentVariableW,
+            "ExpandEnvironmentStringsA" => Self::ExpandEnvironmentStringsA,
+            "ExpandEnvironmentStringsW" => Self::ExpandEnvironmentStringsW,
+            "GetVersionExA" => Self::GetVersionExA,
+            "GetVersionExW" => Self::GetVersionExW,
+            "GetUserDefaultLCID" => Self::GetUserDefaultLCID,
+            "GetLocaleInfoA" => Self::GetLocaleInfoA,
+            "GetLocaleInfoW" => Self::GetLocaleInfoW,
+            "DuplicateHandle" => Self::DuplicateHandle,
+            "LockFile" => Self::LockFile,
+            "UnlockFile" => Self::UnlockFile,
+            "LockFileEx" => Self::LockFileEx,
+            "UnlockFileEx" => Self::UnlockFileEx,
+            "SetConsoleMode" => Self::SetConsoleMode,
             "GetCPInfo" => Self::GetCPInfo,
             "MultiByteToWideChar" => Self::MultiByteToWideChar,
             "WideCharToMultiByte" => Self::WideCharToMultiByte,
@@ -506,12 +546,14 @@ struct FindState {
     cursor: usize,
 }
 
+#[derive(Clone)]
 struct EventState {
     manual_reset: bool,
     signaled: bool,
     name: Option<String>,
 }
 
+#[derive(Clone)]
 struct FileMapping {
     backing_file: Option<u64>,
     size: u64,
@@ -530,15 +572,24 @@ struct MappedView {
     writable: bool,
 }
 
+#[derive(Clone)]
 struct MutexState {
     lock_count: u32,
     name: Option<String>,
 }
 
+#[derive(Clone)]
 struct SemaphoreState {
     count: i32,
     max_count: i32,
     name: Option<String>,
+}
+
+struct FileLock {
+    handle: u64,
+    start: u64,
+    end: u64,
+    exclusive: bool,
 }
 
 pub(super) struct Kernel32Host {
@@ -560,6 +611,9 @@ pub(super) struct Kernel32Host {
     next_mutex_handle: u64,
     semaphores: HashMap<u64, SemaphoreState>,
     next_semaphore_handle: u64,
+    env_vars: HashMap<String, String>,
+    file_locks: Vec<FileLock>,
+    console_modes: [u32; 3],
     next_temp_id: u16,
     sleep_offset_ms: u64,
     pub(super) modules: Vec<LoadedModule>,
@@ -617,6 +671,9 @@ impl Kernel32Host {
             next_mutex_handle: FIRST_MUTEX_HANDLE,
             semaphores: HashMap::new(),
             next_semaphore_handle: FIRST_SEMAPHORE_HANDLE,
+            env_vars: default_env_vars(),
+            file_locks: Vec::new(),
+            console_modes: [0x0007, 0x0003, 0x0003],
             next_temp_id: 1,
             sleep_offset_ms: 0,
             modules,
@@ -836,8 +893,10 @@ impl Kernel32Host {
                 }
             }
             Thunk::CloseHandle => {
-                if matches!(a1, HANDLE_STDIN | HANDLE_STDOUT | HANDLE_STDERR)
-                    || self.files.remove(&a1).is_some()
+                if self.files.remove(&a1).is_some() {
+                    self.file_locks.retain(|l| l.handle != a1);
+                    1
+                } else if matches!(a1, HANDLE_STDIN | HANDLE_STDOUT | HANDLE_STDERR)
                     || self.events.remove(&a1).is_some()
                     || self.mappings.remove(&a1).is_some()
                     || self.mutexes.remove(&a1).is_some()
@@ -996,6 +1055,61 @@ impl Kernel32Host {
             Thunk::GetSystemInfo | Thunk::GetNativeSystemInfo => {
                 self.get_system_info(memory, a1)?
             }
+            Thunk::GetEnvironmentVariableA => {
+                self.get_environment_variable(memory, a1, a2, a3 as u32, false)?
+            }
+            Thunk::GetEnvironmentVariableW => {
+                self.get_environment_variable(memory, a1, a2, a3 as u32, true)?
+            }
+            Thunk::SetEnvironmentVariableA => {
+                self.set_environment_variable(memory, a1, a2, false)?
+            }
+            Thunk::SetEnvironmentVariableW => {
+                self.set_environment_variable(memory, a1, a2, true)?
+            }
+            Thunk::ExpandEnvironmentStringsA => {
+                self.expand_environment_strings(memory, a1, a2, a3 as u32, false)?
+            }
+            Thunk::ExpandEnvironmentStringsW => {
+                self.expand_environment_strings(memory, a1, a2, a3 as u32, true)?
+            }
+            Thunk::GetVersionExA => self.get_version_ex(memory, a1, false)?,
+            Thunk::GetVersionExW => self.get_version_ex(memory, a1, true)?,
+            Thunk::GetUserDefaultLCID => 0x0409,
+            Thunk::GetLocaleInfoA => {
+                self.get_locale_info(memory, a2 as u32, a3, a4 as i32, false)?
+            }
+            Thunk::GetLocaleInfoW => {
+                self.get_locale_info(memory, a2 as u32, a3, a4 as i32, true)?
+            }
+            Thunk::DuplicateHandle => {
+                let options = read_u64(memory, old_rsp.wrapping_add(0x38))? as u32;
+                self.duplicate_handle(memory, a1, a2, a3, a4, options)?
+            }
+            Thunk::LockFile => {
+                let len_hi = read_u64(memory, old_rsp.wrapping_add(0x28))? as u32;
+                let off = (u64::from(a3 as u32) << 32) | u64::from(a2 as u32);
+                let len = (u64::from(len_hi) << 32) | u64::from(a4 as u32);
+                self.lock_file_range(memory, a1, off, len, true)?
+            }
+            Thunk::UnlockFile => {
+                let len_hi = read_u64(memory, old_rsp.wrapping_add(0x28))? as u32;
+                let off = (u64::from(a3 as u32) << 32) | u64::from(a2 as u32);
+                let len = (u64::from(len_hi) << 32) | u64::from(a4 as u32);
+                self.unlock_file_range(memory, a1, off, len)?
+            }
+            Thunk::LockFileEx => {
+                let len_hi = read_u64(memory, old_rsp.wrapping_add(0x28))? as u32;
+                let ov_ptr = read_u64(memory, old_rsp.wrapping_add(0x30))?;
+                let len = (u64::from(len_hi) << 32) | u64::from(a4 as u32);
+                self.lock_file_ex(memory, a1, a2 as u32, len, ov_ptr)?
+            }
+            Thunk::UnlockFileEx => {
+                let ov_ptr = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                let len = (u64::from(a4 as u32) << 32) | u64::from(a3 as u32);
+                self.unlock_file_ex(memory, a1, len, ov_ptr)?
+            }
+            Thunk::SetConsoleMode => self.set_console_mode(memory, a1, a2 as u32)?,
             Thunk::GetCPInfo => self.get_cp_info(memory, a1 as u32, a2)?,
             Thunk::MultiByteToWideChar => {
                 let wide_ptr = read_u64(memory, old_rsp.wrapping_add(0x28))?;
@@ -1776,15 +1890,35 @@ impl Kernel32Host {
             self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
             return Ok(0);
         }
-        let mode = match handle {
-            HANDLE_STDIN => 0x0007u32,
-            HANDLE_STDOUT | HANDLE_STDERR => 0x0003u32,
+        let idx = match handle {
+            HANDLE_STDIN => 0,
+            HANDLE_STDOUT => 1,
+            HANDLE_STDERR => 2,
             _ => {
                 self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
                 return Ok(0);
             }
         };
-        write_u32(memory, mode_ptr, mode)?;
+        write_u32(memory, mode_ptr, self.console_modes[idx])?;
+        Ok(1)
+    }
+
+    fn set_console_mode(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        mode: u32,
+    ) -> io::Result<u64> {
+        let idx = match handle {
+            HANDLE_STDIN => 0,
+            HANDLE_STDOUT => 1,
+            HANDLE_STDERR => 2,
+            _ => {
+                self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                return Ok(0);
+            }
+        };
+        self.console_modes[idx] = mode;
         Ok(1)
     }
 
@@ -4031,6 +4165,429 @@ impl Kernel32Host {
         buf[14..16].copy_from_slice(&millis.to_le_bytes());
         memory.write(out_ptr, &buf).map_err(runtime_error)?;
         Ok(0)
+    }
+
+    fn get_environment_variable(
+        &self,
+        memory: &mut GuestAddressSpace,
+        name_ptr: u64,
+        buf_ptr: u64,
+        buf_size: u32,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if name_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let name = if wide {
+            read_utf16_z(memory, name_ptr, 256)?
+        } else {
+            read_ascii_z(memory, name_ptr, 256)?
+        };
+        let Some(value) = self.env_vars.get(&name.to_ascii_uppercase()) else {
+            self.set_last_error(memory, ERROR_ENVVAR_NOT_FOUND)?;
+            return Ok(0);
+        };
+        write_win32_string_query(memory, buf_ptr, buf_size, value, wide, false)
+    }
+
+    fn set_environment_variable(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        name_ptr: u64,
+        value_ptr: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if name_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let name = if wide {
+            read_utf16_z(memory, name_ptr, 256)?
+        } else {
+            read_ascii_z(memory, name_ptr, 256)?
+        };
+        if name.is_empty() || name.contains('=') {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let key = name.to_ascii_uppercase();
+        if value_ptr == 0 {
+            self.env_vars.remove(&key);
+        } else {
+            let value = if wide {
+                read_utf16_z(memory, value_ptr, 4096)?
+            } else {
+                read_ascii_z(memory, value_ptr, 4096)?
+            };
+            self.env_vars.insert(key, value);
+        }
+        Ok(1)
+    }
+
+    fn expand_environment_strings(
+        &self,
+        memory: &mut GuestAddressSpace,
+        src_ptr: u64,
+        dst_ptr: u64,
+        buf_size: u32,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if src_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let src = if wide {
+            read_utf16_z(memory, src_ptr, 4096)?
+        } else {
+            read_ascii_z(memory, src_ptr, 4096)?
+        };
+        let mut out = String::with_capacity(src.len());
+        let mut rest = src.as_str();
+        while let Some(start) = rest.find('%') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            if let Some(end) = after.find('%') {
+                let var = &after[..end];
+                if !var.is_empty() {
+                    if let Some(val) = self.env_vars.get(&var.to_ascii_uppercase()) {
+                        out.push_str(val);
+                    } else {
+                        out.push('%');
+                        out.push_str(var);
+                        out.push('%');
+                    }
+                } else {
+                    out.push_str("%%");
+                }
+                rest = &after[end + 1..];
+            } else {
+                out.push('%');
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        write_win32_string_query(memory, dst_ptr, buf_size, &out, wide, true)
+    }
+
+    fn get_version_ex(
+        &self,
+        memory: &mut GuestAddressSpace,
+        info_ptr: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if info_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let mut sz_bytes = [0u8; 4];
+        memory
+            .read(info_ptr, &mut sz_bytes)
+            .map_err(runtime_error)?;
+        let sz = u32::from_le_bytes(sz_bytes) as usize;
+        let (base_sz, ex_sz) = if wide { (276, 284) } else { (148, 156) };
+        if sz != base_sz && sz != ex_sz {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let mut buf = vec![0u8; sz];
+        buf[0x00..0x04].copy_from_slice(&(sz as u32).to_le_bytes());
+        buf[0x04..0x08].copy_from_slice(&10u32.to_le_bytes()); // dwMajorVersion
+        buf[0x08..0x0c].copy_from_slice(&0u32.to_le_bytes()); // dwMinorVersion
+        buf[0x0c..0x10].copy_from_slice(&19045u32.to_le_bytes()); // dwBuildNumber
+        buf[0x10..0x14].copy_from_slice(&2u32.to_le_bytes()); // VER_PLATFORM_WIN32_NT
+        if sz == ex_sz {
+            buf[sz - 2] = 1; // VER_NT_WORKSTATION
+        }
+        memory.write(info_ptr, &buf).map_err(runtime_error)?;
+        Ok(1)
+    }
+
+    fn get_locale_info(
+        &self,
+        memory: &mut GuestAddressSpace,
+        lc_type: u32,
+        data_ptr: u64,
+        cch_data: i32,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if cch_data < 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let value = match lc_type & 0x1fff {
+            0x000b => "437",
+            0x000e => ".",
+            0x000f => ",",
+            0x0014 => "$",
+            0x001d => "/",
+            0x001e => ":",
+            0x0059 => "en",
+            0x005a => "US",
+            0x005c => "en-US",
+            0x1004 => "1252",
+            _ => {
+                self.set_last_error(memory, ERROR_INVALID_FLAGS)?;
+                return Ok(0);
+            }
+        };
+        let needed = if wide {
+            value.encode_utf16().count() + 1
+        } else {
+            value.len() + 1
+        };
+        if cch_data == 0 {
+            return Ok(needed as u64);
+        }
+        if (cch_data as usize) < needed || data_ptr == 0 {
+            self.set_last_error(memory, ERROR_INSUFFICIENT_BUFFER)?;
+            return Ok(0);
+        }
+        write_win32_string_query(memory, data_ptr, cch_data as u32, value, wide, true)
+    }
+
+    fn duplicate_handle(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        src_proc: u64,
+        src_handle: u64,
+        dst_proc: u64,
+        dst_ptr: u64,
+        options: u32,
+    ) -> io::Result<u64> {
+        if src_proc != u64::MAX || dst_proc != u64::MAX {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        }
+        if dst_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let close_src = (options & DUPLICATE_CLOSE_SOURCE) != 0;
+        let new_handle = if matches!(src_handle, HANDLE_STDIN | HANDLE_STDOUT | HANDLE_STDERR) {
+            src_handle
+        } else if let Some(open) = self.files.get(&src_handle) {
+            let cloned = match open.file.try_clone() {
+                Ok(f) => f,
+                Err(e) => {
+                    self.set_last_error(memory, io_err_to_win32(&e))?;
+                    return Ok(0);
+                }
+            };
+            let dup = OpenFile {
+                file: cloned,
+                readable: open.readable,
+                writable: open.writable,
+                append: open.append,
+                pos: open.pos,
+                size: open.size,
+                ctime: open.ctime,
+                atime: open.atime,
+                mtime: open.mtime,
+            };
+            let h = self.next_file_handle;
+            self.next_file_handle = self.next_file_handle.wrapping_add(4);
+            self.files.insert(h, dup);
+            if close_src {
+                self.files.remove(&src_handle);
+                self.file_locks.retain(|l| l.handle != src_handle);
+            }
+            h
+        } else if let Some(ev) = self.events.get(&src_handle).cloned() {
+            let h = self.next_event_handle;
+            self.next_event_handle = self.next_event_handle.wrapping_add(4);
+            self.events.insert(h, ev);
+            if close_src {
+                self.events.remove(&src_handle);
+            }
+            h
+        } else if let Some(mtx) = self.mutexes.get(&src_handle).cloned() {
+            let h = self.next_mutex_handle;
+            self.next_mutex_handle = self.next_mutex_handle.wrapping_add(4);
+            self.mutexes.insert(h, mtx);
+            if close_src {
+                self.mutexes.remove(&src_handle);
+            }
+            h
+        } else if let Some(sem) = self.semaphores.get(&src_handle).cloned() {
+            let h = self.next_semaphore_handle;
+            self.next_semaphore_handle = self.next_semaphore_handle.wrapping_add(4);
+            self.semaphores.insert(h, sem);
+            if close_src {
+                self.semaphores.remove(&src_handle);
+            }
+            h
+        } else if let Some(map) = self.mappings.get(&src_handle).cloned() {
+            let h = self.next_mapping_handle;
+            self.next_mapping_handle = self.next_mapping_handle.wrapping_add(4);
+            self.mappings.insert(h, map);
+            if close_src {
+                self.mappings.remove(&src_handle);
+            }
+            h
+        } else {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        };
+        write_u64(memory, dst_ptr, new_handle)?;
+        Ok(1)
+    }
+
+    fn lock_file_range(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        offset: u64,
+        len: u64,
+        exclusive: bool,
+    ) -> io::Result<u64> {
+        if !self.files.contains_key(&handle) {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        }
+        if len == 0 {
+            return Ok(1);
+        }
+        let end = offset.saturating_add(len);
+        let conflict = self
+            .file_locks
+            .iter()
+            .any(|l| (l.exclusive || exclusive) && l.start < end && offset < l.end);
+        if conflict {
+            self.set_last_error(memory, ERROR_LOCK_VIOLATION)?;
+            return Ok(0);
+        }
+        self.file_locks.push(FileLock {
+            handle,
+            start: offset,
+            end,
+            exclusive,
+        });
+        Ok(1)
+    }
+
+    fn unlock_file_range(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        offset: u64,
+        len: u64,
+    ) -> io::Result<u64> {
+        if !self.files.contains_key(&handle) {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        }
+        if len == 0 {
+            return Ok(1);
+        }
+        let end = offset.saturating_add(len);
+        let Some(pos) = self
+            .file_locks
+            .iter()
+            .position(|l| l.handle == handle && l.start == offset && l.end == end)
+        else {
+            self.set_last_error(memory, ERROR_NOT_LOCKED)?;
+            return Ok(0);
+        };
+        self.file_locks.remove(pos);
+        Ok(1)
+    }
+
+    fn lock_file_ex(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        flags: u32,
+        len: u64,
+        overlapped_ptr: u64,
+    ) -> io::Result<u64> {
+        if overlapped_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let mut off_bytes = [0u8; 8];
+        memory
+            .read(overlapped_ptr.wrapping_add(0x10), &mut off_bytes)
+            .map_err(runtime_error)?;
+        let off_lo = u32::from_le_bytes(off_bytes[0..4].try_into().unwrap());
+        let off_hi = u32::from_le_bytes(off_bytes[4..8].try_into().unwrap());
+        let offset = (u64::from(off_hi) << 32) | u64::from(off_lo);
+        let exclusive = (flags & LOCKFILE_EXCLUSIVE_LOCK) != 0;
+        self.lock_file_range(memory, handle, offset, len, exclusive)
+    }
+
+    fn unlock_file_ex(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        len: u64,
+        overlapped_ptr: u64,
+    ) -> io::Result<u64> {
+        if overlapped_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let mut off_bytes = [0u8; 8];
+        memory
+            .read(overlapped_ptr.wrapping_add(0x10), &mut off_bytes)
+            .map_err(runtime_error)?;
+        let off_lo = u32::from_le_bytes(off_bytes[0..4].try_into().unwrap());
+        let off_hi = u32::from_le_bytes(off_bytes[4..8].try_into().unwrap());
+        let offset = (u64::from(off_hi) << 32) | u64::from(off_lo);
+        self.unlock_file_range(memory, handle, offset, len)
+    }
+}
+
+fn default_env_vars() -> HashMap<String, String> {
+    HashMap::from([
+        ("TEMP".to_string(), "C:\\temp".to_string()),
+        ("TMP".to_string(), "C:\\temp".to_string()),
+        ("SYSTEMDRIVE".to_string(), "C:".to_string()),
+        ("SYSTEMROOT".to_string(), "C:\\Windows".to_string()),
+        ("WINDIR".to_string(), "C:\\Windows".to_string()),
+        ("USERPROFILE".to_string(), "C:\\".to_string()),
+    ])
+}
+
+fn write_win32_string_query(
+    memory: &mut GuestAddressSpace,
+    buf_ptr: u64,
+    buf_size: u32,
+    value: &str,
+    wide: bool,
+    include_nul_on_success: bool,
+) -> io::Result<u64> {
+    if wide {
+        let units: Vec<u16> = value.encode_utf16().collect();
+        let needed = units.len() + 1;
+        if buf_size == 0 || (buf_size as usize) < needed || buf_ptr == 0 {
+            return Ok(needed as u64);
+        }
+        let mut bytes = Vec::with_capacity(needed * 2);
+        for u in &units {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        memory.write(buf_ptr, &bytes).map_err(runtime_error)?;
+        Ok(if include_nul_on_success {
+            needed
+        } else {
+            units.len()
+        } as u64)
+    } else {
+        let needed = value.len() + 1;
+        if buf_size == 0 || (buf_size as usize) < needed || buf_ptr == 0 {
+            return Ok(needed as u64);
+        }
+        let mut bytes = Vec::with_capacity(needed);
+        bytes.extend_from_slice(value.as_bytes());
+        bytes.push(0);
+        memory.write(buf_ptr, &bytes).map_err(runtime_error)?;
+        Ok(if include_nul_on_success {
+            needed
+        } else {
+            value.len()
+        } as u64)
     }
 }
 
