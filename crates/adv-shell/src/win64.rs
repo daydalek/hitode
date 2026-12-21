@@ -1089,4 +1089,247 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(88));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-29
+    #[test]
+    fn hardware_divide_and_access_violation_route_to_seh_handlers() {
+        let mut code = Vec::new();
+        code.push(0x53); // push rbx
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x20]); // sub rsp, 0x20
+        code.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
+        code.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+        code.extend_from_slice(&[0xb8, 10, 0, 0, 0]); // mov eax, 10
+        code.extend_from_slice(&[0xf7, 0xf1]); // div ecx -> STATUS_INTEGER_DIVIDE_BY_ZERO (2B)
+        code.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+        code.extend_from_slice(&[0x8b, 0x01]); // mov eax, [rcx] -> STATUS_ACCESS_VIOLATION (2B)
+        code.extend_from_slice(&[0x01, 0xd8]); // add eax, ebx (35 + 20 = 55)
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x20]); // add rsp, 0x20
+        code.push(0x5b); // pop rbx
+        code.push(0xc3); // ret
+
+        let mut exe = kernel32_exe(&[], &code);
+        // Clear import directory so this is a pure freestanding image with .pdata.
+        put(&mut exe, OPTIONAL + 112 + 8, &0u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 12, &0u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 12 * 8, &0u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 12 * 8 + 4, &0u32.to_le_bytes());
+        // Exception directory (index 3) at RVA 0x2200, size 12.
+        put(&mut exe, OPTIONAL + 112 + 3 * 8, &0x2200u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 3 * 8 + 4, &12u32.to_le_bytes());
+        put(&mut exe, 0x600, &0x1000u32.to_le_bytes());
+        put(&mut exe, 0x604, &0x1040u32.to_le_bytes());
+        put(&mut exe, 0x608, &0x2220u32.to_le_bytes());
+        put(
+            &mut exe,
+            0x620,
+            &[0x09, 0x05, 0x02, 0x00, 0x05, 0x32, 0x01, 0x30],
+        );
+        put(&mut exe, 0x628, &0x1040u32.to_le_bytes());
+
+        // Handler at RVA 0x1040 (raw 0x240):
+        // - 0xC0000094 (div by zero): Context->Rip += 2, Context->Rbx = 20, return 0
+        // - 0xC0000005 (access violation): Context->Rip += 2, Context->Rax = 35, return 0
+        put(
+            &mut exe,
+            0x240,
+            &[
+                0x8b, 0x01, // mov eax, [rcx]
+                0x3d, 0x94, 0x00, 0x00, 0xc0, // cmp eax, 0xC0000094
+                0x75, 22, // jne +22
+                0x49, 0x83, 0x80, 0xf8, 0x00, 0x00, 0x00, 0x02, // add qword [r8+0xf8], 2
+                0x49, 0xc7, 0x80, 0x90, 0x00, 0x00, 0x00, 20, 0, 0,
+                0, // mov qword [r8+0x90], 20
+                0x31, 0xc0, // xor eax, eax
+                0xc3, // ret
+                0x3d, 0x05, 0x00, 0x00, 0xc0, // cmp eax, 0xC0000005
+                0x75, 22, // jne +22
+                0x49, 0x83, 0x80, 0xf8, 0x00, 0x00, 0x00, 0x02, // add qword [r8+0xf8], 2
+                0x49, 0xc7, 0x80, 0x78, 0x00, 0x00, 0x00, 35, 0, 0,
+                0, // mov qword [r8+0x78], 35
+                0x31, 0xc0, // xor eax, eax
+                0xc3, // ret
+                0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+                0xc3, // ret
+            ],
+        );
+
+        let dir = temp_dir("seh-hw-fault");
+        let exe_path = dir.join("hw_fault.exe");
+        std::fs::write(&exe_path, &exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(55));
+
+        // Removing .pdata leaves the divide-by-zero unhandled, which must return Err.
+        put(&mut exe, OPTIONAL + 112 + 3 * 8, &0u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 3 * 8 + 4, &0u32.to_le_bytes());
+        let unhandled_path = dir.join("hw_fault_unhandled.exe");
+        std::fs::write(&unhandled_path, &exe).unwrap();
+        let mut unhandled_opts = Options::new(unhandled_path, dir.clone());
+        unhandled_opts.headless = true;
+        unhandled_opts.jit = false;
+        assert!(run(&unhandled_opts).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-29
+    #[test]
+    fn rtl_unwind_ex_runs_uhandler_cleanup_and_resumes_at_target_ip() {
+        let mut exe = vec![0; 0xa00];
+        put(&mut exe, 0, b"MZ");
+        put(&mut exe, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut exe, 0x80, b"PE\0\0\x64\x86\x03\0");
+        put(&mut exe, 0x94, b"\xf0\0\x22\0");
+        put(&mut exe, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 24, &BASE.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, 0x4000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut exe, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut exe, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut exe, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        // Import directory at RVA 0x2000 (size 40), IAT at RVA 0x2100 (size 16),
+        // Exception directory at RVA 0x2200 (size 24: two RUNTIME_FUNCTION entries).
+        put(&mut exe, OPTIONAL + 112 + 8, &0x2000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 12, &40u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 3 * 8, &0x2200u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 3 * 8 + 4, &24u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 12 * 8, &0x2100u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 12 * 8 + 4, &16u32.to_le_bytes());
+        write_section(
+            &mut exe,
+            0,
+            SectionSpec {
+                name: b".text\0\0\0",
+                vsize: 0x200,
+                rva: 0x1000,
+                raw_size: 0x200,
+                raw_off: 0x200,
+                chars: MEM_READ | MEM_EXECUTE,
+            },
+        );
+        write_section(
+            &mut exe,
+            1,
+            SectionSpec {
+                name: b".rdata\0\0",
+                vsize: 0x400,
+                rva: 0x2000,
+                raw_size: 0x400,
+                raw_off: 0x400,
+                chars: MEM_READ,
+            },
+        );
+        write_section(
+            &mut exe,
+            2,
+            SectionSpec {
+                name: b".data\0\0\0",
+                vsize: 0x100,
+                rva: 0x3000,
+                raw_size: 0x200,
+                raw_off: 0x800,
+                chars: MEM_READ | MEM_WRITE,
+            },
+        );
+
+        // .rdata (raw 0x400 -> RVA 0x2000): ntdll.dll!RtlUnwindEx import.
+        put(&mut exe, 0x400, &0x2080u32.to_le_bytes());
+        put(&mut exe, 0x400 + 12, &0x2040u32.to_le_bytes());
+        put(&mut exe, 0x400 + 16, &0x2100u32.to_le_bytes());
+        put(&mut exe, 0x440, b"ntdll.dll\0");
+        put(&mut exe, 0x480, &0x2180u64.to_le_bytes());
+        put(&mut exe, 0x500, &0x2180u64.to_le_bytes());
+        put(&mut exe, 0x582, b"RtlUnwindEx\0");
+
+        // .pdata at RVA 0x2200 (raw 0x600):
+        // Entry 0 (entry): 0x1000..0x1040, unwind 0x2220 (no handler).
+        put(&mut exe, 0x600, &0x1000u32.to_le_bytes());
+        put(&mut exe, 0x604, &0x1040u32.to_le_bytes());
+        put(&mut exe, 0x608, &0x2220u32.to_le_bytes());
+        // Entry 1 (inner): 0x1040..0x1080, unwind 0x2230 (UNW_FLAG_UHANDLER -> 0x1080).
+        put(&mut exe, 0x60c, &0x1040u32.to_le_bytes());
+        put(&mut exe, 0x610, &0x1080u32.to_le_bytes());
+        put(&mut exe, 0x614, &0x2230u32.to_le_bytes());
+        // UNWIND_INFO for entry (RVA 0x2220, raw 0x620): v1, prolog=4, codes=1, alloc 0x28.
+        put(&mut exe, 0x620, &[0x01, 0x04, 0x01, 0x00, 0x04, 0x42]);
+        // UNWIND_INFO for inner (RVA 0x2230, raw 0x630): v1 | UNW_FLAG_UHANDLER (0x11),
+        // prolog=4, codes=1, alloc 0x38, handler=0x1080.
+        put(
+            &mut exe,
+            0x630,
+            &[0x11, 0x04, 0x01, 0x00, 0x04, 0x62, 0x00, 0x00],
+        );
+        put(&mut exe, 0x638, &0x1080u32.to_le_bytes());
+
+        // entry at RVA 0x1000 (raw 0x200): calls inner(rsp, resume_ip=0x1020).
+        put(
+            &mut exe,
+            0x200,
+            &[
+                0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28 (0x1000..0x1004)
+                0x48, 0x89, 0xe1, // mov rcx, rsp (0x1004..0x1007)
+                0x48, 0x8d, 0x15, 0x12, 0x00, 0x00, 0x00, // lea rdx, [rip+0x12] -> 0x1020
+                0xe8, 0x2d, 0x00, 0x00, 0x00, // call inner (0x100e..0x1013 -> 0x1040)
+                0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (unreachable)
+                0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+                0xc3, // ret
+            ],
+        );
+        // resume label at RVA 0x1020 (raw 0x220): adds .data[0] (31) to rax (60) -> 91.
+        put(
+            &mut exe,
+            0x220,
+            &[
+                0x03, 0x05, 0xda, 0x1f, 0x00, 0x00, // add eax, [rip+0x1fda] -> 0x3000
+                0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+                0xc3, // ret
+            ],
+        );
+        // inner at RVA 0x1040 (raw 0x240): calls RtlUnwindEx(rcx, rdx, 0, 60, 0, 0).
+        put(
+            &mut exe,
+            0x240,
+            &[
+                0x48, 0x83, 0xec, 0x38, // sub rsp, 0x38 (0x1040..0x1044)
+                0x45, 0x31, 0xc0, // xor r8d, r8d
+                0x41, 0xb9, 60, 0, 0, 0, // mov r9d, 60
+                0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0, // mov qword [rsp+0x20], 0
+                0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0, // mov qword [rsp+0x28], 0
+                0xff, 0x15, 0x9b, 0x10, 0x00, 0x00, // call [rip+0x109b] -> IAT 0x2100
+                0x48, 0x83, 0xc4, 0x38, // add rsp, 0x38
+                0xc3, // ret
+            ],
+        );
+        // UHANDLER at RVA 0x1080 (raw 0x280): checks EXCEPTION_UNWINDING (0x2), writes 31 to 0x3000.
+        put(
+            &mut exe,
+            0x280,
+            &[
+                0xf7, 0x41, 0x04, 0x02, 0x00, 0x00, 0x00, // test dword [rcx+4], 2
+                0x74, 0x0a, // jz +10
+                0xc7, 0x05, 0x6d, 0x1f, 0x00, 0x00, 31, 0, 0,
+                0, // mov dword [rip+0x1f6d], 31 -> 0x3000
+                0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (ExceptionContinueSearch)
+                0xc3, // ret
+            ],
+        );
+
+        let dir = temp_dir("seh-unwind-ex");
+        let exe_path = dir.join("unwind_ex.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(91));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

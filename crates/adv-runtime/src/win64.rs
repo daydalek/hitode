@@ -6,7 +6,10 @@ mod kernel32;
 #[path = "win64_seh.rs"]
 mod seh;
 
-use adv_cpu::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions, ScalarState, ScalarStep};
+use adv_cpu::amd64::{
+    GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions, ScalarState, ScalarStep,
+    ScalarStepError,
+};
 use adv_pe::{Export, ExportTarget, ImportName, Pe64Headers, Pe64Image, dir, scn};
 use kernel32::{Kernel32Host, Thunk, ThunkOutcome, ThunkTable};
 use std::{
@@ -418,6 +421,7 @@ impl Executable {
             limit,
             retire_limit,
             retired: 0,
+            exception_depth: 0,
         };
 
         const DLL_PROCESS_ATTACH: u64 = 1;
@@ -505,6 +509,12 @@ enum CallOutcome {
     Stopped(ConsoleStop),
 }
 
+enum DispatchResult {
+    Handled,
+    Unhandled,
+    Stopped(ConsoleStop),
+}
+
 struct GuestExec<'a> {
     memory: &'a mut GuestAddressSpace,
     thunks: &'a ThunkTable,
@@ -518,6 +528,7 @@ struct GuestExec<'a> {
     limit: Duration,
     retire_limit: u64,
     retired: u64,
+    exception_depth: u32,
 }
 
 impl GuestExec<'_> {
@@ -553,7 +564,20 @@ impl GuestExec<'_> {
                 return Ok(CallOutcome::Stopped(ConsoleStop::TimeLimit));
             }
             let previous_rsp = state.regs[RSP];
-            let step = state.step(self.memory).map_err(runtime_error)?;
+            let step = match state.step(self.memory) {
+                Ok(step) => step,
+                Err(err) => {
+                    if let Some((code, params)) = fault_to_exception(&err) {
+                        let fault_rip = state.rip;
+                        match self.dispatch_exception(&mut state, code, 0, fault_rip, &params)? {
+                            DispatchResult::Handled => continue,
+                            DispatchResult::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
+                            DispatchResult::Unhandled => {}
+                        }
+                    }
+                    return Err(runtime_error(err));
+                }
+            };
             self.retired += 1;
             if state.rip == ROOT_RETURN {
                 if step != ScalarStep::Returned || state.regs[RSP] != frame_rsp + 8 {
@@ -575,9 +599,29 @@ impl GuestExec<'_> {
                         address,
                         params,
                     } => {
-                        if let Some(stop) =
-                            self.dispatch_exception(&mut state, code, flags, address, &params)?
-                        {
+                        match self.dispatch_exception(&mut state, code, flags, address, &params)? {
+                            DispatchResult::Handled => {}
+                            DispatchResult::Unhandled => {
+                                return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(code)));
+                            }
+                            DispatchResult::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
+                        }
+                    }
+                    ThunkOutcome::UnwindEx {
+                        target_frame,
+                        target_ip,
+                        exception_record,
+                        return_value,
+                        context_record,
+                    } => {
+                        if let Some(stop) = self.unwind_ex(
+                            &mut state,
+                            target_frame,
+                            target_ip,
+                            exception_record,
+                            return_value,
+                            context_record,
+                        )? {
                             return Ok(CallOutcome::Stopped(stop));
                         }
                     }
@@ -629,6 +673,23 @@ impl GuestExec<'_> {
         Ok(())
     }
 
+    fn ensure_exception_scratch(&mut self) -> io::Result<u64> {
+        if self.k32.exception_scratch != 0 {
+            return Ok(self.k32.exception_scratch);
+        }
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let base = self
+            .k32
+            .alloc_pages(self.memory, ALLOC_GRANULARITY, PAGE, rw)?
+            .ok_or_else(|| runtime_error("AMD64 exception scratch allocation failed"))?;
+        self.k32.exception_scratch = base;
+        Ok(base)
+    }
+
     fn dispatch_exception(
         &mut self,
         state: &mut ScalarState,
@@ -636,24 +697,28 @@ impl GuestExec<'_> {
         flags: u32,
         address: u64,
         params: &[u64],
-    ) -> io::Result<Option<ConsoleStop>> {
+    ) -> io::Result<DispatchResult> {
+        const MAX_EXCEPTION_DEPTH: u32 = 8;
+        if self.exception_depth >= MAX_EXCEPTION_DEPTH {
+            return Err(runtime_error("AMD64 SEH nested exception depth exceeded"));
+        }
+        self.exception_depth += 1;
+        let result = self.dispatch_exception_inner(state, code, flags, address, params);
+        self.exception_depth -= 1;
+        result
+    }
+
+    fn dispatch_exception_inner(
+        &mut self,
+        state: &mut ScalarState,
+        code: u32,
+        flags: u32,
+        address: u64,
+        params: &[u64],
+    ) -> io::Result<DispatchResult> {
         const RSP: usize = 4;
         const MAX_FRAMES: usize = 64;
-        let rw = Permissions {
-            read: true,
-            write: true,
-            execute: false,
-        };
-        let scratch = if self.k32.exception_scratch != 0 {
-            self.k32.exception_scratch
-        } else {
-            let base = self
-                .k32
-                .alloc_pages(self.memory, ALLOC_GRANULARITY, PAGE, rw)?
-                .ok_or_else(|| runtime_error("AMD64 exception scratch allocation failed"))?;
-            self.k32.exception_scratch = base;
-            base
-        };
+        let scratch = self.ensure_exception_scratch()?;
         let exc_rec_va = scratch;
         let live_ctx_va = scratch + 0x100;
         let unwind_ctx_va = scratch + 0x600;
@@ -701,11 +766,11 @@ impl GuestExec<'_> {
                         [exc_rec_va, res.establisher_frame, live_ctx_va, disp_ctx_va],
                         sub_rsp,
                     )? {
-                        CallOutcome::Stopped(stop) => return Ok(Some(stop)),
+                        CallOutcome::Stopped(stop) => return Ok(DispatchResult::Stopped(stop)),
                         CallOutcome::Returned(disp) => match disp as u32 {
                             0 => {
                                 seh::read_context(self.memory, live_ctx_va, state)?;
-                                return Ok(None);
+                                return Ok(DispatchResult::Handled);
                             }
                             1 => {}
                             _ => {
@@ -738,16 +803,149 @@ impl GuestExec<'_> {
                 .write(exc_ptrs_va + 8, &live_ctx_va.to_le_bytes())
                 .map_err(runtime_error)?;
             match self.call_at(self.k32.unhandled_filter, [exc_ptrs_va, 0, 0, 0], sub_rsp)? {
-                CallOutcome::Stopped(stop) => return Ok(Some(stop)),
+                CallOutcome::Stopped(stop) => return Ok(DispatchResult::Stopped(stop)),
                 CallOutcome::Returned(val) if val as i32 == -1 => {
                     seh::read_context(self.memory, live_ctx_va, state)?;
-                    return Ok(None);
+                    return Ok(DispatchResult::Handled);
                 }
                 CallOutcome::Returned(_) => {}
             }
         }
 
-        Ok(Some(ConsoleStop::GuestExit(code)))
+        Ok(DispatchResult::Unhandled)
+    }
+
+    fn unwind_ex(
+        &mut self,
+        state: &mut ScalarState,
+        target_frame: u64,
+        target_ip: u64,
+        exception_record: u64,
+        return_value: u64,
+        context_record: u64,
+    ) -> io::Result<Option<ConsoleStop>> {
+        const RSP: usize = 4;
+        const MAX_FRAMES: usize = 64;
+        const STATUS_UNWIND: u32 = 0xC000_0027;
+        const EXCEPTION_UNWINDING: u32 = 0x02;
+        const EXCEPTION_TARGET_UNWIND: u32 = 0x20;
+
+        let scratch = self.ensure_exception_scratch()?;
+        let ctx_va = if context_record != 0 {
+            context_record
+        } else {
+            scratch + 0x600
+        };
+        let disp_ctx_va = scratch + 0xb00;
+        let (exc_rec_va, base_flags) = if exception_record != 0 {
+            let mut flags_buf = [0u8; 4];
+            self.memory
+                .read(exception_record + 4, &mut flags_buf)
+                .map_err(runtime_error)?;
+            (exception_record, u32::from_le_bytes(flags_buf))
+        } else {
+            seh::write_exception_record(
+                self.memory,
+                scratch,
+                STATUS_UNWIND,
+                EXCEPTION_UNWINDING,
+                state.rip,
+                &[],
+            )?;
+            (scratch, EXCEPTION_UNWINDING)
+        };
+
+        seh::write_context(self.memory, ctx_va, state)?;
+        let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+
+        for _ in 0..MAX_FRAMES {
+            let mut probe = ScalarState::new(0);
+            seh::read_context(self.memory, ctx_va, &mut probe)?;
+            let control_pc = probe.rip;
+            if control_pc == 0 || control_pc == ROOT_RETURN {
+                break;
+            }
+            if let Some((image_base, entry_va, _)) =
+                self.k32.pdata.lookup(self.memory, control_pc)?
+            {
+                let res =
+                    seh::virtual_unwind(self.memory, 2, image_base, control_pc, entry_va, ctx_va)?;
+                let is_target = target_frame != 0 && res.establisher_frame == target_frame;
+                if res.handler_va != 0 {
+                    let flags = base_flags
+                        | EXCEPTION_UNWINDING
+                        | if is_target {
+                            EXCEPTION_TARGET_UNWIND
+                        } else {
+                            0
+                        };
+                    self.memory
+                        .write(exc_rec_va + 4, &flags.to_le_bytes())
+                        .map_err(runtime_error)?;
+                    seh::write_dispatcher_context(
+                        self.memory,
+                        disp_ctx_va,
+                        control_pc,
+                        image_base,
+                        entry_va,
+                        res.establisher_frame,
+                        ctx_va,
+                        res.handler_va,
+                        res.handler_data_va,
+                    )?;
+                    if let CallOutcome::Stopped(stop) = self.call_at(
+                        res.handler_va,
+                        [exc_rec_va, res.establisher_frame, ctx_va, disp_ctx_va],
+                        sub_rsp,
+                    )? {
+                        return Ok(Some(stop));
+                    }
+                }
+                if is_target {
+                    seh::write_context(self.memory, ctx_va, &probe)?;
+                    break;
+                }
+            } else {
+                let mut ret_buf = [0u8; 8];
+                if probe.regs[RSP] >= self.stack_end
+                    || self.memory.read(probe.regs[RSP], &mut ret_buf).is_err()
+                {
+                    break;
+                }
+                probe.rip = u64::from_le_bytes(ret_buf);
+                probe.regs[RSP] = probe.regs[RSP].wrapping_add(8);
+                seh::write_context(self.memory, ctx_va, &probe)?;
+            }
+        }
+
+        seh::read_context(self.memory, ctx_va, state)?;
+        state.regs[0] = return_value;
+        if target_ip != 0 {
+            state.rip = target_ip;
+        }
+        Ok(None)
+    }
+}
+
+fn fault_to_exception(err: &ScalarStepError) -> Option<(u32, Vec<u64>)> {
+    const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+    const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+    const STATUS_FLOAT_INVALID_OPERATION: u32 = 0xC000_0090;
+    const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
+    match err {
+        ScalarStepError::DivideError => Some((STATUS_INTEGER_DIVIDE_BY_ZERO, Vec::new())),
+        ScalarStepError::Read(
+            MemoryError::Unmapped(addr) | MemoryError::PermissionDenied { address: addr, .. },
+        ) => Some((STATUS_ACCESS_VIOLATION, vec![0, *addr])),
+        ScalarStepError::Write(
+            MemoryError::Unmapped(addr) | MemoryError::PermissionDenied { address: addr, .. },
+        ) => Some((STATUS_ACCESS_VIOLATION, vec![1, *addr])),
+        ScalarStepError::Fetch(
+            MemoryError::Unmapped(addr) | MemoryError::PermissionDenied { address: addr, .. },
+        ) => Some((STATUS_ACCESS_VIOLATION, vec![8, *addr])),
+        ScalarStepError::MisalignedSimd(_) => Some((STATUS_DATATYPE_MISALIGNMENT, Vec::new())),
+        ScalarStepError::SimdException => Some((STATUS_FLOAT_INVALID_OPERATION, Vec::new())),
+        _ => None,
     }
 }
 

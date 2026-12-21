@@ -75,6 +75,8 @@ pub(super) enum Thunk {
     RtlRestoreContext,
     RtlAddFunctionTable,
     RtlDeleteFunctionTable,
+    RtlUnwindEx,
+    RtlUnwind,
     SetUnhandledExceptionFilter,
     UnhandledExceptionFilter,
     RaiseException,
@@ -88,6 +90,13 @@ pub(super) enum ThunkOutcome {
         flags: u32,
         address: u64,
         params: Vec<u64>,
+    },
+    UnwindEx {
+        target_frame: u64,
+        target_ip: u64,
+        exception_record: u64,
+        return_value: u64,
+        context_record: u64,
     },
 }
 
@@ -107,6 +116,8 @@ impl Thunk {
             "RtlRestoreContext" => Some(Self::RtlRestoreContext),
             "RtlAddFunctionTable" => Some(Self::RtlAddFunctionTable),
             "RtlDeleteFunctionTable" => Some(Self::RtlDeleteFunctionTable),
+            "RtlUnwindEx" => Some(Self::RtlUnwindEx),
+            "RtlUnwind" => Some(Self::RtlUnwind),
             _ => None,
         } {
             return Some(rtl);
@@ -373,6 +384,29 @@ impl Kernel32Host {
                 }
             }
             Thunk::RtlDeleteFunctionTable => u64::from(self.pdata.delete_dynamic(a1)),
+            Thunk::RtlUnwindEx => {
+                let context_record = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::UnwindEx {
+                    target_frame: a1,
+                    target_ip: a2,
+                    exception_record: a3,
+                    return_value: a4,
+                    context_record,
+                });
+            }
+            Thunk::RtlUnwind => {
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::UnwindEx {
+                    target_frame: a1,
+                    target_ip: a2,
+                    exception_record: a3,
+                    return_value: a4,
+                    context_record: 0,
+                });
+            }
             Thunk::SetUnhandledExceptionFilter => {
                 let prev = self.unhandled_filter;
                 self.unhandled_filter = a1;

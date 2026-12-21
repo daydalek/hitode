@@ -212,6 +212,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: The AMD64 console loader MUST index static `.pdata` tables and expose `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlRestoreContext` and dynamic function table thunks. `RaiseException` MUST unwind frames via `UNWIND_INFO`, invoke language handlers or `SetUnhandledExceptionFilter`, and exit with the exception code when unhandled.
 **Verification**: Test
 
+### EXEC-AMD64-29 Win64 RtlUnwindEx and hardware fault SEH routing
+
+**Rule**: Builtin `RtlUnwindEx` and `RtlUnwind` MUST unwind frames via `UNWIND_INFO`, invoke `UNW_FLAG_UHANDLER` handlers with `EXCEPTION_UNWINDING`, and resume at the target IP with the return value. Architectural divide, access-violation, misaligned-SIMD and SIMD faults MUST route through SEH dispatch and return a host error when unhandled.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
