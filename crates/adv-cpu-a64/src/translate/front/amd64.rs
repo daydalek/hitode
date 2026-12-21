@@ -5,16 +5,70 @@ use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
 pub(crate) enum RegisterArithmetic {
     Add,
     Add32,
+    Adc,
+    Adc32,
     Sub,
     Sub32,
+    Sbb,
+    Sbb32,
     Cmp,
     Cmp32,
 }
 
 impl RegisterArithmetic {
     pub(crate) const fn is_dword(self) -> bool {
-        matches!(self, Self::Add32 | Self::Sub32 | Self::Cmp32)
+        matches!(
+            self,
+            Self::Add32 | Self::Adc32 | Self::Sub32 | Self::Sbb32 | Self::Cmp32
+        )
     }
+
+    pub(crate) const fn carry_in(self) -> bool {
+        matches!(self, Self::Adc | Self::Adc32 | Self::Sbb | Self::Sbb32)
+    }
+
+    pub(crate) const fn writes_destination(self) -> bool {
+        !matches!(self, Self::Cmp | Self::Cmp32)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AluSource {
+    Register(usize),
+    Immediate(u64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UnaryOp {
+    Inc,
+    Dec,
+    Not,
+    Neg,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ShiftOp {
+    Shl,
+    Shr,
+    Sar,
+    Rol,
+    Ror,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ShiftCount {
+    One,
+    Immediate(u8),
+    Cl,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExtendOp {
+    Zero8,
+    Zero16,
+    Sign8,
+    Sign16,
+    Sign32,
 }
 
 #[derive(Clone, Copy)]
@@ -68,15 +122,48 @@ pub(crate) enum RegisterOperand {
     Copy32(usize),
     Copy64(usize),
     ZeroExtend8(usize),
-    Arithmetic(RegisterArithmetic, usize),
-    Logic(RegisterLogic, usize),
+    Extend {
+        op: ExtendOp,
+        source: usize,
+        dword: bool,
+    },
+    Arithmetic(RegisterArithmetic, AluSource),
+    Logic(RegisterLogic, AluSource),
+    Unary(UnaryOp, bool),
+    Shift {
+        op: ShiftOp,
+        count: ShiftCount,
+        dword: bool,
+    },
+    Multiply {
+        source: usize,
+        immediate: Option<u64>,
+        dword: bool,
+    },
+    Exchange {
+        source: usize,
+        dword: bool,
+    },
+    ByteSwap {
+        dword: bool,
+    },
+    Convert(ConvertOp),
     SetCondition {
         condition: Condition,
     },
     MoveCondition {
         source: usize,
         condition: Condition,
+        dword: bool,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ConvertOp {
+    Cwde,
+    Cdqe,
+    Cdq,
+    Cqo,
 }
 
 pub(crate) struct RegisterStep {
@@ -210,6 +297,9 @@ pub(crate) enum DecodedStep {
     },
     Cpuid,
     Rdtsc,
+    Nop {
+        next_rip: u64,
+    },
 }
 
 pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
@@ -300,6 +390,23 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             _ => {}
         }
     }
+    if matches!(
+        insn.code(),
+        Code::Nopw
+            | Code::Nopd
+            | Code::Nopq
+            | Code::Nop_rm16
+            | Code::Nop_rm32
+            | Code::Nop_rm64
+            | Code::Pause
+            | Code::Mfence
+            | Code::Lfence
+            | Code::Sfence
+    ) {
+        return Some(DecodedStep::Nop {
+            next_rip: insn.next_ip(),
+        });
+    }
     let operand = match insn.code() {
         Code::Lea_r64_m if insn.memory_displ_size() == 0 => RegisterOperand::ScaledAddress {
             base: gpr_index(insn.memory_base())?,
@@ -372,18 +479,48 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 Code::Sub_rm32_r32 => RegisterArithmetic::Sub32,
                 _ => RegisterArithmetic::Cmp32,
             };
-            RegisterOperand::Arithmetic(operation, dword_gpr_index(insn.op1_register())?)
+            RegisterOperand::Arithmetic(
+                operation,
+                AluSource::Register(dword_gpr_index(insn.op1_register())?),
+            )
         }
         // One REX.W, opcode and register ModRM; no redundant legacy prefixes.
-        Code::Add_rm64_r64 if insn.len() == 3 => {
-            RegisterOperand::Arithmetic(RegisterArithmetic::Add, gpr_index(insn.op1_register())?)
+        Code::Add_rm64_r64 if insn.len() == 3 => RegisterOperand::Arithmetic(
+            RegisterArithmetic::Add,
+            AluSource::Register(gpr_index(insn.op1_register())?),
+        ),
+        Code::Sub_rm64_r64 if insn.len() == 3 => RegisterOperand::Arithmetic(
+            RegisterArithmetic::Sub,
+            AluSource::Register(gpr_index(insn.op1_register())?),
+        ),
+        Code::Cmp_rm64_r64 if insn.len() == 3 => RegisterOperand::Arithmetic(
+            RegisterArithmetic::Cmp,
+            AluSource::Register(gpr_index(insn.op1_register())?),
+        ),
+        Code::Adc_rm32_r32 | Code::Sbb_rm32_r32
+            if matches!(
+                bytes.get(..insn.len())?,
+                [0x11 | 0x19, 0xc0..=0xff] | [0x41 | 0x44 | 0x45, 0x11 | 0x19, 0xc0..=0xff]
+            ) =>
+        {
+            let operation = if insn.code() == Code::Adc_rm32_r32 {
+                RegisterArithmetic::Adc32
+            } else {
+                RegisterArithmetic::Sbb32
+            };
+            RegisterOperand::Arithmetic(
+                operation,
+                AluSource::Register(dword_gpr_index(insn.op1_register())?),
+            )
         }
-        Code::Sub_rm64_r64 if insn.len() == 3 => {
-            RegisterOperand::Arithmetic(RegisterArithmetic::Sub, gpr_index(insn.op1_register())?)
-        }
-        Code::Cmp_rm64_r64 if insn.len() == 3 => {
-            RegisterOperand::Arithmetic(RegisterArithmetic::Cmp, gpr_index(insn.op1_register())?)
-        }
+        Code::Adc_rm64_r64 if insn.len() == 3 => RegisterOperand::Arithmetic(
+            RegisterArithmetic::Adc,
+            AluSource::Register(gpr_index(insn.op1_register())?),
+        ),
+        Code::Sbb_rm64_r64 if insn.len() == 3 => RegisterOperand::Arithmetic(
+            RegisterArithmetic::Sbb,
+            AluSource::Register(gpr_index(insn.op1_register())?),
+        ),
         Code::Test_rm32_r32 | Code::Xor_rm32_r32 | Code::And_rm32_r32 | Code::Or_rm32_r32
             if matches!(
                 bytes.get(..insn.len())?,
@@ -397,7 +534,10 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 Code::And_rm32_r32 => RegisterLogic::And32,
                 _ => RegisterLogic::Or32,
             };
-            RegisterOperand::Logic(operation, dword_gpr_index(insn.op1_register())?)
+            RegisterOperand::Logic(
+                operation,
+                AluSource::Register(dword_gpr_index(insn.op1_register())?),
+            )
         }
         Code::Test_rm64_r64 | Code::Xor_rm64_r64 | Code::And_rm64_r64 | Code::Or_rm64_r64
             if insn.len() == 3
@@ -409,7 +549,10 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 Code::And_rm64_r64 => RegisterLogic::And,
                 _ => RegisterLogic::Or,
             };
-            RegisterOperand::Logic(operation, gpr_index(insn.op1_register())?)
+            RegisterOperand::Logic(
+                operation,
+                AluSource::Register(gpr_index(insn.op1_register())?),
+            )
         }
         Code::Cmovo_r64_rm64
         | Code::Cmovno_r64_rm64
@@ -436,6 +579,36 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             RegisterOperand::MoveCondition {
                 source: gpr_index(insn.op1_register())?,
                 condition: condition_from_nibble(opcode & 0x0f)?,
+                dword: false,
+            }
+        }
+        Code::Cmovo_r32_rm32
+        | Code::Cmovno_r32_rm32
+        | Code::Cmovb_r32_rm32
+        | Code::Cmovae_r32_rm32
+        | Code::Cmove_r32_rm32
+        | Code::Cmovne_r32_rm32
+        | Code::Cmovbe_r32_rm32
+        | Code::Cmova_r32_rm32
+        | Code::Cmovs_r32_rm32
+        | Code::Cmovns_r32_rm32
+        | Code::Cmovp_r32_rm32
+        | Code::Cmovnp_r32_rm32
+        | Code::Cmovl_r32_rm32
+        | Code::Cmovge_r32_rm32
+        | Code::Cmovle_r32_rm32
+        | Code::Cmovg_r32_rm32
+            if matches!(
+                bytes.get(..insn.len())?,
+                [0x0f, 0x40..=0x4f, 0xc0..=0xff]
+                    | [0x41 | 0x44 | 0x45, 0x0f, 0x40..=0x4f, 0xc0..=0xff]
+            ) =>
+        {
+            let opcode = bytes[insn.len() - 2];
+            RegisterOperand::MoveCondition {
+                source: dword_gpr_index(insn.op1_register())?,
+                condition: condition_from_nibble(opcode & 0x0f)?,
+                dword: true,
             }
         }
         Code::Push_r64 | Code::Pop_r64 => {
@@ -537,13 +710,28 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             };
             RegisterOperand::SetCondition { condition }
         }
+        _ if let Some(decoded) = decode_register_integer(&insn, bytes.get(..insn.len())?) => {
+            decoded
+        }
         _ => return None,
     };
     let dst = match &operand {
         RegisterOperand::SetCondition { .. } => low_gpr_index(insn.op0_register())?,
+        RegisterOperand::Convert(
+            ConvertOp::Cwde | ConvertOp::Cdqe | ConvertOp::Cdq | ConvertOp::Cqo,
+        ) => 0,
         RegisterOperand::Copy32(_)
         | RegisterOperand::ZeroExtend8(_)
-        | RegisterOperand::Immediate32(_) => dword_gpr_index(insn.op0_register())?,
+        | RegisterOperand::Immediate32(_)
+        | RegisterOperand::Extend { dword: true, .. }
+        | RegisterOperand::Shift { dword: true, .. }
+        | RegisterOperand::Multiply { dword: true, .. }
+        | RegisterOperand::ByteSwap { dword: true }
+        | RegisterOperand::Unary(_, true)
+        | RegisterOperand::Exchange { dword: true, .. }
+        | RegisterOperand::MoveCondition { dword: true, .. } => {
+            dword_gpr_index(insn.op0_register())?
+        }
         RegisterOperand::Arithmetic(operation, _) if operation.is_dword() => {
             dword_gpr_index(insn.op0_register())?
         }
@@ -557,6 +745,366 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         operand,
         next_rip: insn.next_ip(),
     }))
+}
+
+fn decode_register_integer(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterOperand> {
+    if let Some(operand) = decode_immediate_alu(insn, bytes) {
+        return Some(operand);
+    }
+    if let Some(operand) = decode_unary(insn, bytes) {
+        return Some(operand);
+    }
+    if let Some(operand) = decode_shift(insn, bytes) {
+        return Some(operand);
+    }
+    if let Some(operand) = decode_extend(insn, bytes) {
+        return Some(operand);
+    }
+    if let Some(operand) = decode_multiply(insn, bytes) {
+        return Some(operand);
+    }
+    if let Some(operand) = decode_exchange_or_swap(insn, bytes) {
+        return Some(operand);
+    }
+    match (insn.code(), bytes) {
+        (Code::Cwde, [0x98]) => Some(RegisterOperand::Convert(ConvertOp::Cwde)),
+        (Code::Cdqe, [0x48, 0x98]) => Some(RegisterOperand::Convert(ConvertOp::Cdqe)),
+        (Code::Cdq, [0x99]) => Some(RegisterOperand::Convert(ConvertOp::Cdq)),
+        (Code::Cqo, [0x48, 0x99]) => Some(RegisterOperand::Convert(ConvertOp::Cqo)),
+        _ => None,
+    }
+}
+
+fn decode_immediate_alu(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterOperand> {
+    let body = strip_operand_rex(bytes, false).or_else(|| strip_operand_rex(bytes, true))?;
+    let wide =
+        bytes.len() != body.len() && matches!(bytes.first(), Some(0x48 | 0x49 | 0x4c | 0x4d));
+    let (group, imm, imm_len) = match body {
+        [0x83, modrm @ 0xc0..=0xff, imm] => (*modrm, i64::from(*imm as i8) as u64, 1),
+        [0x81, modrm @ 0xc0..=0xff, a, b, c, d] => {
+            (*modrm, u64::from(u32::from_le_bytes([*a, *b, *c, *d])), 4)
+        }
+        [
+            opcode @ (0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d | 0xa9),
+            rest @ ..,
+        ] if rest.len() == 4 => {
+            let imm = u64::from(u32::from_le_bytes(rest.try_into().ok()?));
+            let group = match opcode {
+                0x05 => 0,
+                0x0d => 1,
+                0x15 => 2,
+                0x1d => 3,
+                0x25 => 4,
+                0x2d => 5,
+                0x35 => 6,
+                0x3d => 7,
+                _ => 8,
+            };
+            let imm = if wide {
+                i64::from(imm as u32 as i32) as u64
+            } else {
+                imm
+            };
+            let rm = if wide {
+                gpr_index(insn.op0_register())?
+            } else {
+                dword_gpr_index(insn.op0_register())?
+            };
+            return immediate_group(group, rm as u8, imm, wide, insn);
+        }
+        [0xf7, modrm @ 0xc0..=0xff, a, b, c, d] if modrm & 0x38 == 0 => {
+            let imm = u64::from(u32::from_le_bytes([*a, *b, *c, *d]));
+            let imm = if wide {
+                i64::from(imm as u32 as i32) as u64
+            } else {
+                imm
+            };
+            return immediate_group(8, modrm & 7, imm, wide, insn);
+        }
+        _ => return None,
+    };
+    if body.len() != 2 + imm_len {
+        return None;
+    }
+    let imm = if wide && imm_len == 4 {
+        i64::from(imm as u32 as i32) as u64
+    } else if !wide && imm_len == 1 {
+        u64::from(imm as u8 as i8 as i32 as u32)
+    } else if wide && imm_len == 1 {
+        imm
+    } else {
+        imm
+    };
+    immediate_group((group >> 3) & 7, group & 7, imm, wide, insn)
+}
+
+fn immediate_group(
+    group: u8,
+    rm: u8,
+    imm: u64,
+    wide: bool,
+    insn: &iced_x86::Instruction,
+) -> Option<RegisterOperand> {
+    let dst = if wide {
+        gpr_index(insn.op0_register())?
+    } else {
+        dword_gpr_index(insn.op0_register())?
+    };
+    if dst != usize::from(rm) {
+        return None;
+    }
+    Some(match (group, wide) {
+        (0, false) => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Add32, AluSource::Immediate(imm))
+        }
+        (0, true) => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Add, AluSource::Immediate(imm))
+        }
+        (1, false) => RegisterOperand::Logic(RegisterLogic::Or32, AluSource::Immediate(imm)),
+        (1, true) => RegisterOperand::Logic(RegisterLogic::Or, AluSource::Immediate(imm)),
+        (2, false) => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Adc32, AluSource::Immediate(imm))
+        }
+        (2, true) => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Adc, AluSource::Immediate(imm))
+        }
+        (3, false) => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Sbb32, AluSource::Immediate(imm))
+        }
+        (3, true) => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Sbb, AluSource::Immediate(imm))
+        }
+        (4, false) => RegisterOperand::Logic(RegisterLogic::And32, AluSource::Immediate(imm)),
+        (4, true) => RegisterOperand::Logic(RegisterLogic::And, AluSource::Immediate(imm)),
+        (5, false) => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Sub32, AluSource::Immediate(imm))
+        }
+        (5, true) => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Sub, AluSource::Immediate(imm))
+        }
+        (6, false) => RegisterOperand::Logic(RegisterLogic::Xor32, AluSource::Immediate(imm)),
+        (6, true) => RegisterOperand::Logic(RegisterLogic::Xor, AluSource::Immediate(imm)),
+        (7, false) => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Cmp32, AluSource::Immediate(imm))
+        }
+        (7, true) => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Cmp, AluSource::Immediate(imm))
+        }
+        (8, false) => RegisterOperand::Logic(RegisterLogic::Test32, AluSource::Immediate(imm)),
+        (8, true) => RegisterOperand::Logic(RegisterLogic::Test, AluSource::Immediate(imm)),
+        _ => return None,
+    })
+}
+
+fn decode_unary(_insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterOperand> {
+    let (wide, body) = operand_body(bytes)?;
+    let op = match body {
+        [0xff, modrm] if modrm & 0xf8 == 0xc0 => UnaryOp::Inc,
+        [0xff, modrm] if modrm & 0xf8 == 0xc8 => UnaryOp::Dec,
+        [0xf7, modrm] if modrm & 0xf8 == 0xd0 => UnaryOp::Not,
+        [0xf7, modrm] if modrm & 0xf8 == 0xd8 => UnaryOp::Neg,
+        _ => return None,
+    };
+    Some(RegisterOperand::Unary(op, !wide))
+}
+
+fn decode_shift(_insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterOperand> {
+    let (wide, body) = operand_body(bytes)?;
+    let (modrm, count) = match body {
+        [0xd1, modrm @ 0xc0..=0xff] => (*modrm, ShiftCount::One),
+        [0xc1, modrm @ 0xc0..=0xff, imm] => (*modrm, ShiftCount::Immediate(*imm)),
+        [0xd3, modrm @ 0xc0..=0xff] => (*modrm, ShiftCount::Cl),
+        _ => return None,
+    };
+    let op = match (modrm >> 3) & 7 {
+        0 => ShiftOp::Rol,
+        1 => ShiftOp::Ror,
+        4 | 6 => ShiftOp::Shl,
+        5 => ShiftOp::Shr,
+        7 => ShiftOp::Sar,
+        _ => return None,
+    };
+    Some(RegisterOperand::Shift {
+        op,
+        count,
+        dword: !wide,
+    })
+}
+
+fn decode_extend(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterOperand> {
+    let (wide, body) = match bytes {
+        [0x48 | 0x49 | 0x4c | 0x4d, rest @ ..] => (true, rest),
+        [0x0f, ..] => (false, bytes),
+        [0x40 | 0x41 | 0x44 | 0x45, 0x0f, ..] => (false, &bytes[1..]),
+        _ => return None,
+    };
+    if let [0x63, modrm] = body
+        && wide
+        && *modrm >= 0xc0
+        && insn.code() == Code::Movsxd_r64_rm32
+    {
+        let source = dword_gpr_index(insn.op1_register())?;
+        return Some(RegisterOperand::Extend {
+            op: ExtendOp::Sign32,
+            source,
+            dword: false,
+        });
+    }
+    let [0x0f, opcode, modrm] = body else {
+        return None;
+    };
+    if *modrm < 0xc0 {
+        return None;
+    }
+    let op = match *opcode {
+        0xb6 => ExtendOp::Zero8,
+        0xb7 => ExtendOp::Zero16,
+        0xbe => ExtendOp::Sign8,
+        0xbf => ExtendOp::Sign16,
+        _ => return None,
+    };
+    // The original MOVZX r32,r8 path keeps its own leaf.
+    if !wide && matches!(op, ExtendOp::Zero8) {
+        return None;
+    }
+    if matches!(op, ExtendOp::Zero8 | ExtendOp::Sign8) {
+        canonical_byte_source(bytes)?;
+    }
+    let source = if matches!(op, ExtendOp::Zero16 | ExtendOp::Sign16) {
+        word_gpr_index(insn.op1_register())?
+    } else {
+        low_gpr_index(insn.op1_register())?
+    };
+    Some(RegisterOperand::Extend {
+        op,
+        source,
+        dword: !wide,
+    })
+}
+
+fn decode_multiply(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterOperand> {
+    let (wide, body) = operand_body(bytes)?;
+    match body {
+        [0x0f, 0xaf, modrm] if *modrm >= 0xc0 => Some(RegisterOperand::Multiply {
+            source: if wide {
+                gpr_index(insn.op1_register())?
+            } else {
+                dword_gpr_index(insn.op1_register())?
+            },
+            immediate: None,
+            dword: !wide,
+        }),
+        [0x6b, modrm, imm] if *modrm >= 0xc0 => Some(RegisterOperand::Multiply {
+            source: if wide {
+                gpr_index(insn.op1_register())?
+            } else {
+                dword_gpr_index(insn.op1_register())?
+            },
+            immediate: Some(i64::from(*imm as i8) as u64),
+            dword: !wide,
+        }),
+        [0x69, modrm, a, b, c, d] if *modrm >= 0xc0 => {
+            let imm = u32::from_le_bytes([*a, *b, *c, *d]);
+            Some(RegisterOperand::Multiply {
+                source: if wide {
+                    gpr_index(insn.op1_register())?
+                } else {
+                    dword_gpr_index(insn.op1_register())?
+                },
+                immediate: Some(if wide {
+                    i64::from(imm as i32) as u64
+                } else {
+                    u64::from(imm)
+                }),
+                dword: !wide,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn decode_exchange_or_swap(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<RegisterOperand> {
+    if matches!(
+        bytes,
+        [0x0f, 0xc8..=0xcf] | [0x41, 0x0f, 0xc8..=0xcf] | [0x48 | 0x49, 0x0f, 0xc8..=0xcf]
+    ) {
+        let wide = matches!(bytes.first(), Some(0x48 | 0x49));
+        return Some(RegisterOperand::ByteSwap { dword: !wide });
+    }
+    let (wide, body) = operand_body(bytes)?;
+    match body {
+        [0x87, modrm] if *modrm >= 0xc0 => {
+            let source = if wide {
+                gpr_index(insn.op1_register())?
+            } else {
+                dword_gpr_index(insn.op1_register())?
+            };
+            Some(RegisterOperand::Exchange {
+                source,
+                dword: !wide,
+            })
+        }
+        [0x90..=0x97] if insn.code() != Code::Nopw && insn.code() != Code::Nopd => {
+            let source = if wide {
+                gpr_index(insn.op1_register())?
+            } else {
+                dword_gpr_index(insn.op1_register())?
+            };
+            Some(RegisterOperand::Exchange {
+                source,
+                dword: !wide,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn operand_body(bytes: &[u8]) -> Option<(bool, &[u8])> {
+    match bytes {
+        [0x48 | 0x49 | 0x4c | 0x4d, rest @ ..] => Some((true, rest)),
+        [0x41 | 0x44 | 0x45, rest @ ..] => Some((false, rest)),
+        [first, ..] if *first != 0x40 && (*first < 0x40 || *first > 0x4f) => Some((false, bytes)),
+        _ => None,
+    }
+}
+
+fn strip_operand_rex(bytes: &[u8], wide: bool) -> Option<&[u8]> {
+    if wide {
+        match bytes {
+            [0x48 | 0x49 | 0x4c | 0x4d, rest @ ..] => Some(rest),
+            _ => None,
+        }
+    } else {
+        match bytes {
+            [0x41 | 0x44 | 0x45, rest @ ..] => Some(rest),
+            [first, ..] if *first != 0x40 && (*first < 0x40 || *first > 0x4f) => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
+fn canonical_byte_source(bytes: &[u8]) -> Option<()> {
+    let modrm = *bytes.last()?;
+    let rex = bytes
+        .iter()
+        .copied()
+        .find(|byte| (0x40..=0x4f).contains(byte));
+    if rex.is_some_and(|byte| byte & 0x2 != 0) {
+        return None;
+    }
+    match (rex, modrm & 7) {
+        (None, 4..=7) => None,                        // AH/CH/DH/BH
+        (Some(0x40 | 0x44), 0..=3) => None,           // redundant REX on AL/CL/DL/BL
+        (Some(rex), 4..=7) if rex & 0x1 != 0 => None, // SPL or high source with REX.B
+        _ => Some(()),
+    }
+}
+
+fn word_gpr_index(register: Register) -> Option<usize> {
+    if !register.is_gpr16() || register == Register::SP {
+        return None;
+    }
+    gpr_index(register.full_register())
 }
 
 fn canonical_movzx8(bytes: &[u8]) -> bool {
