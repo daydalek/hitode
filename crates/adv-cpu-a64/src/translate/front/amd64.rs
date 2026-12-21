@@ -71,12 +71,11 @@ pub(crate) enum RegisterOperand {
     Arithmetic(RegisterArithmetic, usize),
     Logic(RegisterLogic, usize),
     SetCondition {
-        flag: ConditionFlag,
-        invert: bool,
+        condition: Condition,
     },
-    MoveZero {
+    MoveCondition {
         source: usize,
-        invert: bool,
+        condition: Condition,
     },
 }
 
@@ -92,6 +91,7 @@ pub(crate) enum ConditionFlag {
     Carry,
     Sign,
     Overflow,
+    Parity,
 }
 
 pub(crate) enum QwordTransfer {
@@ -100,23 +100,75 @@ pub(crate) enum QwordTransfer {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum JumpPredicate {
+pub(crate) enum Condition {
     Flag {
         flag: ConditionFlag,
         invert: bool,
     },
-    /// JA when `invert` is false, and JBE when it is true.
+    /// Above when `invert` is false, and below-or-equal when it is true.
     Above {
         invert: bool,
     },
-    /// JL when `invert` is false, and JGE when it is true.
+    /// Less when `invert` is false, and greater-or-equal when it is true.
     Less {
         invert: bool,
     },
-    /// JG when `invert` is false, and JLE when it is true.
+    /// Greater when `invert` is false, and less-or-equal when it is true.
     Greater {
         invert: bool,
     },
+}
+
+pub(crate) fn condition_from_nibble(nibble: u8) -> Option<Condition> {
+    Some(match nibble {
+        0x0 => Condition::Flag {
+            flag: ConditionFlag::Overflow,
+            invert: false,
+        },
+        0x1 => Condition::Flag {
+            flag: ConditionFlag::Overflow,
+            invert: true,
+        },
+        0x2 => Condition::Flag {
+            flag: ConditionFlag::Carry,
+            invert: false,
+        },
+        0x3 => Condition::Flag {
+            flag: ConditionFlag::Carry,
+            invert: true,
+        },
+        0x4 => Condition::Flag {
+            flag: ConditionFlag::Zero,
+            invert: false,
+        },
+        0x5 => Condition::Flag {
+            flag: ConditionFlag::Zero,
+            invert: true,
+        },
+        0x6 => Condition::Above { invert: true },
+        0x7 => Condition::Above { invert: false },
+        0x8 => Condition::Flag {
+            flag: ConditionFlag::Sign,
+            invert: false,
+        },
+        0x9 => Condition::Flag {
+            flag: ConditionFlag::Sign,
+            invert: true,
+        },
+        0xa => Condition::Flag {
+            flag: ConditionFlag::Parity,
+            invert: false,
+        },
+        0xb => Condition::Flag {
+            flag: ConditionFlag::Parity,
+            invert: true,
+        },
+        0xc => Condition::Less { invert: false },
+        0xd => Condition::Less { invert: true },
+        0xe => Condition::Greater { invert: true },
+        0xf => Condition::Greater { invert: false },
+        _ => return None,
+    })
 }
 
 pub(crate) enum DecodedStep {
@@ -152,7 +204,7 @@ pub(crate) enum DecodedStep {
         next_rip: u64,
     },
     JumpCondition {
-        predicate: JumpPredicate,
+        condition: Condition,
         target: u64,
         next_rip: u64,
     },
@@ -359,13 +411,31 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             };
             RegisterOperand::Logic(operation, gpr_index(insn.op1_register())?)
         }
-        Code::Cmove_r64_rm64 | Code::Cmovne_r64_rm64
+        Code::Cmovo_r64_rm64
+        | Code::Cmovno_r64_rm64
+        | Code::Cmovb_r64_rm64
+        | Code::Cmovae_r64_rm64
+        | Code::Cmove_r64_rm64
+        | Code::Cmovne_r64_rm64
+        | Code::Cmovbe_r64_rm64
+        | Code::Cmova_r64_rm64
+        | Code::Cmovs_r64_rm64
+        | Code::Cmovns_r64_rm64
+        | Code::Cmovp_r64_rm64
+        | Code::Cmovnp_r64_rm64
+        | Code::Cmovl_r64_rm64
+        | Code::Cmovge_r64_rm64
+        | Code::Cmovle_r64_rm64
+        | Code::Cmovg_r64_rm64
             if insn.len() == 4
                 && matches!(bytes.first().copied(), Some(0x48 | 0x49 | 0x4c | 0x4d)) =>
         {
-            RegisterOperand::MoveZero {
+            let [_, 0x0f, opcode @ 0x40..=0x4f, _] = bytes.get(..insn.len())? else {
+                return None;
+            };
+            RegisterOperand::MoveCondition {
                 source: gpr_index(insn.op1_register())?,
-                invert: insn.code() == Code::Cmovne_r64_rm64,
+                condition: condition_from_nibble(opcode & 0x0f)?,
             }
         }
         Code::Push_r64 | Code::Pop_r64 => {
@@ -403,67 +473,73 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 next_rip: insn.next_ip(),
             });
         }
-        Code::Je_rel8_64
-        | Code::Jne_rel8_64
-        | Code::Je_rel32_64
-        | Code::Jne_rel32_64
+        Code::Jo_rel8_64
+        | Code::Jno_rel8_64
         | Code::Jb_rel8_64
         | Code::Jae_rel8_64
-        | Code::Jb_rel32_64
-        | Code::Jae_rel32_64
-        | Code::Ja_rel8_64
+        | Code::Je_rel8_64
+        | Code::Jne_rel8_64
         | Code::Jbe_rel8_64
-        | Code::Ja_rel32_64
-        | Code::Jbe_rel32_64
+        | Code::Ja_rel8_64
+        | Code::Js_rel8_64
+        | Code::Jns_rel8_64
+        | Code::Jp_rel8_64
+        | Code::Jnp_rel8_64
         | Code::Jl_rel8_64
         | Code::Jge_rel8_64
+        | Code::Jle_rel8_64
+        | Code::Jg_rel8_64
+        | Code::Jo_rel32_64
+        | Code::Jno_rel32_64
+        | Code::Jb_rel32_64
+        | Code::Jae_rel32_64
+        | Code::Je_rel32_64
+        | Code::Jne_rel32_64
+        | Code::Jbe_rel32_64
+        | Code::Ja_rel32_64
+        | Code::Js_rel32_64
+        | Code::Jns_rel32_64
+        | Code::Jp_rel32_64
+        | Code::Jnp_rel32_64
         | Code::Jl_rel32_64
         | Code::Jge_rel32_64
-        | Code::Jg_rel8_64
-        | Code::Jle_rel8_64
-        | Code::Jg_rel32_64
-        | Code::Jle_rel32_64 => {
-            let predicate = match bytes.get(..insn.len())? {
-                [0x74, _] | [0x0f, 0x84, _, _, _, _] => JumpPredicate::Flag {
-                    flag: ConditionFlag::Zero,
-                    invert: false,
-                },
-                [0x75, _] | [0x0f, 0x85, _, _, _, _] => JumpPredicate::Flag {
-                    flag: ConditionFlag::Zero,
-                    invert: true,
-                },
-                [0x72, _] | [0x0f, 0x82, _, _, _, _] => JumpPredicate::Flag {
-                    flag: ConditionFlag::Carry,
-                    invert: false,
-                },
-                [0x73, _] | [0x0f, 0x83, _, _, _, _] => JumpPredicate::Flag {
-                    flag: ConditionFlag::Carry,
-                    invert: true,
-                },
-                [0x77, _] | [0x0f, 0x87, _, _, _, _] => JumpPredicate::Above { invert: false },
-                [0x76, _] | [0x0f, 0x86, _, _, _, _] => JumpPredicate::Above { invert: true },
-                [0x7c, _] | [0x0f, 0x8c, _, _, _, _] => JumpPredicate::Less { invert: false },
-                [0x7d, _] | [0x0f, 0x8d, _, _, _, _] => JumpPredicate::Less { invert: true },
-                [0x7f, _] | [0x0f, 0x8f, _, _, _, _] => JumpPredicate::Greater { invert: false },
-                [0x7e, _] | [0x0f, 0x8e, _, _, _, _] => JumpPredicate::Greater { invert: true },
+        | Code::Jle_rel32_64
+        | Code::Jg_rel32_64 => {
+            let nibble = match bytes.get(..insn.len())? {
+                [opcode @ 0x70..=0x7f, _] => opcode & 0x0f,
+                [0x0f, opcode @ 0x80..=0x8f, _, _, _, _] => opcode & 0x0f,
                 _ => return None,
             };
             return Some(DecodedStep::JumpCondition {
-                predicate,
+                condition: condition_from_nibble(nibble)?,
                 target: insn.near_branch_target(),
                 next_rip: insn.next_ip(),
             });
         }
-        Code::Sete_rm8 | Code::Setne_rm8 if canonical_setcc(bytes.get(..insn.len())?) => {
+        Code::Seto_rm8
+        | Code::Setno_rm8
+        | Code::Setb_rm8
+        | Code::Setae_rm8
+        | Code::Sete_rm8
+        | Code::Setne_rm8
+        | Code::Setbe_rm8
+        | Code::Seta_rm8
+        | Code::Sets_rm8
+        | Code::Setns_rm8
+        | Code::Setp_rm8
+        | Code::Setnp_rm8
+        | Code::Setl_rm8
+        | Code::Setge_rm8
+        | Code::Setle_rm8
+        | Code::Setg_rm8
+            if canonical_setcc(bytes.get(..insn.len())?) =>
+        {
+            let opcode = match bytes.get(..insn.len())? {
+                [0x0f, opcode, _] | [0x40 | 0x41, 0x0f, opcode, _] => *opcode,
+                _ => return None,
+            };
             RegisterOperand::SetCondition {
-                flag: ConditionFlag::Zero,
-                invert: insn.code() == Code::Setne_rm8,
-            }
-        }
-        Code::Setb_rm8 | Code::Setae_rm8 if canonical_setcc(bytes.get(..insn.len())?) => {
-            RegisterOperand::SetCondition {
-                flag: ConditionFlag::Carry,
-                invert: insn.code() == Code::Setae_rm8,
+                condition: condition_from_nibble(opcode & 0x0f)?,
             }
         }
         _ => return None,

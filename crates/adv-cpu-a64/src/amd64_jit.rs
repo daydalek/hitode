@@ -9,7 +9,7 @@ use crate::{
     cache::CodeCache,
     encode::{self, Cond, Reg, Shift, Size},
     translate::front::amd64::{
-        ConditionFlag, DecodedStep, JumpPredicate, PackedLogic, QwordTransfer, RegisterArithmetic,
+        Condition, ConditionFlag, DecodedStep, PackedLogic, QwordTransfer, RegisterArithmetic,
         RegisterLogic, RegisterOperand, decode_step,
     },
 };
@@ -27,7 +27,7 @@ pub struct RegisterJit {
     sub_entry: Option<usize>,
     sub32_entry: Option<usize>,
     logic_entries: [Option<usize>; RegisterLogic::LEAF_COUNT],
-    condition_entries: [Option<usize>; 4],
+    condition_entries: [Option<usize>; 5],
     select_entry: Option<usize>,
     move_single_entry: Option<usize>,
     packed_and_not_entry: Option<usize>,
@@ -126,7 +126,7 @@ impl RegisterJit {
             sub_entry: None,
             sub32_entry: None,
             logic_entries: [None; RegisterLogic::LEAF_COUNT],
-            condition_entries: [None; 4],
+            condition_entries: [None; 5],
             select_entry: None,
             move_single_entry: None,
             packed_and_not_entry: None,
@@ -268,39 +268,12 @@ impl RegisterJit {
                 return Ok(StepOutcome::Native);
             }
             Some(DecodedStep::JumpCondition {
-                predicate,
+                condition,
                 target,
                 next_rip,
             }) => {
                 // spec: A64-ISA-13
-                let taken = match predicate {
-                    JumpPredicate::Flag { flag, invert } => {
-                        self.flag_condition(flag, state.rflags, invert)? != 0
-                    }
-                    JumpPredicate::Above { invert } => {
-                        let carry =
-                            self.flag_condition(ConditionFlag::Carry, state.rflags, false)? != 0;
-                        let zero =
-                            self.flag_condition(ConditionFlag::Zero, state.rflags, false)? != 0;
-                        (!carry && !zero) ^ invert
-                    }
-                    JumpPredicate::Less { invert } => {
-                        let sign =
-                            self.flag_condition(ConditionFlag::Sign, state.rflags, false)? != 0;
-                        let overflow =
-                            self.flag_condition(ConditionFlag::Overflow, state.rflags, false)? != 0;
-                        (sign != overflow) ^ invert
-                    }
-                    JumpPredicate::Greater { invert } => {
-                        let zero =
-                            self.flag_condition(ConditionFlag::Zero, state.rflags, false)? != 0;
-                        let sign =
-                            self.flag_condition(ConditionFlag::Sign, state.rflags, false)? != 0;
-                        let overflow =
-                            self.flag_condition(ConditionFlag::Overflow, state.rflags, false)? != 0;
-                        (!zero && sign == overflow) ^ invert
-                    }
-                };
+                let taken = self.condition_holds(condition, state.rflags)?;
                 let next = if taken {
                     check_target(target).map_err(|error| format!("{error:?}"))?;
                     target
@@ -336,12 +309,14 @@ impl RegisterJit {
             RegisterOperand::Copy32(source) => Some(self.copy(Size::W, state.regs[source])?),
             RegisterOperand::Copy64(source) => Some(self.copy(Size::X, state.regs[source])?),
             RegisterOperand::ZeroExtend8(source) => Some(self.zero_extend8(state.regs[source])?),
-            RegisterOperand::SetCondition { flag, invert } => {
-                let bit = self.flag_condition(flag, state.rflags, invert)?;
+            RegisterOperand::SetCondition { condition } => {
+                // spec: A64-ISA-12
+                let bit = u64::from(self.condition_holds(condition, state.rflags)?);
                 Some((state.regs[op.dst] & !0xff) | bit)
             }
-            RegisterOperand::MoveZero { source, invert } => {
-                let bit = self.flag_condition(ConditionFlag::Zero, state.rflags, invert)?;
+            RegisterOperand::MoveCondition { source, condition } => {
+                // spec: A64-ISA-14
+                let bit = u64::from(self.condition_holds(condition, state.rflags)?);
                 Some(self.select(state.regs[op.dst], state.regs[source], bit)?)
             }
             RegisterOperand::Logic(operation, source) => {
@@ -488,6 +463,29 @@ impl RegisterJit {
         Ok(address)
     }
 
+    // spec: A64-ISA-12 A64-ISA-13 A64-ISA-14
+    fn condition_holds(&mut self, condition: Condition, flags: u64) -> Result<bool, String> {
+        Ok(match condition {
+            Condition::Flag { flag, invert } => self.flag_condition(flag, flags, invert)? != 0,
+            Condition::Above { invert } => {
+                let carry = self.flag_condition(ConditionFlag::Carry, flags, false)? != 0;
+                let zero = self.flag_condition(ConditionFlag::Zero, flags, false)? != 0;
+                (!carry && !zero) ^ invert
+            }
+            Condition::Less { invert } => {
+                let sign = self.flag_condition(ConditionFlag::Sign, flags, false)? != 0;
+                let overflow = self.flag_condition(ConditionFlag::Overflow, flags, false)? != 0;
+                (sign != overflow) ^ invert
+            }
+            Condition::Greater { invert } => {
+                let zero = self.flag_condition(ConditionFlag::Zero, flags, false)? != 0;
+                let sign = self.flag_condition(ConditionFlag::Sign, flags, false)? != 0;
+                let overflow = self.flag_condition(ConditionFlag::Overflow, flags, false)? != 0;
+                (!zero && sign == overflow) ^ invert
+            }
+        })
+    }
+
     // spec: A64-ISA-12 A64-ISA-13
     fn flag_condition(
         &mut self,
@@ -504,6 +502,7 @@ impl RegisterJit {
                 ConditionFlag::Carry => 0,
                 ConditionFlag::Sign => 7,
                 ConditionFlag::Overflow => 11,
+                ConditionFlag::Parity => 2,
             };
             let x0 = Reg::new(0);
             let mut asm = Asm::new();
@@ -1182,6 +1181,13 @@ mod tests {
             &[0x66, 0x0f, 0x8e, 0, 0, 0, 0], // operand-size JLE rel32
             &[0x7f],                         // incomplete JG rel8
             &[0x0f, 0x8e, 0, 0, 0],          // incomplete JLE rel32
+            &[0x40, 0x70, 0],                // prefixed JO rel8
+            &[0x66, 0x78, 0],                // operand-size JS rel8
+            &[0x40, 0x7a, 0],                // prefixed JP rel8
+            &[0x40, 0x0f, 0x80, 0, 0, 0, 0], // prefixed JO rel32
+            &[0x66, 0x0f, 0x88, 0, 0, 0, 0], // operand-size JS rel32
+            &[0x70],                         // incomplete JO rel8
+            &[0x0f, 0x8a, 0, 0, 0],          // incomplete JP rel32
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap());
             assert_eq!(state, before);
@@ -1484,6 +1490,55 @@ mod tests {
             }
         }
         assert_eq!(jit.cache.used(), published);
+    }
+
+    // spec: A64-ISA-12 A64-ISA-13 A64-ISA-14
+    #[test]
+    fn native_conditions_match_scalar_for_jumps_sets_and_moves() {
+        let mut jit = RegisterJit::new().unwrap();
+        for nibble in 0..16u8 {
+            for flags in 0..32u64 {
+                let rflags = (flags & 1)
+                    | ((flags & 2) << 1)
+                    | ((flags & 4) << 4)
+                    | ((flags & 8) << 4)
+                    | ((flags & 16) << 7);
+                for bytes in [
+                    vec![0x70 + nibble, 13],
+                    {
+                        let mut wide = vec![0x0f, 0x80 + nibble];
+                        wide.extend_from_slice(&(-17i32).to_le_bytes());
+                        wide
+                    },
+                    vec![0x0f, 0x90 + nibble, 0xc0],
+                    vec![0x48, 0x0f, 0x40 + nibble, 0xc1],
+                ] {
+                    let mut state = ScalarState::new(0x1_2345_1000);
+                    state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64);
+                    state.rflags = (0x893 & !0x8c5) | rflags;
+                    state.xmm[0] = [0x5a; 16];
+                    state.mxcsr = 0x2041;
+                    let mut scalar = state.clone();
+                    scalar.step_scalar(&bytes).unwrap();
+                    assert!(jit.step(&mut state, &bytes).unwrap());
+                    assert_eq!(state, scalar);
+                }
+            }
+        }
+        let mut state = ScalarState::new(0x7fff_ffff_fff7);
+        state.rflags |= 4; // PF set, so JP is taken into the noncanonical gap
+        let bytes = {
+            let mut wide = vec![0x0f, 0x8a];
+            wide.extend_from_slice(&0x4567i32.to_le_bytes());
+            wide
+        };
+        let mut scalar = state.clone();
+        let error = scalar.step_scalar(&bytes).unwrap_err();
+        assert_eq!(
+            jit.step(&mut state, &bytes).unwrap_err(),
+            format!("{error:?}")
+        );
+        assert_eq!(state.rip, 0x7fff_ffff_fff7);
     }
 
     // spec: A64-ISA-13 A64-ISA-18
@@ -2797,11 +2852,12 @@ mod tests {
             &[0x0f, 0x92, 0xc4],                       // setb ah
             &[0x40, 0x0f, 0x93, 0xc4],                 // setae spl
             &[0x42, 0x0f, 0x92, 0xc0],                 // redundant REX.X on setb al
-            &[0x0f, 0x9c, 0xc0],                       // setl al
+            &[0x0f, 0x90, 0xc4],                       // seto ah
+            &[0x66, 0x0f, 0x9a, 0xc0],                 // redundant prefix on setp al
             &[0x0f, 0x44, 0xc1],                       // cmove eax, ecx
             &[0x48, 0x0f, 0x44, 0xe1],                 // cmove rsp, rcx
             &[0x48, 0x0f, 0x44, 0xc4],                 // cmove rax, rsp
-            &[0x48, 0x0f, 0x42, 0xc1],                 // cmovb rax, rcx
+            &[0x0f, 0x42, 0xc1],                       // cmovb eax, ecx
             &[0x4a, 0x0f, 0x44, 0xc1],                 // redundant REX.X on cmove rax, rcx
         ] {
             let mut reference = before.clone();
