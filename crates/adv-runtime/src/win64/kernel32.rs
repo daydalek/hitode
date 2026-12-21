@@ -2,6 +2,7 @@
 //! console executables. Unsupported symbols are rejected at import binding.
 
 mod crt;
+mod crt_extra;
 mod crt_fmt;
 mod fs;
 mod fs_path;
@@ -366,6 +367,45 @@ pub(super) enum Thunk {
     CrtAbort,
     CrtCexit,
     CrtCExit,
+    CrtSscanf,
+    CrtVsscanf,
+    CrtStdioCommonVsscanf,
+    CrtStrtod,
+    CrtStrtof,
+    CrtAtof,
+    CrtQsort,
+    CrtBsearch,
+    CrtTime64,
+    CrtTime32,
+    CrtClock,
+    CrtGmtime64S,
+    CrtLocaltime64S,
+    CrtGetenv,
+    CrtPutenvS,
+    CrtIsalpha,
+    CrtIsdigit,
+    CrtIsalnum,
+    CrtIsspace,
+    CrtIsupper,
+    CrtIslower,
+    CrtIsxdigit,
+    CrtIsprint,
+    CrtIscntrl,
+    CrtIspunct,
+    CrtIsgraph,
+    CrtTolower,
+    CrtToupper,
+    CrtStricmp,
+    CrtStrnicmp,
+    CrtStrdup,
+    CrtWcscpy,
+    CrtWcsncpy,
+    CrtWcscat,
+    CrtWcschr,
+    CrtWcsrchr,
+    CrtWcsncmp,
+    CrtWcsstr,
+    CrtWcsdup,
 }
 
 pub(super) enum ThunkOutcome {
@@ -400,6 +440,19 @@ pub(super) enum ThunkOutcome {
         stop_on_nonzero: bool,
         exit_after: Option<u32>,
     },
+    Qsort {
+        base: u64,
+        nmemb: u64,
+        size: u64,
+        compar: u64,
+    },
+    Bsearch {
+        key: u64,
+        base: u64,
+        nmemb: u64,
+        size: u64,
+        compar: u64,
+    },
 }
 
 impl Thunk {
@@ -419,6 +472,9 @@ impl Thunk {
                 "strchr" => Self::CrtStrchr,
                 "strrchr" => Self::CrtStrrchr,
                 "strstr" => Self::CrtStrstr,
+                "wcschr" => Self::CrtWcschr,
+                "wcsrchr" => Self::CrtWcsrchr,
+                "wcsstr" => Self::CrtWcsstr,
                 _ => return None,
             });
         }
@@ -517,6 +573,45 @@ impl Thunk {
                 "abort" => Self::CrtAbort,
                 "_cexit" => Self::CrtCexit,
                 "_c_exit" => Self::CrtCExit,
+                "sscanf" => Self::CrtSscanf,
+                "vsscanf" => Self::CrtVsscanf,
+                "__stdio_common_vsscanf" => Self::CrtStdioCommonVsscanf,
+                "strtod" => Self::CrtStrtod,
+                "strtof" => Self::CrtStrtof,
+                "atof" => Self::CrtAtof,
+                "qsort" => Self::CrtQsort,
+                "bsearch" => Self::CrtBsearch,
+                "_time64" | "time" => Self::CrtTime64,
+                "_time32" => Self::CrtTime32,
+                "clock" => Self::CrtClock,
+                "_gmtime64_s" => Self::CrtGmtime64S,
+                "_localtime64_s" => Self::CrtLocaltime64S,
+                "getenv" => Self::CrtGetenv,
+                "_putenv_s" => Self::CrtPutenvS,
+                "isalpha" => Self::CrtIsalpha,
+                "isdigit" => Self::CrtIsdigit,
+                "isalnum" => Self::CrtIsalnum,
+                "isspace" => Self::CrtIsspace,
+                "isupper" => Self::CrtIsupper,
+                "islower" => Self::CrtIslower,
+                "isxdigit" => Self::CrtIsxdigit,
+                "isprint" => Self::CrtIsprint,
+                "iscntrl" => Self::CrtIscntrl,
+                "ispunct" => Self::CrtIspunct,
+                "isgraph" => Self::CrtIsgraph,
+                "tolower" => Self::CrtTolower,
+                "toupper" => Self::CrtToupper,
+                "_stricmp" | "strcasecmp" => Self::CrtStricmp,
+                "_strnicmp" | "strncasecmp" => Self::CrtStrnicmp,
+                "_strdup" | "strdup" => Self::CrtStrdup,
+                "wcscpy" => Self::CrtWcscpy,
+                "wcsncpy" => Self::CrtWcsncpy,
+                "wcscat" => Self::CrtWcscat,
+                "wcschr" => Self::CrtWcschr,
+                "wcsrchr" => Self::CrtWcsrchr,
+                "wcsncmp" => Self::CrtWcsncmp,
+                "wcsstr" => Self::CrtWcsstr,
+                "_wcsdup" | "wcsdup" => Self::CrtWcsdup,
                 _ => return None,
             });
         }
@@ -848,6 +943,7 @@ pub(super) struct Kernel32Host {
     crt_fmode: u32,
     crt_stdin_eof: bool,
     crt_streams: HashMap<u64, crt::CrtStream>,
+    crt_env_cache: HashMap<String, (String, u64)>,
     atexit_handlers: Vec<u64>,
     onexit_tables: HashMap<u64, Vec<u64>>,
     started: Instant,
@@ -914,6 +1010,7 @@ impl Kernel32Host {
             crt_fmode: 0x4000,
             crt_stdin_eof: false,
             crt_streams: HashMap::new(),
+            crt_env_cache: HashMap::new(),
             atexit_handlers: Vec::new(),
             onexit_tables: HashMap::new(),
             started,
@@ -1695,6 +1792,89 @@ impl Kernel32Host {
                     exit_after: None,
                 });
             }
+            Thunk::CrtSscanf => self.crt_sscanf(
+                memory,
+                a1,
+                a2,
+                crt_fmt::ArgSource::inline([a1, a2, a3, a4], 2, old_rsp),
+            )?,
+            Thunk::CrtVsscanf => {
+                self.crt_sscanf(memory, a1, a2, crt_fmt::ArgSource::va_list(a3))?
+            }
+            Thunk::CrtStdioCommonVsscanf => {
+                let va_list = read_u64(memory, old_rsp.wrapping_add(0x30))?;
+                self.crt_stdio_common_vsscanf(memory, a2, a3, a4, va_list)?
+            }
+            Thunk::CrtStrtod => {
+                let val = self.crt_strtod(memory, a1, a2)?;
+                state.xmm[0] = [0; 16];
+                state.xmm[0][..8].copy_from_slice(&val.to_bits().to_le_bytes());
+                0
+            }
+            Thunk::CrtAtof => {
+                let val = self.crt_strtod(memory, a1, 0)?;
+                state.xmm[0] = [0; 16];
+                state.xmm[0][..8].copy_from_slice(&val.to_bits().to_le_bytes());
+                0
+            }
+            Thunk::CrtStrtof => {
+                let val = self.crt_strtof(memory, a1, a2)?;
+                state.xmm[0] = [0; 16];
+                state.xmm[0][..4].copy_from_slice(&val.to_bits().to_le_bytes());
+                0
+            }
+            Thunk::CrtQsort => {
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::Qsort {
+                    base: a1,
+                    nmemb: a2,
+                    size: a3,
+                    compar: a4,
+                });
+            }
+            Thunk::CrtBsearch => {
+                let compar = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::Bsearch {
+                    key: a1,
+                    base: a2,
+                    nmemb: a3,
+                    size: a4,
+                    compar,
+                });
+            }
+            Thunk::CrtTime64 => self.crt_time64(memory, a1, false)?,
+            Thunk::CrtTime32 => self.crt_time64(memory, a1, true)?,
+            Thunk::CrtClock => self.crt_clock(),
+            Thunk::CrtGmtime64S | Thunk::CrtLocaltime64S => self.crt_gmtime64_s(memory, a1, a2)?,
+            Thunk::CrtGetenv => self.crt_getenv(memory, a1)?,
+            Thunk::CrtPutenvS => self.crt_putenv_s(memory, a1, a2)?,
+            Thunk::CrtIsalpha
+            | Thunk::CrtIsdigit
+            | Thunk::CrtIsalnum
+            | Thunk::CrtIsspace
+            | Thunk::CrtIsupper
+            | Thunk::CrtIslower
+            | Thunk::CrtIsxdigit
+            | Thunk::CrtIsprint
+            | Thunk::CrtIscntrl
+            | Thunk::CrtIspunct
+            | Thunk::CrtIsgraph
+            | Thunk::CrtTolower
+            | Thunk::CrtToupper => crt_extra::crt_ctype(thunk, a1 as i32),
+            Thunk::CrtStricmp => self.crt_stricmp(memory, a1, a2, usize::MAX)?,
+            Thunk::CrtStrnicmp => self.crt_stricmp(memory, a1, a2, a3 as usize)?,
+            Thunk::CrtStrdup => self.crt_strdup(memory, a1)?,
+            Thunk::CrtWcscpy => self.crt_wcscpy(memory, a1, a2)?,
+            Thunk::CrtWcsncpy => self.crt_wcsncpy(memory, a1, a2, a3)?,
+            Thunk::CrtWcscat => self.crt_wcscat(memory, a1, a2)?,
+            Thunk::CrtWcschr => self.crt_wcschr(memory, a1, a2 as u32, false)?,
+            Thunk::CrtWcsrchr => self.crt_wcschr(memory, a1, a2 as u32, true)?,
+            Thunk::CrtWcsncmp => self.crt_wcsncmp(memory, a1, a2, a3 as usize)?,
+            Thunk::CrtWcsstr => self.crt_wcsstr(memory, a1, a2)?,
+            Thunk::CrtWcsdup => self.crt_wcsdup(memory, a1)?,
         };
 
         state.regs[0] = ret_val;

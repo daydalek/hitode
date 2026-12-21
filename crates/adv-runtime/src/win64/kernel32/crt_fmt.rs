@@ -32,7 +32,7 @@ impl ArgSource {
         Self::VaList { ptr, index: 0 }
     }
 
-    fn next_u64(&mut self, memory: &GuestAddressSpace) -> io::Result<u64> {
+    pub(super) fn next_u64(&mut self, memory: &GuestAddressSpace) -> io::Result<u64> {
         match self {
             Self::Inline {
                 regs,

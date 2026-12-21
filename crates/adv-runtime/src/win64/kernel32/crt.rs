@@ -28,8 +28,8 @@ const CRT_EBADF: u32 = 9;
 const CRT_ENOMEM: u32 = 12;
 const CRT_EACCES: u32 = 13;
 const CRT_EEXIST: u32 = 17;
-const CRT_EINVAL: u32 = 22;
-const CRT_ERANGE: u32 = 34;
+pub(super) const CRT_EINVAL: u32 = 22;
+pub(super) const CRT_ERANGE: u32 = 34;
 
 pub(super) struct CrtStream {
     file: File,
@@ -77,7 +77,11 @@ impl Kernel32Host {
         Ok(self.ensure_crt_state(memory)? + CRT_OFF_ERRNO)
     }
 
-    fn set_crt_errno(&mut self, memory: &mut GuestAddressSpace, code: u32) -> io::Result<()> {
+    pub(super) fn set_crt_errno(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        code: u32,
+    ) -> io::Result<()> {
         let ptr = self.crt_errno_ptr(memory)?;
         write_u32(memory, ptr, code)
     }
@@ -1185,7 +1189,11 @@ impl Kernel32Host {
     }
 }
 
-fn read_c_bytes(memory: &GuestAddressSpace, addr: u64, max_len: usize) -> io::Result<Vec<u8>> {
+pub(super) fn read_c_bytes(
+    memory: &GuestAddressSpace,
+    addr: u64,
+    max_len: usize,
+) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     for i in 0..max_len {
         let mut b = [0u8; 1];

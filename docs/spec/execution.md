@@ -297,6 +297,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin CRT thunks MUST implement app-local `FILE*` streams for `fopen`, `fopen_s`, `fclose`, `fread`, `fwrite`, `fputs`, `fputc`, `fgetc`, `fgets`, `ungetc`, `fseek`, `ftell`, and `rewind`. Stream operations MUST enforce `C:\` sandbox confinement, track EOF and error flags for `feof`, `ferror`, and `clearerr`, and support `fflush`, `remove`, and `rename`. Builtin CRT string and conversion thunks MUST implement `strcpy`, `strncpy`, `strcat`, `strstr`, `atoi`, `atol`, `atoll`, `strtol`, `strtoul`, `strtoll`, and `strtoull`.
 **Verification**: Test
 
+### EXEC-AMD64-46 Win64 CRT scanning, float conversion and sort/search thunks
+
+**Rule**: Builtin CRT thunks MUST implement `sscanf`, `vsscanf`, and `__stdio_common_vsscanf` with width, assignment suppression, length modifiers, and scansets. `strtod`, `strtof`, and `atof` MUST return floating-point results in `XMM0`, update `endptr`, and set `ERANGE` on overflow or underflow. `qsort` and `bsearch` MUST invoke guest comparator callbacks using the Win64 calling convention.
+**Verification**: Test
+
+### EXEC-AMD64-47 Win64 CRT time, environment, ctype and wide-string thunks
+
+**Rule**: Builtin CRT thunks MUST implement `_time64`, `time`, `_time32`, `clock`, `_gmtime64_s`, `_localtime64_s`, `getenv`, and `_putenv_s` with case-insensitive environment lookups. Builtin CRT thunks MUST implement ASCII `ctype` classification and case conversion functions. Builtin CRT thunks MUST implement `_stricmp`, `_strnicmp`, `_strdup`, `wcscpy`, `wcsncpy`, `wcscat`, `wcschr`, `wcsrchr`, `wcsncmp`, `wcsstr`, and `_wcsdup`.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

@@ -755,6 +755,32 @@ impl GuestExec<'_> {
                         }
                         state.regs[0] = final_ret;
                     }
+                    ThunkOutcome::Qsort {
+                        base,
+                        nmemb,
+                        size,
+                        compar,
+                    } => {
+                        let sub_rsp =
+                            ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+                        if let Some(stop) = self.run_qsort(base, nmemb, size, compar, sub_rsp)? {
+                            return Ok(CallOutcome::Stopped(stop));
+                        }
+                    }
+                    ThunkOutcome::Bsearch {
+                        key,
+                        base,
+                        nmemb,
+                        size,
+                        compar,
+                    } => {
+                        let sub_rsp =
+                            ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+                        match self.run_bsearch(key, base, nmemb, size, compar, sub_rsp)? {
+                            Ok(found) => state.regs[0] = found,
+                            Err(stop) => return Ok(CallOutcome::Stopped(stop)),
+                        }
+                    }
                 }
                 continue;
             }
@@ -1364,6 +1390,148 @@ impl GuestExec<'_> {
         }
         state.regs[0] = 1;
         Ok(None)
+    }
+
+    fn run_qsort(
+        &mut self,
+        base: u64,
+        nmemb: u64,
+        size: u64,
+        compar: u64,
+        sub_rsp: u64,
+    ) -> io::Result<Option<ConsoleStop>> {
+        const MAX_SORT_BYTES: u64 = 16 << 20;
+        if nmemb <= 1 || size == 0 || base == 0 || compar == 0 {
+            return Ok(None);
+        }
+        nmemb
+            .checked_mul(size)
+            .filter(|&v| v <= MAX_SORT_BYTES)
+            .ok_or_else(|| runtime_error("CRT qsort array exceeds limit"))?;
+        let n = nmemb as usize;
+        let elem_size = size as usize;
+        let mut buf_a = vec![0u8; elem_size];
+        let mut buf_b = vec![0u8; elem_size];
+
+        let swap_elems = |memory: &mut GuestAddressSpace,
+                          i: usize,
+                          j: usize,
+                          a: &mut [u8],
+                          b: &mut [u8]|
+         -> io::Result<()> {
+            if i == j {
+                return Ok(());
+            }
+            let pa = base.wrapping_add((i as u64).wrapping_mul(size));
+            let pb = base.wrapping_add((j as u64).wrapping_mul(size));
+            memory.read(pa, a).map_err(runtime_error)?;
+            memory.read(pb, b).map_err(runtime_error)?;
+            memory.write(pa, b).map_err(runtime_error)?;
+            memory.write(pb, a).map_err(runtime_error)?;
+            Ok(())
+        };
+
+        for start in (0..n / 2).rev() {
+            let mut root = start;
+            loop {
+                let left = root * 2 + 1;
+                if left >= n {
+                    break;
+                }
+                let mut largest = root;
+                let pa = base.wrapping_add((left as u64).wrapping_mul(size));
+                let pb = base.wrapping_add((largest as u64).wrapping_mul(size));
+                match self.call_at(compar, [pa, pb, 0, 0], sub_rsp)? {
+                    CallOutcome::Stopped(stop) => return Ok(Some(stop)),
+                    CallOutcome::Returned(v) if (v as i32) > 0 => largest = left,
+                    CallOutcome::Returned(_) => {}
+                }
+                let right = left + 1;
+                if right < n {
+                    let pa = base.wrapping_add((right as u64).wrapping_mul(size));
+                    let pb = base.wrapping_add((largest as u64).wrapping_mul(size));
+                    match self.call_at(compar, [pa, pb, 0, 0], sub_rsp)? {
+                        CallOutcome::Stopped(stop) => return Ok(Some(stop)),
+                        CallOutcome::Returned(v) if (v as i32) > 0 => largest = right,
+                        CallOutcome::Returned(_) => {}
+                    }
+                }
+                if largest == root {
+                    break;
+                }
+                swap_elems(self.memory, root, largest, &mut buf_a, &mut buf_b)?;
+                root = largest;
+            }
+        }
+
+        for end in (1..n).rev() {
+            swap_elems(self.memory, 0, end, &mut buf_a, &mut buf_b)?;
+            let mut root = 0;
+            loop {
+                let left = root * 2 + 1;
+                if left >= end {
+                    break;
+                }
+                let mut largest = root;
+                let pa = base.wrapping_add((left as u64).wrapping_mul(size));
+                let pb = base.wrapping_add((largest as u64).wrapping_mul(size));
+                match self.call_at(compar, [pa, pb, 0, 0], sub_rsp)? {
+                    CallOutcome::Stopped(stop) => return Ok(Some(stop)),
+                    CallOutcome::Returned(v) if (v as i32) > 0 => largest = left,
+                    CallOutcome::Returned(_) => {}
+                }
+                let right = left + 1;
+                if right < end {
+                    let pa = base.wrapping_add((right as u64).wrapping_mul(size));
+                    let pb = base.wrapping_add((largest as u64).wrapping_mul(size));
+                    match self.call_at(compar, [pa, pb, 0, 0], sub_rsp)? {
+                        CallOutcome::Stopped(stop) => return Ok(Some(stop)),
+                        CallOutcome::Returned(v) if (v as i32) > 0 => largest = right,
+                        CallOutcome::Returned(_) => {}
+                    }
+                }
+                if largest == root {
+                    break;
+                }
+                swap_elems(self.memory, root, largest, &mut buf_a, &mut buf_b)?;
+                root = largest;
+            }
+        }
+        Ok(None)
+    }
+
+    fn run_bsearch(
+        &mut self,
+        key: u64,
+        base: u64,
+        nmemb: u64,
+        size: u64,
+        compar: u64,
+        sub_rsp: u64,
+    ) -> io::Result<Result<u64, ConsoleStop>> {
+        if nmemb == 0 || size == 0 || key == 0 || base == 0 || compar == 0 {
+            return Ok(Ok(0));
+        }
+        let mut lo = 0u64;
+        let mut hi = nmemb;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let elem = base.wrapping_add(mid.wrapping_mul(size));
+            match self.call_at(compar, [key, elem, 0, 0], sub_rsp)? {
+                CallOutcome::Stopped(stop) => return Ok(Err(stop)),
+                CallOutcome::Returned(v) => {
+                    let cmp = v as i32;
+                    if cmp < 0 {
+                        hi = mid;
+                    } else if cmp > 0 {
+                        lo = mid + 1;
+                    } else {
+                        return Ok(Ok(elem));
+                    }
+                }
+            }
+        }
+        Ok(Ok(0))
     }
 }
 
