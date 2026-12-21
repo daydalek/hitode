@@ -1,6 +1,12 @@
 //! Decode the bounded, register-only AMD64 arithmetic slice.
 use iced_x86::{Code, Decoder, DecoderOptions, Register};
 
+#[derive(Clone, Copy)]
+pub(crate) enum RegisterArithmetic {
+    Add,
+    Sub,
+}
+
 pub(crate) enum RegisterOperand {
     ScaledAddress {
         base: usize,
@@ -8,7 +14,7 @@ pub(crate) enum RegisterOperand {
         shift: usize,
     },
     Immediate(u64),
-    Add(usize),
+    Arithmetic(RegisterArithmetic, usize),
 }
 
 pub(crate) struct RegisterStep {
@@ -35,7 +41,10 @@ pub(crate) fn register_step(rip: u64, bytes: &[u8]) -> Option<RegisterStep> {
         Code::Mov_r64_imm64 => RegisterOperand::Immediate(insn.immediate64()),
         // One REX.W, opcode and register ModRM; no redundant legacy prefixes.
         Code::Add_rm64_r64 if insn.len() == 3 => {
-            RegisterOperand::Add(gpr_index(insn.op1_register())?)
+            RegisterOperand::Arithmetic(RegisterArithmetic::Add, gpr_index(insn.op1_register())?)
+        }
+        Code::Sub_rm64_r64 if insn.len() == 3 => {
+            RegisterOperand::Arithmetic(RegisterArithmetic::Sub, gpr_index(insn.op1_register())?)
         }
         _ => return None,
     };

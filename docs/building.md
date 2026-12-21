@@ -81,8 +81,9 @@ a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
 
 On supported AArch64 hosts, the import-free headless console accepts an
-explicit `--backend jit` for register-immediate MOV, scaled LEA and the
-canonical 64-bit register ADD, followed by a checked root return. Unsupported instructions fail
+explicit `--backend jit` for register-immediate MOV, scaled LEA and
+canonical 64-bit register ADD or SUB, followed by a checked root return.
+Unsupported instructions fail
 rather than falling back. A successful report includes the native count
 in `native_instructions` and all completed guest instructions in
 `instructions`. The interpreter and default routing remain unchanged.
