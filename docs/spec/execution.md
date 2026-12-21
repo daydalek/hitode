@@ -94,7 +94,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-5 Scalar data operands
 
-**Rule**: AMD64 scalar memory instructions MUST use checked guest data permissions. An inaccessible operand MUST NOT change the guest destination, flags or RIP. The AMD64 scalar step MUST reject LOCK-prefixed operations before accessing operands.
+**Rule**: AMD64 scalar memory instructions MUST use checked guest data permissions. An inaccessible operand MUST NOT change the guest destination, flags or RIP. The AMD64 scalar step MUST reject invalid or unsupported LOCK-prefixed operations before accessing operands.
 **Verification**: Test
 
 ### EXEC-AMD64-6 Scalar arithmetic flags
@@ -230,6 +230,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-32 Win64 console I/O and character-encoding thunks
 
 **Rule**: Builtin `kernel32.dll` thunks MUST implement `SetStdHandle`, `GetConsoleMode`, `WriteConsoleA`, `WriteConsoleW`, `FlushFileBuffers` and non-blocking `ReadFile` on standard handles. `MultiByteToWideChar`, `WideCharToMultiByte`, `GetCPInfo` and `GetStringTypeW` MUST support UTF-8 and ASCII/Latin-1 codepages, size queries, and `ERROR_INSUFFICIENT_BUFFER` reporting.
+**Verification**: Test
+
+### EXEC-AMD64-33 AMD64 LOCK-prefixed atomics and memory fences
+
+**Rule**: AMD64 `LOCK`-prefixed memory ALU, unary, bit-modify, `XCHG`, `XADD`, `CMPXCHG`, `CMPXCHG8B` and `CMPXCHG16B` instructions MUST check read and write permissions before committing state. `CMPXCHG16B` MUST require 16-byte alignment, and `PAUSE`, `MFENCE`, `LFENCE` and `SFENCE` MUST advance RIP without modifying operands or flags.
 **Verification**: Test
 
 ## Host calls

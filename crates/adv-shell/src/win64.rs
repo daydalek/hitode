@@ -1866,4 +1866,58 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(53));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-33
+    #[test]
+    fn lock_atomics_and_fences_execute_in_win64_console_image() {
+        let mut code = Vec::new();
+        // Entry RSP is 8 mod 16; sub rsp, 0x38 aligns RSP to 16 bytes for CMPXCHG16B at [rsp+0x10].
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x38]); // sub rsp, 0x38
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x10, 10, 0, 0, 0]); // [rsp+0x10] = 10
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x18, 20, 0, 0, 0]); // [rsp+0x18] = 20
+        code.extend_from_slice(&[0x4c, 0x8d, 0x44, 0x24, 0x10]); // lea r8, [rsp+0x10]
+
+        // 1. lock xadd qword [r8], rax (rax=5 -> [r8]=15, rax=10)
+        code.extend_from_slice(&[0xb8, 5, 0, 0, 0]);
+        code.extend_from_slice(&[0xf0, 0x49, 0x0f, 0xc1, 0x00]); // lock xadd [r8], rax
+
+        // 2. lock cmpxchg qword [r8], rcx (rax=15, rcx=30 -> match, [r8]=30)
+        code.extend_from_slice(&[0xb8, 15, 0, 0, 0]);
+        code.extend_from_slice(&[0xb9, 30, 0, 0, 0]);
+        code.extend_from_slice(&[0xf0, 0x49, 0x0f, 0xb1, 0x08]); // lock cmpxchg [r8], rcx
+
+        // 3. lock cmpxchg16b oword [r8] (rdx:rax = 20:30 -> rcx:rbx = 40:33)
+        code.extend_from_slice(&[0xb8, 30, 0, 0, 0]); // eax = 30
+        code.extend_from_slice(&[0xba, 20, 0, 0, 0]); // edx = 20
+        code.extend_from_slice(&[0xbb, 33, 0, 0, 0]); // ebx = 33
+        code.extend_from_slice(&[0xb9, 40, 0, 0, 0]); // ecx = 40
+        code.extend_from_slice(&[0xf0, 0x49, 0x0f, 0xc7, 0x08]); // lock cmpxchg16b [r8]
+
+        // 4. fences & pause
+        code.extend_from_slice(&[0xf3, 0x90]); // pause
+        code.extend_from_slice(&[0x0f, 0xae, 0xe8]); // lfence
+        code.extend_from_slice(&[0x0f, 0xae, 0xf0]); // mfence
+        code.extend_from_slice(&[0x0f, 0xae, 0xf8]); // sfence
+
+        // Return [r8] + [r8+8] = 33 + 40 = 73.
+        code.extend_from_slice(&[0x49, 0x8b, 0x00]); // mov rax, [r8]
+        code.extend_from_slice(&[0x49, 0x03, 0x40, 0x08]); // add rax, [r8+8]
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x38]); // add rsp, 0x38
+        code.push(0xc3); // ret
+
+        let mut exe = kernel32_exe(&[], &code);
+        put(&mut exe, OPTIONAL + 112 + 8, &0u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 12, &0u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 12 * 8, &0u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 12 * 8 + 4, &0u32.to_le_bytes());
+
+        let dir = temp_dir("lock-atomics");
+        let exe_path = dir.join("lock_atomics.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(73));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

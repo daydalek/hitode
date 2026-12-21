@@ -80,15 +80,27 @@ impl ScalarState {
     ) -> Result<ScalarStep, ScalarStepError> {
         use Mnemonic as M;
         let unsupported = ScalarStepError::Unsupported(insn.code());
-        if insn.has_lock_prefix() {
+        if insn.has_lock_prefix() && !is_lockable(insn) {
             return Err(unsupported);
         }
         if matches!(
             insn.code(),
-            Code::Nopw | Code::Nopd | Code::Nopq | Code::Nop_rm16 | Code::Nop_rm32 | Code::Nop_rm64
+            Code::Nopw
+                | Code::Nopd
+                | Code::Nopq
+                | Code::Nop_rm16
+                | Code::Nop_rm32
+                | Code::Nop_rm64
+                | Code::Pause
+                | Code::Mfence
+                | Code::Lfence
+                | Code::Sfence
         ) {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
+        }
+        if matches!(insn.code(), Code::Cmpxchg8b_m64 | Code::Cmpxchg16b_m128) {
+            return self.execute_cmpxchg_wide(insn, space);
         }
         if self.flag_control(insn) {
             self.rip = insn.next_ip();
@@ -138,6 +150,12 @@ impl ScalarState {
         }
         if insn.mnemonic() == M::Xchg {
             return self.execute_xchg(insn, space);
+        }
+        if insn.mnemonic() == M::Xadd {
+            return self.execute_xadd(insn, space);
+        }
+        if insn.mnemonic() == M::Cmpxchg {
+            return self.execute_cmpxchg(insn, space);
         }
         if matches!(insn.mnemonic(), M::Bt | M::Bts | M::Btr | M::Btc) {
             return self.execute_bit_test(insn, space);
@@ -775,6 +793,126 @@ impl ScalarState {
         Ok(ScalarStep::Advanced)
     }
 
+    fn execute_xadd(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let dst = self.place(insn, 0)?;
+        let src = self.place(insn, 1)?;
+        if !matches!(src, Place::Register(_)) || dst.width() != src.width() {
+            return Err(unsupported);
+        }
+        let old_dst = dst.read(self, space.as_deref(), unsupported)?;
+        let src_val = src.read(self, None, unsupported)?;
+        let (sum, flags) = arithmetic(Mnemonic::Add, old_dst, src_val, dst.width(), self.rflags);
+        // Write memory first so a write fault commits no register or flag change.
+        // For register-register XADD, write SRC before DST so `xadd reg, reg` stores the sum.
+        if matches!(dst, Place::Memory(_, _)) {
+            dst.write(self, space, sum, unsupported)?;
+            src.write(self, None, old_dst, unsupported)?;
+        } else {
+            src.write(self, None, old_dst, unsupported)?;
+            dst.write(self, None, sum, unsupported)?;
+        }
+        self.rflags = flags;
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn execute_cmpxchg(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let dst = self.place(insn, 0)?;
+        let src = self.place(insn, 1)?;
+        if !matches!(src, Place::Register(_)) || dst.width() != src.width() {
+            return Err(unsupported);
+        }
+        let width = dst.width();
+        let acc = Gpr {
+            index: 0,
+            width,
+            shift: 0,
+        };
+        let dst_val = dst.read(self, space.as_deref(), unsupported)?;
+        let src_val = src.read(self, None, unsupported)?;
+        let acc_val = acc.read(&self.regs);
+        let (_, flags) = arithmetic(Mnemonic::Cmp, acc_val, dst_val, width, self.rflags);
+        if flags & ZF != 0 {
+            dst.write(self, space, src_val, unsupported)?;
+        } else {
+            if matches!(dst, Place::Memory(_, _)) {
+                // Architectural CMPXCHG performs a write cycle even on mismatch.
+                dst.write(self, space, dst_val, unsupported)?;
+            }
+            acc.write(&mut self.regs, dst_val);
+        }
+        self.rflags = flags;
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn execute_cmpxchg_wide(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let space = space.ok_or(unsupported)?;
+        let addr = self.address(insn, 0, true)?;
+        match insn.code() {
+            Code::Cmpxchg8b_m64 => {
+                let mut buf = [0u8; 8];
+                space.read(addr, &mut buf).map_err(ScalarStepError::Read)?;
+                let mem_val = u64::from_le_bytes(buf);
+                let expected = ((self.regs[2] & 0xffff_ffff) << 32) | (self.regs[0] & 0xffff_ffff);
+                if mem_val == expected {
+                    let desired =
+                        ((self.regs[1] & 0xffff_ffff) << 32) | (self.regs[3] & 0xffff_ffff);
+                    space
+                        .write(addr, &desired.to_le_bytes())
+                        .map_err(ScalarStepError::Write)?;
+                    self.rflags = flags_with(self.rflags, ZF, ZF);
+                } else {
+                    space.write(addr, &buf).map_err(ScalarStepError::Write)?;
+                    self.regs[0] = mem_val & 0xffff_ffff;
+                    self.regs[2] = mem_val >> 32;
+                    self.rflags = flags_with(self.rflags, ZF, 0);
+                }
+            }
+            Code::Cmpxchg16b_m128 => {
+                if addr & 15 != 0 {
+                    return Err(ScalarStepError::MisalignedSimd(addr));
+                }
+                let mut buf = [0u8; 16];
+                space.read(addr, &mut buf).map_err(ScalarStepError::Read)?;
+                let mem_lo = u64::from_le_bytes(buf[..8].try_into().unwrap());
+                let mem_hi = u64::from_le_bytes(buf[8..].try_into().unwrap());
+                if mem_lo == self.regs[0] && mem_hi == self.regs[2] {
+                    let mut desired = [0u8; 16];
+                    desired[..8].copy_from_slice(&self.regs[3].to_le_bytes());
+                    desired[8..].copy_from_slice(&self.regs[1].to_le_bytes());
+                    space
+                        .write(addr, &desired)
+                        .map_err(ScalarStepError::Write)?;
+                    self.rflags = flags_with(self.rflags, ZF, ZF);
+                } else {
+                    space.write(addr, &buf).map_err(ScalarStepError::Write)?;
+                    self.regs[0] = mem_lo;
+                    self.regs[2] = mem_hi;
+                    self.rflags = flags_with(self.rflags, ZF, 0);
+                }
+            }
+            _ => return Err(unsupported),
+        }
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
     fn control(
         &mut self,
         insn: &Instruction,
@@ -971,6 +1109,32 @@ const RSP: usize = 4;
 const RBP: usize = 5;
 const RSI: usize = 6;
 const RDI: usize = 7;
+
+fn is_lockable(insn: &Instruction) -> bool {
+    use Mnemonic as M;
+    match insn.mnemonic() {
+        M::Xchg => insn.op0_kind() == OpKind::Memory || insn.op1_kind() == OpKind::Memory,
+        M::Add
+        | M::Adc
+        | M::Sub
+        | M::Sbb
+        | M::And
+        | M::Or
+        | M::Xor
+        | M::Inc
+        | M::Dec
+        | M::Neg
+        | M::Not
+        | M::Bts
+        | M::Btr
+        | M::Btc
+        | M::Xadd
+        | M::Cmpxchg
+        | M::Cmpxchg8b
+        | M::Cmpxchg16b => insn.op0_kind() == OpKind::Memory,
+        _ => false,
+    }
+}
 
 fn read_qword(space: &GuestAddressSpace, address: u64) -> Result<u64, ScalarStepError> {
     let mut bytes = [0; 8];
@@ -1573,7 +1737,7 @@ mod tests {
                     0x4c, 0x8b, 0x5c, 0x24, 8, // mov r11, [rsp+8]
                     0x48, 0x83, 0x04, 0x24, 1, // add qword ptr [rsp], 1
                     0x64, 0x48, 0x8b, 0x04, 0x24, // mov rax, fs:[rsp]
-                    0xf0, 0x48, 0x83, 0x04, 0x24, 1, // lock add qword ptr [rsp], 1
+                    0xf0, 0x48, 0x8b, 0x04, 0x24, // lock mov rax, [rsp] (invalid LOCK)
                 ],
             )
             .unwrap();
@@ -1629,7 +1793,7 @@ mod tests {
         let before = state.clone();
         assert_eq!(
             state.step(&mut memory),
-            Err(ScalarStepError::Unsupported(Code::Add_rm64_imm8))
+            Err(ScalarStepError::InvalidEncoding)
         );
         assert_eq!(state, before);
         memory.read(edge, &mut observed).unwrap();
@@ -2672,5 +2836,249 @@ mod tests {
         assert_eq!(s.regs[RCX], 6);
         assert_eq!(s.regs[RDI], data + 0x14);
         assert_ne!(s.rflags & ZF, 0);
+    }
+
+    // spec: EXEC-AMD64-33
+    #[test]
+    fn lock_alu_unary_bit_modify_xchg_xadd_and_fences_commit_transactionally() {
+        let code = 0x1_1234_0000;
+        let data = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(data, page, rw).unwrap();
+        mem.write(data, &10_u64.to_le_bytes()).unwrap();
+        mem.write(
+            code,
+            &[
+                0xf0, 0x48, 0x83, 0x01, 0x05, // lock add qword [rcx], 5
+                0xf0, 0x48, 0xff, 0x01, // lock inc qword [rcx]
+                0xf0, 0x48, 0x0f, 0xab, 0x01, // lock bts qword [rcx], rax
+                0xf0, 0x48, 0x0f, 0xb3, 0x01, // lock btr qword [rcx], rax
+                0xf0, 0x48, 0x0f, 0xbb, 0x01, // lock btc qword [rcx], rax
+                0xf0, 0x48, 0x87, 0x01, // lock xchg [rcx], rax
+                0xf0, 0x48, 0x0f, 0xc1, 0x01, // lock xadd [rcx], rax
+                0x0f, 0xc1, 0xc0, // xadd eax, eax
+                0xf3, 0x90, // pause
+                0x0f, 0xae, 0xe8, // lfence
+                0x0f, 0xae, 0xf0, // mfence
+                0x0f, 0xae, 0xf8, // sfence
+            ],
+        )
+        .unwrap();
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+
+        let mut s = ScalarState::new(code);
+        s.regs[1] = data;
+        s.regs[0] = 8; // bit 8 (0x100)
+
+        // Read-only memory rejects lock add before committing state.
+        mem.protect(data, page, Permissions { write: false, ..rw })
+            .unwrap();
+        let before = s.clone();
+        assert_eq!(
+            s.step(&mut mem),
+            Err(ScalarStepError::Write(MemoryError::PermissionDenied {
+                address: data,
+                access: Access::Write,
+            }))
+        );
+        assert_eq!(s, before);
+
+        mem.protect(data, page, rw).unwrap();
+        s.step(&mut mem).unwrap(); // lock add -> 15
+        assert_eq!(read_qword(&mem, data).unwrap(), 15);
+        s.step(&mut mem).unwrap(); // lock inc -> 16
+        assert_eq!(read_qword(&mem, data).unwrap(), 16);
+        s.step(&mut mem).unwrap(); // lock bts bit 8 -> 16 | 256 = 272, CF=0
+        assert_eq!((read_qword(&mem, data).unwrap(), s.rflags & CF), (272, 0));
+        s.step(&mut mem).unwrap(); // lock btr bit 8 -> 16, CF=1
+        assert_eq!((read_qword(&mem, data).unwrap(), s.rflags & CF), (16, CF));
+        s.step(&mut mem).unwrap(); // lock btc bit 8 -> 272, CF=0
+        assert_eq!((read_qword(&mem, data).unwrap(), s.rflags & CF), (272, 0));
+        s.regs[0] = 40;
+        s.step(&mut mem).unwrap(); // lock xchg -> [data]=40, rax=272
+        assert_eq!((read_qword(&mem, data).unwrap(), s.regs[0]), (40, 272));
+
+        // lock xadd on read-only memory commits neither memory nor register.
+        mem.protect(data, page, Permissions { write: false, ..rw })
+            .unwrap();
+        let before = s.clone();
+        assert_eq!(
+            s.step(&mut mem),
+            Err(ScalarStepError::Write(MemoryError::PermissionDenied {
+                address: data,
+                access: Access::Write,
+            }))
+        );
+        assert_eq!(s, before);
+
+        mem.protect(data, page, rw).unwrap();
+        s.regs[0] = 7;
+        s.step(&mut mem).unwrap(); // lock xadd -> [data]=47, rax=40
+        assert_eq!((read_qword(&mem, data).unwrap(), s.regs[0]), (47, 40));
+
+        // xadd eax, eax doubles eax and zeroes upper 32 bits.
+        s.regs[0] = 0xffff_ffff_0000_0015;
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.regs[0], 0x2a);
+
+        // pause, lfence, mfence, sfence preserve registers and flags while advancing RIP.
+        let saved_regs = s.regs;
+        let saved_flags = s.rflags;
+        for len in [2u64, 3, 3, 3] {
+            let next = s.rip + len;
+            assert_eq!(s.step(&mut mem), Ok(ScalarStep::Advanced));
+            assert_eq!((s.rip, s.regs, s.rflags), (next, saved_regs, saved_flags));
+        }
+    }
+
+    // spec: EXEC-AMD64-33
+    #[test]
+    fn cmpxchg_cmpxchg8b_and_cmpxchg16b_honor_match_mismatch_permissions_and_alignment() {
+        let code = 0x1_1234_0000;
+        let data = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(data, page, rw).unwrap();
+        mem.write(
+            code,
+            &[
+                0xf0, 0x0f, 0xb1, 0x11, // lock cmpxchg dword [rcx], edx
+                0xf0, 0x48, 0x0f, 0xb1, 0x11, // lock cmpxchg qword [rcx], rdx
+                0xf0, 0x41, 0x0f, 0xc7, 0x08, // lock cmpxchg8b qword [r8]
+                0xf0, 0x49, 0x0f, 0xc7, 0x08, // lock cmpxchg16b oword [r8]
+            ],
+        )
+        .unwrap();
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+
+        let mut s = ScalarState::new(code);
+        s.regs[1] = data;
+
+        // 32-bit CMPXCHG match: stores edx, sets ZF=1, preserves upper 32 bits of RAX.
+        mem.write(data, &0x1122_3344_u32.to_le_bytes()).unwrap();
+        s.regs[0] = 0xabcd_0000_1122_3344;
+        s.regs[2] = 0x5566_7788;
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.rflags & ZF, ZF);
+        assert_eq!(s.regs[0], 0xabcd_0000_1122_3344);
+        let mut d32 = [0u8; 4];
+        mem.read(data, &mut d32).unwrap();
+        assert_eq!(u32::from_le_bytes(d32), 0x5566_7788);
+
+        // 32-bit CMPXCHG mismatch on read-only page faults before modifying RAX.
+        s.rip = code;
+        s.regs[0] = 0xabcd_0000_9999_9999;
+        mem.protect(data, page, Permissions { write: false, ..rw })
+            .unwrap();
+        let before = s.clone();
+        assert_eq!(
+            s.step(&mut mem),
+            Err(ScalarStepError::Write(MemoryError::PermissionDenied {
+                address: data,
+                access: Access::Write,
+            }))
+        );
+        assert_eq!(s, before);
+
+        // 32-bit CMPXCHG mismatch on writable page clears ZF and zero-extends EAX into RAX.
+        mem.protect(data, page, rw).unwrap();
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.rflags & ZF, 0);
+        assert_eq!(s.regs[0], 0x5566_7788);
+
+        // 64-bit CMPXCHG match.
+        mem.write(data, &0x0102_0304_0506_0708_u64.to_le_bytes())
+            .unwrap();
+        s.regs[0] = 0x0102_0304_0506_0708;
+        s.regs[2] = 0x1112_1314_1516_1718;
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.rflags & ZF, ZF);
+        assert_eq!(read_qword(&mem, data).unwrap(), 0x1112_1314_1516_1718);
+
+        // CMPXCHG8B match then mismatch.
+        let cmpxchg8b_ip = s.rip;
+        s.regs[8] = data + 16;
+        mem.write(data + 16, &0x2222_2222_1111_1111_u64.to_le_bytes())
+            .unwrap();
+        s.regs[0] = 0xaaaa_0000_1111_1111; // eax
+        s.regs[2] = 0xbbbb_0000_2222_2222; // edx
+        s.regs[3] = 0x3333_3333; // ebx
+        s.regs[1] = 0x4444_4444; // ecx
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.rflags & ZF, ZF);
+        assert_eq!(read_qword(&mem, data + 16).unwrap(), 0x4444_4444_3333_3333);
+
+        s.rip = cmpxchg8b_ip;
+        s.regs[0] = 0xffff_0000_0000_0000;
+        s.regs[2] = 0xffff_0000_0000_0000;
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.rflags & ZF, 0);
+        assert_eq!((s.regs[0], s.regs[2]), (0x3333_3333, 0x4444_4444));
+
+        // CMPXCHG16B requires 16-byte alignment.
+        let cmpxchg16b_ip = s.rip;
+        s.regs[8] = data + 8; // misaligned
+        let before = s.clone();
+        assert_eq!(
+            s.step(&mut mem),
+            Err(ScalarStepError::MisalignedSimd(data + 8))
+        );
+        assert_eq!(s, before);
+
+        // CMPXCHG16B match and mismatch on 16-byte aligned address.
+        s.regs[8] = data + 32;
+        mem.write(data + 32, &0x1111_2222_3333_4444_u64.to_le_bytes())
+            .unwrap();
+        mem.write(data + 40, &0x5555_6666_7777_8888_u64.to_le_bytes())
+            .unwrap();
+        s.regs[0] = 0x1111_2222_3333_4444; // rax
+        s.regs[2] = 0x5555_6666_7777_8888; // rdx
+        s.regs[3] = 0xaaaa_bbbb_cccc_dddd; // rbx
+        s.regs[1] = 0xeeee_ffff_0000_1111; // rcx
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.rflags & ZF, ZF);
+        assert_eq!(read_qword(&mem, data + 32).unwrap(), 0xaaaa_bbbb_cccc_dddd);
+        assert_eq!(read_qword(&mem, data + 40).unwrap(), 0xeeee_ffff_0000_1111);
+
+        s.rip = cmpxchg16b_ip;
+        s.regs[0] = 0;
+        s.regs[2] = 0;
+        s.step(&mut mem).unwrap();
+        assert_eq!(s.rflags & ZF, 0);
+        assert_eq!(
+            (s.regs[0], s.regs[2]),
+            (0xaaaa_bbbb_cccc_dddd, 0xeeee_ffff_0000_1111)
+        );
     }
 }
