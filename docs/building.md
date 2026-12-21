@@ -91,10 +91,10 @@ direct JE, JNE or JMP with 8-bit or 32-bit displacements,
 short JB or JAE, legacy register MOVSS, PXOR, XORPS, XORPD, PAND, ANDPS, ANDPD, POR, ORPS, ORPD, PANDN, ANDNPS or ANDNPD,
 nonstack qword MOV with a simple `[gpr64+disp8]` operand and no SIB or segment override,
 register PUSH or POP without an explicit RSP operand, direct CALL with a 32-bit displacement,
-and plain non-root RET.
+plain non-root RET, and prefix-free `CPUID` and `RDTSC`.
 A checked root return finishes execution. Unsupported instructions fail rather
 than falling back. `instructions` counts all retired guest instructions;
-`native_instructions` counts native register, vector and control steps. Memory transfers use native
+`native_instructions` counts native register, vector, control, `CPUID` and `RDTSC` steps. Memory transfers use native
 address calculation followed by a checked guest access. Completed reads and writes appear
 separately as `checked_read_instructions` and `checked_write_instructions` when nonzero.
 The interpreter and default routing remain unchanged.

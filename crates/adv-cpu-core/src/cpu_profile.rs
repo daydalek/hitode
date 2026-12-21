@@ -176,10 +176,10 @@ pub fn cpuid(leaf: u32, _subleaf: u32) -> [u32; 4] {
     }
 }
 
-/// CPUID result for the AMD64 scalar interpreter, in EAX, EBX, ECX, EDX order.
-/// Reported features match that interpreter and the Win64 console: one logical
-/// processor, TSC, CX8, CMOV, SSE, SSE2, NX and long mode. x87, MMX, FXSAVE,
-/// AVX, XSAVE, SYSCALL and RDTSCP stay clear because those paths are absent.
+/// CPUID result for the AMD64 scalar interpreter and native console, in EAX, EBX,
+/// ECX, EDX order. Reported features match those paths and the Win64 console:
+/// one logical processor, TSC, CX8, CMOV, SSE, SSE2, NX and long mode. x87, MMX,
+/// FXSAVE, AVX, XSAVE, SYSCALL and RDTSCP stay clear because those paths are absent.
 pub fn cpuid_amd64(leaf: u32, _subleaf: u32) -> [u32; 4] {
     let vendor = PROCESSOR_IDENTITY.vendor.as_bytes();
     match leaf {

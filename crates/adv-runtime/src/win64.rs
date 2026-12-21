@@ -2186,6 +2186,56 @@ mod tests {
         );
     }
 
+    // spec: A64-ISA-31 EXEC-AMD64-26 EXEC-AMD64-54
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_console_cpuid_and_rdtsc_return_the_profile_and_advance_the_timestamp() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, 0
+                0x0f, 0xa2, // cpuid
+                0x49, 0xb8, 1, 0, 0, 0, 0, 0, 0, 0, // mov r8, 1
+                0x44, 0x39, 0xc0, // cmp eax, r8d
+                0x75, 0x35, // jne fail
+                0x48, 0xb8, 1, 0, 0, 0, 0, 0, 0, 0, // mov rax, 1
+                0x0f, 0xa2, // cpuid
+                0x49, 0xb8, 0, 0, 0, 0x04, 0, 0, 0, 0, // mov r8, 1 << 26
+                0x4c, 0x21, 0xc2, // and rdx, r8
+                0x48, 0x85, 0xd2, // test rdx, rdx
+                0x74, 0x17, // je fail
+                0x0f, 0x31, // rdtsc
+                0x49, 0x89, 0xc1, // mov r9, rax
+                0x0f, 0x31, // rdtsc
+                0x4c, 0x39, 0xc8, // cmp rax, r9
+                0x72, 0x0b, // jb fail
+                0x48, 0xb8, 0x2a, 0, 0, 0, 0, 0, 0, 0,    // mov rax, 42
+                0xc3, // ret
+                0x31, 0xc0, // xor eax, eax
+                0xc3, // ret
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(42));
+        assert_eq!(result.outcome.instructions, 18);
+        assert_eq!(result.native_instructions, 17);
+        assert_eq!(result.checked_read_instructions, 0);
+        assert_eq!(result.checked_write_instructions, 0);
+    }
+
     // spec: EXEC-AMD64-17
     #[test]
     fn bounded_console_reports_only_completed_instructions_at_each_limit() {

@@ -283,6 +283,13 @@ impl RegisterJit {
                 state.rip = next;
                 return Ok(StepOutcome::Native);
             }
+            Some(DecodedStep::Cpuid | DecodedStep::Rdtsc) => {
+                // spec: A64-ISA-31
+                state
+                    .step_scalar(bytes)
+                    .map_err(|error| format!("{error:?}"))?;
+                return Ok(StepOutcome::Native);
+            }
             Some(
                 DecodedStep::TransferQword { .. }
                 | DecodedStep::StackQword { .. }
@@ -2374,6 +2381,84 @@ mod tests {
         assert!(!jit.step(&mut state, &[0x0f, 0x93, 0x00]).unwrap()); // setae [rax]
         assert!(!jit.step(&mut state, &[0x48, 0x0f, 0x44, 0x01]).unwrap()); // cmove rax, [rcx]
         assert_eq!(state, before);
+        assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-31 EXEC-AMD64-54
+    #[test]
+    fn native_cpuid_and_rdtsc_match_the_scalar_step() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_0000);
+        state.regs = [
+            0xffff_ffff_0000_0000,
+            0x1111_1111_1111_1111,
+            0x2222_2222_2222_2222,
+            0x3333_3333_3333_3333,
+            0,
+            0,
+            0,
+            0,
+            0x4444_4444_4444_4444,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        state.rflags = 0xed7;
+        let mut reference = state.clone();
+        reference.step_scalar(&[0x0f, 0xa2]).unwrap();
+        assert!(jit.step(&mut state, &[0x0f, 0xa2]).unwrap());
+        assert_eq!(state, reference);
+        assert_eq!(state.regs[0], 1);
+        assert_eq!(state.regs[8], 0x4444_4444_4444_4444);
+
+        state.regs[0] = 1;
+        state.regs[1] = 0;
+        let mut reference = state.clone();
+        reference.step_scalar(&[0x0f, 0xa2]).unwrap();
+        assert!(jit.step(&mut state, &[0x0f, 0xa2]).unwrap());
+        assert_eq!(state, reference);
+        let features = state.regs[2] as u32;
+        assert_ne!(features & (1 << 26), 0, "sse2");
+        assert_eq!(features & (1 << 0), 0, "x87");
+
+        let flags = state.rflags;
+        assert!(jit.step(&mut state, &[0x0f, 0x31]).unwrap());
+        let first = state.regs[0] | (state.regs[2] << 32);
+        assert_eq!(state.regs[0] >> 32, 0);
+        assert_eq!(state.regs[2] >> 32, 0);
+        assert_eq!(state.rflags, flags);
+        assert!(jit.step(&mut state, &[0x0f, 0x31]).unwrap());
+        let second = state.regs[0] | (state.regs[2] << 32);
+        assert!(second > first);
+        assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-31
+    #[test]
+    fn native_cpuid_and_rdtsc_decline_prefixed_forms() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_0000);
+        state.regs[0] = 1;
+        let before = state.clone();
+        for bytes in [
+            &[0x66, 0x0f, 0xa2][..],
+            &[0xf3, 0x0f, 0xa2],
+            &[0x40, 0x0f, 0xa2],
+            &[0x66, 0x0f, 0x31],
+            &[0xf3, 0x0f, 0x31],
+            &[0x40, 0x0f, 0x31],
+            &[0x0f, 0x01, 0xf9], // rdtscp
+        ] {
+            assert!(matches!(
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
+                StepOutcome::Declined
+            ));
+            assert_eq!(state, before);
+        }
         assert_eq!(jit.cache.used(), 0);
     }
 }
