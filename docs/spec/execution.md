@@ -339,7 +339,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-54 AMD64 CPUID and RDTSC
 
-**Rule**: AMD64 `CPUID` MUST write the virtual long-mode profile into `EAX`, `EBX`, `ECX` and `EDX` and MUST clear the upper 32 bits of those registers. The profile MUST report long mode, NX, SSE and SSE2 and MUST NOT report x87, AVX, `SYSCALL` or `RDTSCP`. AMD64 `RDTSC` MUST write a monotonic timestamp into `EDX:EAX`, MUST clear the upper 32 bits of `RAX` and `RDX`, and MUST leave flags unchanged.
+**Rule**: AMD64 `CPUID` MUST write the virtual long-mode profile into `EAX`, `EBX`, `ECX` and `EDX` and MUST clear the upper 32 bits of those registers. The profile MUST report long mode, NX, SSE and SSE2 and MUST NOT report x87, AVX, `SYSCALL` or `RDTSCP`. AMD64 `RDTSC` MUST report monotonic 1 GHz elapsed real time in `EDX:EAX`, zero-extend those registers, and leave flags unchanged.
 **Verification**: Test
 
 ## Host calls

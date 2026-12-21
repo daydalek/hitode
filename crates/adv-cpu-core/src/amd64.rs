@@ -21,8 +21,8 @@ pub struct ScalarState {
     pub mxcsr: u32,
     /// Linear base for GS-prefixed memory accesses (Win64 TEB); 0 disables GS.
     pub gs_base: u64,
-    /// Monotonic guest timestamp returned by `RDTSC`.
-    pub tsc: u64,
+    /// 1 GHz guest reference counter returned by `RDTSC`.
+    pub tsc: crate::timestamp::Counter,
 }
 
 /// A reported return has already committed RIP and popped its stack slot.
@@ -55,7 +55,7 @@ impl ScalarState {
             xmm: [[0; 16]; 16],
             mxcsr: 0x1f80,
             gs_base: 0,
-            tsc: 0,
+            tsc: crate::timestamp::Counter::new(),
         }
     }
 
@@ -303,8 +303,7 @@ impl ScalarState {
     }
 
     fn execute_rdtsc(&mut self, insn: &Instruction) -> Result<ScalarStep, ScalarStepError> {
-        let stamp = self.tsc;
-        self.tsc = stamp.wrapping_add(1);
+        let stamp = self.tsc.read(None);
         self.regs[0] = stamp & 0xffff_ffff;
         self.regs[2] = stamp >> 32;
         self.rip = insn.next_ip();
@@ -2110,19 +2109,27 @@ mod tests {
         assert_eq!(state.regs[2] >> 32, 0);
         assert_eq!(state.regs[3] >> 32, 0);
 
-        state.tsc = 0x1_0000_0005;
+        state.tsc.seed_last(0x1_0000_0005);
         state.regs[0] = u64::MAX;
         state.regs[2] = u64::MAX;
         let flags = state.rflags;
         state.step_scalar(&[0x0f, 0x31]).unwrap();
-        assert_eq!(state.regs[0], 5);
-        assert_eq!(state.regs[2], 1);
-        assert_eq!(state.tsc, 0x1_0000_0006);
-        assert_eq!(state.rflags, flags);
-        state.step_scalar(&[0x0f, 0x31]).unwrap();
         assert_eq!(state.regs[0], 6);
         assert_eq!(state.regs[2], 1);
-        assert_eq!(state.tsc, 0x1_0000_0007);
+        assert_eq!(state.regs[0] >> 32, 0);
+        assert_eq!(state.regs[2] >> 32, 0);
+        assert_eq!(state.rflags, flags);
+
+        let mut timed = ScalarState::new(0x1_0000);
+        timed.step_scalar(&[0x0f, 0x31]).unwrap();
+        let first = timed.regs[0] | (timed.regs[2] << 32);
+        timed.step_scalar(&[0x0f, 0x31]).unwrap();
+        let second = timed.regs[0] | (timed.regs[2] << 32);
+        assert!(second > first);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        timed.step_scalar(&[0x0f, 0x31]).unwrap();
+        let later = timed.regs[0] | (timed.regs[2] << 32);
+        assert!(later.saturating_sub(second) > 1_000_000);
     }
 
     // spec: EXEC-AMD64-7

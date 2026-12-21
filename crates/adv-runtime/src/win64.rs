@@ -500,7 +500,7 @@ impl Executable {
             retire_limit,
             retired: 0,
             exception_depth: 0,
-            tsc: 0,
+            tsc: adv_cpu::timestamp::Counter::new(),
         };
 
         const DLL_PROCESS_ATTACH: u64 = 1;
@@ -611,7 +611,7 @@ struct GuestExec<'a> {
     retire_limit: u64,
     retired: u64,
     exception_depth: u32,
-    tsc: u64,
+    tsc: adv_cpu::timestamp::Counter,
 }
 
 impl GuestExec<'_> {
@@ -641,17 +641,17 @@ impl GuestExec<'_> {
         state.regs[R8] = args[2];
         state.regs[R9] = args[3];
         state.gs_base = self.teb_base;
-        state.tsc = self.tsc;
+        state.tsc = self.tsc.clone();
 
         while self.retired < self.retire_limit {
             if self.started.elapsed() >= self.limit {
                 return Ok(CallOutcome::Stopped(ConsoleStop::TimeLimit));
             }
             let previous_rsp = state.regs[RSP];
-            state.tsc = self.tsc;
+            state.tsc = self.tsc.clone();
             let step = match state.step(self.memory) {
                 Ok(step) => {
-                    self.tsc = state.tsc;
+                    self.tsc = state.tsc.clone();
                     step
                 }
                 Err(err) => {
