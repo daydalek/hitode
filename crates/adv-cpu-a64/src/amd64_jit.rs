@@ -1458,7 +1458,7 @@ mod tests {
             for flags in [0, 0x40, 0x80, 0x800, 0xc0, 0x840, 0x880, 0x8c0, 0x01, 0x881] {
                 let mut state = ScalarState::new(rip);
                 state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64);
-                state.rflags = (0x893 & !0x8c0) | flags;
+                state.rflags = (0x893 & !0x8c1) | flags;
                 state.xmm[0] = [0x5a; 16];
                 state.mxcsr = 0x2041;
                 let greater = flags & 0x40 == 0 && (flags & 0x80 == 0) == (flags & 0x800 == 0);
