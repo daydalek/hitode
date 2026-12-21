@@ -90,6 +90,8 @@ pub(crate) struct RegisterStep {
 pub(crate) enum ConditionFlag {
     Zero,
     Carry,
+    Sign,
+    Overflow,
 }
 
 pub(crate) enum QwordTransfer {
@@ -105,6 +107,10 @@ pub(crate) enum JumpPredicate {
     },
     /// JA when `invert` is false, and JBE when it is true.
     Above {
+        invert: bool,
+    },
+    /// JL when `invert` is false, and JGE when it is true.
+    Less {
         invert: bool,
     },
 }
@@ -404,7 +410,11 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         | Code::Ja_rel8_64
         | Code::Jbe_rel8_64
         | Code::Ja_rel32_64
-        | Code::Jbe_rel32_64 => {
+        | Code::Jbe_rel32_64
+        | Code::Jl_rel8_64
+        | Code::Jge_rel8_64
+        | Code::Jl_rel32_64
+        | Code::Jge_rel32_64 => {
             let predicate = match bytes.get(..insn.len())? {
                 [0x74, _] | [0x0f, 0x84, _, _, _, _] => JumpPredicate::Flag {
                     flag: ConditionFlag::Zero,
@@ -424,6 +434,8 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 },
                 [0x77, _] | [0x0f, 0x87, _, _, _, _] => JumpPredicate::Above { invert: false },
                 [0x76, _] | [0x0f, 0x86, _, _, _, _] => JumpPredicate::Above { invert: true },
+                [0x7c, _] | [0x0f, 0x8c, _, _, _, _] => JumpPredicate::Less { invert: false },
+                [0x7d, _] | [0x0f, 0x8d, _, _, _, _] => JumpPredicate::Less { invert: true },
                 _ => return None,
             };
             return Some(DecodedStep::JumpCondition {
