@@ -23,6 +23,8 @@ pub(crate) enum RegisterLogic {
     Xor,
     Test32,
     Xor32,
+    Or,
+    And,
 }
 
 impl RegisterLogic {
@@ -191,16 +193,17 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             };
             RegisterOperand::Logic(operation, dword_gpr_index(insn.op1_register())?)
         }
-        Code::Test_rm64_r64 | Code::Xor_rm64_r64
+        Code::Test_rm64_r64 | Code::Xor_rm64_r64 | Code::And_rm64_r64 | Code::Or_rm64_r64
             if insn.len() == 3
                 && matches!(bytes.first().copied(), Some(0x48 | 0x49 | 0x4c | 0x4d)) =>
         {
-            let logic = if insn.code() == Code::Test_rm64_r64 {
-                RegisterLogic::Test
-            } else {
-                RegisterLogic::Xor
+            let operation = match insn.code() {
+                Code::Test_rm64_r64 => RegisterLogic::Test,
+                Code::Xor_rm64_r64 => RegisterLogic::Xor,
+                Code::And_rm64_r64 => RegisterLogic::And,
+                _ => RegisterLogic::Or,
             };
-            RegisterOperand::Logic(logic, gpr_index(insn.op1_register())?)
+            RegisterOperand::Logic(operation, gpr_index(insn.op1_register())?)
         }
         Code::Cmove_r64_rm64 | Code::Cmovne_r64_rm64
             if insn.len() == 4
