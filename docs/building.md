@@ -86,7 +86,7 @@ explicit `--backend jit` for 32-bit or 64-bit register-immediate MOV, canonical 
 byte-to-dword register MOVZX,
 canonical register ADD, SUB, CMP, TEST, XOR, AND or OR at 32 or 64 bits,
 64-bit register CMOVE or CMOVNE, low-byte register SETE, SETNE, SETB or SETAE,
-direct JE, JNE, JB, JAE, JA, JBE or JMP with 8-bit or 32-bit displacements,
+direct JE, JNE, JB, JAE, JA, JBE, JL, JGE or JMP with 8-bit or 32-bit displacements,
 legacy register MOVSS, PXOR, XORPS, XORPD, PAND, ANDPS, ANDPD, POR, ORPS, ORPD, PANDN, ANDNPS or ANDNPD,
 nonstack qword MOV with a simple `[gpr64+disp8]` operand and no SIB or segment override,
 register PUSH or POP without an explicit RSP operand, direct CALL with a 32-bit displacement,

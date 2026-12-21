@@ -27,7 +27,7 @@ pub struct RegisterJit {
     sub_entry: Option<usize>,
     sub32_entry: Option<usize>,
     logic_entries: [Option<usize>; RegisterLogic::LEAF_COUNT],
-    condition_entries: [Option<usize>; 2],
+    condition_entries: [Option<usize>; 4],
     select_entry: Option<usize>,
     move_single_entry: Option<usize>,
     packed_and_not_entry: Option<usize>,
@@ -126,7 +126,7 @@ impl RegisterJit {
             sub_entry: None,
             sub32_entry: None,
             logic_entries: [None; RegisterLogic::LEAF_COUNT],
-            condition_entries: [None; 2],
+            condition_entries: [None; 4],
             select_entry: None,
             move_single_entry: None,
             packed_and_not_entry: None,
@@ -283,6 +283,13 @@ impl RegisterJit {
                         let zero =
                             self.flag_condition(ConditionFlag::Zero, state.rflags, false)? != 0;
                         (!carry && !zero) ^ invert
+                    }
+                    JumpPredicate::Less { invert } => {
+                        let sign =
+                            self.flag_condition(ConditionFlag::Sign, state.rflags, false)? != 0;
+                        let overflow =
+                            self.flag_condition(ConditionFlag::Overflow, state.rflags, false)? != 0;
+                        (sign != overflow) ^ invert
                     }
                 };
                 let next = if taken {
@@ -486,6 +493,8 @@ impl RegisterJit {
             let bit = match flag {
                 ConditionFlag::Zero => 6,
                 ConditionFlag::Carry => 0,
+                ConditionFlag::Sign => 7,
+                ConditionFlag::Overflow => 11,
             };
             let x0 = Reg::new(0);
             let mut asm = Asm::new();
@@ -1152,6 +1161,12 @@ mod tests {
             &[0x0f, 0x82, 0, 0, 0],          // incomplete carry rel32
             &[0x77],                         // incomplete JA rel8
             &[0x0f, 0x86, 0, 0, 0],          // incomplete JBE rel32
+            &[0x40, 0x7c, 0],                // prefixed JL rel8
+            &[0x66, 0x7d, 0],                // operand-size JGE rel8
+            &[0x40, 0x0f, 0x8c, 0, 0, 0, 0], // prefixed JL rel32
+            &[0x66, 0x0f, 0x8d, 0, 0, 0, 0], // operand-size JGE rel32
+            &[0x7c],                         // incomplete JL rel8
+            &[0x0f, 0x8d, 0, 0, 0],          // incomplete JGE rel32
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap());
             assert_eq!(state, before);
@@ -1315,6 +1330,68 @@ mod tests {
                         assert_eq!(state.rip, next_rip);
                     }
                 }
+                match reference {
+                    Ok(_) => {
+                        assert!(generated.unwrap());
+                        let relative = if taken { delta } else { 0 };
+                        assert_eq!(state.rip, next_rip.wrapping_add_signed(relative));
+                    }
+                    Err(error) => {
+                        assert_eq!(generated.unwrap_err(), format!("{error:?}"));
+                        assert_eq!(state.rip, rip);
+                    }
+                }
+                assert_eq!(state, scalar);
+            }
+        }
+        assert_eq!(jit.cache.used(), published);
+    }
+
+    // spec: A64-ISA-13
+    #[test]
+    fn native_signed_less_jumps_match_scalar_state_and_taken_target_errors() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut warm = ScalarState::new(0x1_2345_1000);
+        assert!(jit.step(&mut warm, &[0x7c, 0]).unwrap());
+        let published = jit.cache.used();
+        assert!(published > 0);
+        for (rip, opcode, displacement, noncanonical_target) in [
+            (0x1_2345_1000, &[0x7c][..], &[13][..], false),
+            (0x1_2345_1000, &[0x7d], &[0xef], false), // -17
+            (0x1_2345_1000, &[0x0f, 0x8c], &i32::MIN.to_le_bytes(), false),
+            (0x1_2345_1000, &[0x0f, 0x8d], &i32::MAX.to_le_bytes(), false),
+            (u64::MAX - 8, &[0x0f, 0x8c], &0x4567i32.to_le_bytes(), false),
+            (0x7fff_ffff_fffb, &[0x7c], &[4], true),
+            (
+                0x7fff_ffff_fff7,
+                &[0x0f, 0x8d],
+                &0x4567i32.to_le_bytes(),
+                true,
+            ),
+        ] {
+            let mut bytes = opcode.to_vec();
+            bytes.extend_from_slice(displacement);
+            let next_rip = rip.wrapping_add(bytes.len() as u64);
+            let invert = matches!(opcode, [0x7d] | [0x0f, 0x8d]);
+            let delta = if displacement.len() == 1 {
+                i64::from(displacement[0] as i8)
+            } else {
+                i64::from(i32::from_le_bytes(displacement.try_into().unwrap()))
+            };
+            for flags in [0, 0x80, 0x800, 0x880, 0x41, 0xc1] {
+                let mut state = ScalarState::new(rip);
+                state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3200 + i as u64);
+                state.rflags = (0x893 & !0x880) | flags;
+                state.xmm[0] = [0x5a; 16];
+                state.mxcsr = 0x2041;
+                let less = (flags & 0x80 == 0) != (flags & 0x800 == 0);
+                let taken = less ^ invert;
+                let expect_error = taken && noncanonical_target;
+                let mut scalar = state.clone();
+                let reference = scalar.step_scalar(&bytes);
+                let generated = jit.step(&mut state, &bytes);
+                assert_eq!(reference.is_err(), expect_error);
+                assert_eq!(generated.is_err(), expect_error);
                 match reference {
                     Ok(_) => {
                         assert!(generated.unwrap());
@@ -2644,8 +2721,6 @@ mod tests {
             &[0x40, 0x0f, 0x93, 0xc4],                 // setae spl
             &[0x42, 0x0f, 0x92, 0xc0],                 // redundant REX.X on setb al
             &[0x0f, 0x9c, 0xc0],                       // setl al
-            &[0x0f, 0x8c, 4, 0, 0, 0],                 // jl rel32
-            &[0x7c, 4],                                // jl rel8
             &[0x0f, 0x44, 0xc1],                       // cmove eax, ecx
             &[0x48, 0x0f, 0x44, 0xe1],                 // cmove rsp, rcx
             &[0x48, 0x0f, 0x44, 0xc4],                 // cmove rax, rsp
