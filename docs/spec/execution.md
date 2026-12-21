@@ -227,6 +227,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin `kernel32.dll` thunks MUST expose command-line, environment, startup-info, module-filename, pointer-encoding and time queries for Win64 CRT startup. Critical-section thunks MUST track lock and recursion counts in `RTL_CRITICAL_SECTION`. `FlsAlloc`, `FlsGetValue`, `FlsSetValue` and `FlsFree` MUST manage FLS slots and invoke non-null callbacks with non-null values on free.
 **Verification**: Test
 
+### EXEC-AMD64-32 Win64 console I/O and character-encoding thunks
+
+**Rule**: Builtin `kernel32.dll` thunks MUST implement `SetStdHandle`, `GetConsoleMode`, `WriteConsoleA`, `WriteConsoleW`, `FlushFileBuffers` and non-blocking `ReadFile` on standard handles. `MultiByteToWideChar`, `WideCharToMultiByte`, `GetCPInfo` and `GetStringTypeW` MUST support UTF-8 and ASCII/Latin-1 codepages, size queries, and `ERROR_INSUFFICIENT_BUFFER` reporting.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

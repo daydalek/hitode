@@ -38,6 +38,7 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub(super) const ERROR_MOD_NOT_FOUND: u32 = 126;
 pub(super) const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
+const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
 const POINTER_COOKIE: u64 = 0x5A3C_96E1_7B2D_48F5;
 const FILETIME_UNIX_EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
 const FILE_TYPE_CHAR: u64 = 2;
@@ -120,6 +121,16 @@ pub(super) enum Thunk {
     GetACP,
     GetFileType,
     CloseHandle,
+    SetStdHandle,
+    GetConsoleMode,
+    WriteConsoleA,
+    WriteConsoleW,
+    FlushFileBuffers,
+    ReadFile,
+    GetCPInfo,
+    MultiByteToWideChar,
+    WideCharToMultiByte,
+    GetStringTypeW,
     QueryPerformanceFrequency,
     QueryPerformanceCounter,
     IsProcessorFeaturePresent,
@@ -250,6 +261,16 @@ impl Thunk {
             "GetACP" => Self::GetACP,
             "GetFileType" => Self::GetFileType,
             "CloseHandle" => Self::CloseHandle,
+            "SetStdHandle" => Self::SetStdHandle,
+            "GetConsoleMode" => Self::GetConsoleMode,
+            "WriteConsoleA" => Self::WriteConsoleA,
+            "WriteConsoleW" => Self::WriteConsoleW,
+            "FlushFileBuffers" => Self::FlushFileBuffers,
+            "ReadFile" => Self::ReadFile,
+            "GetCPInfo" => Self::GetCPInfo,
+            "MultiByteToWideChar" => Self::MultiByteToWideChar,
+            "WideCharToMultiByte" => Self::WideCharToMultiByte,
+            "GetStringTypeW" => Self::GetStringTypeW,
             "QueryPerformanceFrequency" => Self::QueryPerformanceFrequency,
             "QueryPerformanceCounter" => Self::QueryPerformanceCounter,
             "IsProcessorFeaturePresent" => Self::IsProcessorFeaturePresent,
@@ -315,6 +336,7 @@ pub(super) struct Kernel32Host {
     heap_end: u64,
     tls_slots: [Option<u64>; 64],
     fls_slots: [Option<FlsSlot>; 128],
+    std_handles: [u64; 3],
     crt_strings_page: u64,
     started: Instant,
     pub(super) pdata: FunctionTableRegistry,
@@ -353,6 +375,7 @@ impl Kernel32Host {
             heap_end: 0,
             tls_slots: [None; 64],
             fls_slots: [None; 128],
+            std_handles: [HANDLE_STDIN, HANDLE_STDOUT, HANDLE_STDERR],
             crt_strings_page: 0,
             started,
             pdata,
@@ -401,9 +424,9 @@ impl Kernel32Host {
                 0
             }
             Thunk::GetStdHandle => match a1 as u32 {
-                STD_INPUT_HANDLE => HANDLE_STDIN,
-                STD_OUTPUT_HANDLE => HANDLE_STDOUT,
-                STD_ERROR_HANDLE => HANDLE_STDERR,
+                STD_INPUT_HANDLE => self.std_handles[0],
+                STD_OUTPUT_HANDLE => self.std_handles[1],
+                STD_ERROR_HANDLE => self.std_handles[2],
                 _ => {
                     write_u32(memory, self.teb_base + 0x68, ERROR_INVALID_HANDLE)?;
                     INVALID_HANDLE_VALUE
@@ -558,6 +581,66 @@ impl Kernel32Host {
                     self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
                     0
                 }
+            }
+            Thunk::SetStdHandle => match a1 as u32 {
+                STD_INPUT_HANDLE => {
+                    self.std_handles[0] = a2;
+                    1
+                }
+                STD_OUTPUT_HANDLE => {
+                    self.std_handles[1] = a2;
+                    1
+                }
+                STD_ERROR_HANDLE => {
+                    self.std_handles[2] = a2;
+                    1
+                }
+                _ => {
+                    self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                    0
+                }
+            },
+            Thunk::GetConsoleMode => self.get_console_mode(memory, a1, a2)?,
+            Thunk::WriteConsoleA => {
+                let reserved = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                self.write_file(memory, a1, a2, a3 as u32, a4, reserved)?
+            }
+            Thunk::WriteConsoleW => {
+                let reserved = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                self.write_console_w(memory, a1, a2, a3 as u32, a4, reserved)?
+            }
+            Thunk::FlushFileBuffers => self.flush_file_buffers(memory, a1)?,
+            Thunk::ReadFile => {
+                let overlapped = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                self.read_file(memory, a1, a2, a3 as u32, a4, overlapped)?
+            }
+            Thunk::GetCPInfo => self.get_cp_info(memory, a1 as u32, a2)?,
+            Thunk::MultiByteToWideChar => {
+                let wide_ptr = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                let wide_cap = read_u64(memory, old_rsp.wrapping_add(0x30))? as i32;
+                self.multi_byte_to_wide_char(
+                    memory, a1 as u32, a2 as u32, a3, a4 as i32, wide_ptr, wide_cap,
+                )?
+            }
+            Thunk::WideCharToMultiByte => {
+                let mb_ptr = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                let mb_cap = read_u64(memory, old_rsp.wrapping_add(0x30))? as i32;
+                let default_ptr = read_u64(memory, old_rsp.wrapping_add(0x38))?;
+                let used_default_ptr = read_u64(memory, old_rsp.wrapping_add(0x40))?;
+                self.wide_char_to_multi_byte(
+                    memory,
+                    a1 as u32,
+                    a2 as u32,
+                    a3,
+                    a4 as i32,
+                    mb_ptr,
+                    mb_cap,
+                    default_ptr,
+                    used_default_ptr,
+                )?
+            }
+            Thunk::GetStringTypeW => {
+                self.get_string_type_w(memory, a1 as u32, a2, a3 as i32, a4)?
             }
             Thunk::QueryPerformanceFrequency => {
                 if a1 == 0 {
@@ -1268,6 +1351,390 @@ impl Kernel32Host {
                 Ok(copy_len as u64)
             }
         }
+    }
+
+    fn get_console_mode(
+        &self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        mode_ptr: u64,
+    ) -> io::Result<u64> {
+        if mode_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let mode = match handle {
+            HANDLE_STDIN => 0x0007u32,
+            HANDLE_STDOUT | HANDLE_STDERR => 0x0003u32,
+            _ => {
+                self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                return Ok(0);
+            }
+        };
+        write_u32(memory, mode_ptr, mode)?;
+        Ok(1)
+    }
+
+    fn write_console_w(
+        &self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        buf_ptr: u64,
+        chars: u32,
+        written_ptr: u64,
+        reserved: u64,
+    ) -> io::Result<u64> {
+        if reserved != 0 || !matches!(handle, HANDLE_STDOUT | HANDLE_STDERR) {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        }
+        let count = chars as usize;
+        if count > MAX_WRITE_CHUNK / 2 {
+            self.set_last_error(memory, ERROR_NOT_ENOUGH_MEMORY)?;
+            return Ok(0);
+        }
+        let mut raw = vec![0u8; count * 2];
+        if count > 0 {
+            memory.read(buf_ptr, &mut raw).map_err(runtime_error)?;
+        }
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        let res = if handle == HANDLE_STDOUT {
+            let mut out = io::stdout().lock();
+            out.write_all(text.as_bytes()).and_then(|()| out.flush())
+        } else {
+            let mut err = io::stderr().lock();
+            err.write_all(text.as_bytes()).and_then(|()| err.flush())
+        };
+        if res.is_err() {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        }
+        if written_ptr != 0 {
+            write_u32(memory, written_ptr, chars)?;
+        }
+        Ok(1)
+    }
+
+    fn flush_file_buffers(&self, memory: &mut GuestAddressSpace, handle: u64) -> io::Result<u64> {
+        let res = match handle {
+            HANDLE_STDOUT => io::stdout().lock().flush(),
+            HANDLE_STDERR => io::stderr().lock().flush(),
+            _ => {
+                self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                return Ok(0);
+            }
+        };
+        if res.is_err() {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        }
+        Ok(1)
+    }
+
+    fn read_file(
+        &self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        _buf_ptr: u64,
+        _len: u32,
+        read_ptr: u64,
+        overlapped: u64,
+    ) -> io::Result<u64> {
+        if overlapped != 0 || handle != HANDLE_STDIN {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        }
+        // Headless console mode reports immediate EOF rather than blocking on host stdin.
+        if read_ptr != 0 {
+            write_u32(memory, read_ptr, 0)?;
+        }
+        Ok(1)
+    }
+
+    fn get_cp_info(
+        &self,
+        memory: &mut GuestAddressSpace,
+        code_page: u32,
+        info_ptr: u64,
+    ) -> io::Result<u64> {
+        if info_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let max_char_size = match code_page {
+            0 | 1 | 3 | 65001 => 4u32,
+            1252 | 20127 | 28591 => 1u32,
+            _ => {
+                self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                return Ok(0);
+            }
+        };
+        let mut info = [0u8; 20];
+        info[..4].copy_from_slice(&max_char_size.to_le_bytes());
+        info[4] = b'?';
+        memory.write(info_ptr, &info).map_err(runtime_error)?;
+        Ok(1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn multi_byte_to_wide_char(
+        &self,
+        memory: &mut GuestAddressSpace,
+        code_page: u32,
+        flags: u32,
+        src_ptr: u64,
+        src_len: i32,
+        dst_ptr: u64,
+        dst_cap: i32,
+    ) -> io::Result<u64> {
+        const MB_ERR_INVALID_CHARS: u32 = 0x08;
+        if src_ptr == 0 || src_len == 0 || dst_cap < 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let input = if src_len < 0 {
+            let mut bytes = Vec::new();
+            for i in 0..MAX_WRITE_CHUNK {
+                let mut b = [0u8; 1];
+                memory
+                    .read(src_ptr + i as u64, &mut b)
+                    .map_err(runtime_error)?;
+                bytes.push(b[0]);
+                if b[0] == 0 {
+                    break;
+                }
+            }
+            bytes
+        } else {
+            let count = (src_len as usize).min(MAX_WRITE_CHUNK);
+            let mut bytes = vec![0u8; count];
+            memory.read(src_ptr, &mut bytes).map_err(runtime_error)?;
+            bytes
+        };
+        let units: Vec<u16> = match code_page {
+            0 | 1 | 3 | 65001 => {
+                if flags & MB_ERR_INVALID_CHARS != 0 {
+                    let Ok(s) = std::str::from_utf8(&input) else {
+                        self.set_last_error(memory, ERROR_NO_UNICODE_TRANSLATION)?;
+                        return Ok(0);
+                    };
+                    s.encode_utf16().collect()
+                } else {
+                    String::from_utf8_lossy(&input).encode_utf16().collect()
+                }
+            }
+            1252 | 20127 | 28591 => input.into_iter().map(u16::from).collect(),
+            _ => {
+                self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                return Ok(0);
+            }
+        };
+        if dst_cap == 0 {
+            return Ok(units.len() as u64);
+        }
+        if dst_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        if (dst_cap as usize) < units.len() {
+            self.set_last_error(memory, ERROR_INSUFFICIENT_BUFFER)?;
+            return Ok(0);
+        }
+        let mut out = Vec::with_capacity(units.len() * 2);
+        for u in &units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        memory.write(dst_ptr, &out).map_err(runtime_error)?;
+        Ok(units.len() as u64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wide_char_to_multi_byte(
+        &self,
+        memory: &mut GuestAddressSpace,
+        code_page: u32,
+        flags: u32,
+        src_ptr: u64,
+        src_len: i32,
+        dst_ptr: u64,
+        dst_cap: i32,
+        default_ptr: u64,
+        used_default_ptr: u64,
+    ) -> io::Result<u64> {
+        const WC_ERR_INVALID_CHARS: u32 = 0x80;
+        if src_ptr == 0 || src_len == 0 || dst_cap < 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        if code_page == 65001 && (default_ptr != 0 || used_default_ptr != 0) {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let units = if src_len < 0 {
+            let mut list = Vec::new();
+            for i in 0..(MAX_WRITE_CHUNK / 2) {
+                let mut b = [0u8; 2];
+                memory
+                    .read(src_ptr + (i as u64) * 2, &mut b)
+                    .map_err(runtime_error)?;
+                let u = u16::from_le_bytes(b);
+                list.push(u);
+                if u == 0 {
+                    break;
+                }
+            }
+            list
+        } else {
+            let count = (src_len as usize).min(MAX_WRITE_CHUNK / 2);
+            let mut raw = vec![0u8; count * 2];
+            memory.read(src_ptr, &mut raw).map_err(runtime_error)?;
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect()
+        };
+        let mut used_default = false;
+        let bytes: Vec<u8> = match code_page {
+            0 | 1 | 3 | 65001 => {
+                if flags & WC_ERR_INVALID_CHARS != 0 {
+                    let Ok(s) = String::from_utf16(&units) else {
+                        self.set_last_error(memory, ERROR_NO_UNICODE_TRANSLATION)?;
+                        return Ok(0);
+                    };
+                    s.into_bytes()
+                } else {
+                    String::from_utf16_lossy(&units).into_bytes()
+                }
+            }
+            1252 | 20127 | 28591 => {
+                let default_ch = if default_ptr != 0 {
+                    let mut b = [0u8; 1];
+                    memory.read(default_ptr, &mut b).map_err(runtime_error)?;
+                    b[0]
+                } else {
+                    b'?'
+                };
+                let max_val = if code_page == 20127 { 0x7fu16 } else { 0xffu16 };
+                units
+                    .into_iter()
+                    .map(|u| {
+                        if u <= max_val {
+                            u as u8
+                        } else {
+                            used_default = true;
+                            default_ch
+                        }
+                    })
+                    .collect()
+            }
+            _ => {
+                self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                return Ok(0);
+            }
+        };
+        if dst_cap == 0 {
+            if used_default_ptr != 0 {
+                write_u32(memory, used_default_ptr, u32::from(used_default))?;
+            }
+            return Ok(bytes.len() as u64);
+        }
+        if dst_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        if (dst_cap as usize) < bytes.len() {
+            self.set_last_error(memory, ERROR_INSUFFICIENT_BUFFER)?;
+            return Ok(0);
+        }
+        memory.write(dst_ptr, &bytes).map_err(runtime_error)?;
+        if used_default_ptr != 0 {
+            write_u32(memory, used_default_ptr, u32::from(used_default))?;
+        }
+        Ok(bytes.len() as u64)
+    }
+
+    fn get_string_type_w(
+        &self,
+        memory: &mut GuestAddressSpace,
+        info_type: u32,
+        src_ptr: u64,
+        src_len: i32,
+        out_ptr: u64,
+    ) -> io::Result<u64> {
+        if info_type != 1 || src_ptr == 0 || out_ptr == 0 || src_len == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let units = if src_len < 0 {
+            let mut list = Vec::new();
+            for i in 0..(MAX_WRITE_CHUNK / 2) {
+                let mut b = [0u8; 2];
+                memory
+                    .read(src_ptr + (i as u64) * 2, &mut b)
+                    .map_err(runtime_error)?;
+                let u = u16::from_le_bytes(b);
+                list.push(u);
+                if u == 0 {
+                    break;
+                }
+            }
+            list
+        } else {
+            let count = (src_len as usize).min(MAX_WRITE_CHUNK / 2);
+            let mut raw = vec![0u8; count * 2];
+            memory.read(src_ptr, &mut raw).map_err(runtime_error)?;
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect()
+        };
+        let mut out = Vec::with_capacity(units.len() * 2);
+        for u in units {
+            let mut mask = 0u16;
+            if let Some(ch) = char::from_u32(u32::from(u)) {
+                if ch.is_uppercase() {
+                    mask |= 0x0001; // C1_UPPER
+                }
+                if ch.is_lowercase() {
+                    mask |= 0x0002; // C1_LOWER
+                }
+                if ch.is_ascii_digit() {
+                    mask |= 0x0004; // C1_DIGIT
+                }
+                if ch.is_whitespace() {
+                    mask |= 0x0008; // C1_SPACE
+                }
+                if ch.is_ascii_punctuation() {
+                    mask |= 0x0010; // C1_PUNCT
+                }
+                if ch.is_control() {
+                    mask |= 0x0020; // C1_CNTRL
+                }
+                if matches!(ch, ' ' | '\t') {
+                    mask |= 0x0040; // C1_BLANK
+                }
+                if ch.is_ascii_hexdigit() {
+                    mask |= 0x0080; // C1_XDIGIT
+                }
+                if ch.is_alphabetic() {
+                    mask |= 0x0100; // C1_ALPHA
+                }
+            }
+            out.extend_from_slice(&mask.to_le_bytes());
+        }
+        memory.write(out_ptr, &out).map_err(runtime_error)?;
+        Ok(1)
     }
 }
 

@@ -1658,4 +1658,212 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(87));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-32
+    #[test]
+    fn console_io_std_handles_and_read_file_thunks() {
+        let symbols = [
+            "GetStdHandle",
+            "SetStdHandle",
+            "GetConsoleMode",
+            "WriteConsoleA",
+            "WriteConsoleW",
+            "FlushFileBuffers",
+            "ReadFile",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x58]); // sub rsp, 0x58
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. GetStdHandle(STD_OUTPUT_HANDLE = -11) + GetConsoleMode -> mode == 3 (+10)
+        code.extend_from_slice(&[0xb9, 0xf5, 0xff, 0xff, 0xff]); // mov ecx, -11
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x30]); // mov [rsp+0x30], rax
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x38]); // lea rdx, [rsp+0x38]
+        emit_call_iat(&mut code, 2); // GetConsoleMode
+        code.extend_from_slice(&[0x83, 0x7c, 0x24, 0x38, 3]); // cmp dword [rsp+0x38], 3
+        code.extend_from_slice(&[0x75, 0x03]); // jne +3
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // add ebx, 10
+
+        // 2. WriteConsoleA(stdout, buf, 0, &written, 0) -> 1 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]); // mov rcx, stdout
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x40]); // lea rdx, [rsp+0x40]
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]); // xor r8d, r8d
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x3c]); // lea r9, [rsp+0x3c]
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // [rsp+0x20]=0
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x85, 0xc0]); // test eax, eax
+        code.extend_from_slice(&[0x74, 0x03]); // jz +3
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // add ebx, 10
+
+        // 3. WriteConsoleW(stdout, buf, 0, &written, 0) -> 1 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x40]);
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x3c]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x85, 0xc0]);
+        code.extend_from_slice(&[0x74, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 4. FlushFileBuffers(stdout) -> 1 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x85, 0xc0]);
+        code.extend_from_slice(&[0x74, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 5. ReadFile(stdin, buf, 16, &read, 0) -> 1, read == 0 (+10)
+        code.extend_from_slice(&[0xb9, 0xf6, 0xff, 0xff, 0xff]); // mov ecx, -10 (stdin)
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, stdin
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x40]);
+        code.extend_from_slice(&[0x41, 0xb8, 16, 0, 0, 0]); // mov r8d, 16
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x3c]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 6);
+        code.extend_from_slice(&[0x85, 0xc0]);
+        code.extend_from_slice(&[0x74, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 6. SetStdHandle(STD_ERROR_HANDLE, stdout) + GetStdHandle(STD_ERROR_HANDLE) == stdout (+10)
+        code.extend_from_slice(&[0xb9, 0xf4, 0xff, 0xff, 0xff]); // mov ecx, -12
+        code.extend_from_slice(&[0x48, 0x8b, 0x54, 0x24, 0x30]); // mov rdx, stdout
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0xb9, 0xf4, 0xff, 0xff, 0xff]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x3b, 0x44, 0x24, 0x30]); // cmp rax, [rsp+0x30]
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x58]);
+        code.push(0xc3);
+
+        let dir = temp_dir("console-io");
+        let exe_path = dir.join("console_io.exe");
+        std::fs::write(&exe_path, kernel32_exe(&symbols, &code)).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(60));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-32
+    #[test]
+    fn character_encoding_codepage_and_string_type_thunks() {
+        let emit_lea_r8 = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x4c, 0x8d, 0x05]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let emit_lea_rdx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x15]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+
+        let symbols = [
+            "GetCPInfo",
+            "MultiByteToWideChar",
+            "WideCharToMultiByte",
+            "GetStringTypeW",
+            "GetLastError",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00]); // sub rsp, 0xc8
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. GetCPInfo(65001, rsp+0x40) -> MaxCharSize == 4 (+10)
+        code.extend_from_slice(&[0xb9, 0xe9, 0xfd, 0x00, 0x00]); // mov ecx, 65001
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x40]); // lea rdx, [rsp+0x40]
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x83, 0x7c, 0x24, 0x40, 4]); // cmp dword [rsp+0x40], 4
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]);
+
+        // 2. MultiByteToWideChar(65001, 0, "Hi!", 3, 0, 0) -> 3 (+3)
+        code.extend_from_slice(&[0xb9, 0xe9, 0xfd, 0x00, 0x00]);
+        code.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
+        emit_lea_r8(&mut code, 0x2300); // "Hi!"
+        code.extend_from_slice(&[0x41, 0xb9, 3, 0, 0, 0]); // mov r9d, 3
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (13)
+
+        // 3. MultiByteToWideChar with insufficient buffer (2 < 3) -> 0, LastError == 122 (+10)
+        code.extend_from_slice(&[0xb9, 0xe9, 0xfd, 0x00, 0x00]);
+        code.extend_from_slice(&[0x31, 0xd2]);
+        emit_lea_r8(&mut code, 0x2300);
+        code.extend_from_slice(&[0x41, 0xb9, 3, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x44, 0x24, 0x60]); // lea rax, [rsp+0x60]
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 2, 0, 0, 0]);
+        emit_call_iat(&mut code, 1);
+        emit_call_iat(&mut code, 4); // GetLastError
+        code.extend_from_slice(&[0x83, 0xf8, 122]); // cmp eax, 122
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // (23)
+
+        // 4. MultiByteToWideChar into rsp+0x60 (cap 8) -> 3, word[0] == 'H' (+10)
+        code.extend_from_slice(&[0xb9, 0xe9, 0xfd, 0x00, 0x00]);
+        code.extend_from_slice(&[0x31, 0xd2]);
+        emit_lea_r8(&mut code, 0x2300);
+        code.extend_from_slice(&[0x41, 0xb9, 3, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x44, 0x24, 0x60]);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 8, 0, 0, 0]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x66, 0x83, 0x7c, 0x24, 0x60, b'H']);
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // (33)
+
+        // 5. WideCharToMultiByte(65001, 0, rsp+0x60, 3, rsp+0x80, 8, 0, 0) -> byte[0] == 'H' (+10)
+        code.extend_from_slice(&[0xb9, 0xe9, 0xfd, 0x00, 0x00]);
+        code.extend_from_slice(&[0x31, 0xd2]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x44, 0x24, 0x60]); // lea r8, [rsp+0x60]
+        code.extend_from_slice(&[0x41, 0xb9, 3, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x84, 0x24, 0x80, 0, 0, 0]); // lea rax, [rsp+0x80]
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 8, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x38, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x80, 0xbc, 0x24, 0x80, 0, 0, 0, b'H']);
+        code.extend_from_slice(&[0x75, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // (43)
+
+        // 6. GetStringTypeW(1, L"A7 ", 3, rsp+0xa0) -> digit bit on '7' (offset +2) (+10)
+        code.extend_from_slice(&[0xb9, 1, 0, 0, 0]);
+        emit_lea_rdx(&mut code, 0x2320); // L"A7 "
+        code.extend_from_slice(&[0x41, 0xb8, 3, 0, 0, 0]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x8c, 0x24, 0xa0, 0, 0, 0]); // lea r9, [rsp+0xa0]
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x66, 0xf7, 0x84, 0x24, 0xa2, 0, 0, 0, 0x04, 0x00]); // test word [rsp+0xa2], C1_DIGIT
+        code.extend_from_slice(&[0x74, 0x03]);
+        code.extend_from_slice(&[0x83, 0xc3, 10]); // (53)
+
+        code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+        code.extend_from_slice(&[0x48, 0x81, 0xc4, 0xc8, 0x00, 0x00, 0x00]);
+        code.push(0xc3);
+        assert!(code.len() <= 0x200);
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        put(&mut exe, 0x700, b"Hi!\0");
+        let w: Vec<u8> = "A7 ".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        put(&mut exe, 0x720, &w);
+
+        let dir = temp_dir("char-encoding");
+        let exe_path = dir.join("char_encoding.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(53));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
