@@ -2655,4 +2655,237 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(60));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-38
+    #[test]
+    fn file_mapping_views_flush_unmap_and_anonymous_shared_memory() {
+        let emit_lea_rcx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let symbols = [
+            "CreateFileA",
+            "CreateFileMappingA",
+            "CreateFileMappingW",
+            "MapViewOfFile",
+            "FlushViewOfFile",
+            "UnmapViewOfFile",
+            "CloseHandle",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00]); // sub rsp, 0xc8
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. Open "pack.bin" RW, CreateFileMappingA(PAGE_READWRITE=4), MapViewOfFile(FILE_MAP_WRITE=2)
+        emit_lea_rcx(&mut code, 0x2300);
+        code.extend_from_slice(&[0xba, 0x00, 0x00, 0x00, 0xc0]); // GENERIC_READ | GENERIC_WRITE
+        code.extend_from_slice(&[0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9]); // share=0, sa=0
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x20, 3, 0, 0, 0]); // OPEN_EXISTING
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // save hFile
+
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // rcx = hFile
+        code.extend_from_slice(&[0x31, 0xd2]); // rdx = 0
+        code.extend_from_slice(&[0x41, 0xb8, 4, 0, 0, 0]); // r8 = PAGE_READWRITE
+        code.extend_from_slice(&[0x45, 0x31, 0xc9]); // r9 = 0
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // max_low = 0
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // name = 0
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x48]); // save hMap
+
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // rcx = hMap
+        code.extend_from_slice(&[0xba, 2, 0, 0, 0]); // rdx = FILE_MAP_WRITE
+        code.extend_from_slice(&[0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9]); // off=0
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // bytes=0
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x50]); // save view
+        // Verify view[0] == 'A' (+10), write 'Z'
+        code.extend_from_slice(&[0x80, 0x38, b'A', 0x75, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0xc6, 0x00, b'Z']);
+        // FlushViewOfFile(view, 4) -> 1 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x50, 0xba, 4, 0, 0, 0]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x85, 0xc0, 0x74, 0x03, 0x83, 0xc3, 10]);
+        // UnmapViewOfFile(view) -> 1 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x50]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x85, 0xc0, 0x74, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x48]);
+        emit_call_iat(&mut code, 6); // CloseHandle(hMap)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 6); // CloseHandle(hFile)
+
+        // 2. Anonymous pagefile mapping (INVALID_HANDLE_VALUE), write + unmap + remap read -> matches (+10)
+        code.extend_from_slice(&[0x48, 0xc7, 0xc1, 0xff, 0xff, 0xff, 0xff]); // rcx = -1
+        code.extend_from_slice(&[0x31, 0xd2]); // rdx = 0
+        code.extend_from_slice(&[0x41, 0xb8, 4, 0, 0, 0]); // PAGE_READWRITE
+        code.extend_from_slice(&[0x45, 0x31, 0xc9]); // max_high = 0
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 64, 0, 0, 0]); // max_low = 64
+        let disp = 0x2320_i32 - (0x1000_i32 + code.len() as i32 + 7);
+        code.extend_from_slice(&[0x48, 0x8d, 0x05]); // lea rax, [rip+disp]
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x28]); // arg6 = L"anon_shm"
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x58]); // save hAnon
+        code.extend_from_slice(&[
+            0x48, 0x89, 0xc1, 0xba, 2, 0, 0, 0, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+        ]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 64, 0, 0, 0]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0xc7, 0x00, 0x44, 0x33, 0x22, 0x11]); // *view = 0x11223344
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]);
+        emit_call_iat(&mut code, 5); // UnmapViewOfFile
+        code.extend_from_slice(&[
+            0x48, 0x8b, 0x4c, 0x24, 0x58, 0xba, 4, 0, 0, 0, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+        ]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 64, 0, 0, 0]);
+        emit_call_iat(&mut code, 3); // MapViewOfFile(FILE_MAP_READ)
+        code.extend_from_slice(&[
+            0x81, 0x38, 0x44, 0x33, 0x22, 0x11, 0x75, 0x03, 0x83, 0xc3, 10,
+        ]);
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x58]);
+        emit_call_iat(&mut code, 6);
+
+        // 3. Read-only mapping rejects FILE_MAP_WRITE -> NULL (+10)
+        code.extend_from_slice(&[0x48, 0xc7, 0xc1, 0xff, 0xff, 0xff, 0xff]);
+        code.extend_from_slice(&[0x31, 0xd2, 0x41, 0xb8, 2, 0, 0, 0, 0x45, 0x31, 0xc9]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 16, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x60]);
+        code.extend_from_slice(&[
+            0x48, 0x89, 0xc1, 0xba, 2, 0, 0, 0, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+        ]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 16, 0, 0, 0]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x60]);
+        emit_call_iat(&mut code, 6);
+
+        code.extend_from_slice(&[0x89, 0xd8]);
+        code.extend_from_slice(&[0x48, 0x81, 0xc4, 0xc8, 0x00, 0x00, 0x00]);
+        code.push(0xc3);
+        assert!(code.len() <= 0x200);
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        put(&mut exe, 0x700, b"pack.bin\0");
+        let anon_w: Vec<u8> = "anon_shm\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        put(&mut exe, 0x720, &anon_w);
+
+        let dir = temp_dir("file-mapping-views");
+        std::fs::write(dir.join("pack.bin"), b"ABCDEFGH").unwrap();
+        let exe_path = dir.join("file_mapping.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(50));
+        assert_eq!(std::fs::read(dir.join("pack.bin")).unwrap(), b"ZBCDEFGH");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-39
+    #[test]
+    fn mutex_semaphore_wait_multiple_and_system_info_thunks() {
+        let symbols = [
+            "CreateMutexA",
+            "ReleaseMutex",
+            "CreateSemaphoreA",
+            "ReleaseSemaphore",
+            "CreateEventA",
+            "WaitForMultipleObjects",
+            "GetSystemInfo",
+            "GetNativeSystemInfo",
+            "CloseHandle",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00]); // sub rsp, 0xc8
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. CreateMutexA(0, 1, 0): first ReleaseMutex -> 1 (+10), second -> 0 (+10)
+        code.extend_from_slice(&[0x31, 0xc9, 0xba, 1, 0, 0, 0, 0x45, 0x31, 0xc0]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38]); // save mtx
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x85, 0xc0, 0x74, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 2. CreateSemaphoreA(0, 1, 2, 0): ReleaseSemaphore(1, &prev) -> 1 & prev==1 (+10), overflow -> 0 (+10)
+        code.extend_from_slice(&[
+            0x31, 0xc9, 0xba, 1, 0, 0, 0, 0x41, 0xb8, 2, 0, 0, 0, 0x45, 0x31, 0xc9,
+        ]);
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // save sem
+        code.extend_from_slice(&[
+            0x48, 0x89, 0xc1, 0xba, 1, 0, 0, 0, 0x4c, 0x8d, 0x44, 0x24, 0x4c,
+        ]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[
+            0x85, 0xc0, 0x74, 0x0a, 0x83, 0x7c, 0x24, 0x4c, 1, 0x75, 0x03, 0x83, 0xc3, 10,
+        ]);
+        code.extend_from_slice(&[
+            0x48, 0x8b, 0x4c, 0x24, 0x40, 0xba, 1, 0, 0, 0, 0x45, 0x31, 0xc0,
+        ]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 3. Unsignaled event + signaled sem in [rsp+0x50]: waitAll -> 0x102 (+10), waitAny -> 1 (+10)
+        code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x50]); // handles[0] = ev
+        code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x40, 0x48, 0x89, 0x44, 0x24, 0x58]); // handles[1] = sem
+        code.extend_from_slice(&[
+            0xb9, 2, 0, 0, 0, 0x48, 0x8d, 0x54, 0x24, 0x50, 0x41, 0xb8, 1, 0, 0, 0, 0x45, 0x31,
+            0xc9,
+        ]);
+        emit_call_iat(&mut code, 5); // WaitForMultipleObjects(2, handles, TRUE, 0)
+        code.extend_from_slice(&[0x3d, 0x02, 0x01, 0x00, 0x00, 0x75, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[
+            0xb9, 2, 0, 0, 0, 0x48, 0x8d, 0x54, 0x24, 0x50, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+        ]);
+        emit_call_iat(&mut code, 5); // WaitForMultipleObjects(2, handles, FALSE, 0) -> 1
+        code.extend_from_slice(&[0x83, 0xf8, 1, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 4. GetSystemInfo + GetNativeSystemInfo -> AMD64 (9) & pageSize 4096 (+10)
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x60]);
+        emit_call_iat(&mut code, 6);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x90]);
+        emit_call_iat(&mut code, 7);
+        code.extend_from_slice(&[0x66, 0x83, 0x7c, 0x24, 0x60, 9, 0x75, 19]);
+        code.extend_from_slice(&[0x81, 0x7c, 0x24, 0x64, 0x00, 0x10, 0x00, 0x00, 0x75, 11]);
+        code.extend_from_slice(&[0x66, 0x83, 0x7c, 0x24, 0x90, 9, 0x75, 3, 0x83, 0xc3, 10]);
+
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38]);
+        emit_call_iat(&mut code, 8);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 8);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x50]);
+        emit_call_iat(&mut code, 8);
+
+        code.extend_from_slice(&[0x89, 0xd8]);
+        code.extend_from_slice(&[0x48, 0x81, 0xc4, 0xc8, 0x00, 0x00, 0x00]);
+        code.push(0xc3);
+        assert!(code.len() <= 0x200);
+
+        let exe = kernel32_exe(&symbols, &code);
+        let dir = temp_dir("mutex-sem-sysinfo");
+        let exe_path = dir.join("mutex_sem_sysinfo.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(70));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

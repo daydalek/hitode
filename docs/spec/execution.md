@@ -257,6 +257,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin `kernel32.dll` thunks MUST implement `CreateEventA`, `CreateEventW`, `SetEvent`, `ResetEvent`, `WaitForSingleObject`, `Sleep`, `GetSystemTime` and `GetLocalTime`, with `CloseHandle` releasing event handles. Auto-reset events MUST clear on a satisfied wait, unsignaled single-threaded waits MUST return `WAIT_TIMEOUT`, and `Sleep` MUST advance monotonic tick queries without blocking the host.
 **Verification**: Test
 
+### EXEC-AMD64-38 Win64 file mapping and view thunks
+
+**Rule**: Builtin `kernel32.dll` thunks MUST implement `CreateFileMappingA`, `CreateFileMappingW`, `MapViewOfFile`, `UnmapViewOfFile` and `FlushViewOfFile` for open files and `INVALID_HANDLE_VALUE` mappings. Views MUST enforce mapping protection, flush writable changes on flush or unmap, and release mapping handles via `CloseHandle`.
+**Verification**: Test
+
+### EXEC-AMD64-39 Win64 mutex, semaphore, multi-object wait and system info thunks
+
+**Rule**: Builtin `kernel32.dll` thunks MUST implement `CreateMutexA`, `CreateMutexW`, `ReleaseMutex`, `CreateSemaphoreA`, `CreateSemaphoreW`, `ReleaseSemaphore`, `WaitForMultipleObjects`, `GetSystemInfo` and `GetNativeSystemInfo`. `CloseHandle` MUST release mutex and semaphore handles. `WaitForMultipleObjects` MUST check all handles atomically for `bWaitAll` and return `WAIT_OBJECT_0 + index` otherwise.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

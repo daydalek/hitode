@@ -34,6 +34,9 @@ const HANDLE_STDERR: u64 = 0x18;
 const FIRST_FILE_HANDLE: u64 = 0x100;
 const FIRST_FIND_HANDLE: u64 = 0x0002_0000;
 const FIRST_EVENT_HANDLE: u64 = 0x0003_0000;
+const FIRST_MAPPING_HANDLE: u64 = 0x0004_0000;
+const FIRST_MUTEX_HANDLE: u64 = 0x0005_0000;
+const FIRST_SEMAPHORE_HANDLE: u64 = 0x0006_0000;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -66,6 +69,11 @@ const VOLUME_SERIAL: u32 = 0x4854_4431;
 const WAIT_OBJECT_0: u64 = 0;
 const WAIT_TIMEOUT: u64 = 0x102;
 const WAIT_FAILED: u64 = u32::MAX as u64;
+const ERROR_NOT_OWNER: u32 = 288;
+const ERROR_TOO_MANY_POSTS: u32 = 298;
+const FILE_MAP_COPY: u32 = 0x0001;
+const FILE_MAP_WRITE: u32 = 0x0002;
+const FILE_MAP_ALL_ACCESS: u32 = 0x000f_001f;
 const DEFAULT_EXE_PATH: &str = "C:\\app.exe";
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -200,6 +208,20 @@ pub(super) enum Thunk {
     Sleep,
     GetSystemTime,
     GetLocalTime,
+    CreateFileMappingA,
+    CreateFileMappingW,
+    MapViewOfFile,
+    UnmapViewOfFile,
+    FlushViewOfFile,
+    CreateMutexA,
+    CreateMutexW,
+    ReleaseMutex,
+    CreateSemaphoreA,
+    CreateSemaphoreW,
+    ReleaseSemaphore,
+    WaitForMultipleObjects,
+    GetSystemInfo,
+    GetNativeSystemInfo,
     GetCPInfo,
     MultiByteToWideChar,
     WideCharToMultiByte,
@@ -389,6 +411,20 @@ impl Thunk {
             "Sleep" => Self::Sleep,
             "GetSystemTime" => Self::GetSystemTime,
             "GetLocalTime" => Self::GetLocalTime,
+            "CreateFileMappingA" => Self::CreateFileMappingA,
+            "CreateFileMappingW" => Self::CreateFileMappingW,
+            "MapViewOfFile" => Self::MapViewOfFile,
+            "UnmapViewOfFile" => Self::UnmapViewOfFile,
+            "FlushViewOfFile" => Self::FlushViewOfFile,
+            "CreateMutexA" => Self::CreateMutexA,
+            "CreateMutexW" => Self::CreateMutexW,
+            "ReleaseMutex" => Self::ReleaseMutex,
+            "CreateSemaphoreA" => Self::CreateSemaphoreA,
+            "CreateSemaphoreW" => Self::CreateSemaphoreW,
+            "ReleaseSemaphore" => Self::ReleaseSemaphore,
+            "WaitForMultipleObjects" => Self::WaitForMultipleObjects,
+            "GetSystemInfo" => Self::GetSystemInfo,
+            "GetNativeSystemInfo" => Self::GetNativeSystemInfo,
             "GetCPInfo" => Self::GetCPInfo,
             "MultiByteToWideChar" => Self::MultiByteToWideChar,
             "WideCharToMultiByte" => Self::WideCharToMultiByte,
@@ -476,6 +512,35 @@ struct EventState {
     name: Option<String>,
 }
 
+struct FileMapping {
+    backing_file: Option<u64>,
+    size: u64,
+    writable: bool,
+    name: Option<String>,
+    anon_data: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct MappedView {
+    mapping: u64,
+    backing_file: Option<u64>,
+    file_offset: u64,
+    view_size: u64,
+    mapped_size: u64,
+    writable: bool,
+}
+
+struct MutexState {
+    lock_count: u32,
+    name: Option<String>,
+}
+
+struct SemaphoreState {
+    count: i32,
+    max_count: i32,
+    name: Option<String>,
+}
+
 pub(super) struct Kernel32Host {
     pub(super) exe_base: u64,
     teb_base: u64,
@@ -488,6 +553,13 @@ pub(super) struct Kernel32Host {
     next_find_handle: u64,
     events: HashMap<u64, EventState>,
     next_event_handle: u64,
+    mappings: HashMap<u64, FileMapping>,
+    next_mapping_handle: u64,
+    mapped_views: HashMap<u64, MappedView>,
+    mutexes: HashMap<u64, MutexState>,
+    next_mutex_handle: u64,
+    semaphores: HashMap<u64, SemaphoreState>,
+    next_semaphore_handle: u64,
     next_temp_id: u16,
     sleep_offset_ms: u64,
     pub(super) modules: Vec<LoadedModule>,
@@ -538,6 +610,13 @@ impl Kernel32Host {
             next_find_handle: FIRST_FIND_HANDLE,
             events: HashMap::new(),
             next_event_handle: FIRST_EVENT_HANDLE,
+            mappings: HashMap::new(),
+            next_mapping_handle: FIRST_MAPPING_HANDLE,
+            mapped_views: HashMap::new(),
+            mutexes: HashMap::new(),
+            next_mutex_handle: FIRST_MUTEX_HANDLE,
+            semaphores: HashMap::new(),
+            next_semaphore_handle: FIRST_SEMAPHORE_HANDLE,
             next_temp_id: 1,
             sleep_offset_ms: 0,
             modules,
@@ -760,6 +839,9 @@ impl Kernel32Host {
                 if matches!(a1, HANDLE_STDIN | HANDLE_STDOUT | HANDLE_STDERR)
                     || self.files.remove(&a1).is_some()
                     || self.events.remove(&a1).is_some()
+                    || self.mappings.remove(&a1).is_some()
+                    || self.mutexes.remove(&a1).is_some()
+                    || self.semaphores.remove(&a1).is_some()
                 {
                     1
                 } else {
@@ -880,6 +962,40 @@ impl Kernel32Host {
                 0
             }
             Thunk::GetSystemTime | Thunk::GetLocalTime => self.get_system_time(memory, a1)?,
+            Thunk::CreateFileMappingA => {
+                let max_low = read_u64(memory, old_rsp.wrapping_add(0x28))? as u32;
+                let name_ptr = read_u64(memory, old_rsp.wrapping_add(0x30))?;
+                self.create_file_mapping(
+                    memory, a1, a3 as u32, a4 as u32, max_low, name_ptr, false,
+                )?
+            }
+            Thunk::CreateFileMappingW => {
+                let max_low = read_u64(memory, old_rsp.wrapping_add(0x28))? as u32;
+                let name_ptr = read_u64(memory, old_rsp.wrapping_add(0x30))?;
+                self.create_file_mapping(memory, a1, a3 as u32, a4 as u32, max_low, name_ptr, true)?
+            }
+            Thunk::MapViewOfFile => {
+                let bytes = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                self.map_view_of_file(memory, a1, a2 as u32, a3 as u32, a4 as u32, bytes)?
+            }
+            Thunk::UnmapViewOfFile => self.unmap_view_of_file(memory, a1)?,
+            Thunk::FlushViewOfFile => self.flush_view_of_file(memory, a1, a2)?,
+            Thunk::CreateMutexA => self.create_mutex(memory, a2 != 0, a3, false)?,
+            Thunk::CreateMutexW => self.create_mutex(memory, a2 != 0, a3, true)?,
+            Thunk::ReleaseMutex => self.release_mutex(memory, a1)?,
+            Thunk::CreateSemaphoreA => {
+                self.create_semaphore(memory, a2 as i32, a3 as i32, a4, false)?
+            }
+            Thunk::CreateSemaphoreW => {
+                self.create_semaphore(memory, a2 as i32, a3 as i32, a4, true)?
+            }
+            Thunk::ReleaseSemaphore => self.release_semaphore(memory, a1, a2 as i32, a3)?,
+            Thunk::WaitForMultipleObjects => {
+                self.wait_for_multiple_objects(memory, a1 as u32, a2, a3 != 0)?
+            }
+            Thunk::GetSystemInfo | Thunk::GetNativeSystemInfo => {
+                self.get_system_info(memory, a1)?
+            }
             Thunk::GetCPInfo => self.get_cp_info(memory, a1 as u32, a2)?,
             Thunk::MultiByteToWideChar => {
                 let wide_ptr = read_u64(memory, old_rsp.wrapping_add(0x28))?;
@@ -3366,27 +3482,526 @@ impl Kernel32Host {
         Ok(1)
     }
 
+    fn is_waitable_handle(&self, handle: u64) -> bool {
+        self.events.contains_key(&handle)
+            || self.mutexes.contains_key(&handle)
+            || self.semaphores.contains_key(&handle)
+            || self.files.contains_key(&handle)
+            || matches!(handle, HANDLE_STDIN | HANDLE_STDOUT | HANDLE_STDERR)
+    }
+
+    fn is_handle_signaled(&self, handle: u64) -> bool {
+        if let Some(ev) = self.events.get(&handle) {
+            return ev.signaled;
+        }
+        if self.mutexes.contains_key(&handle) {
+            return true;
+        }
+        if let Some(sem) = self.semaphores.get(&handle) {
+            return sem.count > 0;
+        }
+        self.files.contains_key(&handle)
+            || matches!(handle, HANDLE_STDIN | HANDLE_STDOUT | HANDLE_STDERR)
+    }
+
+    fn consume_wait_handle(&mut self, handle: u64) {
+        if let Some(ev) = self.events.get_mut(&handle) {
+            if !ev.manual_reset {
+                ev.signaled = false;
+            }
+        } else if let Some(mtx) = self.mutexes.get_mut(&handle) {
+            mtx.lock_count = mtx.lock_count.saturating_add(1);
+        } else if let Some(sem) = self.semaphores.get_mut(&handle) {
+            sem.count -= 1;
+        }
+    }
+
     fn wait_for_single_object(
         &mut self,
         memory: &mut GuestAddressSpace,
         handle: u64,
     ) -> io::Result<u64> {
-        if let Some(ev) = self.events.get_mut(&handle) {
-            if ev.signaled {
-                if !ev.manual_reset {
-                    ev.signaled = false;
+        if !self.is_waitable_handle(handle) {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(WAIT_FAILED);
+        }
+        if self.is_handle_signaled(handle) {
+            self.consume_wait_handle(handle);
+            Ok(WAIT_OBJECT_0)
+        } else {
+            Ok(WAIT_TIMEOUT)
+        }
+    }
+
+    fn wait_for_multiple_objects(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        count: u32,
+        handles_ptr: u64,
+        wait_all: bool,
+    ) -> io::Result<u64> {
+        if count == 0 || count > 64 || handles_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(WAIT_FAILED);
+        }
+        let mut handles = Vec::with_capacity(count as usize);
+        for i in 0..u64::from(count) {
+            handles.push(read_u64(memory, handles_ptr.wrapping_add(i * 8))?);
+        }
+        if handles.iter().any(|&h| !self.is_waitable_handle(h)) {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(WAIT_FAILED);
+        }
+        if wait_all {
+            if handles.iter().all(|&h| self.is_handle_signaled(h)) {
+                for h in handles {
+                    self.consume_wait_handle(h);
                 }
-                return Ok(WAIT_OBJECT_0);
+                Ok(WAIT_OBJECT_0)
+            } else {
+                Ok(WAIT_TIMEOUT)
             }
-            return Ok(WAIT_TIMEOUT);
+        } else {
+            for (i, &h) in handles.iter().enumerate() {
+                if self.is_handle_signaled(h) {
+                    self.consume_wait_handle(h);
+                    return Ok(WAIT_OBJECT_0 + i as u64);
+                }
+            }
+            Ok(WAIT_TIMEOUT)
         }
-        if self.files.contains_key(&handle)
-            || matches!(handle, HANDLE_STDIN | HANDLE_STDOUT | HANDLE_STDERR)
+    }
+
+    fn create_mutex(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        initial_owner: bool,
+        name_ptr: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        let name = if name_ptr != 0 {
+            let raw = if wide {
+                read_utf16_z(memory, name_ptr, 256)?
+            } else {
+                read_ascii_z(memory, name_ptr, 256)?
+            };
+            if raw.is_empty() { None } else { Some(raw) }
+        } else {
+            None
+        };
+        if let Some(ref target) = name
+            && let Some((&existing, _)) = self.mutexes.iter().find(|(_, m)| {
+                m.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target))
+            })
         {
-            return Ok(WAIT_OBJECT_0);
+            self.set_last_error(memory, ERROR_ALREADY_EXISTS)?;
+            return Ok(existing);
         }
-        self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
-        Ok(WAIT_FAILED)
+        let handle = self.next_mutex_handle;
+        self.next_mutex_handle = self.next_mutex_handle.wrapping_add(4);
+        self.mutexes.insert(
+            handle,
+            MutexState {
+                lock_count: u32::from(initial_owner),
+                name,
+            },
+        );
+        self.set_last_error(memory, 0)?;
+        Ok(handle)
+    }
+
+    fn release_mutex(&mut self, memory: &mut GuestAddressSpace, handle: u64) -> io::Result<u64> {
+        let Some(mtx) = self.mutexes.get_mut(&handle) else {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        };
+        if mtx.lock_count == 0 {
+            self.set_last_error(memory, ERROR_NOT_OWNER)?;
+            return Ok(0);
+        }
+        mtx.lock_count -= 1;
+        Ok(1)
+    }
+
+    fn create_semaphore(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        initial_count: i32,
+        max_count: i32,
+        name_ptr: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if max_count <= 0 || initial_count < 0 || initial_count > max_count {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let name = if name_ptr != 0 {
+            let raw = if wide {
+                read_utf16_z(memory, name_ptr, 256)?
+            } else {
+                read_ascii_z(memory, name_ptr, 256)?
+            };
+            if raw.is_empty() { None } else { Some(raw) }
+        } else {
+            None
+        };
+        if let Some(ref target) = name
+            && let Some((&existing, _)) = self.semaphores.iter().find(|(_, s)| {
+                s.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target))
+            })
+        {
+            self.set_last_error(memory, ERROR_ALREADY_EXISTS)?;
+            return Ok(existing);
+        }
+        let handle = self.next_semaphore_handle;
+        self.next_semaphore_handle = self.next_semaphore_handle.wrapping_add(4);
+        self.semaphores.insert(
+            handle,
+            SemaphoreState {
+                count: initial_count,
+                max_count,
+                name,
+            },
+        );
+        self.set_last_error(memory, 0)?;
+        Ok(handle)
+    }
+
+    fn release_semaphore(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        release_count: i32,
+        prev_count_ptr: u64,
+    ) -> io::Result<u64> {
+        if release_count <= 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let Some(sem) = self.semaphores.get_mut(&handle) else {
+            self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        };
+        let Some(next) = sem.count.checked_add(release_count) else {
+            self.set_last_error(memory, ERROR_TOO_MANY_POSTS)?;
+            return Ok(0);
+        };
+        if next > sem.max_count {
+            self.set_last_error(memory, ERROR_TOO_MANY_POSTS)?;
+            return Ok(0);
+        }
+        let prev = sem.count as u32;
+        sem.count = next;
+        if prev_count_ptr != 0 {
+            write_u32(memory, prev_count_ptr, prev)?;
+        }
+        Ok(1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_file_mapping(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        file_handle: u64,
+        protect: u32,
+        max_high: u32,
+        max_low: u32,
+        name_ptr: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        let writable = match protect & 0xff {
+            0x02 | 0x08 | 0x20 | 0x80 => false,
+            0x04 | 0x40 => true,
+            _ => {
+                self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                return Ok(0);
+            }
+        };
+        let name = if name_ptr != 0 {
+            let raw = if wide {
+                read_utf16_z(memory, name_ptr, 256)?
+            } else {
+                read_ascii_z(memory, name_ptr, 256)?
+            };
+            if raw.is_empty() { None } else { Some(raw) }
+        } else {
+            None
+        };
+        if let Some(ref target) = name
+            && let Some((&existing, _)) = self.mappings.iter().find(|(_, m)| {
+                m.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target))
+            })
+        {
+            self.set_last_error(memory, ERROR_ALREADY_EXISTS)?;
+            return Ok(existing);
+        }
+        let requested_size = (u64::from(max_high) << 32) | u64::from(max_low);
+        let (backing_file, size, anon_data) = if file_handle == INVALID_HANDLE_VALUE {
+            if requested_size == 0 {
+                self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                return Ok(0);
+            }
+            if requested_size > IMAGE_LIMIT {
+                self.set_last_error(memory, ERROR_NOT_ENOUGH_MEMORY)?;
+                return Ok(0);
+            }
+            (None, requested_size, vec![0u8; requested_size as usize])
+        } else {
+            let Some(open) = self.files.get_mut(&file_handle) else {
+                self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                return Ok(0);
+            };
+            if writable && !open.writable {
+                self.set_last_error(memory, ERROR_ACCESS_DENIED)?;
+                return Ok(0);
+            }
+            let final_size = if requested_size == 0 {
+                open.size
+            } else {
+                if requested_size > open.size && writable {
+                    if let Err(e) = open.file.set_len(requested_size) {
+                        self.set_last_error(memory, io_err_to_win32(&e))?;
+                        return Ok(0);
+                    }
+                    open.size = requested_size;
+                }
+                requested_size
+            };
+            if final_size == 0 {
+                self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                return Ok(0);
+            }
+            (Some(file_handle), final_size, Vec::new())
+        };
+        let handle = self.next_mapping_handle;
+        self.next_mapping_handle = self.next_mapping_handle.wrapping_add(4);
+        self.mappings.insert(
+            handle,
+            FileMapping {
+                backing_file,
+                size,
+                writable,
+                name,
+                anon_data,
+            },
+        );
+        self.set_last_error(memory, 0)?;
+        Ok(handle)
+    }
+
+    fn map_view_of_file(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        mapping_handle: u64,
+        access: u32,
+        offset_high: u32,
+        offset_low: u32,
+        bytes_to_map: u64,
+    ) -> io::Result<u64> {
+        let (backing_file, total_size, mapping_writable) = match self.mappings.get(&mapping_handle)
+        {
+            Some(m) => (m.backing_file, m.size, m.writable),
+            None => {
+                self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                return Ok(0);
+            }
+        };
+        let offset = (u64::from(offset_high) << 32) | u64::from(offset_low);
+        if offset >= total_size {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let view_size = if bytes_to_map == 0 {
+            total_size - offset
+        } else {
+            bytes_to_map
+        };
+        if view_size == 0 || offset.checked_add(view_size).is_none_or(|e| e > total_size) {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let copy_on_write = (access & FILE_MAP_COPY) != 0;
+        let want_write =
+            (access & FILE_MAP_WRITE) != 0 || (access & FILE_MAP_ALL_ACCESS) == FILE_MAP_ALL_ACCESS;
+        if want_write && !copy_on_write && !mapping_writable {
+            self.set_last_error(memory, ERROR_ACCESS_DENIED)?;
+            return Ok(0);
+        }
+        let Some(aligned_size) = view_size.checked_next_multiple_of(PAGE) else {
+            self.set_last_error(memory, ERROR_NOT_ENOUGH_MEMORY)?;
+            return Ok(0);
+        };
+        let mut initial = vec![0u8; view_size as usize];
+        if let Some(fh) = backing_file {
+            let Some(open) = self.files.get_mut(&fh) else {
+                self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                return Ok(0);
+            };
+            let saved_pos = open.pos;
+            if open.file.seek(SeekFrom::Start(offset)).is_err() {
+                self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                return Ok(0);
+            }
+            let mut filled = 0usize;
+            while filled < initial.len() {
+                match open.file.read(&mut initial[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) => {
+                        let _ = open.file.seek(SeekFrom::Start(saved_pos));
+                        self.set_last_error(memory, io_err_to_win32(&e))?;
+                        return Ok(0);
+                    }
+                }
+            }
+            let _ = open.file.seek(SeekFrom::Start(saved_pos));
+        } else if let Some(m) = self.mappings.get(&mapping_handle) {
+            let start = offset as usize;
+            let end = start + initial.len();
+            initial.copy_from_slice(&m.anon_data[start..end]);
+        }
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let Some(base) = self.alloc_pages(memory, ALLOC_GRANULARITY, aligned_size, rw)? else {
+            self.set_last_error(memory, ERROR_NOT_ENOUGH_MEMORY)?;
+            return Ok(0);
+        };
+        memory.write(base, &initial).map_err(runtime_error)?;
+        let final_perms = Permissions {
+            read: true,
+            write: want_write || copy_on_write,
+            execute: false,
+        };
+        if !final_perms.write {
+            memory
+                .protect(base, aligned_size, final_perms)
+                .map_err(runtime_error)?;
+        }
+        self.mapped_views.insert(
+            base,
+            MappedView {
+                mapping: mapping_handle,
+                backing_file,
+                file_offset: offset,
+                view_size,
+                mapped_size: aligned_size,
+                writable: want_write && !copy_on_write,
+            },
+        );
+        Ok(base)
+    }
+
+    fn flush_view_slice(
+        &mut self,
+        memory: &GuestAddressSpace,
+        view: &MappedView,
+        base_addr: u64,
+        start_offset: u64,
+        len: u64,
+    ) -> io::Result<()> {
+        if !view.writable || len == 0 {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; len as usize];
+        memory
+            .read(base_addr + start_offset, &mut buf)
+            .map_err(runtime_error)?;
+        if let Some(fh) = view.backing_file {
+            if let Some(open) = self.files.get_mut(&fh) {
+                let saved_pos = open.pos;
+                let write_off = view.file_offset + start_offset;
+                if open.file.seek(SeekFrom::Start(write_off)).is_ok() {
+                    let _ = open.file.write_all(&buf);
+                    let _ = open.file.flush();
+                    let end = write_off.saturating_add(len);
+                    if end > open.size {
+                        open.size = end;
+                    }
+                }
+                let _ = open.file.seek(SeekFrom::Start(saved_pos));
+            }
+        } else if let Some(m) = self.mappings.get_mut(&view.mapping) {
+            let dst_start = (view.file_offset + start_offset) as usize;
+            let dst_end = dst_start + buf.len();
+            if dst_end <= m.anon_data.len() {
+                m.anon_data[dst_start..dst_end].copy_from_slice(&buf);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_view_of_file(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        addr: u64,
+        bytes: u64,
+    ) -> io::Result<u64> {
+        let found = self.mapped_views.iter().find_map(|(&base, &v)| {
+            if addr >= base && addr < base + v.view_size {
+                Some((base, v))
+            } else {
+                None
+            }
+        });
+        let Some((base, view)) = found else {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        };
+        let rel = addr - base;
+        let max_len = view.view_size - rel;
+        let flush_len = if bytes == 0 {
+            max_len
+        } else {
+            bytes.min(max_len)
+        };
+        self.flush_view_slice(memory, &view, base, rel, flush_len)?;
+        Ok(1)
+    }
+
+    fn unmap_view_of_file(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        base_addr: u64,
+    ) -> io::Result<u64> {
+        let Some(view) = self.mapped_views.remove(&base_addr) else {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        };
+        self.flush_view_slice(memory, &view, base_addr, 0, view.view_size)?;
+        memory
+            .unmap(base_addr, view.mapped_size)
+            .map_err(runtime_error)?;
+        self.occupied
+            .retain(|r| !(r.start == base_addr && r.end == base_addr + view.mapped_size));
+        self.total_mapped = self.total_mapped.saturating_sub(view.mapped_size);
+        Ok(1)
+    }
+
+    fn get_system_info(&self, memory: &mut GuestAddressSpace, out_ptr: u64) -> io::Result<u64> {
+        if out_ptr == 0 {
+            return Ok(0);
+        }
+        let mut buf = [0u8; 48];
+        buf[0x00..0x02].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+        buf[0x04..0x08].copy_from_slice(&(PAGE as u32).to_le_bytes());
+        buf[0x08..0x10].copy_from_slice(&ALLOC_GRANULARITY.to_le_bytes());
+        buf[0x10..0x18].copy_from_slice(&self.module_limit.saturating_sub(1).to_le_bytes());
+        buf[0x18..0x20].copy_from_slice(&1u64.to_le_bytes()); // dwActiveProcessorMask
+        buf[0x20..0x24].copy_from_slice(&1u32.to_le_bytes()); // dwNumberOfProcessors
+        buf[0x24..0x28].copy_from_slice(&8664u32.to_le_bytes()); // PROCESSOR_AMD_X8664
+        buf[0x28..0x2c].copy_from_slice(&(ALLOC_GRANULARITY as u32).to_le_bytes());
+        buf[0x2c..0x2e].copy_from_slice(&6u16.to_le_bytes()); // wProcessorLevel
+        memory.write(out_ptr, &buf).map_err(runtime_error)?;
+        Ok(0)
     }
 
     fn get_system_time(&self, memory: &mut GuestAddressSpace, out_ptr: u64) -> io::Result<u64> {
