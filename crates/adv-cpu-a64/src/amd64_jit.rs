@@ -1195,6 +1195,10 @@ mod tests {
     #[test]
     fn native_carry_rel32_jumps_match_scalar_state_and_taken_target_errors() {
         let mut jit = RegisterJit::new().unwrap();
+        let mut warm = ScalarState::new(0x1_2345_1000);
+        assert!(jit.step(&mut warm, &[0x0f, 0x82, 0, 0, 0, 0]).unwrap());
+        let published = jit.cache.used();
+        assert!(published > 0);
         for (rip, displacement) in [
             (0x1_2345_1000, i32::MIN),
             (0x1_2345_1000, i32::MAX),
@@ -1211,17 +1215,23 @@ mod tests {
                     state.rflags = 0x892 | u64::from(carry);
                     state.xmm[0] = [0x5a; 16];
                     state.mxcsr = 0x2041;
+                    let taken = carry ^ invert;
                     let mut scalar = state.clone();
                     let reference = scalar.step_scalar(&bytes);
                     let generated = jit.step(&mut state, &bytes);
+                    if rip == 0x7fff_ffff_fff7 {
+                        if taken {
+                            assert!(reference.is_err());
+                            assert_eq!(state.rip, rip);
+                        } else {
+                            assert!(reference.is_ok());
+                            assert_eq!(state.rip, next_rip);
+                        }
+                    }
                     match reference {
                         Ok(_) => {
                             assert!(generated.unwrap());
-                            let delta = if carry ^ invert {
-                                i64::from(displacement)
-                            } else {
-                                0
-                            };
+                            let delta = if taken { i64::from(displacement) } else { 0 };
                             assert_eq!(state.rip, next_rip.wrapping_add_signed(delta));
                         }
                         Err(error) => {
@@ -1233,7 +1243,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(jit.cache.used(), 12); // one generated carry-condition leaf
+        assert_eq!(jit.cache.used(), published);
     }
 
     // spec: A64-ISA-13 A64-ISA-18
