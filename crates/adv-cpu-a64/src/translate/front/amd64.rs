@@ -52,7 +52,8 @@ pub(crate) enum RegisterOperand {
     ZeroExtend8(usize),
     Arithmetic(RegisterArithmetic, usize),
     Logic(RegisterLogic, usize),
-    SetZero {
+    SetCondition {
+        flag: ConditionFlag,
         invert: bool,
     },
     MoveZero {
@@ -357,14 +358,21 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             });
         }
         Code::Sete_rm8 | Code::Setne_rm8 if canonical_setcc(bytes.get(..insn.len())?) => {
-            RegisterOperand::SetZero {
+            RegisterOperand::SetCondition {
+                flag: ConditionFlag::Zero,
                 invert: insn.code() == Code::Setne_rm8,
+            }
+        }
+        Code::Setb_rm8 | Code::Setae_rm8 if canonical_setcc(bytes.get(..insn.len())?) => {
+            RegisterOperand::SetCondition {
+                flag: ConditionFlag::Carry,
+                invert: insn.code() == Code::Setae_rm8,
             }
         }
         _ => return None,
     };
     let dst = match &operand {
-        RegisterOperand::SetZero { .. } => low_gpr_index(insn.op0_register())?,
+        RegisterOperand::SetCondition { .. } => low_gpr_index(insn.op0_register())?,
         RegisterOperand::Copy32(_) | RegisterOperand::ZeroExtend8(_) => {
             dword_gpr_index(insn.op0_register())?
         }

@@ -299,8 +299,8 @@ impl RegisterJit {
             RegisterOperand::Immediate(value) => Some(self.immediate(value)?),
             RegisterOperand::Copy32(source) => Some(self.copy32(state.regs[source])?),
             RegisterOperand::ZeroExtend8(source) => Some(self.zero_extend8(state.regs[source])?),
-            RegisterOperand::SetZero { invert } => {
-                let bit = self.flag_condition(ConditionFlag::Zero, state.rflags, invert)?;
+            RegisterOperand::SetCondition { flag, invert } => {
+                let bit = self.flag_condition(flag, state.rflags, invert)?;
                 Some((state.regs[op.dst] & !0xff) | bit)
             }
             RegisterOperand::MoveZero { source, invert } => {
@@ -924,30 +924,37 @@ mod tests {
 
     // spec: A64-ISA-12
     #[test]
-    fn native_zero_conditions_write_only_the_decoded_low_byte_and_keep_flags() {
+    fn native_setcc_writes_only_the_decoded_low_byte_and_keeps_flags() {
         let mut jit = RegisterJit::new().unwrap();
-        for (dst, invert, bytes) in [
-            (0, false, &[0x0f, 0x94, 0xc0][..]),   // sete al
-            (0, true, &[0x0f, 0x95, 0xc0][..]),    // setne al
-            (5, false, &[0x40, 0x0f, 0x94, 0xc5]), // sete bpl
-            (7, true, &[0x40, 0x0f, 0x95, 0xc7]),  // setne dil
-            (9, false, &[0x41, 0x0f, 0x94, 0xc1]), // sete r9b
-            (15, true, &[0x41, 0x0f, 0x95, 0xc7]), // setne r15b
+        for (dst, flag, invert, bytes) in [
+            (0, 0x40, false, &[0x0f, 0x94, 0xc0][..]),   // sete al
+            (0, 0x40, true, &[0x0f, 0x95, 0xc0][..]),    // setne al
+            (5, 0x40, false, &[0x40, 0x0f, 0x94, 0xc5]), // sete bpl
+            (7, 0x40, true, &[0x40, 0x0f, 0x95, 0xc7]),  // setne dil
+            (9, 0x40, false, &[0x41, 0x0f, 0x94, 0xc1]), // sete r9b
+            (15, 0x40, true, &[0x41, 0x0f, 0x95, 0xc7]), // setne r15b
+            (0, 1, false, &[0x0f, 0x92, 0xc0][..]),      // setb al
+            (0, 1, true, &[0x0f, 0x93, 0xc0][..]),       // setae al
+            (5, 1, false, &[0x40, 0x0f, 0x92, 0xc5]),    // setb bpl
+            (7, 1, true, &[0x40, 0x0f, 0x93, 0xc7]),     // setae dil
+            (9, 1, false, &[0x41, 0x0f, 0x92, 0xc1]),    // setb r9b
+            (15, 1, true, &[0x41, 0x0f, 0x93, 0xc7]),    // setae r15b
         ] {
-            for zero in [false, true] {
+            for flags in [0, 1, 0x40, 0x41] {
                 let mut state = ScalarState::new(0x1_2345_0000);
                 state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_dea0 + i as u64);
-                state.rflags = (0x8d7 & !0x40) | (u64::from(zero) << 6);
+                state.rflags = (0x8d7 & !0x41) | flags;
                 state.xmm[0] = [0x5a; 16];
                 let prior = state.regs[dst];
                 let mut reference = state.clone();
                 reference.step_scalar(bytes).unwrap();
                 assert!(jit.step(&mut state, bytes).unwrap());
                 assert_eq!(state, reference);
-                assert_eq!(state.regs[dst], (prior & !0xff) | u64::from(zero ^ invert));
+                let bit = u64::from((flags & flag != 0) ^ invert);
+                assert_eq!(state.regs[dst], (prior & !0xff) | bit);
             }
         }
-        assert_eq!(jit.cache.used(), 3 * 4);
+        assert_eq!(jit.cache.used(), 2 * 3 * 4);
     }
 
     // spec: A64-ISA-13
@@ -2326,6 +2333,9 @@ mod tests {
             &[0x0f, 0x95, 0xc7],                   // setne bh (not dil)
             &[0x40, 0x0f, 0x94, 0xc4],             // sete spl (not ah)
             &[0x66, 0x0f, 0x94, 0xc0],             // redundant prefix on sete al
+            &[0x0f, 0x92, 0xc4],                   // setb ah
+            &[0x40, 0x0f, 0x93, 0xc4],             // setae spl
+            &[0x42, 0x0f, 0x92, 0xc0],             // redundant REX.X on setb al
             &[0x0f, 0x9c, 0xc0],                   // setl al
             &[0x0f, 0x87, 4, 0, 0, 0],             // ja rel32
             &[0x0f, 0x8c, 4, 0, 0, 0],             // jl rel32
@@ -2345,6 +2355,7 @@ mod tests {
         assert!(!jit.step(&mut state, &[0x48, 0x29, 0x08]).unwrap()); // sub [rax], rcx
         assert!(!jit.step(&mut state, &[0x48, 0x39, 0x08]).unwrap()); // cmp [rax], rcx
         assert!(!jit.step(&mut state, &[0x0f, 0x94, 0x00]).unwrap()); // sete [rax]
+        assert!(!jit.step(&mut state, &[0x0f, 0x93, 0x00]).unwrap()); // setae [rax]
         assert!(!jit.step(&mut state, &[0x48, 0x0f, 0x44, 0x01]).unwrap()); // cmove rax, [rcx]
         assert_eq!(state, before);
         assert_eq!(jit.cache.used(), 0);
