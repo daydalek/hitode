@@ -21,17 +21,85 @@ pub(super) enum ConvertOp {
     Sd2Si { trunc: bool },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PackedIntOp {
+    Add,
+    Sub,
+    AddSatSigned,
+    SubSatSigned,
+    AddSatUnsigned,
+    SubSatUnsigned,
+    CmpEq,
+    CmpGt,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ShiftKind {
+    LeftLogical,
+    RightLogical,
+    RightArith,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ShuffleOp {
+    Pshufd,
+    Pshuflw,
+    Pshufhw,
+    Shufps,
+    Shufpd,
+    Unpack { high: bool, width: usize },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HalfMoveOp {
+    Hlps,
+    Lhps,
+    LowLoad,
+    LowStore,
+    HighLoad,
+    HighStore,
+}
+
 pub(super) enum Op {
     MoveDword,
     MoveQword,
-    MoveScalar { width: usize },
+    MoveScalar {
+        width: usize,
+    },
     MoveAligned,
     MoveUnaligned,
+    HalfMove(HalfMoveOp),
     Bitwise(BitwiseOp),
-    Arithmetic { op: SseArithmetic, width: usize },
-    MinMax { max: bool, width: usize },
-    Compare { signaling: bool, width: usize },
+    Arithmetic {
+        op: SseArithmetic,
+        width: usize,
+        packed: bool,
+    },
+    MinMax {
+        max: bool,
+        width: usize,
+        packed: bool,
+    },
+    Compare {
+        signaling: bool,
+        width: usize,
+    },
     Convert(ConvertOp),
+    PackedInt {
+        op: PackedIntOp,
+        width: usize,
+    },
+    MoveMask {
+        width: usize,
+    },
+    Shuffle(ShuffleOp),
+    PackedShift {
+        kind: ShiftKind,
+        width: usize,
+    },
+    ByteShift {
+        left: bool,
+    },
 }
 
 impl Op {
@@ -56,6 +124,12 @@ impl Op {
             | Code::Movupd_xmmm128_xmm
             | Code::Movdqu_xmm_xmmm128
             | Code::Movdqu_xmmm128_xmm => Self::MoveUnaligned,
+            Code::Movhlps_xmm_xmm => Self::HalfMove(HalfMoveOp::Hlps),
+            Code::Movlhps_xmm_xmm => Self::HalfMove(HalfMoveOp::Lhps),
+            Code::Movlps_xmm_m64 | Code::Movlpd_xmm_m64 => Self::HalfMove(HalfMoveOp::LowLoad),
+            Code::Movlps_m64_xmm | Code::Movlpd_m64_xmm => Self::HalfMove(HalfMoveOp::LowStore),
+            Code::Movhps_xmm_m64 | Code::Movhpd_xmm_m64 => Self::HalfMove(HalfMoveOp::HighLoad),
+            Code::Movhps_m64_xmm | Code::Movhpd_m64_xmm => Self::HalfMove(HalfMoveOp::HighStore),
             Code::Andps_xmm_xmmm128 | Code::Andpd_xmm_xmmm128 | Code::Pand_xmm_xmmm128 => {
                 Self::Bitwise(BitwiseOp::And)
             }
@@ -71,58 +145,142 @@ impl Op {
             Code::Addss_xmm_xmmm32 => Self::Arithmetic {
                 op: SseArithmetic::Add,
                 width: 4,
+                packed: false,
             },
             Code::Subss_xmm_xmmm32 => Self::Arithmetic {
                 op: SseArithmetic::Sub,
                 width: 4,
+                packed: false,
             },
             Code::Mulss_xmm_xmmm32 => Self::Arithmetic {
                 op: SseArithmetic::Mul,
                 width: 4,
+                packed: false,
             },
             Code::Divss_xmm_xmmm32 => Self::Arithmetic {
                 op: SseArithmetic::Div,
                 width: 4,
+                packed: false,
             },
             Code::Sqrtss_xmm_xmmm32 => Self::Arithmetic {
                 op: SseArithmetic::Sqrt,
                 width: 4,
+                packed: false,
             },
             Code::Addsd_xmm_xmmm64 => Self::Arithmetic {
                 op: SseArithmetic::Add,
                 width: 8,
+                packed: false,
             },
             Code::Subsd_xmm_xmmm64 => Self::Arithmetic {
                 op: SseArithmetic::Sub,
                 width: 8,
+                packed: false,
             },
             Code::Mulsd_xmm_xmmm64 => Self::Arithmetic {
                 op: SseArithmetic::Mul,
                 width: 8,
+                packed: false,
             },
             Code::Divsd_xmm_xmmm64 => Self::Arithmetic {
                 op: SseArithmetic::Div,
                 width: 8,
+                packed: false,
             },
             Code::Sqrtsd_xmm_xmmm64 => Self::Arithmetic {
                 op: SseArithmetic::Sqrt,
                 width: 8,
+                packed: false,
+            },
+            Code::Addps_xmm_xmmm128 => Self::Arithmetic {
+                op: SseArithmetic::Add,
+                width: 4,
+                packed: true,
+            },
+            Code::Subps_xmm_xmmm128 => Self::Arithmetic {
+                op: SseArithmetic::Sub,
+                width: 4,
+                packed: true,
+            },
+            Code::Mulps_xmm_xmmm128 => Self::Arithmetic {
+                op: SseArithmetic::Mul,
+                width: 4,
+                packed: true,
+            },
+            Code::Divps_xmm_xmmm128 => Self::Arithmetic {
+                op: SseArithmetic::Div,
+                width: 4,
+                packed: true,
+            },
+            Code::Sqrtps_xmm_xmmm128 => Self::Arithmetic {
+                op: SseArithmetic::Sqrt,
+                width: 4,
+                packed: true,
+            },
+            Code::Addpd_xmm_xmmm128 => Self::Arithmetic {
+                op: SseArithmetic::Add,
+                width: 8,
+                packed: true,
+            },
+            Code::Subpd_xmm_xmmm128 => Self::Arithmetic {
+                op: SseArithmetic::Sub,
+                width: 8,
+                packed: true,
+            },
+            Code::Mulpd_xmm_xmmm128 => Self::Arithmetic {
+                op: SseArithmetic::Mul,
+                width: 8,
+                packed: true,
+            },
+            Code::Divpd_xmm_xmmm128 => Self::Arithmetic {
+                op: SseArithmetic::Div,
+                width: 8,
+                packed: true,
+            },
+            Code::Sqrtpd_xmm_xmmm128 => Self::Arithmetic {
+                op: SseArithmetic::Sqrt,
+                width: 8,
+                packed: true,
             },
             Code::Minss_xmm_xmmm32 => Self::MinMax {
                 max: false,
                 width: 4,
+                packed: false,
             },
             Code::Maxss_xmm_xmmm32 => Self::MinMax {
                 max: true,
                 width: 4,
+                packed: false,
             },
             Code::Minsd_xmm_xmmm64 => Self::MinMax {
                 max: false,
                 width: 8,
+                packed: false,
             },
             Code::Maxsd_xmm_xmmm64 => Self::MinMax {
                 max: true,
                 width: 8,
+                packed: false,
+            },
+            Code::Minps_xmm_xmmm128 => Self::MinMax {
+                max: false,
+                width: 4,
+                packed: true,
+            },
+            Code::Maxps_xmm_xmmm128 => Self::MinMax {
+                max: true,
+                width: 4,
+                packed: true,
+            },
+            Code::Minpd_xmm_xmmm128 => Self::MinMax {
+                max: false,
+                width: 8,
+                packed: true,
+            },
+            Code::Maxpd_xmm_xmmm128 => Self::MinMax {
+                max: true,
+                width: 8,
+                packed: true,
             },
             Code::Ucomiss_xmm_xmmm32 => Self::Compare {
                 signaling: false,
@@ -156,6 +314,176 @@ impl Op {
             Code::Cvttsd2si_r32_xmmm64 | Code::Cvttsd2si_r64_xmmm64 => {
                 Self::Convert(ConvertOp::Sd2Si { trunc: true })
             }
+            Code::Paddb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::Add,
+                width: 1,
+            },
+            Code::Paddw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::Add,
+                width: 2,
+            },
+            Code::Paddd_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::Add,
+                width: 4,
+            },
+            Code::Paddq_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::Add,
+                width: 8,
+            },
+            Code::Psubb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::Sub,
+                width: 1,
+            },
+            Code::Psubw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::Sub,
+                width: 2,
+            },
+            Code::Psubd_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::Sub,
+                width: 4,
+            },
+            Code::Psubq_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::Sub,
+                width: 8,
+            },
+            Code::Paddsb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::AddSatSigned,
+                width: 1,
+            },
+            Code::Paddsw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::AddSatSigned,
+                width: 2,
+            },
+            Code::Psubsb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::SubSatSigned,
+                width: 1,
+            },
+            Code::Psubsw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::SubSatSigned,
+                width: 2,
+            },
+            Code::Paddusb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::AddSatUnsigned,
+                width: 1,
+            },
+            Code::Paddusw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::AddSatUnsigned,
+                width: 2,
+            },
+            Code::Psubusb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::SubSatUnsigned,
+                width: 1,
+            },
+            Code::Psubusw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::SubSatUnsigned,
+                width: 2,
+            },
+            Code::Pcmpeqb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::CmpEq,
+                width: 1,
+            },
+            Code::Pcmpeqw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::CmpEq,
+                width: 2,
+            },
+            Code::Pcmpeqd_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::CmpEq,
+                width: 4,
+            },
+            Code::Pcmpgtb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::CmpGt,
+                width: 1,
+            },
+            Code::Pcmpgtw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::CmpGt,
+                width: 2,
+            },
+            Code::Pcmpgtd_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::CmpGt,
+                width: 4,
+            },
+            Code::Pmovmskb_r32_xmm | Code::Pmovmskb_r64_xmm => Self::MoveMask { width: 1 },
+            Code::Movmskps_r32_xmm | Code::Movmskps_r64_xmm => Self::MoveMask { width: 4 },
+            Code::Movmskpd_r32_xmm | Code::Movmskpd_r64_xmm => Self::MoveMask { width: 8 },
+            Code::Pshufd_xmm_xmmm128_imm8 => Self::Shuffle(ShuffleOp::Pshufd),
+            Code::Pshuflw_xmm_xmmm128_imm8 => Self::Shuffle(ShuffleOp::Pshuflw),
+            Code::Pshufhw_xmm_xmmm128_imm8 => Self::Shuffle(ShuffleOp::Pshufhw),
+            Code::Shufps_xmm_xmmm128_imm8 => Self::Shuffle(ShuffleOp::Shufps),
+            Code::Shufpd_xmm_xmmm128_imm8 => Self::Shuffle(ShuffleOp::Shufpd),
+            Code::Punpcklbw_xmm_xmmm128 => Self::Shuffle(ShuffleOp::Unpack {
+                high: false,
+                width: 1,
+            }),
+            Code::Punpckhbw_xmm_xmmm128 => Self::Shuffle(ShuffleOp::Unpack {
+                high: true,
+                width: 1,
+            }),
+            Code::Punpcklwd_xmm_xmmm128 => Self::Shuffle(ShuffleOp::Unpack {
+                high: false,
+                width: 2,
+            }),
+            Code::Punpckhwd_xmm_xmmm128 => Self::Shuffle(ShuffleOp::Unpack {
+                high: true,
+                width: 2,
+            }),
+            Code::Punpckldq_xmm_xmmm128 | Code::Unpcklps_xmm_xmmm128 => {
+                Self::Shuffle(ShuffleOp::Unpack {
+                    high: false,
+                    width: 4,
+                })
+            }
+            Code::Punpckhdq_xmm_xmmm128 | Code::Unpckhps_xmm_xmmm128 => {
+                Self::Shuffle(ShuffleOp::Unpack {
+                    high: true,
+                    width: 4,
+                })
+            }
+            Code::Punpcklqdq_xmm_xmmm128 | Code::Unpcklpd_xmm_xmmm128 => {
+                Self::Shuffle(ShuffleOp::Unpack {
+                    high: false,
+                    width: 8,
+                })
+            }
+            Code::Punpckhqdq_xmm_xmmm128 | Code::Unpckhpd_xmm_xmmm128 => {
+                Self::Shuffle(ShuffleOp::Unpack {
+                    high: true,
+                    width: 8,
+                })
+            }
+            Code::Psllw_xmm_imm8 | Code::Psllw_xmm_xmmm128 => Self::PackedShift {
+                kind: ShiftKind::LeftLogical,
+                width: 2,
+            },
+            Code::Pslld_xmm_imm8 | Code::Pslld_xmm_xmmm128 => Self::PackedShift {
+                kind: ShiftKind::LeftLogical,
+                width: 4,
+            },
+            Code::Psllq_xmm_imm8 | Code::Psllq_xmm_xmmm128 => Self::PackedShift {
+                kind: ShiftKind::LeftLogical,
+                width: 8,
+            },
+            Code::Psrlw_xmm_imm8 | Code::Psrlw_xmm_xmmm128 => Self::PackedShift {
+                kind: ShiftKind::RightLogical,
+                width: 2,
+            },
+            Code::Psrld_xmm_imm8 | Code::Psrld_xmm_xmmm128 => Self::PackedShift {
+                kind: ShiftKind::RightLogical,
+                width: 4,
+            },
+            Code::Psrlq_xmm_imm8 | Code::Psrlq_xmm_xmmm128 => Self::PackedShift {
+                kind: ShiftKind::RightLogical,
+                width: 8,
+            },
+            Code::Psraw_xmm_imm8 | Code::Psraw_xmm_xmmm128 => Self::PackedShift {
+                kind: ShiftKind::RightArith,
+                width: 2,
+            },
+            Code::Psrad_xmm_imm8 | Code::Psrad_xmm_xmmm128 => Self::PackedShift {
+                kind: ShiftKind::RightArith,
+                width: 4,
+            },
+            Code::Pslldq_xmm_imm8 => Self::ByteShift { left: true },
+            Code::Psrldq_xmm_imm8 => Self::ByteShift { left: false },
             _ => return None,
         })
     }
@@ -190,6 +518,7 @@ impl Op {
                 let input = read(state, insn, 16, false, space.as_deref())?;
                 write(state, insn, 16, false, true, &input, space)
             }
+            Self::HalfMove(op) => execute_half_move(state, insn, op, space),
             Self::Bitwise(op) => {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
                 let rhs = read(state, insn, 16, true, space.as_deref())?;
@@ -204,36 +533,61 @@ impl Op {
                 }
                 Ok(())
             }
-            Self::Arithmetic { op, width } => {
+            Self::Arithmetic { op, width, packed } => {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
-                let input = read(state, insn, width, false, space.as_deref())?;
-                let left = low_lane(&state.xmm[index], width);
-                let right = low_lane(&input, width);
-                let lane = arithmetic_lane(op, left, right, width, state.mxcsr);
-                commit_mxcsr(state, lane.pre, lane.post)?;
-                state.xmm[index][..width].copy_from_slice(&lane.result.to_le_bytes()[..width]);
+                let input = if packed {
+                    read(state, insn, 16, true, space.as_deref())?
+                } else {
+                    read(state, insn, width, false, space.as_deref())?
+                };
+                let lanes = if packed { 16 / width } else { 1 };
+                let mut out = state.xmm[index];
+                let mut pre = 0u16;
+                let mut post = 0u16;
+                for lane_idx in 0..lanes {
+                    let off = lane_idx * width;
+                    let left = lane_at(&state.xmm[index], off, width);
+                    let right = lane_at(&input, off, width);
+                    let lane = arithmetic_lane(op, left, right, width, state.mxcsr);
+                    pre |= lane.pre;
+                    post |= lane.post;
+                    out[off..off + width].copy_from_slice(&lane.result.to_le_bytes()[..width]);
+                }
+                commit_mxcsr(state, pre, post)?;
+                state.xmm[index] = out;
                 Ok(())
             }
-            Self::MinMax { max, width } => {
+            Self::MinMax { max, width, packed } => {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
-                let input = read(state, insn, width, false, space.as_deref())?;
-                let raw_a = low_lane(&state.xmm[index], width);
-                let raw_b = low_lane(&input, width);
-                let report_de = !(is_nan(raw_a, width) || is_nan(raw_b, width));
-                let (a, a_de) = input_denormal(state.mxcsr, raw_a, width, report_de);
-                let (b, b_de) = input_denormal(state.mxcsr, raw_b, width, report_de);
-                let mut pre = a_de | b_de;
-                if is_nan(a, width) || is_nan(b, width) {
-                    pre |= 1;
+                let input = if packed {
+                    read(state, insn, 16, true, space.as_deref())?
+                } else {
+                    read(state, insn, width, false, space.as_deref())?
+                };
+                let lanes = if packed { 16 / width } else { 1 };
+                let mut out = state.xmm[index];
+                let mut pre = 0u16;
+                for lane_idx in 0..lanes {
+                    let off = lane_idx * width;
+                    let raw_a = lane_at(&state.xmm[index], off, width);
+                    let raw_b = lane_at(&input, off, width);
+                    let report_de = !(is_nan(raw_a, width) || is_nan(raw_b, width));
+                    let (a, a_de) = input_denormal(state.mxcsr, raw_a, width, report_de);
+                    let (b, b_de) = input_denormal(state.mxcsr, raw_b, width, report_de);
+                    pre |= a_de | b_de;
+                    if is_nan(a, width) || is_nan(b, width) {
+                        pre |= 1;
+                    }
+                    let cmp = compare_floats(a, b, width);
+                    let chosen = if (!max && cmp == 1) || (max && cmp == 2) {
+                        a
+                    } else {
+                        b
+                    };
+                    out[off..off + width].copy_from_slice(&chosen.to_le_bytes()[..width]);
                 }
                 commit_mxcsr(state, pre, 0)?;
-                let cmp = compare_floats(a, b, width);
-                let chosen = if (!max && cmp == 1) || (max && cmp == 2) {
-                    a
-                } else {
-                    b
-                };
-                state.xmm[index][..width].copy_from_slice(&chosen.to_le_bytes()[..width]);
+                state.xmm[index] = out;
                 Ok(())
             }
             Self::Compare { signaling, width } => {
@@ -263,8 +617,261 @@ impl Op {
                 Ok(())
             }
             Self::Convert(op) => execute_convert(state, insn, op, space.as_deref()),
+            Self::PackedInt { op, width } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let rhs = read(state, insn, 16, true, space.as_deref())?;
+                state.xmm[index] = apply_packed_int(state.xmm[index], rhs, op, width);
+                Ok(())
+            }
+            Self::MoveMask { width } => {
+                let dst = Gpr::decode(insn.op0_register()).ok_or(unsupported)?;
+                let src = xmm(insn.op1_register()).ok_or(unsupported)?;
+                let bytes = &state.xmm[src];
+                let lanes = 16 / width;
+                let mut bits = 0u64;
+                for i in 0..lanes {
+                    let sign_byte = bytes[(i + 1) * width - 1];
+                    if sign_byte & 0x80 != 0 {
+                        bits |= 1u64 << i;
+                    }
+                }
+                dst.write(&mut state.regs, bits);
+                Ok(())
+            }
+            Self::Shuffle(op) => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let rhs = read(state, insn, 16, true, space.as_deref())?;
+                let imm = if insn.op_count() == 3 {
+                    insn.immediate8()
+                } else {
+                    0
+                };
+                state.xmm[index] = apply_shuffle(state.xmm[index], rhs, op, imm);
+                Ok(())
+            }
+            Self::PackedShift { kind, width } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let count = if insn.op1_kind() == OpKind::Immediate8 {
+                    u64::from(insn.immediate8())
+                } else {
+                    let rhs = read(state, insn, 16, true, space.as_deref())?;
+                    low_lane(&rhs, 8)
+                };
+                state.xmm[index] = apply_packed_shift(state.xmm[index], count, kind, width);
+                Ok(())
+            }
+            Self::ByteShift { left } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let count = usize::from(insn.immediate8()).min(16);
+                let src = state.xmm[index];
+                let mut out = [0u8; 16];
+                if count < 16 {
+                    if left {
+                        out[count..].copy_from_slice(&src[..16 - count]);
+                    } else {
+                        out[..16 - count].copy_from_slice(&src[count..]);
+                    }
+                }
+                state.xmm[index] = out;
+                Ok(())
+            }
         }
     }
+}
+
+fn lane_at(bytes: &[u8; 16], offset: usize, width: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[..width].copy_from_slice(&bytes[offset..offset + width]);
+    u64::from_le_bytes(buf)
+}
+
+fn execute_half_move(
+    state: &mut ScalarState,
+    insn: &Instruction,
+    op: HalfMoveOp,
+    space: Option<&mut GuestAddressSpace>,
+) -> Result<(), ScalarStepError> {
+    let unsupported = ScalarStepError::Unsupported(insn.code());
+    match op {
+        HalfMoveOp::Hlps => {
+            let dst = xmm(insn.op0_register()).ok_or(unsupported)?;
+            let src = xmm(insn.op1_register()).ok_or(unsupported)?;
+            let hi = state.xmm[src][8..16].to_vec();
+            state.xmm[dst][0..8].copy_from_slice(&hi);
+        }
+        HalfMoveOp::Lhps => {
+            let dst = xmm(insn.op0_register()).ok_or(unsupported)?;
+            let src = xmm(insn.op1_register()).ok_or(unsupported)?;
+            let lo = state.xmm[src][0..8].to_vec();
+            state.xmm[dst][8..16].copy_from_slice(&lo);
+        }
+        HalfMoveOp::LowLoad => {
+            let dst = xmm(insn.op0_register()).ok_or(unsupported)?;
+            let input = read(state, insn, 8, false, space.as_deref())?;
+            state.xmm[dst][0..8].copy_from_slice(&input[0..8]);
+        }
+        HalfMoveOp::HighLoad => {
+            let dst = xmm(insn.op0_register()).ok_or(unsupported)?;
+            let input = read(state, insn, 8, false, space.as_deref())?;
+            state.xmm[dst][8..16].copy_from_slice(&input[0..8]);
+        }
+        HalfMoveOp::LowStore => {
+            let src = xmm(insn.op1_register()).ok_or(unsupported)?;
+            let bytes = state.xmm[src];
+            write(state, insn, 8, false, false, &bytes, space)?;
+        }
+        HalfMoveOp::HighStore => {
+            let src = xmm(insn.op1_register()).ok_or(unsupported)?;
+            let mut buf = [0u8; 16];
+            buf[0..8].copy_from_slice(&state.xmm[src][8..16]);
+            write(state, insn, 8, false, false, &buf, space)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_packed_int(lhs: [u8; 16], rhs: [u8; 16], op: PackedIntOp, width: usize) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let lanes = 16 / width;
+    for i in 0..lanes {
+        let off = i * width;
+        let a = lane_at(&lhs, off, width);
+        let b = lane_at(&rhs, off, width);
+        let res = match (op, width) {
+            (PackedIntOp::Add, 1) => u64::from((a as u8).wrapping_add(b as u8)),
+            (PackedIntOp::Add, 2) => u64::from((a as u16).wrapping_add(b as u16)),
+            (PackedIntOp::Add, 4) => u64::from((a as u32).wrapping_add(b as u32)),
+            (PackedIntOp::Add, 8) => a.wrapping_add(b),
+            (PackedIntOp::Sub, 1) => u64::from((a as u8).wrapping_sub(b as u8)),
+            (PackedIntOp::Sub, 2) => u64::from((a as u16).wrapping_sub(b as u16)),
+            (PackedIntOp::Sub, 4) => u64::from((a as u32).wrapping_sub(b as u32)),
+            (PackedIntOp::Sub, 8) => a.wrapping_sub(b),
+            (PackedIntOp::AddSatSigned, 1) => u64::from((a as i8).saturating_add(b as i8) as u8),
+            (PackedIntOp::AddSatSigned, 2) => u64::from((a as i16).saturating_add(b as i16) as u16),
+            (PackedIntOp::SubSatSigned, 1) => u64::from((a as i8).saturating_sub(b as i8) as u8),
+            (PackedIntOp::SubSatSigned, 2) => u64::from((a as i16).saturating_sub(b as i16) as u16),
+            (PackedIntOp::AddSatUnsigned, 1) => u64::from((a as u8).saturating_add(b as u8)),
+            (PackedIntOp::AddSatUnsigned, 2) => u64::from((a as u16).saturating_add(b as u16)),
+            (PackedIntOp::SubSatUnsigned, 1) => u64::from((a as u8).saturating_sub(b as u8)),
+            (PackedIntOp::SubSatUnsigned, 2) => u64::from((a as u16).saturating_sub(b as u16)),
+            (PackedIntOp::CmpEq, _) => {
+                if a == b {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            (PackedIntOp::CmpGt, 1) => {
+                if (a as i8) > (b as i8) {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            (PackedIntOp::CmpGt, 2) => {
+                if (a as i16) > (b as i16) {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            (PackedIntOp::CmpGt, 4) => {
+                if (a as i32) > (b as i32) {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            _ => unreachable!("classified packed integer op"),
+        };
+        out[off..off + width].copy_from_slice(&res.to_le_bytes()[..width]);
+    }
+    out
+}
+
+fn apply_shuffle(dst: [u8; 16], src: [u8; 16], op: ShuffleOp, imm: u8) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    match op {
+        ShuffleOp::Pshufd => {
+            for i in 0..4 {
+                let sel = usize::from((imm >> (2 * i)) & 3);
+                out[i * 4..i * 4 + 4].copy_from_slice(&src[sel * 4..sel * 4 + 4]);
+            }
+        }
+        ShuffleOp::Pshuflw => {
+            for i in 0..4 {
+                let sel = usize::from((imm >> (2 * i)) & 3);
+                out[i * 2..i * 2 + 2].copy_from_slice(&src[sel * 2..sel * 2 + 2]);
+            }
+            out[8..16].copy_from_slice(&src[8..16]);
+        }
+        ShuffleOp::Pshufhw => {
+            out[0..8].copy_from_slice(&src[0..8]);
+            for i in 0..4 {
+                let sel = usize::from((imm >> (2 * i)) & 3);
+                out[8 + i * 2..8 + i * 2 + 2].copy_from_slice(&src[8 + sel * 2..8 + sel * 2 + 2]);
+            }
+        }
+        ShuffleOp::Shufps => {
+            for i in 0..2 {
+                let sel = usize::from((imm >> (2 * i)) & 3);
+                out[i * 4..i * 4 + 4].copy_from_slice(&dst[sel * 4..sel * 4 + 4]);
+            }
+            for i in 2..4 {
+                let sel = usize::from((imm >> (2 * i)) & 3);
+                out[i * 4..i * 4 + 4].copy_from_slice(&src[sel * 4..sel * 4 + 4]);
+            }
+        }
+        ShuffleOp::Shufpd => {
+            let lo = usize::from(imm & 1);
+            let hi = usize::from((imm >> 1) & 1);
+            out[0..8].copy_from_slice(&dst[lo * 8..lo * 8 + 8]);
+            out[8..16].copy_from_slice(&src[hi * 8..hi * 8 + 8]);
+        }
+        ShuffleOp::Unpack { high, width } => {
+            let base = if high { 8 } else { 0 };
+            let pairs = 8 / width;
+            for i in 0..pairs {
+                let src_off = base + i * width;
+                let dst_off = i * 2 * width;
+                out[dst_off..dst_off + width].copy_from_slice(&dst[src_off..src_off + width]);
+                out[dst_off + width..dst_off + 2 * width]
+                    .copy_from_slice(&src[src_off..src_off + width]);
+            }
+        }
+    }
+    out
+}
+
+fn apply_packed_shift(lhs: [u8; 16], count: u64, kind: ShiftKind, width: usize) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let lanes = 16 / width;
+    let bits = (8 * width) as u64;
+    for i in 0..lanes {
+        let off = i * width;
+        let v = lane_at(&lhs, off, width);
+        let res = match (kind, width) {
+            (ShiftKind::LeftLogical, _) if count >= bits => 0,
+            (ShiftKind::RightLogical, _) if count >= bits => 0,
+            (ShiftKind::LeftLogical, 2) => u64::from((v as u16) << count),
+            (ShiftKind::LeftLogical, 4) => u64::from((v as u32) << count),
+            (ShiftKind::LeftLogical, 8) => v << count,
+            (ShiftKind::RightLogical, 2) => u64::from((v as u16) >> count),
+            (ShiftKind::RightLogical, 4) => u64::from((v as u32) >> count),
+            (ShiftKind::RightLogical, 8) => v >> count,
+            (ShiftKind::RightArith, 2) => {
+                let s = count.min(15) as u32;
+                u64::from(((v as i16) >> s) as u16)
+            }
+            (ShiftKind::RightArith, 4) => {
+                let s = count.min(31) as u32;
+                u64::from(((v as i32) >> s) as u32)
+            }
+            _ => unreachable!("classified packed shift"),
+        };
+        out[off..off + width].copy_from_slice(&res.to_le_bytes()[..width]);
+    }
+    out
 }
 
 fn commit_mxcsr(state: &mut ScalarState, pre: u16, post: u16) -> Result<(), ScalarStepError> {
@@ -755,5 +1362,118 @@ mod tests {
         s.regs[0] = (-1_000_000_000_000_i64) as u64;
         s.step(&mut space).unwrap(); // cvtsi2sd xmm3, rax
         assert_eq!(low_lane(&s.xmm[3], 8), (-1_000_000_000_000.0f64).to_bits());
+    }
+
+    // spec: EXEC-AMD64-24
+    #[test]
+    fn packed_sse2_int_mask_shuffle_shift_and_packed_float_honor_alignment_and_mxcsr() {
+        let code = 0x1_7000_0000_u64;
+        let data = 0x2_7000_0000_u64;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut space = GuestAddressSpace::new(2);
+        space.map_zeroed(code, page, rw).unwrap();
+        space.map_zeroed(data, page, rw).unwrap();
+        space
+            .write(
+                code,
+                &[
+                    0x66, 0x0f, 0x74, 0xc1, // pcmpeqb xmm0, xmm1
+                    0x66, 0x0f, 0xd7, 0xc0, // pmovmskb eax, xmm0
+                    0x66, 0x0f, 0x70, 0xd2, 0x1b, // pshufd xmm2, xmm2, 0x1b (reverse dwords)
+                    0x66, 0x0f, 0x73, 0xdb, 0x04, // psrldq xmm3, 4
+                    0x66, 0x0f, 0x72, 0xe4, 0x01, // psrad xmm4, 1
+                    0x0f, 0x58, 0x29, // addps xmm5, [rcx]
+                    0x66, 0x0f, 0x5e, 0xf7, // divpd xmm6, xmm7
+                ],
+            )
+            .unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+
+        let mut s = ScalarState::new(code);
+        // CRT strlen pattern: find NUL byte at index 5 in 16-byte chunk.
+        s.xmm[0] = *b"hello\0world12345";
+        s.xmm[1] = [0; 16];
+        s.step(&mut space).unwrap(); // pcmpeqb xmm0, xmm1
+        s.step(&mut space).unwrap(); // pmovmskb eax, xmm0
+        assert_eq!(s.regs[0], 1 << 5);
+
+        // pshufd reverse 4 dwords
+        for i in 0..4u32 {
+            s.xmm[2][i as usize * 4..(i as usize + 1) * 4].copy_from_slice(&(i + 1).to_le_bytes());
+        }
+        s.step(&mut space).unwrap();
+        assert_eq!(
+            [
+                lane_at(&s.xmm[2], 0, 4),
+                lane_at(&s.xmm[2], 4, 4),
+                lane_at(&s.xmm[2], 8, 4),
+                lane_at(&s.xmm[2], 12, 4),
+            ],
+            [4, 3, 2, 1]
+        );
+
+        // psrldq xmm3, 4
+        s.xmm[3] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        s.step(&mut space).unwrap();
+        assert_eq!(
+            s.xmm[3],
+            [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0]
+        );
+
+        // psrad xmm4, 1 (arithmetic sign-preserving shift)
+        s.xmm[4][0..4].copy_from_slice(&(-4_i32).to_le_bytes());
+        s.step(&mut space).unwrap();
+        assert_eq!(lane_at(&s.xmm[4], 0, 4) as i32, -2);
+
+        // addps with misaligned memory operand fails without committing.
+        s.regs[1] = data + 4;
+        let before = s.clone();
+        assert_eq!(
+            s.step(&mut space),
+            Err(ScalarStepError::MisalignedSimd(data + 4))
+        );
+        assert_eq!(s, before);
+
+        // Aligned addps succeeds across all 4 f32 lanes.
+        s.regs[1] = data;
+        let mut rhs_ps = [0u8; 16];
+        for i in 0..4 {
+            s.xmm[5][i * 4..(i + 1) * 4].copy_from_slice(&((i + 1) as f32).to_le_bytes());
+            rhs_ps[i * 4..(i + 1) * 4].copy_from_slice(&(10.0f32).to_le_bytes());
+        }
+        space.write(data, &rhs_ps).unwrap();
+        s.step(&mut space).unwrap();
+        for i in 0..4 {
+            assert_eq!(
+                f32::from_bits(lane_at(&s.xmm[5], i * 4, 4) as u32),
+                (i + 1) as f32 + 10.0
+            );
+        }
+
+        // Unmasked divide-by-zero in upper lane of divpd commits MXCSR ZE only, not xmm6 or RIP.
+        s.xmm[6][0..8].copy_from_slice(&10.0f64.to_le_bytes());
+        s.xmm[6][8..16].copy_from_slice(&20.0f64.to_le_bytes());
+        s.xmm[7][0..8].copy_from_slice(&2.0f64.to_le_bytes());
+        s.xmm[7][8..16].copy_from_slice(&0.0f64.to_le_bytes());
+        s.mxcsr = 0x1d80; // unmask ZE
+        let mut expected = s.clone();
+        expected.mxcsr |= 4;
+        assert_eq!(s.step(&mut space), Err(ScalarStepError::SimdException));
+        assert_eq!(s, expected);
     }
 }

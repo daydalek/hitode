@@ -187,6 +187,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 immediate/memory `PUSH`, memory `POP`, `RET imm16`, single-operand `MUL`/`IMUL`/`DIV`/`IDIV`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`, flag control and `MOVS`/`STOS`/`CMPS`/`SCAS` MUST match architectural width and flag rules. `DIV` and `IDIV` MUST report divide errors without committing state, and repeated string ops MUST advance one element per step.
 **Verification**: Test
 
+### EXEC-AMD64-24 Packed SSE2 integer, shuffle, mask, shift and float ops
+
+**Rule**: AMD64 packed SSE2 integer arithmetic, comparisons, bitmasks, shuffles, unpacks, shifts, half-lane moves and packed float ops MUST require 16-byte alignment on 128-bit memory operands. Packed float ops MUST honor MXCSR across all lanes and MUST NOT commit destination bytes on unmasked exceptions.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
