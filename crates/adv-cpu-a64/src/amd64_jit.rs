@@ -4674,6 +4674,60 @@ mod tests {
         }
     }
 
+    // spec: A64-ISA-14 A64-ISA-15
+    #[test]
+    fn checked_memory_cmov_uses_the_encoded_condition() {
+        use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions};
+
+        let code = 0x1_2345_0000;
+        let data = code + PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        // ZF set and SF==OF makes equal true and signed-less false. The swapped
+        // flags make equal false and signed-less true.
+        let flags = [0x242, 0x282, 0x203, 0x8d7];
+        let mut jit = RegisterJit::new().unwrap();
+        for opcode in 0x40u8..=0x4f {
+            let dword = [0x0f, opcode, 0x08];
+            let qword = [0x48, 0x0f, opcode, 0x08];
+            for bytes in [&dword[..], &qword[..]] {
+                for rflags in flags {
+                    let mut native_mem = GuestAddressSpace::new(2);
+                    let mut scalar_mem = GuestAddressSpace::new(2);
+                    for memory in [&mut native_mem, &mut scalar_mem] {
+                        memory.map_zeroed(code, 2 * PAGE_SIZE as u64, rw).unwrap();
+                        memory.write(code, bytes).unwrap();
+                        memory
+                            .write(data, &0x0123_4567_89ab_cdefu64.to_le_bytes())
+                            .unwrap();
+                        memory
+                            .protect(
+                                code,
+                                PAGE_SIZE as u64,
+                                Permissions {
+                                    read: true,
+                                    write: false,
+                                    execute: true,
+                                },
+                            )
+                            .unwrap();
+                    }
+                    let mut state = ScalarState::new(code);
+                    state.regs = std::array::from_fn(|i| 0xf000_0000_0000_1000 + i as u64);
+                    state.regs[0] = data;
+                    state.rflags = rflags;
+                    let mut scalar = state.clone();
+                    retire_memory(&mut jit, &mut state, &mut native_mem, code, bytes);
+                    scalar.step(&mut scalar_mem).unwrap();
+                    assert_eq!(state, scalar, "state {bytes:02x?} flags {rflags:#x}");
+                }
+            }
+        }
+    }
+
     // spec: A64-ISA-15
     #[test]
     fn checked_memory_fault_preserves_state_and_destination() {

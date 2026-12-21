@@ -1762,7 +1762,7 @@ fn decode_memory_step(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<Memory
         Code::Neg_rm8 | Code::Neg_rm16 | Code::Neg_rm32 | Code::Neg_rm64 => {
             (MemoryOp::Unary(UnaryOp::Neg), None)
         }
-        _ if let Some(extra) = decode_memory_extra(insn, width) => extra,
+        _ if let Some(extra) = decode_memory_extra(insn, raw, width) => extra,
         _ => return None,
     };
     if matches!(
@@ -1987,6 +1987,7 @@ fn memory_reg_index(register: Register, width: usize) -> Option<usize> {
 
 fn decode_memory_extra(
     insn: &iced_x86::Instruction,
+    raw: &[u8],
     width: usize,
 ) -> Option<(MemoryOp, Option<usize>)> {
     use iced_x86::Mnemonic;
@@ -2125,16 +2126,19 @@ fn decode_memory_extra(
                 | Code::Cmovg_r64_rm64
         )
     {
-        if insn.op1_kind() != OpKind::Memory {
+        if insn.op1_kind() != OpKind::Memory || !matches!(width, 4 | 8) {
             return None;
         }
         let dword = width == 4;
         let dst = memory_reg_index(insn.op0_register(), width)?;
-        let nibble = (insn.code() as u32).wrapping_sub(if dword {
-            Code::Cmovo_r32_rm32 as u32
-        } else {
-            Code::Cmovo_r64_rm64 as u32
-        }) as u8;
+        // iced-x86 interleaves 16-, 32- and 64-bit CMOV codes, so the opcode
+        // nibble is the condition. Subtracting Code values is not.
+        let nibble = match raw {
+            [0x0f, opcode @ 0x40..=0x4f, ..] | [0x40..=0x4f, 0x0f, opcode @ 0x40..=0x4f, ..] => {
+                opcode & 0x0f
+            }
+            _ => return None,
+        };
         return Some((
             MemoryOp::Cmov {
                 dst,
