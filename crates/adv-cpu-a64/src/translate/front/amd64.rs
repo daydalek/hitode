@@ -118,6 +118,8 @@ pub(crate) enum DecodedStep {
         target: u64,
         next_rip: u64,
     },
+    Cpuid,
+    Rdtsc,
 }
 
 pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
@@ -200,6 +202,13 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         || insn.has_repne_prefix()
     {
         return None;
+    }
+    if insn.len() == 2 {
+        match bytes.get(..2) {
+            Some([0x0f, 0xa2]) if insn.code() == Code::Cpuid => return Some(DecodedStep::Cpuid),
+            Some([0x0f, 0x31]) if insn.code() == Code::Rdtsc => return Some(DecodedStep::Rdtsc),
+            _ => {}
+        }
     }
     let operand = match insn.code() {
         Code::Lea_r64_m if insn.memory_displ_size() == 0 => RegisterOperand::ScaledAddress {
