@@ -1,9 +1,12 @@
-//! Preferred-address image, app-local DLL binding and initial stack geometry
-//! for an AMD64 guest. The bounded console entry handles no Windows services;
-//! it runs only the instructions that the AMD64 scalar engine implements.
+//! Preferred-address image, app-local DLL binding, minimal builtin
+//! `kernel32.dll` thunks and initial stack geometry for an AMD64 guest.
+
+#[path = "win64_kernel32.rs"]
+mod kernel32;
 
 use adv_cpu::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions, ScalarState, ScalarStep};
 use adv_pe::{Export, ExportTarget, ImportName, Pe64Headers, Pe64Image, dir, scn};
+use kernel32::{Kernel32Host, Thunk, ThunkTable};
 use std::{
     collections::HashMap,
     fs::{self, File, Metadata},
@@ -151,7 +154,8 @@ impl Executable {
         let stack_guard = layout.stack_reserve_low - PAGE;
         let peb_base = stack_guard - PAGE;
         let teb_base = peb_base - PAGE;
-        let module_limit = teb_base - PAGE;
+        let thunk_base = teb_base - PAGE;
+        let module_limit = thunk_base - PAGE;
         let exe_base = headers.image_base;
         let exe_size = u64::from(layout.image.mapped_size());
         let mut occupied = Vec::new();
@@ -166,19 +170,24 @@ impl Executable {
             pending.push(module.dll);
         }
 
+        let mut builtin_kernel32 = false;
         let mut cursor = 0;
         while cursor < pending.len() {
             let dll_name = pending[cursor].clone();
             cursor += 1;
             validate_dll_name(&dll_name)?;
             let key = dll_name.to_ascii_lowercase();
-            if by_name.contains_key(&key) {
+            if by_name.contains_key(&key) || (builtin_kernel32 && key == "kernel32.dll") {
                 continue;
             }
             if by_name.len() >= MAX_MODULES {
                 return Err(unsupported("AMD64 image exceeds the module limit"));
             }
             let Some(dll_exe) = load_dll(&dll_name)? else {
+                if key == "kernel32.dll" {
+                    builtin_kernel32 = true;
+                    continue;
+                }
                 return Err(unsupported(
                     "AMD64 console image requires Windows loader services",
                 ));
@@ -244,6 +253,7 @@ impl Executable {
             }
         }
 
+        let mut thunks = ThunkTable::new(thunk_base);
         bind_imports(
             &mut memory,
             &layout.image,
@@ -251,9 +261,18 @@ impl Executable {
             &by_name,
             &dll_bases,
             &dll_exports,
+            &mut thunks,
         )?;
         for (image, &base) in dll_images.iter().zip(&dll_bases) {
-            bind_imports(&mut memory, image, base, &by_name, &dll_bases, &dll_exports)?;
+            bind_imports(
+                &mut memory,
+                image,
+                base,
+                &by_name,
+                &dll_bases,
+                &dll_exports,
+                &mut thunks,
+            )?;
         }
 
         protect_image(&mut memory, &layout.image, exe_base)?;
@@ -285,6 +304,20 @@ impl Executable {
             committed_low,
         )?;
 
+        let loaded_modules: Vec<(String, u64)> = by_name
+            .iter()
+            .map(|(name, &index)| (name.clone(), dll_bases[index]))
+            .collect();
+        let mut k32 = Kernel32Host::new(
+            exe_base,
+            teb_base,
+            module_limit,
+            loaded_modules,
+            occupied,
+            total_image_bytes,
+            started,
+        );
+
         let mut state = ScalarState::new(layout.entry);
         const RSP: usize = 4;
         state.regs[RSP] = layout.rsp;
@@ -310,6 +343,12 @@ impl Executable {
                     ));
                 }
                 return finish(ConsoleStop::GuestExit(state.regs[0] as u32), instructions);
+            }
+            if let Some(thunk) = thunks.lookup(state.rip) {
+                if let Some(exit_code) = k32.dispatch(thunk, &mut state, &mut memory)? {
+                    return finish(ConsoleStop::GuestExit(exit_code), instructions);
+                }
+                continue;
             }
             // A completed stack-pointer decrement may open one reserved page.
             // Existing data accesses are never retried to grow the stack.
@@ -347,7 +386,7 @@ impl Executable {
             return Err(unsupported("AMD64 stack commit exceeds its reserve"));
         }
         let stack_reserve_low = STACK_TOP - reserve;
-        let module_limit = stack_reserve_low - 4 * PAGE;
+        let module_limit = stack_reserve_low - 5 * PAGE;
         let base = h.image_base;
         let size = u64::from(image.mapped_size());
         if base < PAGE
@@ -556,36 +595,60 @@ fn bind_imports(
     by_name: &HashMap<String, usize>,
     dll_bases: &[u64],
     dll_exports: &[Vec<Export>],
+    thunks: &mut ThunkTable,
 ) -> io::Result<()> {
     for import_module in image.imports().map_err(invalid_pe)? {
         let key = import_module.dll.to_ascii_lowercase();
-        let &dll_index = by_name
-            .get(&key)
-            .ok_or_else(|| unsupported("AMD64 imported DLL not loaded"))?;
-        let dll_base = dll_bases[dll_index];
-        let exports = &dll_exports[dll_index];
-        for import in import_module.imports {
-            let export = match &import.name {
-                ImportName::Name { name, .. } => exports
-                    .iter()
-                    .find(|entry| entry.name.as_deref() == Some(name.as_str())),
-                ImportName::Ordinal(ordinal) => {
-                    exports.iter().find(|entry| entry.ordinal == *ordinal)
+        if let Some(&dll_index) = by_name.get(&key) {
+            let dll_base = dll_bases[dll_index];
+            let exports = &dll_exports[dll_index];
+            for import in import_module.imports {
+                let export = match &import.name {
+                    ImportName::Name { name, .. } => exports
+                        .iter()
+                        .find(|entry| entry.name.as_deref() == Some(name.as_str())),
+                    ImportName::Ordinal(ordinal) => {
+                        exports.iter().find(|entry| entry.ordinal == *ordinal)
+                    }
                 }
+                .ok_or_else(|| unsupported("AMD64 imported symbol not found"))?;
+                let target_va = match &export.target {
+                    ExportTarget::Rva(rva) => dll_base + u64::from(*rva),
+                    ExportTarget::Forwarder(_) => {
+                        return Err(unsupported("AMD64 forwarded exports are not supported"));
+                    }
+                };
+                memory
+                    .write(
+                        module_base + u64::from(import.iat_rva),
+                        &target_va.to_le_bytes(),
+                    )
+                    .map_err(runtime_error)?;
             }
-            .ok_or_else(|| unsupported("AMD64 imported symbol not found"))?;
-            let target_va = match &export.target {
-                ExportTarget::Rva(rva) => dll_base + u64::from(*rva),
-                ExportTarget::Forwarder(_) => {
-                    return Err(unsupported("AMD64 forwarded exports are not supported"));
-                }
-            };
-            memory
-                .write(
-                    module_base + u64::from(import.iat_rva),
-                    &target_va.to_le_bytes(),
-                )
-                .map_err(runtime_error)?;
+        } else if key == "kernel32.dll" {
+            for import in import_module.imports {
+                let thunk = match &import.name {
+                    ImportName::Name { name, .. } => {
+                        Thunk::resolve(&key, name).ok_or_else(|| {
+                            unsupported("AMD64 imported kernel32 symbol is not supported")
+                        })?
+                    }
+                    ImportName::Ordinal(_) => {
+                        return Err(unsupported(
+                            "AMD64 builtin kernel32 ordinal imports are not supported",
+                        ));
+                    }
+                };
+                let target_va = thunks.register(thunk)?;
+                memory
+                    .write(
+                        module_base + u64::from(import.iat_rva),
+                        &target_va.to_le_bytes(),
+                    )
+                    .map_err(runtime_error)?;
+            }
+        } else {
+            return Err(unsupported("AMD64 imported DLL not loaded"));
         }
     }
     Ok(())

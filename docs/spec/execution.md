@@ -192,6 +192,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 packed SSE2 integer arithmetic, comparisons, bitmasks, shuffles, unpacks, shifts, half-lane moves and packed float ops MUST require 16-byte alignment on 128-bit memory operands. Packed float ops MUST honor MXCSR across all lanes and MUST NOT commit destination bytes on unmasked exceptions.
 **Verification**: Test
 
+### EXEC-AMD64-25 Builtin Win64 kernel32 console thunks
+
+**Rule**: Without an app-local `kernel32.dll`, the AMD64 console loader MUST bind supported `kernel32.dll` imports to unmapped host thunk slots. Unsupported symbols MUST be rejected at load time. Dispatched thunks MUST honor the Win64 calling convention, sync `LastError` in TEB, and terminate on `ExitProcess`.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

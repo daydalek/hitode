@@ -525,4 +525,164 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(16));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn kernel32_exe(symbols: &[&str], code: &[u8]) -> Vec<u8> {
+        let mut v = vec![0; 0x800];
+        put(&mut v, 0, b"MZ");
+        put(&mut v, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut v, 0x80, b"PE\0\0\x64\x86\x02\0");
+        put(&mut v, 0x94, b"\xf0\0\x22\0");
+        put(&mut v, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut v, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 24, &BASE.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, 0x3000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut v, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut v, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut v, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        let iat_size = ((symbols.len() + 1) * 8) as u32;
+        put(&mut v, OPTIONAL + 112 + 8, &0x2000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12, &40u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8, &0x2100u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8 + 4, &iat_size.to_le_bytes());
+        write_section(
+            &mut v,
+            0,
+            SectionSpec {
+                name: b".text\0\0\0",
+                vsize: 0x200,
+                rva: 0x1000,
+                raw_size: 0x200,
+                raw_off: 0x200,
+                chars: MEM_READ | MEM_EXECUTE,
+            },
+        );
+        write_section(
+            &mut v,
+            1,
+            SectionSpec {
+                name: b".rdata\0\0",
+                vsize: 0x400,
+                rva: 0x2000,
+                raw_size: 0x400,
+                raw_off: 0x400,
+                chars: MEM_READ,
+            },
+        );
+        put(&mut v, 0x200, code);
+        // .rdata raw at 0x400 -> RVA 0x2000.
+        // 0x2000: import descriptor, 0x2040: DLL name, 0x2080: INT, 0x2100: IAT, 0x2180+: Hint/Name.
+        put(&mut v, 0x400, &0x2080u32.to_le_bytes());
+        put(&mut v, 0x400 + 12, &0x2040u32.to_le_bytes());
+        put(&mut v, 0x400 + 16, &0x2100u32.to_le_bytes());
+        put(&mut v, 0x440, b"KERNEL32.dll\0");
+        let mut name_rva = 0x2180u32;
+        for (i, sym) in symbols.iter().enumerate() {
+            let slot_off = i * 8;
+            put(&mut v, 0x480 + slot_off, &u64::from(name_rva).to_le_bytes());
+            put(&mut v, 0x500 + slot_off, &u64::from(name_rva).to_le_bytes());
+            let raw = 0x400 + (name_rva - 0x2000) as usize;
+            put(&mut v, raw + 2, sym.as_bytes());
+            v[raw + 2 + sym.len()] = 0;
+            name_rva = (name_rva + 2 + sym.len() as u32 + 1 + 1) & !1;
+        }
+        v
+    }
+
+    fn emit_call_iat(code: &mut Vec<u8>, index: usize) {
+        let iat_rva = 0x2100i32 + (index as i32) * 8;
+        let next_rip = 0x1000i32 + (code.len() as i32) + 6;
+        let disp = iat_rva - next_rip;
+        code.extend_from_slice(&[0xff, 0x15]);
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    // spec: EXEC-AMD64-25
+    #[test]
+    fn builtin_kernel32_thunks_support_heap_tls_errors_and_exit_process() {
+        let symbols = [
+            "GetProcessHeap",
+            "HeapAlloc",
+            "HeapSize",
+            "HeapFree",
+            "TlsAlloc",
+            "TlsSetValue",
+            "TlsGetValue",
+            "SetLastError",
+            "GetLastError",
+            "ExitProcess",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x38]); // sub rsp, 0x38
+        emit_call_iat(&mut code, 0); // GetProcessHeap -> rax
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // mov [rsp+0x20], rax
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+        code.extend_from_slice(&[0xba, 8, 0, 0, 0]); // mov edx, HEAP_ZERO_MEMORY
+        code.extend_from_slice(&[0x41, 0xb8, 32, 0, 0, 0]); // mov r8d, 32
+        emit_call_iat(&mut code, 1); // HeapAlloc -> rax
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x28]); // mov [rsp+0x28], rax
+        code.extend_from_slice(&[0xc7, 0x00, 17, 0, 0, 0]); // mov dword [rax], 17
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]); // mov rcx, [rsp+0x20]
+        code.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
+        code.extend_from_slice(&[0x49, 0x89, 0xc0]); // mov r8, rax
+        emit_call_iat(&mut code, 2); // HeapSize -> 32
+        code.extend_from_slice(&[0x89, 0xc3]); // mov ebx, eax (32)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x28]); // mov rcx, [rsp+0x28]
+        code.extend_from_slice(&[0x03, 0x19]); // add ebx, [rcx] (32 + 17 = 49)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]); // mov rcx, [rsp+0x20]
+        code.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
+        code.extend_from_slice(&[0x4c, 0x8b, 0x44, 0x24, 0x28]); // mov r8, [rsp+0x28]
+        emit_call_iat(&mut code, 3); // HeapFree -> 1
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (50)
+        emit_call_iat(&mut code, 4); // TlsAlloc -> slot
+        code.extend_from_slice(&[0x89, 0x44, 0x24, 0x30]); // mov [rsp+0x30], eax
+        code.extend_from_slice(&[0x89, 0xc1]); // mov ecx, eax
+        code.extend_from_slice(&[0xba, 11, 0, 0, 0]); // mov edx, 11
+        emit_call_iat(&mut code, 5); // TlsSetValue
+        code.extend_from_slice(&[0x8b, 0x4c, 0x24, 0x30]); // mov ecx, [rsp+0x30]
+        emit_call_iat(&mut code, 6); // TlsGetValue -> 11
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (61)
+        code.extend_from_slice(&[0xb9, 5, 0, 0, 0]); // mov ecx, 5
+        emit_call_iat(&mut code, 7); // SetLastError(5)
+        emit_call_iat(&mut code, 8); // GetLastError -> 5
+        code.extend_from_slice(&[0x01, 0xc3]); // add ebx, eax (66)
+        code.extend_from_slice(&[0x89, 0xd9]); // mov ecx, ebx
+        emit_call_iat(&mut code, 9); // ExitProcess(66)
+
+        let dir = temp_dir("kernel32-ok");
+        let exe_path = dir.join("k32_test.exe");
+        let report_path = dir.join("report.json");
+        std::fs::write(&exe_path, kernel32_exe(&symbols, &code)).unwrap();
+
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        options.report = Some(report_path.clone());
+        assert_eq!(run(&options).unwrap(), Some(66));
+        let report = std::fs::read_to_string(&report_path).unwrap();
+        assert!(report.contains("\"stop_reason\":\"guest_exit\""));
+        assert!(report.contains("\"guest_exit_code\":66"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-25
+    #[test]
+    fn builtin_kernel32_rejects_unsupported_symbols() {
+        let dir = temp_dir("kernel32-unsupported");
+        let exe_path = dir.join("k32_bad.exe");
+        std::fs::write(&exe_path, kernel32_exe(&["CreateProcessW"], &[0xc3])).unwrap();
+
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert!(run(&options).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
