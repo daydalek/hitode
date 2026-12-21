@@ -247,6 +247,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin `kernel32.dll` thunks MUST implement `FindFirstFileA`, `FindFirstFileW`, `FindNextFileA`, `FindNextFileW` and `FindClose` scoped to the app directory with wildcard matching. `RemoveDirectoryA`, `RemoveDirectoryW`, `MoveFileA`, `MoveFileW`, `MoveFileExA` and `MoveFileExW` MUST enforce `C:\` sandbox confinement. `GetFileInformationByHandle`, `GetTempPathA` and `GetTempPathW` MUST report handle metadata and an app-local temp directory.
 **Verification**: Test
 
+### EXEC-AMD64-36 Win64 file copy, attributes, timestamps and temp-file thunks
+
+**Rule**: Builtin `kernel32.dll` thunks MUST implement `CopyFileA`, `CopyFileW`, `SetFileAttributesA`, `SetFileAttributesW`, `GetFileAttributesExA`, `GetFileAttributesExW`, `GetTempFileNameA` and `GetTempFileNameW` confined to the app directory under `C:\`. `GetFileTime` and `SetFileTime` MUST read and update open-handle `FILETIME` timestamps.
+**Verification**: Test
+
+### EXEC-AMD64-37 Win64 event synchronization, wait, sleep and calendar time thunks
+
+**Rule**: Builtin `kernel32.dll` thunks MUST implement `CreateEventA`, `CreateEventW`, `SetEvent`, `ResetEvent`, `WaitForSingleObject`, `Sleep`, `GetSystemTime` and `GetLocalTime`, with `CloseHandle` releasing event handles. Auto-reset events MUST clear on a satisfied wait, unsignaled single-threaded waits MUST return `WAIT_TIMEOUT`, and `Sleep` MUST advance monotonic tick queries without blocking the host.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

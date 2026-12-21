@@ -2429,4 +2429,230 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-36
+    #[test]
+    fn app_local_copy_attributes_filetime_and_temp_file_name() {
+        let emit_lea_rcx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let emit_lea_rdx = |code: &mut Vec<u8>, target_rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x15]);
+            code.extend_from_slice(&(target_rva - next_rip).to_le_bytes());
+        };
+        let symbols = [
+            "CopyFileA",
+            "GetLastError",
+            "SetFileAttributesA",
+            "GetFileAttributesExA",
+            "CreateFileA",
+            "SetFileTime",
+            "GetFileTime",
+            "CloseHandle",
+            "GetTempFileNameA",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0x68, 0x01, 0x00, 0x00]); // sub rsp, 0x168
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. CopyFileA("src.txt", "dst.txt", 1) -> 1 (+10)
+        emit_lea_rcx(&mut code, 0x2300);
+        emit_lea_rdx(&mut code, 0x2310);
+        code.extend_from_slice(&[0x41, 0xb8, 1, 0, 0, 0]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x85, 0xc0, 0x74, 0x03, 0x83, 0xc3, 10]);
+
+        // 2. CopyFileA("src.txt", "dst.txt", 1) -> 0, GetLastError() == 80 (+10)
+        emit_lea_rcx(&mut code, 0x2300);
+        emit_lea_rdx(&mut code, 0x2310);
+        code.extend_from_slice(&[0x41, 0xb8, 1, 0, 0, 0]);
+        emit_call_iat(&mut code, 0);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x83, 0xf8, 80, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 3. SetFileAttributesA("dst.txt", READONLY=1) + GetFileAttributesExA -> attrs=0x21, size=5 (+20)
+        emit_lea_rcx(&mut code, 0x2310);
+        code.extend_from_slice(&[0xba, 1, 0, 0, 0]);
+        emit_call_iat(&mut code, 2);
+        emit_lea_rcx(&mut code, 0x2310);
+        code.extend_from_slice(&[0x31, 0xd2]); // GetFileExInfoStandard = 0
+        code.extend_from_slice(&[0x4c, 0x8d, 0x44, 0x24, 0x40]); // lea r8, [rsp+0x40]
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x83, 0x7c, 0x24, 0x40, 0x21, 0x75, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0x83, 0x7c, 0x24, 0x60, 0x05, 0x75, 0x03, 0x83, 0xc3, 10]);
+        // Clear readonly attribute so handle open and temp dir cleanup succeed.
+        emit_lea_rcx(&mut code, 0x2310);
+        code.extend_from_slice(&[0xba, 0x20, 0, 0, 0]);
+        emit_call_iat(&mut code, 2);
+
+        // 4. CreateFileA("dst.txt") + SetFileTime + GetFileTime -> roundtrip (+10)
+        emit_lea_rcx(&mut code, 0x2310);
+        code.extend_from_slice(&[0xba, 0x00, 0x00, 0x00, 0xc0]); // GENERIC_READ | GENERIC_WRITE
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]); // xor r8d, r8d
+        code.extend_from_slice(&[0x45, 0x31, 0xc9]); // xor r9d, r9d
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x20, 3, 0, 0, 0]); // OPEN_EXISTING
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38]); // save hFile
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+        code.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]); // xor r8d, r8d
+        let disp = 0x2340_i32 - (0x1000_i32 + code.len() as i32 + 7);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x0d]); // lea r9, [rip+disp]
+        code.extend_from_slice(&disp.to_le_bytes());
+        emit_call_iat(&mut code, 5); // SetFileTime
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38]); // mov rcx, [rsp+0x38]
+        code.extend_from_slice(&[0x31, 0xd2]);
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x68]); // lea r9, [rsp+0x68]
+        emit_call_iat(&mut code, 6); // GetFileTime
+        code.extend_from_slice(&[
+            0x81, 0x7c, 0x24, 0x68, 0x78, 0x56, 0x34, 0x12, 0x75, 0x03, 0x83, 0xc3, 10,
+        ]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38]);
+        emit_call_iat(&mut code, 7); // CloseHandle
+
+        // 5. GetTempFileNameA("C:\\", "htd", 0, rsp+0x70) -> 1 (+10)
+        emit_lea_rcx(&mut code, 0x2330);
+        emit_lea_rdx(&mut code, 0x2338);
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]); // unique = 0
+        code.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x70]); // lea r9, [rsp+0x70]
+        emit_call_iat(&mut code, 8);
+        code.extend_from_slice(&[0x83, 0xf8, 1, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 6. CopyFileA("src.txt", "..\\escape.txt", 0) -> 0 (rejected) (+10)
+        emit_lea_rcx(&mut code, 0x2300);
+        emit_lea_rdx(&mut code, 0x2320);
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+        code.extend_from_slice(&[0x48, 0x81, 0xc4, 0x68, 0x01, 0x00, 0x00]); // add rsp, 0x168
+        code.push(0xc3);
+        assert!(code.len() <= 0x200);
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        put(&mut exe, 0x700, b"src.txt\0");
+        put(&mut exe, 0x710, b"dst.txt\0");
+        put(&mut exe, 0x720, b"..\\escape.txt\0");
+        put(&mut exe, 0x730, b"C:\\\0");
+        put(&mut exe, 0x738, b"htd\0");
+        put(&mut exe, 0x740, &0x01DB_0000_1234_5678u64.to_le_bytes());
+
+        let dir = temp_dir("copy-attr-time");
+        std::fs::write(dir.join("src.txt"), b"hello").unwrap();
+        let exe_path = dir.join("copy_attr_time.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(70));
+        assert_eq!(std::fs::read(dir.join("dst.txt")).unwrap(), b"hello");
+        assert!(dir.join("htd0001.TMP").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-37
+    #[test]
+    fn event_sync_wait_sleep_and_calendar_time_thunks() {
+        let symbols = [
+            "CreateEventA",
+            "CreateEventW",
+            "SetEvent",
+            "ResetEvent",
+            "WaitForSingleObject",
+            "CloseHandle",
+            "GetTickCount64",
+            "Sleep",
+            "GetSystemTime",
+            "GetLocalTime",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00]); // sub rsp, 0xc8
+        code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+        // 1. Auto-reset initially signaled event: first wait -> 0 (+10), second wait -> 0x102 (+10)
+        code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2]); // rcx=0, rdx=0 (auto-reset)
+        code.extend_from_slice(&[0x41, 0xb8, 1, 0, 0, 0]); // r8=1 (signaled)
+        code.extend_from_slice(&[0x45, 0x31, 0xc9]); // r9=0
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38]); // save ev1
+        code.extend_from_slice(&[0x48, 0x89, 0xc1, 0x31, 0xd2]);
+        emit_call_iat(&mut code, 4); // WaitForSingleObject(ev1, 0)
+        code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38, 0x31, 0xd2]);
+        emit_call_iat(&mut code, 4); // WaitForSingleObject(ev1, 0) -> WAIT_TIMEOUT
+        code.extend_from_slice(&[0x3d, 0x02, 0x01, 0x00, 0x00, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 2. SetEvent(ev1) -> WaitForSingleObject(ev1, 0) == 0 (+10)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38]);
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38, 0x31, 0xd2]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // 3. CreateEventW(0, 1, 1, L"shared") + ResetEvent + Wait -> WAIT_TIMEOUT (+10)
+        code.extend_from_slice(&[0x31, 0xc9]); // rcx=0
+        code.extend_from_slice(&[0xba, 1, 0, 0, 0]); // rdx=1 (manual-reset)
+        code.extend_from_slice(&[0x41, 0xb8, 1, 0, 0, 0]); // r8=1 (signaled)
+        let disp = 0x2300_i32 - (0x1000_i32 + code.len() as i32 + 7);
+        code.extend_from_slice(&[0x4c, 0x8d, 0x0d]); // lea r9, [rip+disp]
+        code.extend_from_slice(&disp.to_le_bytes());
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // save ev2
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]);
+        emit_call_iat(&mut code, 3); // ResetEvent(ev2)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40, 0x31, 0xd2]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x3d, 0x02, 0x01, 0x00, 0x00, 0x75, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38]);
+        emit_call_iat(&mut code, 5); // CloseHandle(ev1)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 5); // CloseHandle(ev2)
+
+        // 4. GetTickCount64 + Sleep(250) + GetTickCount64 -> delta >= 250 (+10)
+        emit_call_iat(&mut code, 6);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x48]); // save t1
+        code.extend_from_slice(&[0xb9, 250, 0, 0, 0]);
+        emit_call_iat(&mut code, 7); // Sleep(250)
+        emit_call_iat(&mut code, 6);
+        code.extend_from_slice(&[0x48, 0x2b, 0x44, 0x24, 0x48]); // sub rax, [rsp+0x48]
+        code.extend_from_slice(&[0x48, 0x3d, 250, 0, 0, 0, 0x72, 0x03, 0x83, 0xc3, 10]);
+
+        // 5. GetSystemTime + GetLocalTime -> wYear >= 2020 and matching (+10)
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x50]); // lea rcx, [rsp+0x50]
+        emit_call_iat(&mut code, 8);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x60]); // lea rcx, [rsp+0x60]
+        emit_call_iat(&mut code, 9);
+        code.extend_from_slice(&[0x0f, 0xb7, 0x44, 0x24, 0x50]); // movzx eax, word [rsp+0x50]
+        code.extend_from_slice(&[0x3d, 0xe4, 0x07, 0x00, 0x00, 0x72, 12]); // cmp eax, 2020; jb +12
+        code.extend_from_slice(&[0x0f, 0xb7, 0x4c, 0x24, 0x60]); // movzx ecx, word [rsp+0x60]
+        code.extend_from_slice(&[0x39, 0xc8, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+        code.extend_from_slice(&[0x48, 0x81, 0xc4, 0xc8, 0x00, 0x00, 0x00]); // add rsp, 0xc8
+        code.push(0xc3);
+        assert!(code.len() <= 0x200);
+
+        let mut exe = kernel32_exe(&symbols, &code);
+        let shared_w: Vec<u8> = "shared\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        put(&mut exe, 0x700, &shared_w);
+
+        let dir = temp_dir("event-sleep-time");
+        let exe_path = dir.join("event_sleep_time.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(60));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
