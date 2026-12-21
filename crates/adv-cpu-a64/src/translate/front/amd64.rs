@@ -33,6 +33,12 @@ impl RegisterLogic {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PackedLogic {
+    Xor,
+    And,
+}
+
 pub(crate) enum RegisterOperand {
     ScaledAddress {
         base: usize,
@@ -77,7 +83,8 @@ pub(crate) enum DecodedStep {
         source: usize,
         next_rip: u64,
     },
-    XorPacked {
+    PackedBitwise {
+        operation: PackedLogic,
         dst: usize,
         source: usize,
         next_rip: u64,
@@ -124,20 +131,36 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             next_rip: insn.next_ip(),
         });
     }
-    if matches!(
-        (insn.code(), bytes.get(..insn.len())?),
+    let packed = match (insn.code(), bytes.get(..insn.len())?) {
         (
             Code::Pxor_xmm_xmmm128,
-            [0x66, 0x0f, 0xef, 0xc0..=0xff] | [0x66, 0x41 | 0x44 | 0x45, 0x0f, 0xef, 0xc0..=0xff]
-        ) | (
-            Code::Xorps_xmm_xmmm128,
-            [0x0f, 0x57, 0xc0..=0xff] | [0x41 | 0x44 | 0x45, 0x0f, 0x57, 0xc0..=0xff]
-        ) | (
-            Code::Xorpd_xmm_xmmm128,
-            [0x66, 0x0f, 0x57, 0xc0..=0xff] | [0x66, 0x41 | 0x44 | 0x45, 0x0f, 0x57, 0xc0..=0xff]
+            [0x66, 0x0f, 0xef, 0xc0..=0xff] | [0x66, 0x41 | 0x44 | 0x45, 0x0f, 0xef, 0xc0..=0xff],
         )
-    ) {
-        return Some(DecodedStep::XorPacked {
+        | (
+            Code::Xorps_xmm_xmmm128,
+            [0x0f, 0x57, 0xc0..=0xff] | [0x41 | 0x44 | 0x45, 0x0f, 0x57, 0xc0..=0xff],
+        )
+        | (
+            Code::Xorpd_xmm_xmmm128,
+            [0x66, 0x0f, 0x57, 0xc0..=0xff] | [0x66, 0x41 | 0x44 | 0x45, 0x0f, 0x57, 0xc0..=0xff],
+        ) => Some(PackedLogic::Xor),
+        (
+            Code::Pand_xmm_xmmm128,
+            [0x66, 0x0f, 0xdb, 0xc0..=0xff] | [0x66, 0x41 | 0x44 | 0x45, 0x0f, 0xdb, 0xc0..=0xff],
+        )
+        | (
+            Code::Andps_xmm_xmmm128,
+            [0x0f, 0x54, 0xc0..=0xff] | [0x41 | 0x44 | 0x45, 0x0f, 0x54, 0xc0..=0xff],
+        )
+        | (
+            Code::Andpd_xmm_xmmm128,
+            [0x66, 0x0f, 0x54, 0xc0..=0xff] | [0x66, 0x41 | 0x44 | 0x45, 0x0f, 0x54, 0xc0..=0xff],
+        ) => Some(PackedLogic::And),
+        _ => None,
+    };
+    if let Some(operation) = packed {
+        return Some(DecodedStep::PackedBitwise {
+            operation,
             dst: xmm_index(insn.op0_register())?,
             source: xmm_index(insn.op1_register())?,
             next_rip: insn.next_ip(),

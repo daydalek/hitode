@@ -9,7 +9,7 @@ use crate::{
     cache::CodeCache,
     encode::{self, Cond, Reg, Shift, Size},
     translate::front::amd64::{
-        ConditionFlag, DecodedStep, QwordTransfer, RegisterArithmetic, RegisterLogic,
+        ConditionFlag, DecodedStep, PackedLogic, QwordTransfer, RegisterArithmetic, RegisterLogic,
         RegisterOperand, decode_step,
     },
 };
@@ -172,13 +172,17 @@ impl RegisterJit {
                 state.rip = next_rip;
                 return Ok(StepOutcome::Native);
             }
-            Some(DecodedStep::XorPacked {
+            Some(DecodedStep::PackedBitwise {
+                operation,
                 dst,
                 source,
                 next_rip,
             }) => {
                 // spec: A64-ISA-22
-                let entry = self.logic_entry(RegisterLogic::Xor)?;
+                let entry = self.logic_entry(match operation {
+                    PackedLogic::Xor => RegisterLogic::Xor,
+                    PackedLogic::And => RegisterLogic::And,
+                })?;
                 let mut result = state.xmm[dst];
                 let source = state.xmm[source];
                 for (lane, input) in result.chunks_exact_mut(8).zip(source.chunks_exact(8)) {
@@ -1652,13 +1656,20 @@ mod tests {
 
     // spec: A64-ISA-22
     #[test]
-    fn native_packed_xor_matches_full_xmm_and_scalar_state_for_all_register_pairs() {
+    fn native_packed_logic_matches_full_xmm_and_scalar_state_for_all_register_pairs() {
         let mut jit = RegisterJit::new().unwrap();
         for dst in 0..16 {
             for source in 0..16 {
                 let rex = ((dst >> 3) << 2) | (source >> 3);
                 let modrm = 0xc0 | (((dst & 7) << 3) | (source & 7)) as u8;
-                for (prefixed, opcode) in [(true, 0xef), (false, 0x57), (true, 0x57)] {
+                for (prefixed, opcode, operation) in [
+                    (true, 0xef, PackedLogic::Xor),
+                    (false, 0x57, PackedLogic::Xor),
+                    (true, 0x57, PackedLogic::Xor),
+                    (true, 0xdb, PackedLogic::And),
+                    (false, 0x54, PackedLogic::And),
+                    (true, 0x54, PackedLogic::And),
+                ] {
                     let extended = [0x66, 0x40 | rex as u8, 0x0f, opcode, modrm];
                     let unextended = [0x66, 0x0f, opcode, modrm];
                     let bytes = if rex == 0 {
@@ -1681,12 +1692,16 @@ mod tests {
                         state.rflags = 0x202 | u64::from(seed);
                         state.gs_base = 0x1_4321_0000;
                         state.regs = std::array::from_fn(|i| 0x1234_5678_0000_0040 + i as u64);
-                        let expected =
-                            std::array::from_fn(|i| state.xmm[dst][i] ^ state.xmm[source][i]);
+                        let mut expected = state.clone();
+                        expected.xmm[dst] = std::array::from_fn(|i| match operation {
+                            PackedLogic::Xor => state.xmm[dst][i] ^ state.xmm[source][i],
+                            PackedLogic::And => state.xmm[dst][i] & state.xmm[source][i],
+                        });
+                        expected.rip += bytes.len() as u64;
                         let mut reference = state.clone();
                         reference.step_scalar(bytes).unwrap();
                         assert!(jit.step(&mut state, bytes).unwrap());
-                        assert_eq!(state.xmm[dst], expected);
+                        assert_eq!(state, expected);
                         assert_eq!(state, reference);
                     }
                 }
@@ -1704,12 +1719,25 @@ mod tests {
                 0
             )
         );
-        assert_eq!(jit.cache.used(), 8); // one shared EOR + RET leaf
+        let and_leaf = jit.logic_entries[RegisterLogic::Test as usize].unwrap();
+        assert_eq!(jit.logic_entry(RegisterLogic::And).unwrap(), and_leaf);
+        assert_eq!(
+            jit.cache.word(and_leaf),
+            encode::and(
+                Size::X,
+                Reg::new(0),
+                Reg::new(0),
+                Reg::new(1),
+                Shift::Lsl,
+                0
+            )
+        );
+        assert_eq!(jit.cache.used(), 16); // one EOR + RET and one shared AND + RET
     }
 
     // spec: A64-ISA-22
     #[test]
-    fn native_packed_xor_declines_noncanonical_forms_without_mutation() {
+    fn native_packed_logic_declines_noncanonical_forms_without_mutation() {
         let mut jit = RegisterJit::new().unwrap();
         let mut state = ScalarState::new(0x1_2345_6000);
         state.xmm[0] = [0x46; 16];
@@ -1733,6 +1761,21 @@ mod tests {
             &[0x66, 0x48, 0x0f, 0xef, 0xc1], // unnecessary REX.W
             &[0x65, 0x66, 0x0f, 0xef, 0xc1], // segment prefix
             &[0x66, 0x0f, 0xef],             // truncated
+            &[0x66, 0x0f, 0xdb, 0x01],       // PAND memory source
+            &[0x0f, 0xdb, 0xc1],             // MMX PAND
+            &[0x0f, 0x54, 0x01],             // ANDPS memory source
+            &[0x66, 0x0f, 0x54, 0x01],       // ANDPD memory source
+            &[0xc5, 0xf1, 0xdb, 0xc2],       // VEX VPAND
+            &[0xc5, 0xf0, 0x54, 0xc2],       // VEX VANDPS
+            &[0xc5, 0xf1, 0x54, 0xc2],       // VEX VANDPD
+            // EVEX VANDPS
+            &[0x62, 0xf1, 0x74, 0x08, 0x54, 0xc2],
+            &[0xf3, 0x0f, 0x54, 0xc1],       // unsupported prefix
+            &[0x40, 0x0f, 0x54, 0xc1],       // redundant REX on ANDPS
+            &[0x66, 0x42, 0x0f, 0x54, 0xc1], // redundant REX.X on ANDPD
+            &[0x66, 0x48, 0x0f, 0xdb, 0xc1], // unnecessary REX.W on PAND
+            &[0x65, 0x66, 0x0f, 0xdb, 0xc1], // segment prefix
+            &[0x66, 0x0f, 0xdb],             // truncated
         ] {
             assert!(matches!(
                 jit.step_or_prepare_memory(&mut state, bytes).unwrap(),

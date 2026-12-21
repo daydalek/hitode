@@ -87,7 +87,7 @@ canonical register ADD, SUB, CMP, TEST or XOR at 32 or 64 bits,
 64-bit register AND or OR,
 64-bit register CMOVE or CMOVNE, low-byte register SETE or SETNE,
 direct JE, JNE or JMP with 8-bit or 32-bit displacements,
-short JB or JAE, legacy register MOVSS, PXOR, XORPS or XORPD,
+short JB or JAE, legacy register MOVSS, PXOR, XORPS, XORPD, PAND, ANDPS or ANDPD,
 nonstack qword MOV with a simple `[gpr64+disp8]` operand and no SIB or segment override,
 register PUSH or POP without an explicit RSP operand, direct CALL with a 32-bit displacement,
 and plain non-root RET.
