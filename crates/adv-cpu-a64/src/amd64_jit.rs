@@ -9,7 +9,8 @@ use crate::{
     cache::CodeCache,
     encode::{self, Cond, Reg, Shift, Size},
     translate::front::amd64::{
-        ConditionFlag, DecodedStep, RegisterArithmetic, RegisterLogic, RegisterOperand, decode_step,
+        ConditionFlag, DecodedStep, QwordTransfer, RegisterArithmetic, RegisterLogic,
+        RegisterOperand, decode_step,
     },
 };
 
@@ -28,11 +29,12 @@ pub struct RegisterJit {
     move_single_entry: Option<usize>,
 }
 
-/// Completion of a generated register/control step, or a read for the runtime to finish.
+/// A generated register/control step, or a guest transfer for the runtime to finish.
 pub enum StepOutcome {
     Declined,
     Native,
     CheckedRead(PendingRead),
+    CheckedWrite(PendingWrite),
 }
 
 /// A native effective address, without any guest state or memory access committed.
@@ -50,6 +52,28 @@ impl PendingRead {
     /// Commit this step's writeback only after reading the qword from guest memory.
     pub fn commit(self, state: &mut ScalarState, value: u64) {
         state.regs[self.dst] = value;
+        state.rip = self.next_rip;
+    }
+}
+
+/// A native effective address and captured source, without guest memory or state changes.
+pub struct PendingWrite {
+    address: u64,
+    value: u64,
+    next_rip: u64,
+}
+
+impl PendingWrite {
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+
+    /// Commit RIP only after the runtime completed the guest write.
+    pub fn commit(self, state: &mut ScalarState) {
         state.rip = self.next_rip;
     }
 }
@@ -80,9 +104,9 @@ impl RegisterJit {
         ))
     }
 
-    /// Step from already-checked executable bytes; a pending read retires only
-    /// after the runtime performs its usual checked guest memory read.
-    pub fn step_or_prepare_read(
+    /// Step from already-checked executable bytes. A pending transfer retires
+    /// only when the runtime completes its usual checked guest memory access.
+    pub fn step_or_prepare_memory(
         &mut self,
         state: &mut ScalarState,
         bytes: &[u8],
@@ -94,7 +118,7 @@ impl RegisterJit {
         &mut self,
         state: &mut ScalarState,
         bytes: &[u8],
-        allow_read: bool,
+        allow_memory: bool,
     ) -> Result<StepOutcome, String> {
         let op = match decode_step(state.rip, bytes) {
             Some(DecodedStep::Register(op)) => op,
@@ -130,20 +154,27 @@ impl RegisterJit {
                 state.rip = next_rip;
                 return Ok(StepOutcome::Native);
             }
-            Some(DecodedStep::ReadQword {
-                dst,
+            Some(DecodedStep::TransferQword {
+                transfer,
                 base,
                 displacement,
                 next_rip,
-            }) if allow_read => {
+            }) if allow_memory => {
                 // spec: A64-ISA-15
                 let entry = self.add_entry(0)?;
                 let address = self.call_leaf(entry, state.regs[base], displacement as u64);
-                return Ok(StepOutcome::CheckedRead(PendingRead {
-                    address,
-                    dst,
-                    next_rip,
-                }));
+                return Ok(match transfer {
+                    QwordTransfer::Read(dst) => StepOutcome::CheckedRead(PendingRead {
+                        address,
+                        dst,
+                        next_rip,
+                    }),
+                    QwordTransfer::Write(src) => StepOutcome::CheckedWrite(PendingWrite {
+                        address,
+                        value: state.regs[src],
+                        next_rip,
+                    }),
+                });
             }
             Some(DecodedStep::JumpRelative {
                 displacement,
@@ -172,7 +203,7 @@ impl RegisterJit {
                 state.rip = next;
                 return Ok(StepOutcome::Native);
             }
-            Some(DecodedStep::ReadQword { .. }) | None => return Ok(StepOutcome::Declined),
+            Some(DecodedStep::TransferQword { .. }) | None => return Ok(StepOutcome::Declined),
         };
         let value = match op.operand {
             RegisterOperand::ScaledAddress { base, index, shift } => {
@@ -1038,7 +1069,7 @@ mod tests {
             &[0x42, 0x01, 0xc8], // redundant REX.X
         ] {
             assert!(matches!(
-                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
                 StepOutcome::Declined
             ));
             assert_eq!(state, before);
@@ -1129,7 +1160,7 @@ mod tests {
             &[0x40, 0x39, 0xc8], // redundant REX on cmp eax, ecx
         ] {
             assert!(matches!(
-                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
                 StepOutcome::Declined
             ));
             assert_eq!(state, before);
@@ -1200,7 +1231,7 @@ mod tests {
             &[0x48, 0xa9, 1, 0, 0, 0], // test rax, 1
         ] {
             assert!(matches!(
-                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
                 StepOutcome::Declined
             ));
             assert_eq!(state, before);
@@ -1293,7 +1324,7 @@ mod tests {
             &[0x4a, 0x21, 0xc8],     // redundant REX.X
         ] {
             assert!(matches!(
-                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
                 StepOutcome::Declined
             ));
             assert_eq!(state, before);
@@ -1381,7 +1412,7 @@ mod tests {
             &[0x40, 0x31, 0xc8],       // redundant REX on xor eax, ecx
         ] {
             assert!(matches!(
-                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
                 StepOutcome::Declined
             ));
             assert_eq!(state, before);
@@ -1439,7 +1470,7 @@ mod tests {
             &[0xf3, 0x42, 0x0f, 0x10, 0xc1], // redundant REX.X
         ] {
             assert!(matches!(
-                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
                 StepOutcome::Declined
             ));
             assert_eq!(state, before);
@@ -1532,7 +1563,7 @@ mod tests {
             &[0x66, 0x0f, 0xef],             // truncated
         ] {
             assert!(matches!(
-                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
+                jit.step_or_prepare_memory(&mut state, bytes).unwrap(),
                 StepOutcome::Declined
             ));
             assert_eq!(state, before);
@@ -1606,7 +1637,7 @@ mod tests {
                 let mut scalar_state = initial.clone();
                 let outcome = memory
                     .with_executable_bytes(code, |code_bytes| {
-                        jit.step_or_prepare_read(&mut native_state, code_bytes)
+                        jit.step_or_prepare_memory(&mut native_state, code_bytes)
                     })
                     .unwrap()
                     .unwrap();
@@ -1636,7 +1667,7 @@ mod tests {
         state.regs[0] = u64::MAX - 3;
         let before = state.clone();
         let wrapped = jit
-            .step_or_prepare_read(&mut state, &[0x48, 0x8b, 0x40, 8])
+            .step_or_prepare_memory(&mut state, &[0x48, 0x8b, 0x40, 8])
             .unwrap();
         assert!(matches!(wrapped, StepOutcome::CheckedRead(read) if read.address() == 4));
         assert_eq!(state, before);
@@ -1645,7 +1676,7 @@ mod tests {
 
     // spec: A64-ISA-15
     #[test]
-    fn checked_read_admits_only_simple_canonical_disp8() {
+    fn checked_transfers_admit_only_simple_canonical_disp8() {
         let mut jit = RegisterJit::new().unwrap();
         let mut state = ScalarState::new(0x1000);
         let before = state.clone();
@@ -1654,21 +1685,100 @@ mod tests {
             &[0x48, 0x8b, 0x80, 0x01, 0, 0, 0], // disp32
             &[0x48, 0x8b, 0x44, 0x48, 0x08],    // indexed
             &[0x48, 0x8b, 0x44, 0x24, 0x08],    // RSP base
-            &[0x48, 0x8b, 0x60, 0x08],          // RSP destination
-            &[0x48, 0x89, 0x40, 0x08],          // store
-            &[0x8b, 0x40, 0x08],                // 32-bit destination
+            &[0x48, 0x8b, 0x60, 0x08],          // RSP data register
+            &[0x8b, 0x40, 0x08],                // 32-bit data register
             &[0x48, 0x8b, 0x05, 0x08, 0, 0, 0], // RIP-relative
             &[0x65, 0x48, 0x8b, 0x40, 0x08],    // GS override
             &[0x67, 0x48, 0x8b, 0x40, 0x08],    // address width override
             &[0x4a, 0x8b, 0x40, 0x08],          // redundant REX.X
         ] {
-            assert!(matches!(
-                jit.step_or_prepare_read(&mut state, bytes).unwrap(),
-                StepOutcome::Declined
-            ));
-            assert_eq!(state, before);
+            let mut store = bytes.to_vec();
+            store[bytes.iter().position(|&byte| byte == 0x8b).unwrap()] = 0x89;
+            for form in [bytes, &store] {
+                assert!(matches!(
+                    jit.step_or_prepare_memory(&mut state, form).unwrap(),
+                    StepOutcome::Declined
+                ));
+                assert_eq!(state, before);
+            }
         }
         assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-15
+    #[test]
+    fn checked_write_matches_scalar_qword_and_retires_only_after_the_store() {
+        use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions};
+
+        let code = 0x1_2345_0000;
+        let data = code + PAGE_SIZE as u64;
+        let mut jit = RegisterJit::new().unwrap();
+        for (bytes, base, src, bias) in [
+            ([0x48, 0x89, 0x48, 8], 0, 1, -8i64),   // [rax+8], rcx
+            ([0x4d, 0x89, 0x4a, 0xf8], 10, 9, 8),   // [r10-8], r9
+            ([0x48, 0x89, 0x40, 0], 0, 0, 0),       // [rax+0], rax
+            ([0x49, 0x89, 0x4d, 0x80], 13, 1, 128), // [r13-128], rcx
+            ([0x4c, 0x89, 0x40, 0x7f], 0, 8, -127), // [rax+127], r8
+        ] {
+            let rw = Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            };
+            let mut memory = GuestAddressSpace::new(2);
+            memory.map_zeroed(code, 2 * PAGE_SIZE as u64, rw).unwrap();
+            memory.write(code, &bytes).unwrap();
+            memory
+                .protect(
+                    code,
+                    PAGE_SIZE as u64,
+                    Permissions {
+                        read: true,
+                        write: false,
+                        execute: true,
+                    },
+                )
+                .unwrap();
+
+            let mut state = ScalarState::new(code);
+            state.regs = std::array::from_fn(|i| 0xfedc_ba98_7654_3210 + i as u64);
+            state.regs[base] = data.wrapping_add_signed(bias);
+            state.rflags = 0x893;
+            state.xmm = std::array::from_fn(|i| [0x50 + i as u8; 16]);
+            state.mxcsr = 0x2041;
+            let before = state.clone();
+            assert!(!jit.step(&mut state, &bytes).unwrap());
+            let result = memory
+                .with_executable_bytes(code, |code_bytes| {
+                    jit.step_or_prepare_memory(&mut state, code_bytes)
+                })
+                .unwrap()
+                .unwrap();
+            let StepOutcome::CheckedWrite(write) = result else {
+                panic!("no pending qword write")
+            };
+            assert_eq!(write.address(), data);
+            assert_eq!(write.value(), before.regs[src]);
+            let mut observed = [0; 8];
+            memory.read(data, &mut observed).unwrap();
+            assert_eq!(observed, [0; 8]);
+            assert_eq!(state, before);
+
+            let mut scalar = before.clone();
+            scalar.step(&mut memory).unwrap();
+            memory.read(data, &mut observed).unwrap();
+            assert_eq!(observed, write.value().to_le_bytes());
+            memory.write(data, &[0; 8]).unwrap();
+            memory
+                .write(write.address(), &write.value().to_le_bytes())
+                .unwrap();
+            write.commit(&mut state);
+            let mut native = [0; 8];
+            memory.read(data, &mut native).unwrap();
+            assert_eq!(native, observed);
+            assert_eq!(state, scalar);
+        }
+        assert_eq!(jit.cache.used(), 8);
     }
 
     // spec: A64-ISA-7 A64-ISA-8 A64-ISA-9 A64-ISA-10 A64-ISA-11 A64-ISA-12 A64-ISA-13 A64-ISA-14

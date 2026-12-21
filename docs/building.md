@@ -87,13 +87,13 @@ canonical register ADD, SUB, CMP, TEST or XOR at 32 or 64 bits,
 64-bit register CMOVE or CMOVNE, low-byte register SETE or SETNE,
 direct JE, JNE or JMP with 8-bit or 32-bit displacements,
 short JB or JAE, legacy register MOVSS, PXOR, XORPS or XORPD,
-and nonstack `MOV r64,[gpr64+disp8]` without an index or segment override. A checked root
-return finishes execution. Unsupported instructions fail rather than falling
-back. `instructions` counts all retired guest instructions;
-`native_instructions` counts native register, vector and control steps. Reads use native
-address calculation followed by a checked guest read, and appear separately
-as `checked_read_instructions` when nonzero. The interpreter and default
-routing remain unchanged.
+and nonstack qword MOV with a simple `[gpr64+disp8]` operand and no SIB or segment override.
+A checked root return finishes execution. Unsupported instructions fail rather
+than falling back. `instructions` counts all retired guest instructions;
+`native_instructions` counts native register, vector and control steps. Memory transfers use native
+address calculation followed by a checked guest access. Completed reads and writes appear
+separately as `checked_read_instructions` and `checked_write_instructions` when nonzero.
+The interpreter and default routing remain unchanged.
 
 `python3 tools/cpu/win64_abi_probe.py --calculation jit_index` builds the
 matching PE and checks the full 64-bit result on native x86-64 Linux.

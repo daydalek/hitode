@@ -56,9 +56,12 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     let result = run_console(options, source, path.parent());
     if let Some(report) = &mut report {
         match &result {
-            Ok((outcome, native, checked_read)) => {
-                report.write(&completed_report(*outcome, *native, *checked_read))
-            }
+            Ok((outcome, native, checked_read, checked_write)) => report.write(&completed_report(
+                *outcome,
+                *native,
+                *checked_read,
+                *checked_write,
+            )),
             Err(_) => report.write(&report_without_exit(options.win64_jit_requested, "failed")),
         }
         .map_err(|e| e.to_string())?;
@@ -71,7 +74,12 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     }
 }
 
-fn completed_report(outcome: ConsoleResult, native: Option<u64>, checked_read: u64) -> String {
+fn completed_report(
+    outcome: ConsoleResult,
+    native: Option<u64>,
+    checked_read: u64,
+    checked_write: u64,
+) -> String {
     let (reason, exit) = match outcome.stop {
         ConsoleStop::GuestExit(code) => ("guest_exit", code.to_string()),
         ConsoleStop::TimeLimit => ("time_limit", "null".into()),
@@ -85,11 +93,16 @@ fn completed_report(outcome: ConsoleResult, native: Option<u64>, checked_read: u
     } else {
         format!(",\"checked_read_instructions\":{checked_read}")
     };
+    let checked_write_field = if checked_write == 0 {
+        String::new()
+    } else {
+        format!(",\"checked_write_instructions\":{checked_write}")
+    };
     format!(
         concat!(
             "{{\"backend\":\"{}\",\"guest_arch\":\"amd64\",",
             "\"stop_reason\":\"{}\",\"guest_exit_code\":{},",
-            "\"guest_entry\":{},\"instructions\":{}{}{}}}\n"
+            "\"guest_entry\":{},\"instructions\":{}{}{}{}}}\n"
         ),
         backend(native.is_some()),
         reason,
@@ -97,7 +110,8 @@ fn completed_report(outcome: ConsoleResult, native: Option<u64>, checked_read: u
         outcome.entry,
         outcome.instructions,
         native_field,
-        checked_read_field
+        checked_read_field,
+        checked_write_field
     )
 }
 
@@ -105,7 +119,7 @@ fn run_console(
     options: &Options,
     source: Amd64Source,
     search_dir: Option<&Path>,
-) -> Result<(ConsoleResult, Option<u64>, u64), String> {
+) -> Result<(ConsoleResult, Option<u64>, u64, u64), String> {
     if let Some(option) = &options.win64_unsupported_option {
         return Err(format!(
             "AMD64 freestanding console does not support {option}"
@@ -127,12 +141,13 @@ fn run_console(
             result.outcome,
             Some(result.native_instructions),
             result.checked_read_instructions,
+            result.checked_write_instructions,
         ));
     }
     let outcome = image
         .run_console_in(limit, search_dir)
         .map_err(|e| e.to_string())?;
-    Ok((outcome, None, 0))
+    Ok((outcome, None, 0, 0))
 }
 
 struct Report(File);
@@ -202,7 +217,7 @@ mod tests {
             entry: 16,
         };
         assert_eq!(
-            completed_report(outcome, None, 0),
+            completed_report(outcome, None, 0, 0),
             concat!(
                 "{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
                 "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
@@ -210,7 +225,7 @@ mod tests {
             )
         );
         assert_eq!(
-            completed_report(outcome, Some(3), 0),
+            completed_report(outcome, Some(3), 0, 0),
             concat!(
                 "{\"backend\":\"jit\",\"guest_arch\":\"amd64\",",
                 "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
@@ -218,12 +233,21 @@ mod tests {
             )
         );
         assert_eq!(
-            completed_report(outcome, Some(2), 1),
+            completed_report(outcome, Some(2), 1, 0),
             concat!(
                 "{\"backend\":\"jit\",\"guest_arch\":\"amd64\",",
                 "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
                 "\"guest_entry\":16,\"instructions\":4,\"native_instructions\":2,",
                 "\"checked_read_instructions\":1}\n"
+            )
+        );
+        assert_eq!(
+            completed_report(outcome, Some(1), 1, 1),
+            concat!(
+                "{\"backend\":\"jit\",\"guest_arch\":\"amd64\",",
+                "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
+                "\"guest_entry\":16,\"instructions\":4,\"native_instructions\":1,",
+                "\"checked_read_instructions\":1,\"checked_write_instructions\":1}\n"
             )
         );
     }
@@ -487,6 +511,7 @@ mod tests {
                         entry: 16,
                     },
                     None,
+                    0,
                     0,
                 ),
                 format!(

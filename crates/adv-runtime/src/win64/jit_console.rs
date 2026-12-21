@@ -41,16 +41,21 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
     let mut jit = None;
     let mut native_instructions = 0;
     let mut checked_read_instructions = 0;
-    let finish =
-        |stop, instructions, native_instructions, checked_read_instructions| JitConsoleResult {
-            outcome: ConsoleResult {
-                stop,
-                instructions,
-                entry: layout.entry,
-            },
-            native_instructions,
-            checked_read_instructions,
-        };
+    let mut checked_write_instructions = 0;
+    let finish = |stop,
+                  instructions,
+                  native_instructions,
+                  checked_read_instructions,
+                  checked_write_instructions| JitConsoleResult {
+        outcome: ConsoleResult {
+            stop,
+            instructions,
+            entry: layout.entry,
+        },
+        native_instructions,
+        checked_read_instructions,
+        checked_write_instructions,
+    };
 
     // spec: EXEC-AMD64-26
     for retired in 0..RETIRE_LIMIT {
@@ -60,63 +65,70 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
                 retired,
                 native_instructions,
                 checked_read_instructions,
+                checked_write_instructions,
             ));
         }
 
-        let root_return = memory
+        let step = memory
             .with_executable_bytes(state.rip, |bytes| {
                 // This is the only interpreter step; it cannot run before a native leaf.
                 if native_instructions != 0
                     && state.regs[4] == layout.rsp
                     && bytes.first() == Some(&0xc3)
                 {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 let native = match &mut jit {
                     Some(native) => native,
                     None => jit.insert(RegisterJit::new().map_err(io::Error::other)?),
                 };
-                match native
-                    .step_or_prepare_read(&mut state, bytes)
-                    .map_err(io::Error::other)?
-                {
-                    StepOutcome::Declined => {
-                        Err(unsupported("AMD64 JIT instruction is unsupported"))
-                    }
-                    StepOutcome::Native => {
-                        native_instructions += 1;
-                        Ok(false)
-                    }
-                    StepOutcome::CheckedRead(read) => {
-                        let mut value = [0; 8];
-                        memory
-                            .read(read.address(), &mut value)
-                            .map_err(ScalarStepError::Read)
-                            .map_err(runtime_error)?;
-                        read.commit(&mut state, u64::from_le_bytes(value));
-                        checked_read_instructions += 1;
-                        Ok(false)
-                    }
-                }
+                native
+                    .step_or_prepare_memory(&mut state, bytes)
+                    .map(Some)
+                    .map_err(io::Error::other)
             })
             .map_err(runtime_error)??;
 
-        if root_return {
-            let step = state.step(&mut memory).map_err(runtime_error)?;
-            if step != ScalarStep::Returned
-                || state.rip != ROOT_RETURN
-                || state.regs[4] != layout.rsp + 8
-            {
-                return Err(unsupported(
-                    "AMD64 JIT did not return from the console entry",
+        match step {
+            Some(StepOutcome::Declined) => {
+                return Err(unsupported("AMD64 JIT instruction is unsupported"));
+            }
+            Some(StepOutcome::Native) => native_instructions += 1,
+            Some(StepOutcome::CheckedRead(read)) => {
+                let mut value = [0; 8];
+                memory
+                    .read(read.address(), &mut value)
+                    .map_err(ScalarStepError::Read)
+                    .map_err(runtime_error)?;
+                read.commit(&mut state, u64::from_le_bytes(value));
+                checked_read_instructions += 1;
+            }
+            Some(StepOutcome::CheckedWrite(write)) => {
+                memory
+                    .write(write.address(), &write.value().to_le_bytes())
+                    .map_err(ScalarStepError::Write)
+                    .map_err(runtime_error)?;
+                write.commit(&mut state);
+                checked_write_instructions += 1;
+            }
+            None => {
+                let step = state.step(&mut memory).map_err(runtime_error)?;
+                if step != ScalarStep::Returned
+                    || state.rip != ROOT_RETURN
+                    || state.regs[4] != layout.rsp + 8
+                {
+                    return Err(unsupported(
+                        "AMD64 JIT did not return from the console entry",
+                    ));
+                }
+                return Ok(finish(
+                    ConsoleStop::GuestExit(state.regs[0] as u32),
+                    retired + 1,
+                    native_instructions,
+                    checked_read_instructions,
+                    checked_write_instructions,
                 ));
             }
-            return Ok(finish(
-                ConsoleStop::GuestExit(state.regs[0] as u32),
-                retired + 1,
-                native_instructions,
-                checked_read_instructions,
-            ));
         }
     }
     Ok(finish(
@@ -124,6 +136,7 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
         RETIRE_LIMIT,
         native_instructions,
         checked_read_instructions,
+        checked_write_instructions,
     ))
 }
 

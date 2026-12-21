@@ -64,6 +64,11 @@ pub(crate) enum ConditionFlag {
     Carry,
 }
 
+pub(crate) enum QwordTransfer {
+    Read(usize),
+    Write(usize),
+}
+
 pub(crate) enum DecodedStep {
     Register(RegisterStep),
     MoveSingle {
@@ -76,8 +81,8 @@ pub(crate) enum DecodedStep {
         source: usize,
         next_rip: u64,
     },
-    ReadQword {
-        dst: usize,
+    TransferQword {
+        transfer: QwordTransfer,
         base: usize,
         displacement: i8,
         next_rip: u64,
@@ -150,16 +155,27 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         {
             RegisterOperand::Copy32(dword_gpr_index(insn.op1_register())?)
         }
-        Code::Mov_r64_rm64 if insn.op1_kind() == OpKind::Memory && insn.len() == 4 => {
+        Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if insn.len() == 4 => {
             // A single REX.W (optional R/B), ModRM base + disp8, no SIB.
-            let [0x48 | 0x49 | 0x4c | 0x4d, 0x8b, modrm, displacement] = bytes.get(..4)? else {
+            let [0x48 | 0x49 | 0x4c | 0x4d, opcode, modrm, displacement] =
+                bytes.get(..insn.len())?
+            else {
                 return None;
             };
             if modrm & 0xc0 != 0x40 || modrm & 7 == 4 {
                 return None;
             }
-            return Some(DecodedStep::ReadQword {
-                dst: gpr_index(insn.op0_register())?,
+            let transfer = match opcode {
+                0x8b if insn.op1_kind() == OpKind::Memory => {
+                    QwordTransfer::Read(gpr_index(insn.op0_register())?)
+                }
+                0x89 if insn.op0_kind() == OpKind::Memory => {
+                    QwordTransfer::Write(gpr_index(insn.op1_register())?)
+                }
+                _ => return None,
+            };
+            return Some(DecodedStep::TransferQword {
+                transfer,
                 base: gpr_index(insn.memory_base())?,
                 displacement: *displacement as i8,
                 next_rip: insn.next_ip(),
