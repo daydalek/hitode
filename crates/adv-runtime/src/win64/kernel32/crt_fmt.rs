@@ -94,9 +94,29 @@ impl Kernel32Host {
         if fmt_ptr == 0 {
             return Ok(CRT_EOF);
         }
-        let formatted = format_c_printf(memory, fmt_ptr, &mut args)?;
+        let formatted = format_c_printf(memory, fmt_ptr, &mut args, false)?;
         if self.crt_write_stream_bytes(memory, stream, &formatted)? {
             Ok(formatted.len() as u64)
+        } else {
+            Ok(CRT_EOF)
+        }
+    }
+
+    pub(super) fn crt_wprintf_stream(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        stream: u64,
+        fmt_ptr: u64,
+        mut args: ArgSource,
+    ) -> io::Result<u64> {
+        if fmt_ptr == 0 {
+            return Ok(CRT_EOF);
+        }
+        let formatted = format_c_printf(memory, fmt_ptr, &mut args, true)?;
+        let text = String::from_utf8_lossy(&formatted);
+        let wide_len = text.encode_utf16().count();
+        if self.crt_write_stream_bytes(memory, stream, text.as_bytes())? {
+            Ok(wide_len as u64)
         } else {
             Ok(CRT_EOF)
         }
@@ -114,7 +134,7 @@ impl Kernel32Host {
         if fmt_ptr == 0 {
             return Ok(CRT_EOF);
         }
-        let formatted = format_c_printf(memory, fmt_ptr, &mut args)?;
+        let formatted = format_c_printf(memory, fmt_ptr, &mut args, false)?;
         let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
         if buf_ptr == 0 || cap_usize == 0 {
             return Ok(if standard_snprintf {
@@ -139,6 +159,42 @@ impl Kernel32Host {
         }
     }
 
+    pub(super) fn crt_wprintf_buf(
+        &self,
+        memory: &mut GuestAddressSpace,
+        buf_ptr: u64,
+        cap: u64,
+        fmt_ptr: u64,
+        mut args: ArgSource,
+        standard_snprintf: bool,
+    ) -> io::Result<u64> {
+        if fmt_ptr == 0 {
+            return Ok(CRT_EOF);
+        }
+        let formatted = format_c_printf(memory, fmt_ptr, &mut args, true)?;
+        let units: Vec<u16> = String::from_utf8_lossy(&formatted).encode_utf16().collect();
+        let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
+        if buf_ptr == 0 || cap_usize == 0 {
+            return Ok(if standard_snprintf {
+                units.len() as u64
+            } else {
+                CRT_EOF
+            });
+        }
+        let copy_len = units.len().min(cap_usize - 1);
+        let mut out = Vec::with_capacity((copy_len + 1) * 2);
+        for &u in &units[..copy_len] {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+        memory.write(buf_ptr, &out).map_err(runtime_error)?;
+        if !standard_snprintf && units.len() >= cap_usize {
+            Ok(CRT_EOF)
+        } else {
+            Ok(units.len() as u64)
+        }
+    }
+
     pub(super) fn crt_stdio_common_vfprintf(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -147,6 +203,16 @@ impl Kernel32Host {
         va_list: u64,
     ) -> io::Result<u64> {
         self.crt_printf_stream(memory, stream, fmt_ptr, ArgSource::va_list(va_list))
+    }
+
+    pub(super) fn crt_stdio_common_vfwprintf(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        stream: u64,
+        fmt_ptr: u64,
+        va_list: u64,
+    ) -> io::Result<u64> {
+        self.crt_wprintf_stream(memory, stream, fmt_ptr, ArgSource::va_list(va_list))
     }
 
     pub(super) fn crt_stdio_common_vsprintf(
@@ -173,14 +239,44 @@ impl Kernel32Host {
             standard,
         )
     }
+
+    pub(super) fn crt_stdio_common_vswprintf(
+        &self,
+        memory: &mut GuestAddressSpace,
+        options: u64,
+        buf_ptr: u64,
+        cap: u64,
+        fmt_ptr: u64,
+        va_list: u64,
+    ) -> io::Result<u64> {
+        let standard = (options & UCRT_STANDARD_SNPRINTF) != 0;
+        let effective_cap = if cap == u64::MAX {
+            CRT_FMT_MAX_OUT as u64
+        } else {
+            cap
+        };
+        self.crt_wprintf_buf(
+            memory,
+            buf_ptr,
+            effective_cap,
+            fmt_ptr,
+            ArgSource::va_list(va_list),
+            standard,
+        )
+    }
 }
 
 fn format_c_printf(
     memory: &GuestAddressSpace,
     fmt_ptr: u64,
     args: &mut ArgSource,
+    wide_fmt: bool,
 ) -> io::Result<Vec<u8>> {
-    let fmt = read_ascii_z(memory, fmt_ptr, 0x10_000)?;
+    let fmt = if wide_fmt {
+        read_utf16_z(memory, fmt_ptr, 0x10_000)?
+    } else {
+        read_ascii_z(memory, fmt_ptr, 0x10_000)?
+    };
     let bytes = fmt.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() + 32);
     let mut i = 0usize;
@@ -289,7 +385,7 @@ fn format_c_printf(
         }
         let conv = bytes[i];
         i += 1;
-        format_conversion(memory, conv, &spec, args, &mut out)?;
+        format_conversion(memory, conv, &spec, args, &mut out, wide_fmt)?;
     }
     if out.len() > CRT_FMT_MAX_OUT {
         out.truncate(CRT_FMT_MAX_OUT);
@@ -303,6 +399,7 @@ fn format_conversion(
     spec: &FormatSpec,
     args: &mut ArgSource,
     out: &mut Vec<u8>,
+    wide_fmt: bool,
 ) -> io::Result<()> {
     match conv {
         b'd' | b'i' => {
@@ -367,20 +464,46 @@ fn format_conversion(
             let text = format!("{val:016X}");
             push_padded(out, text.as_bytes(), spec);
         }
-        b'c' => {
-            let val = args.next_u64(memory)? as u8;
-            push_padded(out, &[val], spec);
+        b'c' | b'C' => {
+            let raw = args.next_u64(memory)?;
+            let is_wide = match (wide_fmt, conv, spec.length) {
+                (_, _, Some(LengthMod::L)) => true,
+                (_, _, Some(LengthMod::H)) => false,
+                (true, b'c', _) | (false, b'C', _) => true,
+                _ => false,
+            };
+            if is_wide {
+                let ch = char::from_u32(raw as u16 as u32).unwrap_or('\u{FFFD}');
+                let mut buf = [0u8; 4];
+                push_padded(out, ch.encode_utf8(&mut buf).as_bytes(), spec);
+            } else {
+                push_padded(out, &[raw as u8], spec);
+            }
         }
-        b's' => {
+        b's' | b'S' => {
             let ptr = args.next_u64(memory)?;
+            let is_wide = match (wide_fmt, conv, spec.length) {
+                (_, _, Some(LengthMod::L)) => true,
+                (_, _, Some(LengthMod::H)) => false,
+                (true, b's', _) | (false, b'S', _) => true,
+                _ => false,
+            };
             let text = if ptr == 0 {
                 "(null)".to_string()
             } else {
                 let limit = spec.precision.unwrap_or(0x10_000).min(0x10_000);
-                read_ascii_z(memory, ptr, limit)?
+                if is_wide {
+                    read_utf16_z(memory, ptr, limit)?
+                } else {
+                    read_ascii_z(memory, ptr, limit)?
+                }
             };
             let slice = if let Some(prec) = spec.precision {
-                &text.as_bytes()[..text.len().min(prec)]
+                let end = text
+                    .char_indices()
+                    .nth(prec)
+                    .map_or(text.len(), |(idx, _)| idx);
+                &text.as_bytes()[..end]
             } else {
                 text.as_bytes()
             };

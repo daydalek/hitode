@@ -2,7 +2,7 @@
 //! `ctype`, case-insensitive string helpers, and wide-string utilities.
 
 use super::{
-    crt::{CRT_EINVAL, CRT_EOF, CRT_ERANGE, read_c_bytes},
+    crt::{CRT_EINVAL, CRT_ENOENT, CRT_EOF, CRT_ERANGE, read_c_bytes},
     crt_fmt::ArgSource,
     *,
 };
@@ -399,6 +399,99 @@ impl Kernel32Host {
         }
         Ok(dst)
     }
+
+    pub(super) fn crt_findfirst(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        pattern_ptr: u64,
+        data_ptr: u64,
+        size_64: bool,
+    ) -> io::Result<u64> {
+        if pattern_ptr == 0 || data_ptr == 0 {
+            self.set_crt_errno(memory, CRT_EINVAL)?;
+            return Ok(u64::MAX);
+        }
+        let raw = read_ascii_z(memory, pattern_ptr, 1024)?;
+        let entries = match self.collect_find_entries(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                self.set_crt_errno(memory, CRT_ENOENT)?;
+                return Ok(u64::MAX);
+            }
+        };
+        write_crt_finddata(memory, data_ptr, &entries[0], size_64)?;
+        let handle = self.next_find_handle;
+        self.next_find_handle = self.next_find_handle.wrapping_add(4);
+        self.finds.insert(handle, FindState { entries, cursor: 1 });
+        Ok(handle)
+    }
+
+    pub(super) fn crt_findnext(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        data_ptr: u64,
+        size_64: bool,
+    ) -> io::Result<u64> {
+        if data_ptr == 0 {
+            self.set_crt_errno(memory, CRT_EINVAL)?;
+            return Ok(CRT_EOF);
+        }
+        let next_entry = match self.finds.get_mut(&handle) {
+            Some(state) if state.cursor < state.entries.len() => {
+                let e = state.entries[state.cursor].clone();
+                state.cursor += 1;
+                Some(e)
+            }
+            _ => None,
+        };
+        let Some(entry) = next_entry else {
+            self.set_crt_errno(memory, CRT_ENOENT)?;
+            return Ok(CRT_EOF);
+        };
+        write_crt_finddata(memory, data_ptr, &entry, size_64)?;
+        Ok(0)
+    }
+
+    pub(super) fn crt_findclose(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+    ) -> io::Result<u64> {
+        if self.finds.remove(&handle).is_some() {
+            Ok(0)
+        } else {
+            self.set_crt_errno(memory, CRT_ENOENT)?;
+            Ok(CRT_EOF)
+        }
+    }
+}
+
+fn write_crt_finddata(
+    memory: &mut GuestAddressSpace,
+    data_ptr: u64,
+    entry: &FindEntry,
+    size_64: bool,
+) -> io::Result<()> {
+    let attrib: u32 = if entry.is_dir { 0x10 } else { 0x20 };
+    let unix_secs = entry.mtime.saturating_sub(FILETIME_UNIX_EPOCH_OFFSET) / 10_000_000;
+    let total = if size_64 { 0x130 } else { 0x128 };
+    let mut buf = vec![0u8; total];
+    buf[0x00..0x04].copy_from_slice(&attrib.to_le_bytes());
+    buf[0x08..0x10].copy_from_slice(&unix_secs.to_le_bytes());
+    buf[0x10..0x18].copy_from_slice(&unix_secs.to_le_bytes());
+    buf[0x18..0x20].copy_from_slice(&unix_secs.to_le_bytes());
+    let name_off = if size_64 {
+        buf[0x20..0x28].copy_from_slice(&entry.size.to_le_bytes());
+        0x28
+    } else {
+        buf[0x20..0x24].copy_from_slice(&(entry.size as u32).to_le_bytes());
+        0x24
+    };
+    for (i, &b) in entry.name.as_bytes().iter().take(259).enumerate() {
+        buf[name_off + i] = b;
+    }
+    memory.write(data_ptr, &buf).map_err(runtime_error)
 }
 
 pub(super) fn crt_ctype(thunk: Thunk, ch: i32) -> u64 {

@@ -4,6 +4,7 @@
 mod crt;
 mod crt_extra;
 mod crt_fmt;
+mod crt_math;
 mod fs;
 mod fs_path;
 mod memory;
@@ -406,6 +407,74 @@ pub(super) enum Thunk {
     CrtWcsncmp,
     CrtWcsstr,
     CrtWcsdup,
+    CrtSin,
+    CrtCos,
+    CrtTan,
+    CrtAsin,
+    CrtAcos,
+    CrtAtan,
+    CrtAtan2,
+    CrtSinh,
+    CrtCosh,
+    CrtTanh,
+    CrtSqrt,
+    CrtPow,
+    CrtExp,
+    CrtLog,
+    CrtLog10,
+    CrtLog2,
+    CrtFloor,
+    CrtCeil,
+    CrtRound,
+    CrtTrunc,
+    CrtFabs,
+    CrtFmod,
+    CrtHypot,
+    CrtLdexp,
+    CrtFrexp,
+    CrtModf,
+    CrtSinf,
+    CrtCosf,
+    CrtTanf,
+    CrtSqrtf,
+    CrtPowf,
+    CrtExpf,
+    CrtLogf,
+    CrtLog10f,
+    CrtFloorf,
+    CrtCeilf,
+    CrtFabsf,
+    CrtFmodf,
+    CrtAtan2f,
+    CrtAbs,
+    CrtLlabs,
+    CrtDiv,
+    CrtSrand,
+    CrtRand,
+    CrtStdioCommonVswprintf,
+    CrtStdioCommonVfwprintf,
+    CrtSwprintf,
+    CrtSnwprintf,
+    CrtVswprintf,
+    CrtVsnwprintf,
+    CrtWprintf,
+    CrtFwprintf,
+    CrtVwprintf,
+    CrtVfwprintf,
+    CrtWfopen,
+    CrtWfopenS,
+    CrtWremove,
+    CrtWrename,
+    CrtFputws,
+    CrtFgetws,
+    CrtFputwc,
+    CrtPutwchar,
+    CrtFgetwc,
+    CrtFindfirst64,
+    CrtFindnext64,
+    CrtFindclose,
+    CrtFindfirst64i32,
+    CrtFindnext64i32,
 }
 
 pub(super) enum ThunkOutcome {
@@ -612,6 +681,74 @@ impl Thunk {
                 "wcsncmp" => Self::CrtWcsncmp,
                 "wcsstr" => Self::CrtWcsstr,
                 "_wcsdup" | "wcsdup" => Self::CrtWcsdup,
+                "sin" => Self::CrtSin,
+                "cos" => Self::CrtCos,
+                "tan" => Self::CrtTan,
+                "asin" => Self::CrtAsin,
+                "acos" => Self::CrtAcos,
+                "atan" => Self::CrtAtan,
+                "atan2" => Self::CrtAtan2,
+                "sinh" => Self::CrtSinh,
+                "cosh" => Self::CrtCosh,
+                "tanh" => Self::CrtTanh,
+                "sqrt" => Self::CrtSqrt,
+                "pow" => Self::CrtPow,
+                "exp" => Self::CrtExp,
+                "log" => Self::CrtLog,
+                "log10" => Self::CrtLog10,
+                "log2" => Self::CrtLog2,
+                "floor" => Self::CrtFloor,
+                "ceil" => Self::CrtCeil,
+                "round" => Self::CrtRound,
+                "trunc" => Self::CrtTrunc,
+                "fabs" => Self::CrtFabs,
+                "fmod" => Self::CrtFmod,
+                "hypot" | "_hypot" => Self::CrtHypot,
+                "ldexp" => Self::CrtLdexp,
+                "frexp" => Self::CrtFrexp,
+                "modf" => Self::CrtModf,
+                "sinf" => Self::CrtSinf,
+                "cosf" => Self::CrtCosf,
+                "tanf" => Self::CrtTanf,
+                "sqrtf" => Self::CrtSqrtf,
+                "powf" => Self::CrtPowf,
+                "expf" => Self::CrtExpf,
+                "logf" => Self::CrtLogf,
+                "log10f" => Self::CrtLog10f,
+                "floorf" => Self::CrtFloorf,
+                "ceilf" => Self::CrtCeilf,
+                "fabsf" => Self::CrtFabsf,
+                "fmodf" => Self::CrtFmodf,
+                "atan2f" => Self::CrtAtan2f,
+                "abs" | "labs" => Self::CrtAbs,
+                "llabs" | "_abs64" => Self::CrtLlabs,
+                "div" | "ldiv" => Self::CrtDiv,
+                "srand" => Self::CrtSrand,
+                "rand" => Self::CrtRand,
+                "__stdio_common_vswprintf" => Self::CrtStdioCommonVswprintf,
+                "__stdio_common_vfwprintf" => Self::CrtStdioCommonVfwprintf,
+                "swprintf" => Self::CrtSwprintf,
+                "_snwprintf" => Self::CrtSnwprintf,
+                "vswprintf" => Self::CrtVswprintf,
+                "_vsnwprintf" => Self::CrtVsnwprintf,
+                "wprintf" => Self::CrtWprintf,
+                "fwprintf" => Self::CrtFwprintf,
+                "vwprintf" => Self::CrtVwprintf,
+                "vfwprintf" => Self::CrtVfwprintf,
+                "_wfopen" => Self::CrtWfopen,
+                "_wfopen_s" => Self::CrtWfopenS,
+                "_wremove" => Self::CrtWremove,
+                "_wrename" => Self::CrtWrename,
+                "fputws" => Self::CrtFputws,
+                "fgetws" => Self::CrtFgetws,
+                "fputwc" | "putwc" => Self::CrtFputwc,
+                "putwchar" => Self::CrtPutwchar,
+                "fgetwc" | "getwc" => Self::CrtFgetwc,
+                "_findfirst64" => Self::CrtFindfirst64,
+                "_findnext64" => Self::CrtFindnext64,
+                "_findclose" => Self::CrtFindclose,
+                "_findfirst64i32" => Self::CrtFindfirst64i32,
+                "_findnext64i32" => Self::CrtFindnext64i32,
                 _ => return None,
             });
         }
@@ -941,6 +1078,7 @@ pub(super) struct Kernel32Host {
     crt_strings_page: u64,
     crt_state_page: u64,
     crt_fmode: u32,
+    crt_rand_state: u32,
     crt_stdin_eof: bool,
     crt_streams: HashMap<u64, crt::CrtStream>,
     crt_env_cache: HashMap<String, (String, u64)>,
@@ -1008,6 +1146,7 @@ impl Kernel32Host {
             crt_strings_page: 0,
             crt_state_page: 0,
             crt_fmode: 0x4000,
+            crt_rand_state: 1,
             crt_stdin_eof: false,
             crt_streams: HashMap::new(),
             crt_env_cache: HashMap::new(),
@@ -1616,8 +1755,8 @@ impl Kernel32Host {
             Thunk::CrtWcscmp => self.crt_wcscmp(memory, a1, a2)?,
             Thunk::CrtAcrtIobFunc => self.crt_iob_func(memory, a1 as u32)?,
             Thunk::CrtIobFunc => self.crt_iob_func(memory, 0)?,
-            Thunk::CrtFopen => self.crt_fopen(memory, a1, a2)?,
-            Thunk::CrtFopenS => self.crt_fopen_s(memory, a1, a2, a3)?,
+            Thunk::CrtFopen => self.crt_fopen(memory, a1, a2, false)?,
+            Thunk::CrtFopenS => self.crt_fopen_s(memory, a1, a2, a3, false)?,
             Thunk::CrtFclose => self.crt_fclose(memory, a1)?,
             Thunk::CrtFread => self.crt_fread(memory, a1, a2, a3, a4)?,
             Thunk::CrtFwrite => self.crt_fwrite(memory, a1, a2, a3, a4)?,
@@ -1635,8 +1774,8 @@ impl Kernel32Host {
             Thunk::CrtFerror => self.crt_ferror(a1),
             Thunk::CrtClearerr => self.crt_clearerr(a1),
             Thunk::CrtSetvbuf => self.crt_setvbuf(a1),
-            Thunk::CrtRemove => self.crt_remove(memory, a1)?,
-            Thunk::CrtRename => self.crt_rename(memory, a1, a2)?,
+            Thunk::CrtRemove => self.crt_remove(memory, a1, false)?,
+            Thunk::CrtRename => self.crt_rename(memory, a1, a2, false)?,
             Thunk::CrtPuts => self.crt_puts(memory, a1)?,
             Thunk::CrtPutchar => self.crt_putchar(a1 as u32),
             Thunk::CrtFflush => self.crt_fflush(a1),
@@ -1875,6 +2014,119 @@ impl Kernel32Host {
             Thunk::CrtWcsncmp => self.crt_wcsncmp(memory, a1, a2, a3 as usize)?,
             Thunk::CrtWcsstr => self.crt_wcsstr(memory, a1, a2)?,
             Thunk::CrtWcsdup => self.crt_wcsdup(memory, a1)?,
+            Thunk::CrtSin
+            | Thunk::CrtCos
+            | Thunk::CrtTan
+            | Thunk::CrtAsin
+            | Thunk::CrtAcos
+            | Thunk::CrtAtan
+            | Thunk::CrtAtan2
+            | Thunk::CrtSinh
+            | Thunk::CrtCosh
+            | Thunk::CrtTanh
+            | Thunk::CrtSqrt
+            | Thunk::CrtPow
+            | Thunk::CrtExp
+            | Thunk::CrtLog
+            | Thunk::CrtLog10
+            | Thunk::CrtLog2
+            | Thunk::CrtFloor
+            | Thunk::CrtCeil
+            | Thunk::CrtRound
+            | Thunk::CrtTrunc
+            | Thunk::CrtFabs
+            | Thunk::CrtFmod
+            | Thunk::CrtHypot
+            | Thunk::CrtLdexp
+            | Thunk::CrtFrexp
+            | Thunk::CrtModf
+            | Thunk::CrtSinf
+            | Thunk::CrtCosf
+            | Thunk::CrtTanf
+            | Thunk::CrtSqrtf
+            | Thunk::CrtPowf
+            | Thunk::CrtExpf
+            | Thunk::CrtLogf
+            | Thunk::CrtLog10f
+            | Thunk::CrtFloorf
+            | Thunk::CrtCeilf
+            | Thunk::CrtFabsf
+            | Thunk::CrtFmodf
+            | Thunk::CrtAtan2f
+            | Thunk::CrtAbs
+            | Thunk::CrtLlabs
+            | Thunk::CrtDiv
+            | Thunk::CrtSrand
+            | Thunk::CrtRand => self.dispatch_crt_math(thunk, state, memory, a1, a2)?,
+            Thunk::CrtStdioCommonVfwprintf => {
+                let va_list = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                self.crt_stdio_common_vfwprintf(memory, a2, a3, va_list)?
+            }
+            Thunk::CrtStdioCommonVswprintf => {
+                let va_list = read_u64(memory, old_rsp.wrapping_add(0x30))?;
+                self.crt_stdio_common_vswprintf(memory, a1, a2, a3, a4, va_list)?
+            }
+            Thunk::CrtSwprintf => self.crt_wprintf_buf(
+                memory,
+                a1,
+                a2,
+                a3,
+                crt_fmt::ArgSource::inline([a1, a2, a3, a4], 3, old_rsp),
+                true,
+            )?,
+            Thunk::CrtSnwprintf => self.crt_wprintf_buf(
+                memory,
+                a1,
+                a2,
+                a3,
+                crt_fmt::ArgSource::inline([a1, a2, a3, a4], 3, old_rsp),
+                false,
+            )?,
+            Thunk::CrtVswprintf => {
+                self.crt_wprintf_buf(memory, a1, a2, a3, crt_fmt::ArgSource::va_list(a4), true)?
+            }
+            Thunk::CrtVsnwprintf => {
+                self.crt_wprintf_buf(memory, a1, a2, a3, crt_fmt::ArgSource::va_list(a4), false)?
+            }
+            Thunk::CrtWprintf => {
+                let stdout = self.crt_iob_func(memory, 1)?;
+                self.crt_wprintf_stream(
+                    memory,
+                    stdout,
+                    a1,
+                    crt_fmt::ArgSource::inline([a1, a2, a3, a4], 1, old_rsp),
+                )?
+            }
+            Thunk::CrtFwprintf => self.crt_wprintf_stream(
+                memory,
+                a1,
+                a2,
+                crt_fmt::ArgSource::inline([a1, a2, a3, a4], 2, old_rsp),
+            )?,
+            Thunk::CrtVwprintf => {
+                let stdout = self.crt_iob_func(memory, 1)?;
+                self.crt_wprintf_stream(memory, stdout, a1, crt_fmt::ArgSource::va_list(a2))?
+            }
+            Thunk::CrtVfwprintf => {
+                self.crt_wprintf_stream(memory, a1, a2, crt_fmt::ArgSource::va_list(a3))?
+            }
+            Thunk::CrtWfopen => self.crt_fopen(memory, a1, a2, true)?,
+            Thunk::CrtWfopenS => self.crt_fopen_s(memory, a1, a2, a3, true)?,
+            Thunk::CrtWremove => self.crt_remove(memory, a1, true)?,
+            Thunk::CrtWrename => self.crt_rename(memory, a1, a2, true)?,
+            Thunk::CrtFputws => self.crt_fputws(memory, a1, a2)?,
+            Thunk::CrtFgetws => self.crt_fgetws(memory, a1, a2 as i32, a3)?,
+            Thunk::CrtFputwc => self.crt_fputwc(memory, a1 as u32, a2)?,
+            Thunk::CrtPutwchar => {
+                let stdout = self.crt_iob_func(memory, 1)?;
+                self.crt_fputwc(memory, a1 as u32, stdout)?
+            }
+            Thunk::CrtFgetwc => self.crt_fgetwc(memory, a1)?,
+            Thunk::CrtFindfirst64 => self.crt_findfirst(memory, a1, a2, true)?,
+            Thunk::CrtFindnext64 => self.crt_findnext(memory, a1, a2, true)?,
+            Thunk::CrtFindclose => self.crt_findclose(memory, a1)?,
+            Thunk::CrtFindfirst64i32 => self.crt_findfirst(memory, a1, a2, false)?,
+            Thunk::CrtFindnext64i32 => self.crt_findnext(memory, a1, a2, false)?,
         };
 
         state.regs[0] = ret_val;

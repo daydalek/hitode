@@ -377,56 +377,22 @@ impl Kernel32Host {
         }
     }
 
-    pub(super) fn find_first_file(
-        &mut self,
-        memory: &mut GuestAddressSpace,
-        pattern_ptr: u64,
-        data_ptr: u64,
-        wide: bool,
-    ) -> io::Result<u64> {
-        if pattern_ptr == 0 || data_ptr == 0 {
-            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
-            return Ok(INVALID_HANDLE_VALUE);
-        }
-        let raw = if wide {
-            read_utf16_z(memory, pattern_ptr, 1024)?
-        } else {
-            read_ascii_z(memory, pattern_ptr, 1024)?
-        };
-        let (parts, trailing_sep) = match self.normalize_virtual_path(&raw) {
-            Ok(v) => v,
-            Err(code) => {
-                self.set_last_error(memory, code)?;
-                return Ok(INVALID_HANDLE_VALUE);
-            }
-        };
+    pub(super) fn collect_find_entries(&self, raw: &str) -> Result<Vec<FindEntry>, u32> {
+        let (parts, trailing_sep) = self.normalize_virtual_path(raw)?;
         if parts.is_empty() || trailing_sep {
-            self.set_last_error(memory, ERROR_FILE_NOT_FOUND)?;
-            return Ok(INVALID_HANDLE_VALUE);
+            return Err(ERROR_FILE_NOT_FOUND);
         }
         let Some((pattern, parent_parts)) = parts.split_last() else {
-            self.set_last_error(memory, ERROR_FILE_NOT_FOUND)?;
-            return Ok(INVALID_HANDLE_VALUE);
+            return Err(ERROR_FILE_NOT_FOUND);
         };
-        let host_parent = match self.resolve_host_path(parent_parts) {
-            Ok(p) => p,
-            Err(code) => {
-                self.set_last_error(memory, code)?;
-                return Ok(INVALID_HANDLE_VALUE);
+        let host_parent = self.resolve_host_path(parent_parts)?;
+        let read_dir = fs::read_dir(&host_parent).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                ERROR_PATH_NOT_FOUND
+            } else {
+                io_err_to_win32(&e)
             }
-        };
-        let read_dir = match fs::read_dir(&host_parent) {
-            Ok(rd) => rd,
-            Err(e) => {
-                let code = if e.kind() == io::ErrorKind::NotFound {
-                    ERROR_PATH_NOT_FOUND
-                } else {
-                    io_err_to_win32(&e)
-                };
-                self.set_last_error(memory, code)?;
-                return Ok(INVALID_HANDLE_VALUE);
-            }
-        };
+        })?;
         let mut entries = Vec::new();
         for item in read_dir {
             let Ok(entry) = item else {
@@ -454,9 +420,34 @@ impl Kernel32Host {
                 .then_with(|| a.name.cmp(&b.name))
         });
         if entries.is_empty() {
-            self.set_last_error(memory, ERROR_FILE_NOT_FOUND)?;
+            return Err(ERROR_FILE_NOT_FOUND);
+        }
+        Ok(entries)
+    }
+
+    pub(super) fn find_first_file(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        pattern_ptr: u64,
+        data_ptr: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if pattern_ptr == 0 || data_ptr == 0 {
+            self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
             return Ok(INVALID_HANDLE_VALUE);
         }
+        let raw = if wide {
+            read_utf16_z(memory, pattern_ptr, 1024)?
+        } else {
+            read_ascii_z(memory, pattern_ptr, 1024)?
+        };
+        let entries = match self.collect_find_entries(&raw) {
+            Ok(v) => v,
+            Err(code) => {
+                self.set_last_error(memory, code)?;
+                return Ok(INVALID_HANDLE_VALUE);
+            }
+        };
         write_find_data(memory, data_ptr, &entries[0], wide)?;
         let handle = self.next_find_handle;
         self.next_find_handle = self.next_find_handle.wrapping_add(4);

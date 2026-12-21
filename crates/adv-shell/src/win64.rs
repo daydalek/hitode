@@ -4295,4 +4295,345 @@ mod tests {
         assert_eq!(run(&options).unwrap(), Some(80));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // spec: EXEC-AMD64-48
+    #[test]
+    fn builtin_crt_math_prng_and_integer_helper_thunks() {
+        let imports: &[(&str, &[&str])] = &[(
+            "ucrtbase.dll",
+            &[
+                "sqrt", "pow", "floor", "ceil", "fabs", "frexp", "ldexp", "modf", "sqrtf", "fabsf",
+                "abs", "llabs", "div", "srand", "rand",
+            ],
+        )];
+        let mut exe = multi_import_exe(imports, |s| {
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x48, 0x83, 0xec, 0x48]); // sub rsp, 0x48
+            code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+            // 1. sqrt(9.0) == 3.0 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2600); // &9.0
+            code.extend_from_slice(&[0xf2, 0x0f, 0x10, 0x00]); // movsd xmm0, [rax]
+            emit_call_rva(&mut code, s[0]); // sqrt
+            code.extend_from_slice(&[0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20]); // movsd [rsp+0x20], xmm0
+            code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x20]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2608); // &3.0
+            code.extend_from_slice(&[0x48, 0x3b, 0x01, 0x75, 3, 0x83, 0xc3, 10]);
+
+            // 2. pow(2.0, 10.0) == 1024.0 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2610); // &2.0
+            code.extend_from_slice(&[0xf2, 0x0f, 0x10, 0x00]); // movsd xmm0, [rax]
+            code.extend_from_slice(&[0xf2, 0x0f, 0x10, 0x48, 8]); // movsd xmm1, [rax+8] (10.0)
+            emit_call_rva(&mut code, s[1]); // pow
+            code.extend_from_slice(&[0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x20]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2620); // &1024.0
+            code.extend_from_slice(&[0x48, 0x3b, 0x01, 0x75, 3, 0x83, 0xc3, 10]);
+
+            // 3. floor(2.7) == 2.0 && ceil(2.1) == 3.0 && fabs(-3.5) == 3.5 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2628); // &2.7
+            code.extend_from_slice(&[0xf2, 0x0f, 0x10, 0x00]);
+            emit_call_rva(&mut code, s[2]); // floor -> 2.0
+            code.extend_from_slice(&[0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2630); // &2.1
+            code.extend_from_slice(&[0xf2, 0x0f, 0x10, 0x00]);
+            emit_call_rva(&mut code, s[3]); // ceil -> 3.0
+            code.extend_from_slice(&[0xf2, 0x0f, 0x58, 0x44, 0x24, 0x20]); // addsd xmm0, [rsp+0x20] (5.0)
+            code.extend_from_slice(&[0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2638); // &-3.5
+            code.extend_from_slice(&[0xf2, 0x0f, 0x10, 0x00]);
+            emit_call_rva(&mut code, s[4]); // fabs -> 3.5
+            code.extend_from_slice(&[0xf2, 0x0f, 0x58, 0x44, 0x24, 0x20]); // addsd -> 8.5
+            code.extend_from_slice(&[0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x20]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2640); // &8.5
+            code.extend_from_slice(&[0x48, 0x3b, 0x01, 0x75, 3, 0x83, 0xc3, 10]);
+
+            // 4. frexp(6.0, &exp) -> exp==3, ldexp(mant, exp) == 6.0 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2648); // &6.0
+            code.extend_from_slice(&[0xf2, 0x0f, 0x10, 0x00]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3000); // rdx = &exp
+            emit_call_rva(&mut code, s[5]); // frexp -> xmm0=0.75, [0x3000]=3
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3000);
+            code.extend_from_slice(&[0x8b, 0x10]); // mov edx, [rax] (3)
+            emit_call_rva(&mut code, s[6]); // ldexp(0.75, 3) -> 6.0
+            code.extend_from_slice(&[0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x20]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2648); // &6.0
+            code.extend_from_slice(&[0x48, 0x3b, 0x01, 0x75, 16]);
+            let fr_s = code.len();
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3000);
+            code.extend_from_slice(&[0x83, 0x38, 3, 0x75, 3, 0x83, 0xc3, 10]);
+            code[fr_s - 1] = (code.len() - fr_s) as u8;
+
+            // 5. modf(3.25, &ip) -> frac == 0.25 && ip == 3.0 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2650); // &3.25
+            code.extend_from_slice(&[0xf2, 0x0f, 0x10, 0x00]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3008); // &ip
+            emit_call_rva(&mut code, s[7]); // modf
+            code.extend_from_slice(&[0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x20]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2658); // &0.25
+            code.extend_from_slice(&[0x48, 0x3b, 0x01, 0x75, 25]);
+            let mf_s = code.len();
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3008);
+            code.extend_from_slice(&[0x48, 0x8b, 0x00]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2608); // &3.0
+            code.extend_from_slice(&[0x48, 0x3b, 0x01, 0x75, 3, 0x83, 0xc3, 10]);
+            code[mf_s - 1] = (code.len() - mf_s) as u8;
+
+            // 6. sqrtf(16.0f) == 4.0f && fabsf(-2.5f) == 2.5f (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2660); // &16.0f
+            code.extend_from_slice(&[0xf3, 0x0f, 0x10, 0x00]); // movss xmm0, [rax]
+            emit_call_rva(&mut code, s[8]); // sqrtf
+            code.extend_from_slice(&[0xf3, 0x0f, 0x11, 0x44, 0x24, 0x20]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2664); // &-2.5f
+            code.extend_from_slice(&[0xf3, 0x0f, 0x10, 0x00]);
+            emit_call_rva(&mut code, s[9]); // fabsf
+            code.extend_from_slice(&[0xf3, 0x0f, 0x58, 0x44, 0x24, 0x20]); // addss -> 6.5f
+            code.extend_from_slice(&[0xf3, 0x0f, 0x11, 0x44, 0x24, 0x20]);
+            code.extend_from_slice(&[0x8b, 0x44, 0x24, 0x20]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2668); // &6.5f
+            code.extend_from_slice(&[0x3b, 0x01, 0x75, 3, 0x83, 0xc3, 10]);
+
+            // 7. abs(-19)==19 && llabs(-100)==100 && div(17, 5)==(2<<32 | 3) (+10)
+            code.extend_from_slice(&[0xb9, 0xed, 0xff, 0xff, 0xff]); // mov ecx, -19
+            emit_call_rva(&mut code, s[10]); // abs -> 19
+            code.extend_from_slice(&[0x83, 0xf8, 19, 0x75, 45]);
+            let ai_s = code.len();
+            code.extend_from_slice(&[0x48, 0xc7, 0xc1, 0x9c, 0xff, 0xff, 0xff]); // mov rcx, -100
+            emit_call_rva(&mut code, s[11]); // llabs -> 100
+            code.extend_from_slice(&[0x48, 0x83, 0xf8, 100, 0x75, 30]);
+            let ai_s2 = code.len();
+            code.extend_from_slice(&[0xb9, 17, 0, 0, 0, 0xba, 5, 0, 0, 0]);
+            emit_call_rva(&mut code, s[12]); // div(17, 5)
+            code.extend_from_slice(&[0x83, 0xf8, 3, 0x75, 12]);
+            let ai_s3 = code.len();
+            code.extend_from_slice(&[0x48, 0xc1, 0xe8, 32]); // shr rax, 32 -> 2
+            code.extend_from_slice(&[0x83, 0xf8, 2, 0x75, 3, 0x83, 0xc3, 10]);
+            code[ai_s3 - 1] = (code.len() - ai_s3) as u8;
+            code[ai_s2 - 1] = (code.len() - ai_s2) as u8;
+            code[ai_s - 1] = (code.len() - ai_s) as u8;
+
+            // 8. srand(1); rand() == 41 (+10)
+            code.extend_from_slice(&[0xb9, 1, 0, 0, 0]);
+            emit_call_rva(&mut code, s[13]); // srand(1)
+            emit_call_rva(&mut code, s[14]); // rand() -> 41
+            code.extend_from_slice(&[0x83, 0xf8, 41, 0x75, 3, 0x83, 0xc3, 10]);
+
+            code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+            code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x48, 0xc3]);
+            code
+        });
+        put(&mut exe, 0xc00, &9.0_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc08, &3.0_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc10, &2.0_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc18, &10.0_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc20, &1024.0_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc28, &2.7_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc30, &2.1_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc38, &(-3.5_f64).to_bits().to_le_bytes());
+        put(&mut exe, 0xc40, &8.5_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc48, &6.0_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc50, &3.25_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc58, &0.25_f64.to_bits().to_le_bytes());
+        put(&mut exe, 0xc60, &16.0_f32.to_bits().to_le_bytes());
+        put(&mut exe, 0xc64, &(-2.5_f32).to_bits().to_le_bytes());
+        put(&mut exe, 0xc68, &6.5_f32.to_bits().to_le_bytes());
+
+        let dir = temp_dir("crt-math-prng");
+        let exe_path = dir.join("crt_math_prng.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(80));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-49
+    #[test]
+    fn builtin_crt_wide_stdio_paths_and_findfirst64_thunks() {
+        let imports: &[(&str, &[&str])] = &[(
+            "ucrtbase.dll",
+            &[
+                "swprintf",
+                "_snwprintf",
+                "__stdio_common_vswprintf",
+                "wcscmp",
+                "_wfopen",
+                "_wfopen_s",
+                "fputws",
+                "fputwc",
+                "rewind",
+                "fgetws",
+                "fgetwc",
+                "fclose",
+                "_wrename",
+                "_wremove",
+                "_findfirst64",
+                "_findnext64",
+                "_findclose",
+            ],
+        )];
+        let mut exe = multi_import_exe(imports, |s| {
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x48, 0x83, 0xec, 0x58]); // sub rsp, 0x58
+            code.extend_from_slice(&[0x31, 0xdb]); // xor ebx, ebx
+
+            // 1. swprintf(wbuf, 32, L"N=%d %ls", 42, L"ok") -> 7 & wcscmp == 0 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000); // rcx = wbuf
+            code.extend_from_slice(&[0xba, 32, 0, 0, 0]); // rdx = 32
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x2600); // r8 = L"N=%d %ls"
+            code.extend_from_slice(&[0x41, 0xb9, 42, 0, 0, 0]); // r9 = 42
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x2620); // L"ok"
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+            emit_call_rva(&mut code, s[0]); // swprintf -> 7
+            code.extend_from_slice(&[0x83, 0xf8, 7, 0x75, 27]);
+            let sw1 = code.len();
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2630); // L"N=42 ok"
+            emit_call_rva(&mut code, s[3]); // wcscmp
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 3, 0x83, 0xc3, 10]);
+            code[sw1 - 1] = (code.len() - sw1) as u8;
+
+            // 2. _snwprintf(wbuf, 4, L"ABCDEF") -> -1 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000);
+            code.extend_from_slice(&[0xba, 4, 0, 0, 0]);
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x2648); // L"ABCDEF"
+            emit_call_rva(&mut code, s[1]); // _snwprintf -> -1
+            code.extend_from_slice(&[0x83, 0xf8, 0xff, 0x75, 3, 0x83, 0xc3, 10]);
+
+            // 3. __stdio_common_vswprintf(2, wbuf, 32, L"V=%d", 0, &[7]) -> 3 & wbuf[2]=='7' (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3040); // va_list
+            code.extend_from_slice(&[0x48, 0xc7, 0x00, 7, 0, 0, 0]);
+            code.extend_from_slice(&[0xb9, 2, 0, 0, 0]); // options = 2
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3000); // wbuf
+            code.extend_from_slice(&[0x41, 0xb8, 32, 0, 0, 0]); // cap = 32
+            emit_lea_reg_rva(&mut code, 0x4c, 0x0d, 0x2660); // r9 = L"V=%d"
+            code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // locale=0
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3040);
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x28]); // va_list
+            emit_call_rva(&mut code, s[2]); // __stdio_common_vswprintf -> 3
+            code.extend_from_slice(&[0x83, 0xf8, 3, 0x75, 17]);
+            let sw3 = code.len();
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3000);
+            code.extend_from_slice(&[0x66, 0x83, 0x78, 4, b'7', 0x75, 3, 0x83, 0xc3, 10]);
+            code[sw3 - 1] = (code.len() - sw3) as u8;
+
+            // 4. _wfopen(L"wide.txt", L"wb+") + fputws(L"hi\n") + fputwc('Z') + rewind + fgetws + fgetwc + fclose (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2670); // L"wide.txt"
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2688); // L"wb+"
+            emit_call_rva(&mut code, s[4]); // _wfopen
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x30]); // fp
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2698); // L"hi\n"
+            code.extend_from_slice(&[0x48, 0x8b, 0x54, 0x24, 0x30]);
+            emit_call_rva(&mut code, s[6]); // fputws
+            code.extend_from_slice(&[0xb9, b'Z', 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x54, 0x24, 0x30]);
+            emit_call_rva(&mut code, s[7]); // fputwc
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]);
+            emit_call_rva(&mut code, s[8]); // rewind
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3000); // wbuf
+            code.extend_from_slice(&[0xba, 16, 0, 0, 0]);
+            code.extend_from_slice(&[0x4c, 0x8b, 0x44, 0x24, 0x30]);
+            emit_call_rva(&mut code, s[9]); // fgetws
+            code.extend_from_slice(&[0x66, 0x83, 0x38, b'h', 0x75, 19]);
+            let fw4 = code.len();
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]);
+            emit_call_rva(&mut code, s[10]); // fgetwc -> 'Z'
+            code.extend_from_slice(&[0x83, 0xf8, b'Z', 0x75, 3, 0x83, 0xc3, 10]);
+            code[fw4 - 1] = (code.len() - fw4) as u8;
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]);
+            emit_call_rva(&mut code, s[11]); // fclose
+
+            // 5. _wrename(L"wide.txt", L"wide2.txt") == 0 + _wfopen_s(&fp2, L"wide2.txt", L"rb") == 0 + fclose (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2670); // L"wide.txt"
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x26a8); // L"wide2.txt"
+            emit_call_rva(&mut code, s[12]); // _wrename
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 45]);
+            let fw5 = code.len();
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x3048); // &fp2
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x26a8); // L"wide2.txt"
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x26c0); // L"rb"
+            emit_call_rva(&mut code, s[5]); // _wfopen_s
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 19]);
+            let fw5b = code.len();
+            code.extend_from_slice(&[0x83, 0xc3, 10]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3048);
+            code.extend_from_slice(&[0x48, 0x8b, 0x08]);
+            emit_call_rva(&mut code, s[11]); // fclose(fp2)
+            code[fw5b - 1] = (code.len() - fw5b) as u8;
+            code[fw5 - 1] = (code.len() - fw5) as u8;
+
+            // 6. _findfirst64("*.txt", &fd64@0x3050) -> name[0]=='w', size==4, _findnext64==-1, _findclose==0 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x26d0); // "*.txt"
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3050); // &fd64
+            emit_call_rva(&mut code, s[14]); // _findfirst64
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38]); // hFind
+            code.extend_from_slice(&[0x48, 0x83, 0xf8, 0xff, 0x74, 52]);
+            let ff6 = code.len();
+            emit_lea_reg_rva(&mut code, 0x48, 0x05, 0x3050);
+            code.extend_from_slice(&[0x80, 0x78, 0x28, b'w', 0x75, 36]);
+            let ff6b = code.len();
+            code.extend_from_slice(&[0x48, 0x83, 0x78, 0x20, 4, 0x75, 29]);
+            let ff6c = code.len();
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x3050);
+            emit_call_rva(&mut code, s[15]); // _findnext64 -> -1
+            code.extend_from_slice(&[0x83, 0xf8, 0xff, 0x75, 11]);
+            let ff6d = code.len();
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38]);
+            emit_call_rva(&mut code, s[16]); // _findclose -> 0
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 3, 0x83, 0xc3, 10]);
+            code[ff6d - 1] = (code.len() - ff6d) as u8;
+            code[ff6c - 1] = (code.len() - ff6c) as u8;
+            code[ff6b - 1] = (code.len() - ff6b) as u8;
+            code[ff6 - 1] = (code.len() - ff6) as u8;
+
+            // 7. _wremove(L"wide2.txt") == 0 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x26a8);
+            emit_call_rva(&mut code, s[13]); // _wremove
+            code.extend_from_slice(&[0x85, 0xc0, 0x75, 3, 0x83, 0xc3, 10]);
+
+            // 8. _wfopen(L"../escape.txt", L"wb+") == 0 (+10)
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x26e0); // L"../escape.txt"
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2688); // L"wb+"
+            emit_call_rva(&mut code, s[4]); // _wfopen -> 0
+            code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x75, 3, 0x83, 0xc3, 10]);
+
+            code.extend_from_slice(&[0x89, 0xd8]); // mov eax, ebx
+            code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x58, 0xc3]);
+            code
+        });
+        let wbytes = |s: &str| -> Vec<u8> {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        put(&mut exe, 0xc00, &wbytes("N=%d %ls"));
+        put(&mut exe, 0xc20, &wbytes("ok"));
+        put(&mut exe, 0xc30, &wbytes("N=42 ok"));
+        put(&mut exe, 0xc48, &wbytes("ABCDEF"));
+        put(&mut exe, 0xc60, &wbytes("V=%d"));
+        put(&mut exe, 0xc70, &wbytes("wide.txt"));
+        put(&mut exe, 0xc88, &wbytes("wb+"));
+        put(&mut exe, 0xc98, &wbytes("hi\n"));
+        put(&mut exe, 0xca8, &wbytes("wide2.txt"));
+        put(&mut exe, 0xcc0, &wbytes("rb"));
+        put(&mut exe, 0xcd0, b"*.txt\0");
+        put(&mut exe, 0xce0, &wbytes("../escape.txt"));
+
+        let dir = temp_dir("crt-wide-find64");
+        let exe_path = dir.join("crt_wide_find64.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(80));
+        assert!(!dir.join("wide.txt").exists());
+        assert!(!dir.join("wide2.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

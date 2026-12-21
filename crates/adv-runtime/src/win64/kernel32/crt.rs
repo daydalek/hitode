@@ -21,9 +21,10 @@ const CRT_OFF_ENV_EMPTY: u64 = 0x180;
 const CRT_OFF_ARG0_A: u64 = 0x200;
 const CRT_OFF_ARG0_W: u64 = 0x300;
 pub(super) const CRT_EOF: u64 = (-1_i32 as u32) as u64;
+pub(super) const CRT_WEOF: u64 = 0xffff;
 const CRT_NEG1_64: u64 = u64::MAX;
 
-const CRT_ENOENT: u32 = 2;
+pub(super) const CRT_ENOENT: u32 = 2;
 const CRT_EBADF: u32 = 9;
 const CRT_ENOMEM: u32 = 12;
 const CRT_EACCES: u32 = 13;
@@ -623,13 +624,22 @@ impl Kernel32Host {
         memory: &mut GuestAddressSpace,
         path_ptr: u64,
         mode_ptr: u64,
+        wide: bool,
     ) -> io::Result<u64> {
         if path_ptr == 0 || mode_ptr == 0 {
             self.set_crt_errno(memory, CRT_EINVAL)?;
             return Ok(0);
         }
-        let raw_path = read_ascii_z(memory, path_ptr, 1024)?;
-        let raw_mode = read_ascii_z(memory, mode_ptr, 32)?;
+        let raw_path = if wide {
+            read_utf16_z(memory, path_ptr, 1024)?
+        } else {
+            read_ascii_z(memory, path_ptr, 1024)?
+        };
+        let raw_mode = if wide {
+            read_utf16_z(memory, mode_ptr, 32)?
+        } else {
+            read_ascii_z(memory, mode_ptr, 32)?
+        };
         let Some((readable, writable, append, create, truncate, create_new)) =
             parse_fopen_mode(&raw_mode)
         else {
@@ -703,13 +713,14 @@ impl Kernel32Host {
         out_ptr: u64,
         path_ptr: u64,
         mode_ptr: u64,
+        wide: bool,
     ) -> io::Result<u64> {
         if out_ptr == 0 {
             self.set_crt_errno(memory, CRT_EINVAL)?;
             return Ok(u64::from(CRT_EINVAL));
         }
         write_u64(memory, out_ptr, 0)?;
-        let handle = self.crt_fopen(memory, path_ptr, mode_ptr)?;
+        let handle = self.crt_fopen(memory, path_ptr, mode_ptr, wide)?;
         if handle == 0 {
             let err_ptr = self.crt_errno_ptr(memory)?;
             let code = read_u32(memory, err_ptr)?;
@@ -861,6 +872,100 @@ impl Kernel32Host {
         Ok(buf_ptr)
     }
 
+    pub(super) fn crt_fputws(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        s: u64,
+        stream: u64,
+    ) -> io::Result<u64> {
+        let text = read_utf16_z(memory, s, MAX_WRITE_CHUNK / 2)?;
+        if self.crt_write_stream_bytes(memory, stream, text.as_bytes())? {
+            Ok(0)
+        } else {
+            Ok(CRT_WEOF)
+        }
+    }
+
+    pub(super) fn crt_fputwc(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        ch: u32,
+        stream: u64,
+    ) -> io::Result<u64> {
+        let unit = ch as u16;
+        let c = char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}');
+        let mut buf = [0u8; 4];
+        let encoded = c.encode_utf8(&mut buf);
+        if self.crt_write_stream_bytes(memory, stream, encoded.as_bytes())? {
+            Ok(u64::from(unit))
+        } else {
+            Ok(CRT_WEOF)
+        }
+    }
+
+    pub(super) fn crt_fgetwc(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        stream: u64,
+    ) -> io::Result<u64> {
+        let first = self.crt_read_stream_bytes(memory, stream, 1)?;
+        let Some(&b0) = first.first() else {
+            return Ok(CRT_WEOF);
+        };
+        if b0 < 0x80 {
+            return Ok(u64::from(b0));
+        }
+        let extra = if (b0 & 0xe0) == 0xc0 {
+            1
+        } else if (b0 & 0xf0) == 0xe0 {
+            2
+        } else if (b0 & 0xf8) == 0xf0 {
+            3
+        } else {
+            return Ok(u64::from(b0));
+        };
+        let mut seq = vec![b0];
+        seq.extend_from_slice(&self.crt_read_stream_bytes(memory, stream, extra)?);
+        if let Ok(s) = std::str::from_utf8(&seq)
+            && let Some(c) = s.chars().next()
+        {
+            return Ok(u64::from((c as u32) as u16));
+        }
+        Ok(u64::from(b0))
+    }
+
+    pub(super) fn crt_fgetws(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        buf_ptr: u64,
+        num: i32,
+        stream: u64,
+    ) -> io::Result<u64> {
+        if buf_ptr == 0 || num <= 0 {
+            return Ok(0);
+        }
+        let max_chars = (num - 1) as usize;
+        let mut units = Vec::with_capacity(max_chars.min(256));
+        for _ in 0..max_chars {
+            let ch = self.crt_fgetwc(memory, stream)?;
+            if ch == CRT_WEOF {
+                break;
+            }
+            let u = ch as u16;
+            units.push(u);
+            if u == u16::from(b'\n') {
+                break;
+            }
+        }
+        if units.is_empty() {
+            return Ok(0);
+        }
+        units.push(0);
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        memory.write(buf_ptr, &bytes).map_err(runtime_error)?;
+        Ok(buf_ptr)
+    }
+
     pub(super) fn crt_ungetc(&mut self, ch: u32, stream: u64) -> u64 {
         if ch == CRT_EOF as u32 {
             return CRT_EOF;
@@ -993,12 +1098,17 @@ impl Kernel32Host {
         &mut self,
         memory: &mut GuestAddressSpace,
         path_ptr: u64,
+        wide: bool,
     ) -> io::Result<u64> {
         if path_ptr == 0 {
             self.set_crt_errno(memory, CRT_EINVAL)?;
             return Ok(CRT_EOF);
         }
-        let raw = read_ascii_z(memory, path_ptr, 1024)?;
+        let raw = if wide {
+            read_utf16_z(memory, path_ptr, 1024)?
+        } else {
+            read_ascii_z(memory, path_ptr, 1024)?
+        };
         let (parts, _) = match self.normalize_virtual_path(&raw) {
             Ok(v) => v,
             Err(code) => {
@@ -1029,13 +1139,22 @@ impl Kernel32Host {
         memory: &mut GuestAddressSpace,
         old_ptr: u64,
         new_ptr: u64,
+        wide: bool,
     ) -> io::Result<u64> {
         if old_ptr == 0 || new_ptr == 0 {
             self.set_crt_errno(memory, CRT_EINVAL)?;
             return Ok(CRT_EOF);
         }
-        let old_raw = read_ascii_z(memory, old_ptr, 1024)?;
-        let new_raw = read_ascii_z(memory, new_ptr, 1024)?;
+        let old_raw = if wide {
+            read_utf16_z(memory, old_ptr, 1024)?
+        } else {
+            read_ascii_z(memory, old_ptr, 1024)?
+        };
+        let new_raw = if wide {
+            read_utf16_z(memory, new_ptr, 1024)?
+        } else {
+            read_ascii_z(memory, new_ptr, 1024)?
+        };
         let (old_parts, _) = match self.normalize_virtual_path(&old_raw) {
             Ok(v) => v,
             Err(code) => {

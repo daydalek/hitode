@@ -307,6 +307,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Builtin CRT thunks MUST implement `_time64`, `time`, `_time32`, `clock`, `_gmtime64_s`, `_localtime64_s`, `getenv`, and `_putenv_s` with case-insensitive environment lookups. Builtin CRT thunks MUST implement ASCII `ctype` classification and case conversion functions. Builtin CRT thunks MUST implement `_stricmp`, `_strnicmp`, `_strdup`, `wcscpy`, `wcsncpy`, `wcscat`, `wcschr`, `wcsrchr`, `wcsncmp`, `wcsstr`, and `_wcsdup`.
 **Verification**: Test
 
+### EXEC-AMD64-48 Win64 CRT math, PRNG and integer helper thunks
+
+**Rule**: Builtin CRT thunks MUST implement double- and single-precision transcendental, power, rounding, remainder, and decomposition math functions using `XMM0`/`XMM1` per the Win64 ABI. Builtin CRT thunks MUST implement `abs`, `labs`, `llabs`, `_abs64`, `div`, `ldiv`, `srand`, and MSVC-compatible `rand`.
+**Verification**: Test
+
+### EXEC-AMD64-49 Win64 CRT wide stdio, wide file path and findfirst64 thunks
+
+**Rule**: Builtin CRT thunks MUST implement wide formatted output (`__stdio_common_vswprintf`, `__stdio_common_vfwprintf`, `swprintf`, `vswprintf`, `wprintf`, `fwprintf`, and `_snwprintf` variants). Builtin CRT thunks MUST implement wide file/stream operations (`_wfopen`, `_wfopen_s`, `_wremove`, `_wrename`, `fputws`, `fgetws`, `fputwc`, `fgetwc`) confined to the `C:\` app sandbox. Builtin CRT thunks MUST implement `_findfirst64`, `_findnext64`, `_findclose`, `_findfirst64i32`, and `_findnext64i32` over app-local wildcard matches.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
