@@ -503,7 +503,7 @@ struct LinuxCliApp {
 }
 
 impl LinuxCliApp {
-    fn drive(&self, event_loop: &ActiveEventLoop) {
+    fn drive(&mut self, event_loop: &ActiveEventLoop) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -515,7 +515,7 @@ impl LinuxCliApp {
         if let Some(view) = self.view.as_ref()
             && let Err(error) = view.sync_host_ui(event_loop)
         {
-            log::error!("{error}");
+            self.startup_error = Some(error);
             self.exiting.set(true);
             event_loop.exit();
         }
@@ -624,6 +624,13 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
                 WindowEvent::CloseRequested
                     | WindowEvent::RedrawRequested
                     | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. }
+                    | WindowEvent::ModifiersChanged(_)
+                    | WindowEvent::Focused(_)
+                    | WindowEvent::MouseInput {
+                        state: ElementState::Released,
+                        ..
+                    }
             )
         {
             self.drive(event_loop);
