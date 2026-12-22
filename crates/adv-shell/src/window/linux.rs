@@ -1,6 +1,8 @@
 //! Linux Wayland/X11 desktop window backed by `winit` and Vulkan swapchain
 //! presentation (`adv_display::compositor::SwapchainCompositor`).
 
+#[path = "linux/dialogs.rs"]
+mod dialogs;
 #[path = "linux/keys.rs"]
 mod keys;
 
@@ -111,6 +113,8 @@ pub struct GameView {
     toggle_control: Cell<bool>,
     control_latched: Cell<bool>,
     video_cursor_regions: RefCell<Arc<[adv_runtime::VideoCursorRegion]>>,
+    host_ui: RefCell<dialogs::HostUi>,
+    host_cursor: Cell<(WindowId, f64, f64)>,
 }
 
 impl GameView {
@@ -118,6 +122,7 @@ impl GameView {
         let size = window.inner_size();
         let scale = window.scale_factor().max(1.0);
         let client = (size.width, size.height);
+        let window_id = window.id();
         let view_size = Arc::new(AtomicU64::new(SwapchainCompositor::pack_extent(
             client.0, client.1,
         )));
@@ -137,6 +142,8 @@ impl GameView {
             toggle_control: Cell::new(false),
             control_latched: Cell::new(false),
             video_cursor_regions: RefCell::new(Arc::from([])),
+            host_ui: RefCell::new(dialogs::HostUi::new()),
+            host_cursor: Cell::new((window_id, 0.0, 0.0)),
         })
     }
 
@@ -225,6 +232,17 @@ impl GameView {
 
     pub(crate) fn set_video_cursor_regions(&self, regions: Arc<[adv_runtime::VideoCursorRegion]>) {
         *self.video_cursor_regions.borrow_mut() = regions;
+        self.refresh_cursor();
+    }
+
+    fn refresh_cursor(&self) {
+        let (x, y) = self.cursor.get();
+        let canvas = self.map_to_canvas((x, y));
+        let gx = i32::from(canvas as u16 as i16);
+        let gy = i32::from((canvas >> 16) as u16 as i16);
+        let hidden =
+            adv_runtime::VideoCursorRegion::hidden_at(&self.video_cursor_regions.borrow(), gx, gy);
+        self.window.set_cursor_visible(!hidden);
     }
 
     pub(crate) fn hide(&self) {
@@ -239,12 +257,46 @@ impl GameView {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 
-    pub(crate) fn presentation(
-        &self,
-        _menus: &MenuBar,
-        _dialogs: &DialogSet,
-    ) -> Result<(), String> {
+    pub(crate) fn presentation(&self, menus: &MenuBar, dialogs: &DialogSet) -> Result<(), String> {
+        self.host_ui.borrow_mut().store(menus, dialogs);
         Ok(())
+    }
+
+    pub(crate) fn sync_host_ui(&self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let hub = &self.hub;
+        self.host_ui
+            .borrow_mut()
+            .sync(event_loop, &self.window, &|event| {
+                hub.push(event);
+            })
+    }
+
+    pub(crate) fn host_ui_owns(&self, id: WindowId) -> bool {
+        self.host_ui.borrow().owns(id)
+    }
+
+    pub(crate) fn host_ui_event(&self, id: WindowId, event: &WindowEvent) {
+        let hub = &self.hub;
+        let mut ui = self.host_ui.borrow_mut();
+        if let WindowEvent::CursorMoved { position, .. } = event {
+            self.host_cursor.set((id, position.x, position.y));
+        }
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+            ..
+        } = event
+        {
+            let (cursor_id, x, y) = self.host_cursor.get();
+            if cursor_id == id {
+                ui.pointer(id, x, y, true, &|event| hub.push(event));
+            }
+        }
+        ui.event(id, event, &|event| hub.push(event));
+    }
+
+    pub(crate) fn blocks_game(&self) -> bool {
+        self.host_ui.borrow().blocks_game()
     }
 
     pub(crate) fn fast_forward_toggle(&self) -> bool {
@@ -460,6 +512,13 @@ impl LinuxCliApp {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+        if let Some(view) = self.view.as_ref()
+            && let Err(error) = view.sync_host_ui(event_loop)
+        {
+            log::error!("{error}");
+            self.exiting.set(true);
+            event_loop.exit();
+        }
         if self.exiting.get() {
             event_loop.exit();
         }
@@ -548,12 +607,28 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
         let Some(view) = self.view.as_ref() else {
             return;
         };
+        if view.host_ui_owns(window_id) {
+            view.host_ui_event(window_id, &event);
+            self.drive(event_loop);
+            return;
+        }
+        if view.blocks_game()
+            && !matches!(
+                event,
+                WindowEvent::CloseRequested
+                    | WindowEvent::RedrawRequested
+                    | WindowEvent::Resized(_)
+            )
+        {
+            self.drive(event_loop);
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 view.hub().request_close();
@@ -577,6 +652,7 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
             WindowEvent::CursorMoved { position, .. } => {
                 let at = (position.x, position.y);
                 view.cursor.set(at);
+                view.refresh_cursor();
                 view.send_pointer(WM_MOUSEMOVE, view.pointer_wparam(view.buttons.get()), at);
             }
             WindowEvent::MouseInput { state, button, .. } => {

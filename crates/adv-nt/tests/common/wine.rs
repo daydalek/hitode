@@ -76,12 +76,13 @@ pub fn wine() -> Option<Wine> {
 fn probes() -> &'static Path {
     static PROBES: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     PROBES.get_or_init(|| {
-        // A device or simulator cannot run the cross compiler: its runner
-        // builds the probes on the host and passes their directory.
+        // A device, simulator, or host whose MinGW cannot compile the probes
+        // passes a directory the host already built.
+        if let Some(dir) = std::env::var_os("ADV_WINE_PROBES") {
+            return PathBuf::from(dir);
+        }
         if cfg!(any(target_os = "ios", target_os = "android")) {
-            return std::env::var_os("ADV_WINE_PROBES")
-                .map(PathBuf::from)
-                .expect("the device runner passes ADV_WINE_PROBES from tools/wine/probes.py");
+            panic!("the device runner passes ADV_WINE_PROBES from tools/wine/probes.py");
         }
         let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/wine/probes.py");
         let output = std::process::Command::new("python3")
