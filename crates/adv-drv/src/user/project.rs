@@ -45,6 +45,7 @@ const WM_VSCROLL: u32 = 0x115;
 const WM_INITMENU: u32 = 0x116;
 const WM_INITMENUPOPUP: u32 = 0x117;
 const MN_GETHMENU: u32 = 0x1e1;
+const SC_CLOSE: u32 = 0xf060;
 const SC_RESTORE: u32 = 0xf120;
 const BM_GETCHECK: u32 = 0xf0;
 const BM_CLICK: u32 = 0xf5;
@@ -463,17 +464,21 @@ fn is_dialog<'a>(info: &Info, children: &impl Fn(u32) -> Vec<&'a Info>) -> bool 
     }
     if info.is("#32770") {
         // A dialog shows natively only whole: one control the host cannot
-        // show leaves the dialog to its own painting, as a plane.
+        // show, or no visible controls at all (such as a custom-painted
+        // overlay or detached menu bar), leaves it to its own painting.
         let mut pending = children(info.hwnd);
+        let mut has_control = false;
         while let Some(child) = pending.pop() {
             if child.visible() {
-                if child.kind() == ControlKind::Unavailable {
-                    return false;
+                match child.kind() {
+                    ControlKind::Unavailable => return false,
+                    ControlKind::Container => {}
+                    _ => has_control = true,
                 }
                 pending.extend(children(child.hwnd));
             }
         }
-        return true;
+        return has_control;
     }
     // A custom top-level window built only from standard controls, with a
     // push button to answer it, is a dialog in all but class: engines create
@@ -625,8 +630,7 @@ fn window_view(info: &Info) -> WindowView {
 /// The deepest visible window under a point of the presented frame.
 pub fn window_at(ext: &Ext, x: i32, y: i32) -> Option<WindowView> {
     let mut hwnd = input::presented_window(ext)?;
-    let (left, top) = info(ext, hwnd)?.origin;
-    let (x, y) = (x + left, y + top);
+    let (x, y) = input::screen_point(ext, x, y)?;
     loop {
         let child = windows(ext)
             .filter(|info| info.parent == hwnd && info.visible())
@@ -1048,8 +1052,13 @@ pub(super) fn close_when_ready(ext: &mut Ext) {
                     .is_some_and(|w| w.visible && w.parent == 0 && w.style & WS_CHILD == 0)
             })
     });
+    // Let the guest handle its close button before DefWindowProc sends WM_CLOSE.
     if let Some(hwnd) = target
-        && deliver(ext, hwnd, vec![Message::Post(hwnd, WM_CLOSE, 0, 0)])
+        && deliver(
+            ext,
+            hwnd,
+            vec![Message::Post(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0)],
+        )
     {
         projection(ext).close_pending = false;
     }
@@ -2048,6 +2057,7 @@ mod tests {
                         style: 0,
                         ..window(11, 0, "#32770", 0)
                     },
+                    window(12, 0, "#32770", 0),
                 ],
                 ..Default::default()
             },
@@ -2058,7 +2068,7 @@ mod tests {
         assert!(snapshot.dialogs[1].modal);
         let set: Vec<u32> = snapshot.dialogs.iter().map(|d| d.target.hwnd).collect();
         assert_eq!(set, [4, 2]);
-        for hwnd in 1..=11 {
+        for hwnd in 1..=12 {
             assert_eq!(
                 projected(&ext, hwnd),
                 set.contains(&hwnd) || hwnd == 10,

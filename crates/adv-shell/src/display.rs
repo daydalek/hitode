@@ -199,7 +199,7 @@ impl Ui {
                     adv_display::compositor::android::SurfaceCompositor::new(w, self.caps.clone())
                 }
                 .map(|c| Box::new(c) as Box<dyn Compositor>)
-                .map_err(|e| format!("SurfaceControl: {e:?}"))
+                .map_err(|e| format!("display surface: {e}"))
             })
             .transpose()?;
         let mut m = self.shared.settings.lock().unwrap();
@@ -228,7 +228,7 @@ impl Startup {
             self.queue,
             Box::new(self.presenter),
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("display start: {e}"))
     }
 }
 struct Presenter {
@@ -339,7 +339,7 @@ pub(crate) fn open_with<T>(
         },
         init,
     )
-    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("display open: {e}"))?
 }
 #[allow(dead_code)]
 pub(crate) fn channel(
@@ -469,9 +469,10 @@ fn format(f: frame::PixelFormat) -> adv_display::stages::ingest::PixelFormat {
     }
 }
 fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
-    let (canvas, base, kind, changed, slot) = match frame.base {
+    let (canvas, base, kind, changed, base_video, slot) = match frame.base {
         frame::Base::Gpu {
             image,
+            base_video,
             damage: d,
             ready,
         } => {
@@ -489,6 +490,7 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
                 base,
                 plan::BaseKind::Gpu { presentable },
                 d,
+                base_video,
                 None,
             )
         }
@@ -518,6 +520,7 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
                     ),
                 },
                 d,
+                None,
                 Some(slot),
             )
         }
@@ -527,6 +530,7 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
         canvas,
         base: kind,
         damage: changed,
+        base_video,
         video: Default::default(),
         cursor_regions: Default::default(),
         windows: frame
@@ -546,7 +550,14 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
         .map(|w| adv_display::windows::Window {
             id: w.id,
             size: (w.width, w.height),
-            pixels: w.pixels.clone(),
+            pixels: match &w.pixels {
+                frame::WindowPixels::Software(bytes) => {
+                    adv_display::windows::WindowPixels::Software(bytes.clone())
+                }
+                frame::WindowPixels::Gpu(image) => {
+                    adv_display::windows::WindowPixels::Gpu(image.clone())
+                }
+            },
             layered: w.layered,
             version: w.version,
         })
@@ -608,14 +619,14 @@ impl Presenter {
                 Some(c) => self
                     .display
                     .rebuild(c, queue)
-                    .map_err(|e| format!("display rebuild: {e:?}"))?,
+                    .map_err(|e| format!("display rebuild: {e}"))?,
                 None => self.display.suspend(),
             }
         }
         if let Some(settings) = settings {
             self.display
                 .settings(queue, settings)
-                .map_err(|e| format!("display settings: {e:?}"))?;
+                .map_err(|e| format!("display settings: {e}"))?;
         }
         if trim {
             self.display.trim();
@@ -774,7 +785,7 @@ impl frame::Presenter for Presenter {
             .refreshed(self.shared.refreshes.load(Ordering::Relaxed));
         if let Err(e) = self.display.present(queue, frame) {
             self.shared
-                .send(Err(format!("display present: {:?}", e.error)));
+                .send(Err(format!("display present: {}", e.error)));
         }
         self.feedback();
     }
@@ -797,7 +808,7 @@ impl frame::Presenter for Presenter {
                 .refreshed(self.shared.refreshes.load(Ordering::Relaxed));
             self.display
                 .service(queue)
-                .map_err(|e| format!("display service: {e:?}"))
+                .map_err(|e| format!("display service: {e}"))
         });
         if let Err(e) = result {
             self.shared.send(Err(e));
@@ -1007,6 +1018,7 @@ mod tests {
             let (mapped, slot) = map(frame::Frame {
                 serial: 6,
                 base: frame::Base::Gpu {
+                    base_video: None,
                     image,
                     damage: frame::Region::empty((8, 8)),
                     ready: adv_gpu::Token(7),
@@ -1253,6 +1265,7 @@ mod tests {
         let make_frame = |serial| frame::Frame {
             serial,
             base: frame::Base::Gpu {
+                base_video: None,
                 image: SwapImage::Private(image.clone()),
                 damage: adv_device::frame::Region::whole((64, 64)),
                 ready: adv_gpu::Token(0),

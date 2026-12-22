@@ -34,6 +34,13 @@ At i386 startup, static TLS slot zero MUST hold the main image's template if it 
 **Rule**: Every `WINAPI` and `WINAPIV` function of the i386 PE modules MUST start with `mov edi,edi; push ebp; mov ebp,esp`. A hook that copies an export's first five bytes MUST therefore copy whole instructions.
 **Verification**: Test
 
+### WINE-SRC-6 Hot-patch slack
+
+**Rule**: Wine builtin DLLs MUST keep the five `0xcc` bytes before an exported `mov edi,edi` unless the game needs `0x90` there. A process that crashes with slack it read still untouched MUST start a copy of itself with the same parameters before it ends. The copy, its family and later runs of the game MUST map `0x90` slack for those exports.
+**Verification**: Test
+
+Current Windows, like Clang-built Wine, fills the slack with `0xcc`. Older Windows filled it with `0x90`. Some old hooks accept nothing else: they read the slack, refuse it, and the game crashes later. A hook that accepts `0xcc` patches the slack it reads, so a crash after it starts no copy. Nor does a crash that read no slack. The first data read of a page holding untouched slack notes what it reads. A crash is an unhandled exception, or a process ending itself with an error status, and the session continues with the copy. The prefix's `.hitode-hotpatch` keeps the choice ([`hotpatch`](../../crates/adv-nt/src/hotpatch.rs)).
+
 ## Server
 
 ### WINE-SRV-1 In-process server
@@ -217,6 +224,13 @@ relinking the game drive for the next session ends them.
 
 > Note: Windows 10's low-fragmentation heap moves a block shrunk into another size class. Engines of the Windows 7 era keep using the pointer they shrank, and crash there.
 
+### WINE-SYS-17 Counted loader names
+
+**Rule**: `LdrLoadDll`, `LdrGetDllHandle`, `LdrGetDllHandleEx`, `LdrGetProcedureAddress` and `LdrAddDllDirectory` MUST bound their names by `Length` and MUST NOT read past it, so a name needs no terminator. Odd lengths, empty names, nulls within `Length` and procedures not found MUST fail or resolve with the statuses Windows 11 returns.
+**Verification**: Test
+
+> Note: Localization launchers write a module name into the game process without its terminator and load it with `LdrLoadDll`.
+
 ### NT-SOCK-1 Wine socket I/O
 
 **Rule**: The NT platform MUST transfer Winsock stream and datagram payloads between guest buffers and server-owned sockets. It MUST preserve receive addresses, byte counts, readiness and asynchronous completion.
@@ -301,10 +315,10 @@ are ignored. The supported fields restore without changing the current reserved 
 
 ### NT-PROC-4 Thread creation at capacity
 
-**Rule**: Live thread slots MUST fit inside the reserved TEB area. Exhausting those slots MUST return `STATUS_NO_MEMORY` without creating a server thread. Failed thread creation MUST release any thread resources it acquired.
+**Rule**: Live thread slots MUST fit inside the concurrent context limit, using the reserved TEB area first and guest arena blocks beyond it. Exhausting the limit MUST return `STATUS_NO_MEMORY` without creating a server thread. Failed thread creation MUST release any thread resources it acquired.
 **Verification**: Test
 
-> Note: The macOS, iOS and Android launchers raise their soft descriptor limit to cover the server's thread pipes. The target is 1024, capped by the inherited hard limit.
+> Note: The macOS (windowed and headless), iOS and Android launchers raise their soft descriptor limit to cover the server's thread pipes. The target is 8192, capped by the inherited hard limit.
 
 ### NT-PROC-3 Jobs and completions
 
@@ -428,6 +442,10 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 **Rule**: A server wakeup MUST reach a waiting thread's context after every server run. A user APC queued to an alertable waiter MUST run on that thread before its wait returns.
 **Verification**: Test
 
+A `redraw_window` wake queues painting without forcing a context switch
+(PROC-MACH-5). This lets win32u request synchronous painting while the update
+region is still pending. Invalidation alone does not wait for painting.
+
 ### WINE-THR-3 Suspension
 
 **Rule**: Suspending a thread MUST stop its context before the caller next runs. Resuming it to a zero count MUST let it run. A suspend wait MUST NOT consume or lose a concurrent server select wake-up.
@@ -511,7 +529,7 @@ The desktop then answers sent messages whatever the process's own threads do, an
 
 ### WINE-GFX-6 Direct3D 9 on Wine
 
-**Rule**: Our Direct3D 9 MUST load as a PE image in place of Wine's. Its surface DCs MUST be memory DCs that call GDI through its own IAT. A presented back buffer MUST reach the presenter.
+**Rule**: Our Direct3D 9 MUST load as a PE image in place of Wine's and export `DebugSetMute()` and `D3DPERF_SetOptions(DWORD)` as no-ops. Its surface DCs MUST be memory DCs that call GDI through its own IAT. A presented back buffer MUST reach the presenter.
 Child processes MUST defer native GPU presentation to the session's consumer before drawing.
 **Verification**: Test
 
@@ -538,7 +556,7 @@ when its guest device window is hidden.
 **Rule**: The largest shown top-level window MUST be the base, whose frames come from its front while one presents it, else from its surface. Other shown windows in front of it MUST show over it in z-order, each its own layer at a whole scale near native windows'. A plane that appears, moves, changes or goes away MUST show the base beneath again without a guest draw.
 **Verification**: Test
 
-Owners and show order do not choose the base. Toolkits own every window by one hidden application window, and a startup window may show first. The current base wins a tie. A window becomes the base once it has been drawn; hiding or minimizing the base hands it to the next largest window at once. A modal window disables the windows it stands over, as `DialogBox` and toolkit modal forms do. While a shown window is disabled, only a disabled window can be the base. A settings form larger than its main window thus stays a plane. A front is a Direct3D 9 device or a DirectDraw object. It owns the base from the moment it submits a frame for that window; geometry queries leave ownership unchanged. Direct3D 9 retains its frame across window surface flushes. DirectDraw shares window content with GDI as defined by WINE-GFX-11. A successful native present supersedes older software work still waiting to publish. A repeated present publishes when it carries a change to the planes. Natively projected and minimized windows are neither base nor planes. A reparented layered child window stays a plane directly above its root ancestor. Its position is parent-relative, and its premultiplied alpha blends transparently. A plane is a window's whole surface at its screen position relative to the base window's content. Frames carry the planes beside the base, never inside it. The host centers each on the game point it covers, at the whole scale nearest its own, with nearest sampling. Resizing the host moves a plane without scaling it. Captures draw the planes at their guest positions. A frame carrying only changed planes presents again while the guest presents nothing. A plane outside the base window's content is moved into it with `SetWindowPos`, as a window manager keeps windows on screen.
+Owners and show order do not choose the base. Toolkits own every window by one hidden application window, and a startup window may show first. The current base wins a tie. A window becomes the base once it has been drawn; hiding or minimizing the base hands it to the next largest window at once. A modal window disables the windows it stands over, as `DialogBox` and toolkit modal forms do. While a shown window is disabled, only a disabled window can be the base. A settings form larger than its main window thus stays a plane. A front is a Direct3D 9 device or a DirectDraw object. It owns the base from the moment it submits a frame for that window; geometry queries leave ownership unchanged. Direct3D 9 retains its frame across window surface flushes. DirectDraw shares window content with GDI as defined by WINE-GFX-11. A successful native present supersedes older software work still waiting to publish. A repeated present publishes when it carries a change to the planes. Moving, resizing or promoting a GPU plane uses its last submitted pixels, even while the next frame is being drawn. A child front uses the drawing area's screen coordinates and inherited visibility. Input targets the child within its top-level window's z-order. Natively projected and minimized windows are neither base nor planes. A reparented layered child window stays a plane directly above its root ancestor. Its position is parent-relative, and its premultiplied alpha blends transparently. A plane is a window's whole surface at its screen position relative to the base window's content. Frames carry the planes beside the base, never inside it. The host centers each on the game point it covers, at the whole scale nearest its own, with nearest sampling. Resizing the host moves a plane without scaling it. Captures draw the planes at their guest positions. A frame carrying only changed planes presents again while the guest presents nothing. A plane outside the base window's content is moved into it with `SetWindowPos`, as a window manager keeps windows on screen.
 
 ### WINE-GFX-11 DirectDraw and GDI content handoff
 
@@ -553,7 +571,7 @@ Exclusive-mode DirectDraw frames retain non-shared base ownership and display mo
 ### WINE-IN-1 Presented window coordinates
 
 **Rule**: A host point on a plane's layer MUST reach that plane's window at the pixel shown, even when the base window is disabled. A press MUST keep its window until release. Other host points MUST reach the enabled base window, and scripted points the window under them, through the last presented content's origin (WINE-GFX-10).
-Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
+Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
 **Verification**: Test
 
 Every presenter's frames carry only that content, while the host shows caption, frame and menu bar natively.
@@ -651,7 +669,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 ### WINE-AUD-2 Shared mixer
 
-**Rule**: Wine render streams MUST play guest ring buffers through `adv-device`'s mixer. Padding and position MUST follow the mixer's consumed source frontier, including resampler lookahead, rather than trailing downstream playback delay.
+**Rule**: Wine render streams MUST play guest ring buffers through `adv-device`'s mixer. Padding and position MUST follow the mixer's consumed source frontier, including resampler lookahead, rather than trailing downstream playback delay. Past the frames the guest has written, the mixer MUST play silence and hold the position, never replaying an earlier turn of the ring.
 **Verification**: Test
 
 ### WINE-AUD-3 Period waits
@@ -671,7 +689,8 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 ### WINE-AUD-6 MIDI synthesis
 
-**Rule**: MIDI notes and controllers MUST produce PCM through the shared mixer with a bundled General MIDI bank. Wine MUST retain stream timing, pause/resume and MCI sequencing. Closing MIDI output MUST remove its queued PCM.
+**Rule**: MIDI notes and controllers MUST produce PCM through the shared mixer with a bundled General MIDI bank. Wine MUST retain stream timing, pause/resume and MCI sequencing. Closing MIDI output MUST remove its queued PCM, and while a device plays, a stalled execution thread MUST NOT cut synthesized notes short.
+midiStream MUST hand sounding events to the synthesizer up to a lead before they are due. Pause, stop and tempo changes MUST take back those still ahead of their due time.
 **Verification**: Test
 
 ### WINE-AUD-7 Native DirectSound
@@ -716,7 +735,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 **Rule**: The Wine recipe MUST build winegstreamer's PE module with the distribution's flags, install it, strip debug information, and register its classes. Adding the module MUST NOT change other distribution binaries.
 **Verification**: Review — distribution checksums and prefix regeneration are packaging checks.
 
-The recipe installs the patched `msadp32.acm` driver. At the same sample rate, it can decode mono Microsoft ADPCM into 16-bit stereo PCM with identical left and right samples.
+The recipe installs patched `mciwave.dll` and XAudio2 modules for the MCI position and the reserve engine's stream. It also installs the patched `msadp32.acm` driver. At the same sample rate, it can decode mono Microsoft ADPCM into 16-bit stereo PCM with identical left and right samples.
 
 ## Sessions
 
@@ -727,7 +746,8 @@ The recipe installs the patched `msadp32.acm` driver. At the same sample rate, i
 
 ### WINE-SES-1 Shared prefix
 
-**Rule**: Every game MUST run on the player's one prefix, kept between runs, with drive C: inside it or where the embedder places it. A host MUST provision system32, the template's module links and its own host modules on the drive C: a session uses. The program directory MUST keep its path on drive C: and otherwise use D: or the first unmounted letter after it, with writes in place.
+**Rule**: Every game MUST run on the player's one prefix, kept between runs, with drive C: inside it or where the embedder places it. A host MUST provision system32, the template's module links and its own host modules on the drive C: a session uses. The program directory MUST keep its path on drive C: and support writes in place.
+External game directories MUST appear under `Games` on the first free drive from D: onward. File handles MUST report that same path. The temporary drive root MUST reject writes.
 Process startup MUST register the prefix's drive letters in the server namespace.
 **Verification**: Test
 
@@ -736,6 +756,7 @@ Wine modules whose graphics backend Hitode does not serve (such as `dxgi.dll`) s
 ### WINE-SES-2 Host wakes
 
 **Rule**: While every guest context waits, a session MUST serve finished host work before it blocks. A host wake MUST end the block. The run loop MUST take the wake's interrupt before it drains host work.
+A guest wait that served host work released, such as for an audio callback or notification, MUST run before the session blocks again.
 UI projection refreshes MUST wake execution only when they queue new guest work.
 A front end input wake MUST return control to the front end at the next session loop boundary.
 **Verification**: Test
@@ -758,8 +779,14 @@ Processor counts and affinity MUST describe eight guest cores in one group, inde
 
 ### WINE-SES-5 Regional environment and text
 
-**Rule**: Session locales MUST follow the ANSI code page: ja-JP for 932, zh-CN for 936, zh-TW for 950, with matching regional state. Text MUST use portable matching and regional replacements without overriding installed families. Font discovery MUST be shared across sessions and scan each directory once per process.
-DirectWrite MUST see the session's font files and family replacements in its system collection. Those registrations MUST be restored when the session ends.
+**Rule**: Session locales MUST follow the ANSI code page: ja-JP for 932, zh-CN for 936, zh-TW for 950, with matching regional state. Text MUST use portable matching and regional replacements without overriding installed families. Font discovery MUST be shared across sessions and scan each host directory once per process.
+A session MUST read its installed font files at start, and MUST read a changed file again. DirectWrite MUST see the session's font files and family replacements in its system collection. Those registrations MUST be restored when the session ends.
+
+Installed font files come in this priority order:
+
+- the player's imported files; a missing one is left out and counted as a diagnostic warning
+- font files in the game's directory and in its subdirectories whose names contain "font"
+- the files in `C:\windows\Fonts`, and those the machine and user `Fonts` registry keys name, where the session's mounts keep them
 **Verification**: Test
 
 - Time zones and `KUSER_SHARED_DATA` bias follow the session locale (`Tokyo Standard Time`, `China Standard Time`, `Taipei Standard Time`).
@@ -777,7 +804,8 @@ DirectWrite MUST see the session's font files and family replacements in its sys
 
 ### WINE-SES-8 Host font choices
 
-**Rule**: Explicit host font choices MUST override matching font-creation requests without changing caller buffers, including when the requested family is installed. Font files, substitutions, and smoothing MUST apply before rendering and follow child processes. Session font resources, substitutions, and smoothing MUST NOT affect later sessions.
+**Rule**: Explicit host font choices MUST override matching font-creation requests without changing caller buffers, including when the requested family is installed. Font files, substitutions, and smoothing MUST apply before rendering, follow child processes, and leave later sessions unaffected. DirectWrite MUST replace a chosen family it lacks with the target GDI uses.
+A choice MUST apply once, so its target is never replaced again. A choice MUST NOT apply when an installed file holding its target also holds the requested family.
 **Verification**: Test
 
 ### WINE-SES-9 Mounted file ownership
@@ -877,7 +905,10 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 ### WINE-AUD-8 Native wave output
 
-**Rule**: Native PCM and float wave output MUST consume queued headers on device time through the session mixer. Pausing, restarting, resetting and breaking loops MUST preserve Wine 11's header flags, ordering and positions. The wave mapper's preferred device MUST be the one device counted.
+**Rule**: Native PCM and float wave output MUST play every queued header whole and in order, on device time through the session mixer. Pausing, restarting and resetting MUST keep Wine 11's header flags, ordering, positions, and a loop break MUST end its group after the current pass. The wave mapper's preferred device MUST be the one device counted.
+After the queue ran dry, the position MUST count from when the next header was written, as Windows counts frames its engine took. A header MUST complete once the position passes its end, and a pause MUST hold the position it reported.
+An in-place rewrite of a queued header MUST sound from 30 ms past where the mixer reads, as winmm reads headers while playing.
+MCI waveaudio MUST report the position its wave output has played, and a stopped play MUST resume there.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/waveform.c`.
 
@@ -927,7 +958,8 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 ### WINE-XAUDIO-3 Callback delivery
 
-**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes when queued audio falls below streaming headroom. Late callbacks MUST NOT stall device consumption.
+**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes below streaming headroom. Callbacks MUST reach the worker as the device reaches them, without fixed polling, and late ones MUST NOT stall device consumption.
+At an exact unit-rate mixing pass boundary, Wine's end callback MUST allow flushing the next buffer before it starts.
 **Verification**: Test
 
 ### WINE-XAUDIO-4 Native volume meter
@@ -938,12 +970,13 @@ Each retained media module MUST match the active Wine distribution and MUST only
 ### WINE-XAUDIO-5 Foreign effect compatibility
 
 **Rule**: An unsupported effect chain MUST select Wine's original engine before audio flows. Forwarded voices MUST preserve the engine's graph and submitted buffers.
+Wine's engine MUST run its host stream only while it runs, so an engine left in reserve keeps the device idle.
 **Verification**: Test
 
 ### WINE-XAUDIO-6 Source sequencing
 
 **Rule**: Native sources MUST honor play ranges, loops, frequency ratios, start, stop, flush, discontinuity and loop exit. Operation sets MUST apply together when committed.
-Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances.
+Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances. The mixer MUST ask for a refresh when half the refreshed lead is left, instead of the session refreshing on a fixed period.
 A real-time source state query MAY wait until the next millisecond after a burst of consecutive identical reads by one caller. A parked query MUST read the live state again on resumption.
 **Verification**: Test
 

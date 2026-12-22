@@ -83,7 +83,7 @@ This spec covers the native audio and video API front ends: DirectSound storage,
 
 ### MEDIA-GRAPH-8 Virtualized file contents
 
-**Rule**: File sources MUST read the host descriptor only while the guest's read path keeps its mapped entry bytes. The read path is kernelbase ReadFile and ntdll NtReadFile. Once guest code hooks it, the contents MUST come through the guest's ReadFile, and the handle MUST close through the guest's CloseHandle.
+**Rule**: File sources MUST read the host descriptor only while the guest's read path keeps its mapped entry bytes. The read path is kernel32 ReadFile, kernelbase ReadFile and ntdll NtReadFile. Once guest code hooks it, the contents MUST come through the guest's ReadFile, and the handle MUST close through the guest's CloseHandle.
 **Verification**: Test
 
 Hooked reads MUST use bounded guest buffers and keep seekable backing bytes on disk.
@@ -177,6 +177,11 @@ Pause and Stop cancel earlier Run requests even during a guest callback. A cance
 **Rule**: RenderFile's splitter outputs MUST carry the media types their stream headers give, as IAsyncReader splitters' do. Each output MUST try the graph's members before a host decoder. A guest input MUST receive the file's demuxed packets.
 **Verification**: Test — header types and amstream playback; members-first rendering and packet delivery also require review.
 
+### MEDIA-GRAPH-27 Run start time
+
+**Rule**: `IMediaControl::Run` MUST pass each member the reference-clock time minus stream time elapsed in the current segment. A seek MUST start a new segment at stream time zero. `IMediaFilter::Run` MUST keep its supplied start time, and a successful `IReferenceClock::GetTime`, including `S_FALSE`, MUST provide that time.
+**Verification**: Test
+
 ### MEDIA-STREAM-1 Pull delivery
 
 **Rule**: IAsyncReader sources MUST connect through host filters and negotiate RGB32, RGB24, RGB565, RGB555, or PCM with guest renderers and host allocators. Guest delivery MUST use graph time on dedicated guest threads, one per guest audio renderer, feeding it paused or running with EndOfStream after its samples. Host-rendered audio MUST enter the shared mixer, and rewinding MUST restart decoding at the first packet of every container.
@@ -227,6 +232,11 @@ For MPEG-1 audio in a program stream, the splitter MUST derive the audio type fr
 ### MEDIA-STREAM-9 Streams without a clock
 
 **Rule**: After SetSyncSource(NULL), a running video-only stream MUST present each picture without waiting for its time. GetCurrentPosition MUST report 0 while such a graph runs and the stop once it completes.
+**Verification**: Test
+
+### MEDIA-STREAM-10 Sample pool capacity
+
+**Rule**: Host sample allocators MUST report the configured capacity for supported requests. Externally configured pools MUST allocate buffers on demand and reuse returned samples.
 **Verification**: Test
 
 ## Windows Media decoder wrappers

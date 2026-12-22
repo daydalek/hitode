@@ -107,7 +107,7 @@ impl LinuxSurface {
         let supported = unsafe {
             surface_loader
                 .get_physical_device_surface_support(ctx.physical, ctx.family, surface)
-                .map_err(vk_error)?
+                .map_err(|e| vk_error_at(e, "get_physical_device_surface_support"))?
         };
         if !supported {
             unsafe { surface_loader.destroy_surface(surface, None) };
@@ -127,7 +127,7 @@ impl LinuxSurface {
                 )
                 .map_err(|e| {
                     surface_loader.destroy_surface(surface, None);
-                    vk_error(e)
+                    vk_error_at(e, "create_command_pool")
                 })?
         };
         let buffers = unsafe {
@@ -141,7 +141,7 @@ impl LinuxSurface {
                 .map_err(|e| {
                     ctx.device.destroy_command_pool(pool, None);
                     surface_loader.destroy_surface(surface, None);
-                    vk_error(e)
+                    vk_error_at(e, "allocate_command_buffers")
                 })?
         };
         let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
@@ -186,7 +186,7 @@ impl LinuxSurface {
                         ctx.device.destroy_command_pool(pool, None);
                         surface_loader.destroy_surface(surface, None);
                     }
-                    return Err(vk_error(e));
+                    return Err(vk_error_at(e, "create_sync_objects"));
                 }
             }
         }
@@ -236,12 +236,12 @@ impl LinuxSurface {
         let caps = unsafe {
             self.surface_loader
                 .get_physical_device_surface_capabilities(ctx.physical, self.surface)
-                .map_err(vk_error)?
+                .map_err(|e| vk_error_at(e, "get_physical_device_surface_capabilities"))?
         };
         let formats = unsafe {
             self.surface_loader
                 .get_physical_device_surface_formats(ctx.physical, self.surface)
-                .map_err(vk_error)?
+                .map_err(|e| vk_error_at(e, "get_physical_device_surface_formats"))?
         };
         if formats.is_empty() {
             return Err(Error::Unavailable(
@@ -352,7 +352,7 @@ impl LinuxSurface {
         let new_swapchain = unsafe {
             self.swapchain_loader
                 .create_swapchain(&info, None)
-                .map_err(vk_error)?
+                .map_err(|e| vk_error_at(e, "create_swapchain"))?
         };
         if old != vk::SwapchainKHR::null() {
             unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
@@ -361,7 +361,7 @@ impl LinuxSurface {
         self.images = unsafe {
             self.swapchain_loader
                 .get_swapchain_images(new_swapchain)
-                .map_err(vk_error)?
+                .map_err(|e| vk_error_at(e, "get_swapchain_images"))?
         };
         self.extent = (extent.width, extent.height);
         self.dirty = false;
@@ -406,7 +406,7 @@ impl LinuxSurface {
         unsafe {
             ctx.device
                 .wait_for_fences(&[frame_fence], true, u64::MAX)
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "wait_for_fences"))?;
         }
 
         let (image_index, suboptimal) = match unsafe {
@@ -431,10 +431,10 @@ impl LinuxSurface {
                             image_available,
                             vk::Fence::null(),
                         )
-                        .map_err(vk_error)?
+                        .map_err(|e| vk_error_at(e, "acquire_next_image"))?
                 }
             }
-            Err(error) => return Err(vk_error(error)),
+            Err(error) => return Err(vk_error_at(error, "acquire_next_image")),
         };
 
         let dst_image = self.images[image_index as usize];
@@ -446,17 +446,17 @@ impl LinuxSurface {
         let _queue_lock = queue_shared.state.lock().unwrap();
 
         unsafe {
-            ctx.device.reset_fences(&[frame_fence]).map_err(vk_error)?;
+            ctx.device.reset_fences(&[frame_fence]).map_err(|e| vk_error_at(e, "reset_fences"))?;
             ctx.device
                 .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "reset_command_buffer"))?;
             ctx.device
                 .begin_command_buffer(
                     cmd,
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "begin_command_buffer"))?;
         }
 
         let subresource_range = vk::ImageSubresourceRange {
@@ -622,7 +622,7 @@ impl LinuxSurface {
                     .image(dst_image)
                     .subresource_range(subresource_range)],
             );
-            ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
+            ctx.device.end_command_buffer(cmd).map_err(|e| vk_error_at(e, "end_command_buffer"))?;
         }
 
         let wait_semaphores = [image_available];
@@ -638,7 +638,7 @@ impl LinuxSurface {
         unsafe {
             ctx.device
                 .queue_submit(queue_shared.handle, &[submit], frame_fence)
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "queue_submit"))?;
         }
 
         let swapchains = [self.swapchain];
@@ -659,7 +659,7 @@ impl LinuxSurface {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.dirty = true;
             }
-            Err(error) => return Err(vk_error(error)),
+            Err(error) => return Err(vk_error_at(error, "queue_present")),
         }
 
         self.frame_index = (self.frame_index + 1) % self.frames.len();
@@ -699,7 +699,7 @@ unsafe fn create_surface(
             let info = vk::WaylandSurfaceCreateInfoKHR::default()
                 .display(d.display.as_ptr())
                 .surface(w.surface.as_ptr());
-            unsafe { loader.create_wayland_surface(&info, None).map_err(vk_error) }
+            unsafe { loader.create_wayland_surface(&info, None).map_err(|e| vk_error_at(e, "create_wayland_surface")) }
         }
         (RawDisplayHandle::Xcb(d), RawWindowHandle::Xcb(w)) => {
             let Some(connection) = d.connection else {
@@ -709,7 +709,7 @@ unsafe fn create_surface(
             let info = vk::XcbSurfaceCreateInfoKHR::default()
                 .connection(connection.as_ptr())
                 .window(w.window.get());
-            unsafe { loader.create_xcb_surface(&info, None).map_err(vk_error) }
+            unsafe { loader.create_xcb_surface(&info, None).map_err(|e| vk_error_at(e, "create_xcb_surface")) }
         }
         (RawDisplayHandle::Xlib(d), RawWindowHandle::Xlib(w)) => {
             let Some(dpy) = d.display else {
@@ -719,7 +719,7 @@ unsafe fn create_surface(
             let info = vk::XlibSurfaceCreateInfoKHR::default()
                 .dpy(dpy.as_ptr().cast())
                 .window(w.window);
-            unsafe { loader.create_xlib_surface(&info, None).map_err(vk_error) }
+            unsafe { loader.create_xlib_surface(&info, None).map_err(|e| vk_error_at(e, "create_xlib_surface")) }
         }
         _ => Err(Error::Unavailable(
             "unsupported Linux display/window handle combination".into(),

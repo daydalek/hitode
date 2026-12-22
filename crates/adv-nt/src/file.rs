@@ -786,11 +786,7 @@ fn object_id(env: &mut Env<'_>, handle: u32, out: u32) -> Result<(), Error> {
 
 /// Reverse host redirects before naming paths through the drive links.
 pub(crate) fn nt_name(env: &Env<'_>, host: &std::path::Path) -> String {
-    let mounts = volume::mounts(env);
-    let host = mounts.original(host);
-    mounts
-        .nt_name(host)
-        .unwrap_or_else(|| path::nt_name(&env.ext.get::<Files>().dosdevices, host))
+    volume::mounts(env).nt_name(&env.ext.get::<Files>().dosdevices, host)
 }
 
 /// Resolve DOS device links held by the server when no host drive resolves the name.
@@ -875,7 +871,11 @@ fn lookup_attributes(env: &mut Env<'_>, attributes: &Attributes) -> Result<Looku
         return Err(status::INVALID_PARAMETER.into());
     }
     path::validate_components(&String::from_utf16_lossy(name), false)?;
-    let root = information::unix_name(env, attributes.root)?;
+    let root = match information::unix_name(env, attributes.root) {
+        // Wine resolves relative names on device handles in the server.
+        Err(Error::Status(status::OBJECT_TYPE_MISMATCH)) => return Ok(Lookup::Device),
+        result => result?,
+    };
     let mut full = nt_name(env, &root).encode_utf16().collect::<Vec<_>>();
     if full.last() != Some(&(b'\\' as u16)) {
         full.push(b'\\' as u16);

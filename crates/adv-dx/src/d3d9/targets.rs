@@ -3,14 +3,6 @@ use super::*;
 use adv_abi::types::D3DSURFACE_DESC;
 use resources::{Kind, Resource};
 
-pub(super) fn alpha_mode(format: u32) -> adv_device::gpu::AlphaMode {
-    if matches!(format, 22 | 23 | super::format::L8) {
-        adv_device::gpu::AlphaMode::Opaque
-    } else {
-        adv_device::gpu::AlphaMode::Stored
-    }
-}
-
 pub(super) fn register(registry: &mut Registry) {
     for api in [create_ABI, with_private_releases!(set_ABI), get_ABI] {
         registry.register(api);
@@ -27,11 +19,7 @@ pub(super) fn draw_target(env: &Env<'_>, this: u32) -> Result<Target, u32> {
     draw_target_of(env, d)
 }
 
-pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
-    let id = d.render_target.or(d.back_buffer).ok_or(INVALID)?;
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-        return Err(INVALID);
-    };
+fn target_surface(env: &Env<'_>, r: &Resource) -> Result<Target, u32> {
     // Authored native D3D9 permits Clear/draw while a lockable back buffer is
     // locked. Other default-pool resource locks still prohibit GPU drawing.
     if dc::leased(env, r)
@@ -43,6 +31,37 @@ pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
     r.surface
         .and_then(|s| (provider.target)(env.ext, s))
         .ok_or(INVALID)
+}
+
+fn validate_surface(env: &Env<'_>, device_id: Id, address: u32) -> Result<Id, u32> {
+    let Some(r) = resources::resource(env, address) else {
+        return Err(INVALID);
+    };
+    if r.kind != Kind::Surface || r.device != device_id || r.desc.Usage & 1 == 0 || r.desc.Pool != 0
+    {
+        return Err(INVALID);
+    }
+    Ok(com(env)
+        .identity::<Payload>(&env.sys.objects, address)
+        .unwrap())
+}
+
+pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
+    let id = d.render_target.or(d.back_buffer).ok_or(INVALID)?;
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+        return Err(INVALID);
+    };
+    let target = target_surface(env, r)?;
+    let Some(secondary_id) = d.secondary_render_targets[0] else {
+        return Ok(target);
+    };
+    let Some(Payload::Resource(sr)) = com(env).get_identity(&env.sys.objects, secondary_id) else {
+        return Err(INVALID);
+    };
+    let secondary = target_surface(env, sr)?;
+    target
+        .with_extra_colors([secondary.image])
+        .map_err(|_| INVALID)
 }
 
 pub(super) fn release_binding(env: &mut Env<'_>, binding: Option<Id>) {
@@ -65,11 +84,17 @@ pub(super) fn refresh_hot_id(env: &Env<'_>, device_id: Id) {
 }
 
 pub(super) fn reset_binding(env: &mut Env<'_>, device: Id) {
-    let old = match com(env).get_identity_mut(&mut env.sys.objects, device) {
-        Some(Payload::Device(d)) => d.render_target.take(),
-        _ => None,
+    let (old, secondary) = match com(env).get_identity_mut(&mut env.sys.objects, device) {
+        Some(Payload::Device(d)) => (
+            d.render_target.take(),
+            std::mem::take(&mut d.secondary_render_targets),
+        ),
+        _ => (None, [None; 3]),
     };
     release_binding(env, old);
+    for binding in secondary {
+        release_binding(env, binding);
+    }
     refresh_hot_id(env, device);
 }
 
@@ -92,6 +117,7 @@ pub(super) fn clear_initial(env: &mut Env<'_>, owner: Id, mut views: Vec<Target>
         owner,
         Operation::Clear {
             target,
+            outputs: [None; 4],
             rectangle,
             color: Some([0.0; 4]),
             depth: None,
@@ -129,15 +155,18 @@ pub(super) fn create(
     {
         return Outcome::Return(INVALID);
     }
-    if !matches!(format, 21..=23) || samples != 0 || quality != 0 || !shared.is_null() {
+    if samples != 0 || quality != 0 || !shared.is_null() {
         return Outcome::Return(UNAVAILABLE);
     }
-    let target = match env.ext.get::<State>().gpu.as_ref() {
-        Some(gpu) => match gpu.target(width, height, false) {
-            Ok(target) => target.with_alpha_mode(alpha_mode(format)),
-            Err(error) => return gpu_error(error),
-        },
-        None => return Outcome::Return(UNAVAILABLE),
+    let Some(gpu) = env.ext.get::<State>().gpu.as_ref() else {
+        return Outcome::Return(UNAVAILABLE);
+    };
+    let Some(storage) = format::storage(gpu, format, format::Usage::RenderTarget) else {
+        return Outcome::Return(UNAVAILABLE);
+    };
+    let target = match storage.allocate(gpu, width, height, 1) {
+        Ok(target) => target,
+        Err(error) => return gpu_error(error),
     };
     let provider = env.ext.get::<State>().provider;
     let surface = match (provider.insert)(env.ext, target.clone()) {
@@ -192,24 +221,56 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
-    if index != 0 || surface.is_null() {
+    if index >= 4 || (index == 0 && surface.is_null()) {
         return INVALID;
+    }
+    if index >= 2 {
+        // NumSimultaneousRTs is 2: still accept NULL on slots 2..=3 so engines
+        // clearing all four D3D9 slots succeed, and reject non-null bindings.
+        return if surface.is_null() { 0 } else { INVALID };
+    }
+    if index == 1 {
+        let old = d.secondary_render_targets[0];
+        let device_id = com(env)
+            .identity::<Payload>(&env.sys.objects, this.addr())
+            .unwrap();
+        let new = if surface.is_null() {
+            None
+        } else {
+            match validate_surface(env, device_id, surface.addr()) {
+                Ok(id) => Some(id),
+                Err(error) => return error,
+            }
+        };
+        if old != new {
+            if let Some(new_id) = new {
+                let owner = resources::binding_owner(env, new_id);
+                if !com(env).retain_internal(&mut env.sys.objects, owner) {
+                    return OUT_OF_MEMORY;
+                }
+            }
+            if let Some(Payload::Device(d)) =
+                com(env).get_identity_mut(&mut env.sys.objects, device_id)
+            {
+                d.secondary_render_targets[0] = new;
+                d.hot.borrow_mut().target_version += 1;
+            }
+            release_binding(env, old);
+        }
+        return 0;
     }
     let old = d.render_target;
     let device_id = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
+    let new = match validate_surface(env, device_id, surface.addr()) {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
     let Some(r) = resources::resource(env, surface.addr()) else {
         return INVALID;
     };
-    if r.kind != Kind::Surface || r.device != device_id || r.desc.Usage & 1 == 0 || r.desc.Pool != 0
-    {
-        return INVALID;
-    }
     let (width, height) = (r.desc.Width, r.desc.Height);
-    let new = com(env)
-        .identity::<Payload>(&env.sys.objects, surface.addr())
-        .unwrap();
     if old != Some(new) {
         let owner = resources::binding_owner(env, new);
         if !com(env).retain_internal(&mut env.sys.objects, owner) {
@@ -241,12 +302,22 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
 
 #[win32(d3d9,name="IDirect3DDevice9::GetRenderTarget",level=implement)]
 pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
-    if output.write(env.cpu, 0).is_err() || index != 0 {
+    if output.write(env.cpu, 0).is_err() || index >= 4 {
         return INVALID;
     }
-    let id = match current(env, this.addr()) {
-        Ok(id) => id,
-        Err(error) => return error,
+    let id = if index == 0 {
+        match current(env, this.addr()) {
+            Ok(id) => id,
+            Err(error) => return error,
+        }
+    } else {
+        let Some(d) = device(env, this.addr()) else {
+            return INVALID;
+        };
+        match d.secondary_render_targets[(index - 1) as usize] {
+            Some(id) => id,
+            None => return resources::NOT_FOUND,
+        }
     };
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
         return INVALID;

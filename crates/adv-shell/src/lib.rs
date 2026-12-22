@@ -10,6 +10,7 @@ mod frontend;
 pub use adv_device::android_asset;
 pub mod gamepad;
 mod heap;
+mod host_error;
 mod panic_report;
 #[cfg(host_view)]
 pub use adv_runtime::system_font_families;
@@ -17,9 +18,9 @@ pub use adv_runtime::system_font_families;
 pub use adv_runtime::wine::session::{
     AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, RegistryReport,
     RegistryTree, RegistryValue, SaveAnchor, SaveEntryKind, SaveObservation, decode_codepage_text,
-    find_ci_child, is_known_save_dir_name, is_rollup_save_dir_name, is_safe_save_directory,
-    normalize_nfc, notify_names_changed as wine_names_changed,
-    server_started as wine_server_started, validate_save_registry_root,
+    find_ci_child, game_fonts, is_known_save_dir_name, is_rollup_save_dir_name,
+    is_safe_save_directory, normalize_nfc, notify_names_changed as wine_names_changed,
+    prefix_fonts, server_started as wine_server_started, validate_save_registry_root,
 };
 #[cfg(host_view)]
 pub use execution::Execution;
@@ -49,6 +50,7 @@ pub use scaling::Scaling;
 pub mod overlay;
 mod performance;
 mod performance_hint;
+pub mod radial;
 mod record;
 #[cfg(host_view)]
 mod session;
@@ -71,6 +73,9 @@ pub struct Finished {
     pub registry: Option<adv_runtime::wine::session::RegistryReport>,
     /// Portable save locations observed during the run (WINE-SES-16).
     pub saves: Option<adv_runtime::wine::session::SaveObservation>,
+    /// Font families the game asked for that nothing installed provides,
+    /// for the player to supply; never part of a report.
+    pub missing_fonts: Vec<String>,
 }
 
 /// A run failure that still carries whatever anonymous summary was collected
@@ -659,7 +664,9 @@ impl Options {
                     }
                     options.cdroms.push((letter, PathBuf::from(path)));
                 }
-                "--wine" => options.wine = Some(PathBuf::from(value()?)),
+                "--wine" => {
+                    options.wine = Some(std::path::absolute(value()?).map_err(|e| e.to_string())?)
+                }
                 "--wine-prefix" => options.wine_prefix = Some(PathBuf::from(value()?)),
                 "--install-dir" => options.install_dir = Some(PathBuf::from(value()?)),
                 "--no-time-skip" => options.time_skip = false,
@@ -1012,7 +1019,17 @@ fn extract_errno(message: &str) -> Option<String> {
 }
 
 /// Classifies known host-side errors into privacy-safe `(source, op, code)` tags.
-fn classify_host_error(message: &str) -> Option<(&'static str, &'static str, Option<String>)> {
+fn classify_host_error(message: &str) -> Option<(&'static str, String, Option<String>)> {
+    classify_host_text(message)
+        .map(|(source, op, code)| (source, op.to_owned(), code))
+        .or_else(|| host_error::classify(message))
+        .or_else(|| {
+            classify_host_fallback(message).map(|(source, op, code)| (source, op.to_owned(), code))
+        })
+}
+
+/// Host errors recognized by subsystem phrases, ahead of GPU errors.
+fn classify_host_text(message: &str) -> Option<(&'static str, &'static str, Option<String>)> {
     let lower = message.to_ascii_lowercase();
     let errno = extract_errno(message);
     if lower.contains("address space") || lower.contains("guest window") || lower.contains("4 gib")
@@ -1028,12 +1045,25 @@ fn classify_host_error(message: &str) -> Option<(&'static str, &'static str, Opt
     if lower.contains("launch_folder_access") {
         return Some(("fs", "folder_access_denied", errno));
     }
+    if let Some(code) = message
+        .strip_prefix("Wine server exited with ")
+        .and_then(|code| code.trim().parse::<i32>().ok())
+    {
+        return Some(("wineserver", "exited", Some(format!("exit:{code}"))));
+    }
     if lower.contains("server event watcher") {
         return Some(("wineserver", "event_watcher_io", errno));
     }
     if lower.contains("wineserver") || lower.contains("server:") || lower.contains("no server") {
         return Some(("wineserver", "server_io", errno));
     }
+    None
+}
+
+/// Coarse tags for host errors with no more specific classification.
+fn classify_host_fallback(message: &str) -> Option<(&'static str, &'static str, Option<String>)> {
+    let lower = message.to_ascii_lowercase();
+    let errno = extract_errno(message);
     if lower.contains("vulkan") || lower.contains("vkresult") || lower.contains("vk_") {
         return Some(("vulkan", "device_error", errno));
     }
@@ -1380,7 +1410,7 @@ fn report_failure(
         if let Some((source, op, code)) = classify_host_error(message) {
             let mut failure = empty_failure(FailureKind::HostError, elapsed);
             failure.source = Some(source.into());
-            failure.op = Some(op.into());
+            failure.op = Some(op);
             failure.code = code;
             return Some(failure);
         }
@@ -1530,6 +1560,17 @@ fn report_failures_are_classified_without_host_text() {
     assert_eq!(watcher.source.as_deref(), Some("wineserver"));
     assert_eq!(watcher.op.as_deref(), Some("event_watcher_io"));
     assert_eq!(watcher.code.as_deref(), Some("errno:9"));
+    let server =
+        report_failure(Some("Wine server exited with 3"), None, None, None, minute).unwrap();
+    assert_eq!(
+        (server.kind, server.source, server.op, server.code),
+        (
+            FailureKind::HostError,
+            Some("wineserver".into()),
+            Some("exited".into()),
+            Some("exit:3".into())
+        )
+    );
     let cpu = report_failure(
         Some("unhandled CPU stop: Fault(..)"),
         None,
@@ -1680,39 +1721,27 @@ pub fn run_cli() -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "android")]
-fn configure_execution_thread(adpf_session: bool, adpf_threads: usize) -> String {
-    let (result, error, nice, query_error) = unsafe {
-        let tid = libc::gettid();
-        let result = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, -2);
-        let error = if result == 0 { 0 } else { *libc::__errno() };
-        *libc::__errno() = 0;
-        let nice = libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t);
-        (result, error, nice, *libc::__errno())
-    };
+fn execution_scheduling(
+    applied: adv_sync::interactive::Applied,
+    adpf_session: bool,
+    adpf_threads: usize,
+) -> String {
+    let requested = adv_sync::interactive::Role::Execution.nice();
     format!(
-        "{{\"requested_nice\": -2, \"actual_nice\": {}, \"applied\": {}, \"set_errno\": {}, \"query_errno\": {}, \"adpf_session\": {}, \"adpf_threads\": {}}}",
-        if query_error == 0 {
-            nice.to_string()
-        } else {
-            "null".into()
-        },
-        result == 0 && query_error == 0 && nice == -2,
-        error,
-        query_error,
-        adpf_session,
-        adpf_threads
+        "{{\"requested_nice\": {requested}, \"actual_nice\": {}, \"applied\": {}, \"set_errno\": {}, \"adpf_session\": {adpf_session}, \"adpf_threads\": {adpf_threads}}}",
+        applied
+            .nice
+            .map_or_else(|| "null".into(), |nice| nice.to_string()),
+        applied.ok,
+        applied.error,
     )
 }
 
-#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-fn configure_execution_thread() -> String {
-    // The guest produces the next interactive frame on this worker.
-    let error = unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
-    };
+#[cfg(target_vendor = "apple")]
+fn execution_scheduling(applied: adv_sync::interactive::Applied) -> String {
     format!(
-        "{{\"requested_qos\": \"user_interactive\", \"applied\": {}, \"set_errno\": {error}}}",
-        error == 0
+        "{{\"requested_qos\": \"user_interactive\", \"applied\": {}, \"set_errno\": {}}}",
+        applied.ok, applied.error
     )
 }
 

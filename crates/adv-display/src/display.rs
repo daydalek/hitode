@@ -132,6 +132,14 @@ impl From<adv_gpu::Error> for Error {
         Self::Gpu(e)
     }
 }
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gpu(e) => e.fmt(f),
+            Self::Compositor(e) => e.fmt(f),
+        }
+    }
+}
 #[derive(Debug)]
 pub struct Failure {
     pub error: Error,
@@ -442,7 +450,7 @@ impl Display {
                 .create_query_set(adv_gpu::queue::QueryKind::Timestamp, TIMED_PASSES * 2)
             {
                 Ok(queries) => self.queries = Some(queries),
-                Err(adv_gpu::Error::OutOfMemory) => return Err(adv_gpu::Error::OutOfMemory),
+                Err(error @ adv_gpu::Error::OutOfMemory(_)) => return Err(error),
                 Err(_) => {}
             }
         }
@@ -660,6 +668,7 @@ impl Display {
             canvas,
             base: BaseKind::Gpu { presentable: true },
             damage: Region::empty(canvas),
+            base_video: None,
             video: Default::default(),
             cursor_regions: Default::default(),
             windows: Default::default(),
@@ -1926,6 +1935,7 @@ impl Display {
         let mut window_fallbacks = Vec::new();
         self.windows.upload(
             (&self.device, queue),
+            &self.pipelines.output,
             &mut self.ring,
             &mut encoder,
             &mut self.spans,
@@ -2106,7 +2116,7 @@ impl Display {
             adv_gpu::Buffer,
             u64,
             (u32, u32),
-            Vec<((i32, i32), Window)>,
+            Vec<windows::CaptureWindow>,
         ),
         Error,
     > {
@@ -2117,7 +2127,7 @@ impl Display {
             .ok_or_else(|| adv_gpu::Error::Invalid("no presented frame".into()))?;
         let serial = record.frame.serial;
         let canvas = record.frame.canvas;
-        let shown_windows = self
+        let raw_windows: Vec<_> = self
             .windows
             .placed(&record.frame)
             .map(|(at, window)| (at, window.clone()))
@@ -2213,6 +2223,99 @@ impl Display {
                 self.draw_video(&mut pass, &target, None, v, &tiles)?;
             }
         }
+        let mut shown_windows = Vec::with_capacity(raw_windows.len());
+        let mut window_targets = Vec::new();
+        for (at, window) in raw_windows {
+            match window.pixels {
+                windows::WindowPixels::Software(pixels) => {
+                    shown_windows.push(windows::CaptureWindow {
+                        at,
+                        size: window.size,
+                        layered: window.layered,
+                        pixels: windows::CapturePixels::Software(pixels),
+                    });
+                }
+                windows::WindowPixels::Gpu(source) => {
+                    let (w, h) = window.size;
+                    let win_extent = adv_gpu::Extent {
+                        width: w,
+                        height: h,
+                        depth_or_layers: 1,
+                    };
+                    let win_target = self.device.create_image(&adv_gpu::resource::ImageDesc {
+                        dimension: adv_gpu::resource::Dimension::D2,
+                        size: win_extent,
+                        format: adv_gpu::present::COLOR_FORMAT,
+                        mips: 1,
+                        samples: 1,
+                        usage: adv_gpu::resource::Usage::COLOR | adv_gpu::resource::Usage::COPY_SRC,
+                        view_formats: &[],
+                        label: "capture window",
+                    })?;
+                    let win_buffer = self.device.create_buffer(&adv_gpu::resource::BufferDesc {
+                        size: u64::from(w) * u64::from(h) * 4,
+                        usage: adv_gpu::resource::BufferUsage::COPY_DST,
+                        memory: adv_gpu::resource::Memory::Readback,
+                        label: "capture window readback",
+                    })?;
+                    let whole = Rect { x: 0, y: 0, w, h };
+                    let win_tiles = Tiles {
+                        size: (w, h),
+                        rects: vec![whole],
+                    };
+                    {
+                        let mut pass = encoder.render_pass(&adv_gpu::RenderPassDesc {
+                            colors: [adv_gpu::encode::ColorAttachment {
+                                view: win_target.view(),
+                                load: adv_gpu::encode::Load::DontCare,
+                                store: adv_gpu::encode::Store::Store,
+                                resolve: None,
+                            }]
+                            .into_iter()
+                            .collect(),
+                            depth_stencil: None,
+                            area: whole.into(),
+                            timestamps: None,
+                            label: "capture window",
+                        });
+                        self.spans.extend(output::encode(
+                            &mut pass,
+                            output::Source::Image(source.view()),
+                            win_extent,
+                            Transform {
+                                rotation: Rotation::None,
+                                dst: whole,
+                            },
+                            Scale::Integer { x: 1, y: 1 },
+                            &win_tiles,
+                            (&self.pipelines.output, &mut self.ring),
+                        )?);
+                    }
+                    encoder.copy_image_to_buffer(
+                        adv_gpu::encode::ImageCopy {
+                            image: &win_target,
+                            mip: 0,
+                            layer: 0,
+                            origin: (0, 0, 0),
+                        },
+                        adv_gpu::encode::BufferCopy {
+                            buffer: &win_buffer,
+                            offset: 0,
+                            row_pitch: w * 4,
+                            rows: h,
+                        },
+                        win_extent,
+                    );
+                    window_targets.push(win_target);
+                    shown_windows.push(windows::CaptureWindow {
+                        at,
+                        size: window.size,
+                        layered: window.layered,
+                        pixels: windows::CapturePixels::Readback(win_buffer),
+                    });
+                }
+            }
+        }
         for span in self.spans.drain(..) {
             encoder.retain(span);
         }
@@ -2231,6 +2334,7 @@ impl Display {
             },
             size,
         );
+        let _ = window_targets;
         Ok((
             queue.submit(encoder)?,
             buffer,
@@ -2530,6 +2634,7 @@ mod tests {
                 serial: 1,
                 canvas: (64, 48),
                 base: BaseKind::Software { indexed: false },
+                base_video: None,
                 damage: Region::whole((64, 48)),
                 video: Default::default(),
                 cursor_regions: Default::default(),

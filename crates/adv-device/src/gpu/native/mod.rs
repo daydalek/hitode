@@ -67,7 +67,7 @@ pub use modern::{
     ModernDepth, ModernDraw, ModernShader, ModernTransfer, Predicate, QuerySlot, SlotBindings,
     Slots, StorageBinding, TimestampDisjoint, TransferBuffer,
 };
-pub use record::Readback;
+pub use record::{BlitMapping, Readback};
 pub use resources::{Depth, Image, ImageId, Staged, Target};
 pub use uniform::{BufferWindow, CapturedWindow, UniformWindow};
 
@@ -91,6 +91,7 @@ pub struct Gpu {
     draws: u64,
     /// The damage rectangle the next operations are limited to.
     clip: Option<Rect>,
+    base_video: Option<(u32, u32)>,
     readbacks: Arc<std::sync::atomic::AtomicUsize>,
     readback_limit: usize,
     staging: std::cell::RefCell<resources::StagingPool>,
@@ -129,11 +130,6 @@ impl Gpu {
     /// Clone the active execution's GPU device on this thread, if one is running.
     pub(crate) fn current_device() -> Option<adv_gpu::Device> {
         EXECUTION.with(|cached| cached.borrow().upgrade().map(|e| e.device.clone()))
-    }
-    /// Return the Android kernel thread ID of the active GPU owner thread, if started.
-    #[cfg(target_os = "android")]
-    pub fn current_owner_tid() -> Option<i32> {
-        EXECUTION.with(|cached| cached.borrow().upgrade().and_then(|e| e.owner.tid()))
     }
     fn start(
         fallback: bool,
@@ -235,6 +231,7 @@ impl Gpu {
             wake: std::cell::Cell::new(false),
             draws: 0,
             clip: None,
+            base_video: None,
             readbacks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             readback_limit: 8,
             staging: Default::default(),
@@ -257,10 +254,16 @@ impl Gpu {
     /// Check device health, test submission gate, and in-flight frame budget
     /// before starting a presentation.
     pub fn admit_present(&self) -> Result<(), Error> {
+        self.admit_present_with_limit(u32::MAX, false)
+    }
+    /// Apply a caller's frame latency limit within the shared queue budget.
+    pub fn admit_present_with_limit(&self, limit: u32, nonblocking: bool) -> Result<(), Error> {
         #[cfg(feature = "test-support")]
         self.stream.0.borrow().admit()?;
         self.check()?;
-        self.execution.worker.admit_present(self.wake.get())
+        self.execution
+            .worker
+            .admit_present(nonblocking || self.wake.get(), limit as usize)
     }
     /// Synchronously drain all commands currently queued in `"adv-gfx-worker"`.
     pub fn drain_worker(&self) {
@@ -332,7 +335,12 @@ impl Gpu {
 
     #[cfg(feature = "graphics-counters")]
     pub fn traffic(&self) -> super::Traffic {
-        self.stream.0.borrow().traffic()
+        let mut traffic = self.stream.0.borrow().traffic();
+        let expansions = self.device.render_area_expansions();
+        traffic.expanded_passes = expansions.passes;
+        traffic.promoted_loads = expansions.promoted_loads;
+        traffic.promoted_stores = expansions.promoted_stores;
+        traffic
     }
 
     #[cfg(feature = "graphics-counters")]

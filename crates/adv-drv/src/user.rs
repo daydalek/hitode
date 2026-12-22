@@ -21,7 +21,9 @@ pub mod input;
 pub mod project;
 mod surface;
 pub use display::DESKTOP;
-pub use surface::{WindowPlane, flush_on_wait, window_planes};
+pub use surface::{
+    WindowPlane, flush_on_wait, is_base_window, prepare_base, present_plane, window_planes,
+};
 
 /// The driver's file name, the display device's `GraphicsDriver`.
 pub const MODULE: &str = "wineadv.drv";
@@ -146,12 +148,26 @@ pub(super) fn register(registry: &mut Registry) {
     );
     registry.add(MODULE, "DestroyWindow", Conv::Cdecl { argc: 1 }, |env| {
         let hwnd = env.arg(0);
+        let affected = surface::plane(env.ext, hwnd).is_some()
+            || input::presented_window(env.ext) == Some(hwnd)
+            || input::front_for(env.ext, hwnd).is_some();
         env.ext.get_or_default::<Windows>().0.remove(&hwnd);
         env.ext
             .get_or_default::<Order>()
             .0
             .retain(|&window| window != hwnd);
+        input::forget_window(env.ext, hwnd);
         project::forget(env.ext, hwnd);
+        if affected
+            && env
+                .ext
+                .try_get::<adv_device::surface::SurfaceStore>()
+                .is_some()
+            && env.ext.try_get::<crate::Provider>().is_some()
+            && let Err(error) = surface::compose(env, None)
+        {
+            return Outcome::Fail(error);
+        }
         Outcome::Return(0)
     });
     registry.add(
@@ -507,13 +523,14 @@ fn desktop_thread(env: &mut Env<'_>) -> Outcome {
         Some((
             export("CreateWindowExW")?,
             export("SetWindowPos")?,
+            export("SetCursorPos")?,
             export("GetMessageW")?,
             export("DispatchMessageW")?,
         ))
     })();
     let set_event = module_base(env.cpu, env.sys.peb, "ntdll.dll")
         .and_then(|base| module_export(env.cpu, base, "NtSetEvent"));
-    let (Some((create, position, get, dispatch)), Some(set_event), Ok(measure)) =
+    let (Some((create, position, set_cursor, get, dispatch)), Some(set_event), Ok(measure)) =
         (exports, set_event, win32u(env, "NtUserCallTwoParam"))
     else {
         return Outcome::Fail(format!(
@@ -554,15 +571,23 @@ fn desktop_thread(env: &mut Env<'_>) -> Outcome {
                         height,
                         SWP_SHOWWINDOW | SWP_NOACTIVATE,
                     ];
-                    Outcome::call(position, args, move |env, _| {
-                        if let Some((lock, owner)) = loan
-                            && let Err(error) =
-                                env.cpu.write_u32(lock + CRITICAL_SECTION_OWNER, owner)
-                        {
-                            return Outcome::Fail(format!("{MODULE}: {error}"));
-                        }
-                        Outcome::call(set_event, [event, 0], move |_, _| {
-                            dispatch_messages(scratch, get, dispatch)
+                    Outcome::call(position, args, move |_, _| {
+                        // Start the pointer at the desktop center as Windows does,
+                        // never at (0, 0) where fullscreen top-edge bars auto-open.
+                        let center = [
+                            (left + (width / 2) as i32) as u32,
+                            (top + (height / 2) as i32) as u32,
+                        ];
+                        Outcome::call(set_cursor, center, move |env, _| {
+                            if let Some((lock, owner)) = loan
+                                && let Err(error) =
+                                    env.cpu.write_u32(lock + CRITICAL_SECTION_OWNER, owner)
+                            {
+                                return Outcome::Fail(format!("{MODULE}: {error}"));
+                            }
+                            Outcome::call(set_event, [event, 0], move |_, _| {
+                                dispatch_messages(scratch, get, dispatch)
+                            })
                         })
                     })
                 },
@@ -598,9 +623,6 @@ fn read_rect(env: &Env<'_>, at: u32) -> Result<[i32; 4], String> {
 /// WindowPosChanged(hwnd, insert_after, owner_hint, swp_flags, rects, surface).
 fn position_changed(env: &mut Env<'_>) -> Outcome {
     let (hwnd, insert_after, flags, rects) = (env.arg(0), env.arg(1), env.arg(3), env.arg(4));
-    if is_desktop(env, hwnd) {
-        return Outcome::Return(0);
-    }
     let surface = env.arg(5);
     let (outer, client, extent) = match (
         read_rect(env, rects),
@@ -612,6 +634,22 @@ fn position_changed(env: &mut Env<'_>) -> Outcome {
             return Outcome::Fail(error);
         }
     };
+    if is_desktop(env, hwnd) {
+        // Keep the desktop invisible and out of z-order, while retaining the
+        // geometry win32u reports for APIs such as EVR that create a D3D9
+        // device against GetDesktopWindow().
+        let window = env
+            .ext
+            .get_or_default::<Windows>()
+            .0
+            .entry(hwnd)
+            .or_default();
+        window.client = client;
+        window.extent = extent;
+        window.outer = outer;
+        window.origin = (client[0], client[1]);
+        return Outcome::Return(0);
+    }
     let window = env
         .ext
         .get_or_default::<Windows>()
@@ -730,4 +768,62 @@ pub fn post_message(ext: &mut adv_machine::Ext, args: [u32; 4]) {
             }
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adv_cpu::JitCpu;
+    use adv_cpu::backend::{Guest, Reg};
+    use adv_machine::Clock;
+    use adv_machine::layout::PARK_ADDR;
+
+    // spec: WINE-GFX-3, WINE-GFX-5
+    #[test]
+    fn desktop_position_change_records_geometry_without_showing_or_ordering_it() {
+        let mut m = Machine::new(
+            JitCpu::new(PARK_ADDR, false).unwrap(),
+            Registry::default(),
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let (desktop, rects) = (0x10010, 0x410000);
+        m.cpu.map(rects, PAGE, Prot::RW).unwrap();
+        m.ext.insert(Desktop(desktop));
+        let outer = [0, 0, 2560, 1440];
+        let client = [0, 0, 2560, 1440];
+        let extent = [0, 0, 2560, 1440];
+        for (base, rect) in [(0, outer), (CLIENT_RECT, client), (VISIBLE_RECT, extent)] {
+            for (index, side) in rect.into_iter().enumerate() {
+                m.cpu
+                    .write_u32(rects + base + index as u32 * 4, side as u32)
+                    .unwrap();
+            }
+        }
+        // Win32u passes WindowPosChanged(hwnd, insert_after, owner, flags, rects, surface).
+        let sp = 0x410800;
+        for (index, value) in [0, desktop, 0, 0, SWP_SHOWWINDOW, rects, 0]
+            .into_iter()
+            .enumerate()
+        {
+            m.cpu.write_u32(sp + index as u32 * 4, value).unwrap();
+        }
+        m.cpu.set_reg(Reg::Esp, sp);
+        let mut env = Env {
+            context: m.sys.current,
+            cpu: &mut m.cpu,
+            sys: &mut m.sys,
+            ext: &mut m.ext,
+            thunk: 0,
+        };
+        assert!(matches!(position_changed(&mut env), Outcome::Return(0)));
+        let recorded = window(&m.ext, desktop).expect("desktop window should be recorded");
+        assert_eq!(recorded.outer, outer);
+        assert_eq!(recorded.client, client);
+        assert_eq!(recorded.extent, extent);
+        assert_eq!(recorded.origin, (0, 0));
+        assert!(!recorded.visible);
+        assert_eq!(client_geometry(&m.ext, desktop), Some(((0, 0), false)));
+        assert!(m.ext.try_get::<Order>().is_none());
+    }
 }

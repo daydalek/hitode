@@ -428,9 +428,15 @@ pub fn plan(instruction: &Instruction) -> Option<Op> {
         M::Int3 => Op::Event(EventOp::Software(3)),
         M::Ud2 => Op::Event(EventOp::Exception(6)),
         M::Sgdt | M::Sidt | M::Sldt | M::Cli | M::Sti => Op::Event(EventOp::System),
-        M::Smsw | M::Str | M::Daa | M::Das | M::Aaa | M::Aas | M::Aam | M::Aad => {
-            Op::Event(EventOp::Unsupported(instruction.code() as u16))
+        M::Aam if instruction.immediate8() == 0 => Op::Event(EventOp::Exception(0)),
+        M::Aam | M::Aad => Op::Integer(super::forms::Integer::AdjustBase(
+            mnemonic,
+            instruction.immediate8(),
+        )),
+        M::Daa | M::Das | M::Aaa | M::Aas => {
+            Op::Integer(super::forms::Integer::DecimalAdjust(mnemonic))
         }
+        M::Smsw | M::Str => Op::Event(EventOp::Unsupported(instruction.code() as u16)),
         M::Jmp => match instruction.op_kind(0) {
             OpKind::NearBranch32 => Op::Jmp(instruction.near_branch32()),
             OpKind::Register | OpKind::Memory => Op::JmpIndirect(operand(instruction, 0)?),
@@ -443,9 +449,7 @@ pub fn plan(instruction: &Instruction) -> Option<Op> {
         },
         M::Ret => match instruction.code() {
             iced_x86::Code::Retnd => Op::Ret(0),
-            iced_x86::Code::Retnd_imm16 if instruction.immediate16() < 4096 => {
-                Op::Ret(instruction.immediate16())
-            }
+            iced_x86::Code::Retnd_imm16 => Op::Ret(instruction.immediate16()),
             _ => return None,
         },
         M::Seto

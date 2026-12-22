@@ -87,6 +87,11 @@ int main(void)
     int drawn, backdrawn = 0, inked = 0, background = 0, other = 0;
     HWND window;
 
+    void (WINAPI *mute)(void) = (void (WINAPI *)(void))GetProcAddress(
+        GetModuleHandleW(L"d3d9.dll"), "DebugSetMute");
+    if (!mute) return 10;
+    mute();
+    D3DPERF_SetOptions(1);
     if (!(d3d = Direct3DCreate9(D3D_SDK_VERSION))) return 2;
     window = CreateWindowExW(0, L"static", L"probe", WS_POPUP | WS_VISIBLE, 0, 0, WIDTH, HEIGHT,
                              NULL, NULL, NULL, NULL);
@@ -104,6 +109,12 @@ int main(void)
         printf("created=%#lx\n", created);
         return 3;
     }
+    /* Reset unused slots without disturbing the primary back buffer. */
+    for (DWORD slot = 1; slot <= 3; ++slot)
+        if (IDirect3DDevice9_SetRenderTarget(device, slot, NULL) != D3D_OK) return 11;
+    if (IDirect3DDevice9_SetRenderTarget(device, 0, NULL) != D3DERR_INVALIDCALL) return 12;
+    if (IDirect3DDevice9_SetRenderTarget(device, 4, NULL) != D3DERR_INVALIDCALL) return 13;
+
     made = IDirect3DDevice9_CreateOffscreenPlainSurface(device, WIDTH, HEIGHT, D3DFMT_X8R8G8B8,
                                                         D3DPOOL_SYSTEMMEM, &surface, NULL);
     if (FAILED(made)) return 4;

@@ -94,12 +94,28 @@ fn link_server(build: &cc::Build, apple: bool) {
             .arg("-o")
             .arg(&merged));
     } else {
-        let tools = build.get_compiler().path().parent().unwrap().to_owned();
-        let tool = |candidates: &[&str]| -> PathBuf {
+        let compiler_path = build.get_compiler().path().to_owned();
+        let tools = compiler_path.parent().unwrap_or_else(|| Path::new("")).to_owned();
+        let cross_prefix = compiler_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|name| {
+                for suffix in ["-gcc", "-clang", "-cc"] {
+                    if let Some(prefix) = name.strip_suffix(suffix) {
+                        if !prefix.is_empty() {
+                            return Some(format!("{prefix}-"));
+                        }
+                    }
+                }
+                None
+            });
+        let tool = |candidates: &[String]| -> PathBuf {
             for name in candidates {
-                let beside = tools.join(name);
-                if beside.exists() {
-                    return beside;
+                if !tools.as_os_str().is_empty() {
+                    let beside = tools.join(name);
+                    if beside.exists() {
+                        return beside;
+                    }
                 }
             }
             for name in candidates {
@@ -113,15 +129,25 @@ fn link_server(build: &cc::Build, apple: bool) {
                     return PathBuf::from(name);
                 }
             }
-            PathBuf::from(candidates[0])
+            PathBuf::from(&candidates[0])
         };
-        let linker = tool(&["ld.lld", "ld"]);
+        let mut linker_candidates = vec!["ld.lld".to_owned()];
+        if let Some(prefix) = &cross_prefix {
+            linker_candidates.push(format!("{prefix}ld"));
+        }
+        linker_candidates.push("ld".to_owned());
+        let linker = tool(&linker_candidates);
         run(Command::new(linker)
             .arg("-r")
             .args(&objects)
             .arg("-o")
             .arg(&merged));
-        let objcopy = tool(&["llvm-objcopy", "objcopy"]);
+        let mut objcopy_candidates = vec!["llvm-objcopy".to_owned()];
+        if let Some(prefix) = &cross_prefix {
+            objcopy_candidates.push(format!("{prefix}objcopy"));
+        }
+        objcopy_candidates.push("objcopy".to_owned());
+        let objcopy = tool(&objcopy_candidates);
         let mut localize = Command::new(objcopy);
         for name in EXPORTS {
             localize.arg(format!("--keep-global-symbol={name}"));

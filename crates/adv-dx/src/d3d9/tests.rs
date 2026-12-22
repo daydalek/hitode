@@ -33,15 +33,15 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         target: |_, _| None,
         remove: |_, _, _| Ok(()),
         replace: |_, _, _| unreachable!(),
-        present: |_, _, _, _| unreachable!(),
-        present_copy: |_, _, _, _| unreachable!(),
+        present: |_, _, _, _, _| unreachable!(),
+        present_copy: |_, _, _, _, _| unreachable!(),
+        front_image: |_, _| unreachable!(),
         repeat: |_, _| unreachable!(),
         presentation_serial: |_| Some(0),
         vsync: |_| None,
         guest_frame_wait: |_| false,
         window: |_, _, _, _| Some((16, 12)),
         visible: |_, _, _, _| Some(false),
-        window_presented: |_, _| {},
         fast_forward: |_| false,
         display: |_| (16, 12, 60),
         monitor: 0x0001_0001,
@@ -53,7 +53,9 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         com,
         tables: BTreeMap::from([
             ("IDirect3D9", 0),
+            ("IDirect3D9Ex", 0),
             ("IDirect3DDevice9", 0),
+            ("IDirect3DDevice9Ex", 0),
             ("IDirect3DSurface9", 0),
             ("IDirect3DVertexBuffer9", 0),
             ("IDirect3DIndexBuffer9", 0),
@@ -62,6 +64,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
             ("IDirect3DPixelShader9", 0),
             ("IDirect3DStateBlock9", 0),
             ("IDirect3DSwapChain9", 0),
+            ("IDirect3DSwapChain9Ex", 0),
             ("IDirect3DQuery9", 0),
             ("IDirect3D8", 0),
             ("IDirect3DDevice8", 0),
@@ -89,6 +92,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         shader_cache: None,
         frames: FrameCounters::default(),
         raster_poll: pacing::RasterPoll::default(),
+        fullscreen: None,
         verify_frames: false,
         shared: Rc::new(RefCell::new(SharedD3D9::default())),
     });
@@ -156,11 +160,15 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
         "IDirect3DDevice9",
         IID_DEVICE,
         Payload::Device(Box::new(Device {
+            extended: false,
+            present_count: 0,
+            max_latency: ex::DEFAULT_LATENCY,
             children: BTreeMap::new(),
             pointer: 0,
             factory,
             surface: 0,
             front: None,
+            flip_front: None,
             parameters: D3DPRESENT_PARAMETERS::default(),
             creator: 0,
             preserve_fpu: true,
@@ -172,6 +180,7 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             queries: queries::DeviceState::default(),
             depth_stencil: None,
             render_target: None,
+            secondary_render_targets: [None; 3],
             implicit_declarations: BTreeMap::new(),
             hot: Rc::clone(&hot),
             recording: None,
@@ -228,8 +237,9 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
     assert_eq!(com(env).references(&env.sys.objects, device_id), Some(1));
     (device, device_id, resource, id)
 }
+// spec: GFX-D3D9-1
 #[test]
-fn native_sdk_31_and_32_create_real_factories_with_one_initial_reference() {
+fn native_sdk_versions_create_real_factories_with_one_initial_reference() {
     let mut machine = machine();
     let mut env = Env {
         context: machine.sys.current,
@@ -244,8 +254,12 @@ fn native_sdk_31_and_32_create_real_factories_with_one_initial_reference() {
         (31, true),
         (32, true),
         (33, false),
-        (0x8000001f, false),
-        (0x80000020, false),
+        (0x8000001e, false),
+        (0x8000001f, true),
+        (0x80000020, true),
+        (0x80000021, false),
+        (0x40000020, false),
+        (0xc0000020, false),
         (u32::MAX, false),
     ] {
         let count = env.sys.objects.object_count();
@@ -263,6 +277,81 @@ fn native_sdk_31_and_32_create_real_factories_with_one_initial_reference() {
         }
         assert_eq!(env.sys.objects.object_count(), count);
     }
+}
+
+// spec: GFX-D3D9-3
+#[test]
+fn d3d9ex_factory_and_device_share_base_interfaces_and_keep_bound_depth_levels_alive() {
+    use stretch::tests::{Fixture, env};
+    let mut f = Fixture::new();
+    f.m.ext
+        .get_mut::<State>()
+        .tables
+        .insert("IDirect3DTexture9", 0);
+    let output = f.packet(0xaabbccddu32);
+    assert!(matches!(
+        f.call("Direct3DCreate9Ex", &[32, 0]),
+        Outcome::Return(INVALID)
+    ));
+    assert!(matches!(
+        f.call("Direct3DCreate9Ex", &[30, output]),
+        Outcome::Return(UNAVAILABLE)
+    ));
+    assert_eq!(f.m.cpu.read_u32(output).unwrap(), 0);
+    f.okay("Direct3DCreate9Ex", &[32, output]);
+    let factory = f.m.cpu.read_u32(output).unwrap();
+    let input = f.packet(D3DPRESENT_PARAMETERS {
+        BackBufferWidth: 16,
+        BackBufferHeight: 12,
+        BackBufferFormat: 22,
+        SwapEffect: 1,
+        Windowed: 1,
+        ..Default::default()
+    });
+    f.okay(
+        "IDirect3D9Ex::CreateDeviceEx",
+        &[factory, 0, 1, 0x7788, 0x44, input, 0, output],
+    );
+    let device = f.m.cpu.read_u32(output).unwrap();
+    for (pointer, interfaces) in [
+        (factory, [IID_FACTORY, IID_FACTORY_EX]),
+        (device, [IID_DEVICE, IID_DEVICE_EX]),
+    ] {
+        for iid in interfaces {
+            let guid = f.packet(iid);
+            let mut e = env(&mut f.m);
+            assert!(matches!(
+                query(
+                    &mut e,
+                    GuestPtr::new(pointer),
+                    GuestPtr::new(guid),
+                    GuestPtr::new(output)
+                ),
+                Outcome::Return(0)
+            ));
+            assert_eq!(e.cpu.read_u32(output).unwrap(), pointer);
+            release(&mut e, pointer);
+        }
+    }
+    f.okay(
+        "IDirect3DDevice9::CreateTexture",
+        &[device, 16, 12, 1, 2, 75, 0, output, 0],
+    );
+    let texture = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DTexture9::GetSurfaceLevel", &[texture, 0, output]);
+    let level = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DDevice9::SetDepthStencilSurface", &[device, level]);
+    assert_eq!(release(&mut env(&mut f.m), level), 1);
+    assert_eq!(release(&mut env(&mut f.m), texture), 0);
+    f.okay(
+        "IDirect3DDevice9::GetDepthStencilSurface",
+        &[device, output],
+    );
+    assert_eq!(f.m.cpu.read_u32(output).unwrap(), level);
+    assert_eq!(release(&mut env(&mut f.m), level), 0);
+    f.okay("IDirect3DDevice9::SetDepthStencilSurface", &[device, 0]);
+    assert_eq!(release(&mut env(&mut f.m), device), 0);
+    assert_eq!(release(&mut env(&mut f.m), factory), 0);
 }
 
 #[test]

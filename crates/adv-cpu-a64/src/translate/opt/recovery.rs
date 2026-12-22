@@ -192,8 +192,10 @@ impl<L: Copy> FlagGroup<L> {
     }
 }
 
-/// The x87 state at a region start. TOP, occupancy, the control word and
-/// the status bits are proven constants.
+/// The x87 state at a region start. TOP, occupancy and the control word are
+/// proven constants. The form sets TOP, C1 and, after a compare, C0-C3; the
+/// other status bits pass through from the arrival, which left them in
+/// `CpuState`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct X87<L> {
     pub top: u8,
@@ -204,8 +206,6 @@ pub(crate) struct X87<L> {
     pub control: u16,
     /// Physical registers 0–7: valid slots hold binary64 values.
     pub stack: [Option<Location<L>>; 8],
-    /// Condition and exception bits other than C1 and TOP.
-    pub status: u16,
     pub c1: Option<Location<L>>,
     /// Last instruction pointer and opcode, as I32 values when arrivals
     /// at a head disagree.
@@ -312,12 +312,9 @@ pub(crate) struct FlagRecipe {
 }
 
 /// The leaf that supplies flags an arithmetic recipe never changes.
-pub(crate) fn flag_base(mut flags: Host, recipes: &[Option<FlagRecipe>]) -> Host {
+pub(crate) fn flag_base(mut flags: Host, recipes: &[FlagRecipe]) -> Host {
     while let Host::Flags(i) = flags {
-        flags = recipes[i as usize]
-            .unwrap()
-            .prior
-            .unwrap_or(Host::Constant(0));
+        flags = recipes[i as usize].prior.unwrap_or(Host::Constant(0));
     }
     flags
 }
@@ -327,7 +324,7 @@ pub(crate) type Dump = crate::runtime::RegisterDump;
 struct Locations<'a> {
     dump: &'a Dump,
     spills: &'a [u128],
-    flags: &'a [Option<FlagRecipe>],
+    flags: &'a [FlagRecipe],
 }
 
 impl Locations<'_> {
@@ -348,7 +345,7 @@ impl Locations<'_> {
     }
 
     fn flags(&self, index: u32) -> u32 {
-        let r = self.flags[index as usize].unwrap();
+        let r = self.flags[index as usize];
         let a = self.get(r.a);
         let b = if r.kind.reads_b() { self.get(r.b) } else { 0 };
         let prior = r.prior.map_or(0, |p| self.get(p) as u32);
@@ -474,10 +471,12 @@ pub(crate) fn materialize(
     record: &Record<Host>,
     dump: &Dump,
     spills: &[u128],
-    flags: &[Option<FlagRecipe>],
+    flags: &[FlagRecipe],
     cpu: &mut adv_cpu_core::CpuState,
     mut frame: impl FnMut(i32, &[u8]),
 ) -> (u32, u32) {
+    // The record's registers replace the pending pairs the form entered with.
+    cpu.commit_pairs();
     let values = Locations {
         dump,
         spills,
@@ -543,7 +542,7 @@ fn materialize_x87(x87: &X87<Host>, values: &Locations, cpu: &mut adv_cpu_core::
         }
     }
     cpu.x87.control = x87.control;
-    cpu.x87.status = x87.status & !((7 << 11) | (1 << 9)) | u16::from(x87.top) << 11;
+    cpu.x87.status = cpu.x87.status & !((7 << 11) | (1 << 9)) | u16::from(x87.top) << 11;
     if let Some(location) = x87.c1 {
         let raw = values.locate(location) as u32;
         if raw & (1 << 16) != 0 {
@@ -639,7 +638,6 @@ pub(crate) fn lower_record(record: &IrRecord, locations: &[Host]) -> Record<Host
             valid: x.valid,
             control: x.control,
             stack: x.stack.map(|l| l.map(loc)),
-            status: x.status,
             c1: x.c1.map(loc),
             ip: x.ip.map(loc),
             opcode: x.opcode.map(loc),
@@ -656,19 +654,25 @@ pub(crate) fn lower_record(record: &IrRecord, locations: &[Host]) -> Record<Host
 }
 
 pub(crate) fn lower_flags(
+    flag_defs: &[usize],
     defs: &[Option<super::ir::Op>],
     locations: &[Host],
-) -> Vec<Option<FlagRecipe>> {
+) -> Vec<FlagRecipe> {
     use super::ir::Op;
-    defs.iter()
-        .map(|op| match *op {
-            Some(Op::Flags {
+    flag_defs
+        .iter()
+        .map(|&i| {
+            let Some(Op::Flags {
                 kind,
                 width,
                 a,
                 b,
                 prior,
-            }) => Some(FlagRecipe {
+            }) = defs[i]
+            else {
+                unreachable!()
+            };
+            FlagRecipe {
                 kind,
                 width,
                 a: locations[a.0 as usize],
@@ -678,8 +682,7 @@ pub(crate) fn lower_flags(
                     Some(Op::Constant(_, bits)) => Some(bits as u64),
                     _ => None,
                 },
-            }),
-            _ => None,
+            }
         })
         .collect()
 }

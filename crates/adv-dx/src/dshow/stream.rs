@@ -91,6 +91,9 @@ pub(crate) struct Session {
     free_us: Option<u64>,
     /// Reused RGB conversion scratch buffer for guest video delivery.
     video_scratch: Vec<u8>,
+    /// A guest renderer may submit the base image itself inside Receive.
+    receiving: Option<adv_machine::CtxId>,
+    video_device: Option<(u64, u64)>,
 }
 
 /// The delivery thread of one guest audio input.
@@ -232,6 +235,8 @@ pub(crate) fn start(env: &mut Env<'_>, graph: u32, filter: u32) -> u32 {
             compressed: None,
             free_us: None,
             video_scratch: Vec::new(),
+            receiving: None,
+            video_device: None,
         },
     );
     // Decoded audio for a guest renderer (not a guest decoder taking the
@@ -313,10 +318,11 @@ pub(crate) fn repreroll(env: &mut Env<'_>, id: u32) {
 }
 
 pub(crate) fn wake(env: &mut Env<'_>, id: u32) {
-    if let Some(stream) = state(env).sessions.get(&id) {
+    if let Some(stream) = state(env).sessions.get_mut(&id) {
+        stream.next_video_deadline = None;
+        stream.deadline = Some(0);
         let wake = stream.wake;
         env.sys.set_event(wake);
-        session(env, id).deadline = Some(0);
     }
 }
 
@@ -504,10 +510,7 @@ fn pump(env: &mut Env<'_>, id: u32) -> Outcome {
         return deliver_compressed(env, id);
     }
     let paused = graph_state.is_some_and(|(_, paused)| paused);
-    if !sync_audio_pause(env, id, paused) {
-        let deadline = env.sys.clock.now_us() + POLL_US;
-        return wait(env, id, Some(deadline));
-    }
+    sync_audio_pause(env, id, paused);
     if ended || (paused && prerolled) {
         return wait(env, id, None);
     }
@@ -537,7 +540,8 @@ fn pump(env: &mut Env<'_>, id: u32) -> Outcome {
     let update = if native && !session(env, id).host {
         match session(env, id).updates.pop_front() {
             Some(update) => Some(update),
-            None => return wait(env, id, Some(env.sys.clock.now_us() + POLL_US)),
+            // The producer signals this event for samples, errors and EOF.
+            None => return wait(env, id, None),
         }
     } else {
         let update = state(env)
@@ -592,24 +596,21 @@ fn pump(env: &mut Env<'_>, id: u32) -> Outcome {
 }
 
 /// Pause or resume queued PCM with the graph; the mixer shifts the stream's
-/// timeline by the paused time. False means the command must be retried.
-fn sync_audio_pause(env: &mut Env<'_>, id: u32, paused: bool) -> bool {
+/// timeline by the paused time.
+fn sync_audio_pause(env: &mut Env<'_>, id: u32, paused: bool) {
     let s = session(env, id);
     let (Some(stream), current) = (s.audio, s.audio_paused) else {
-        return true;
+        return;
     };
     if current == paused {
-        return true;
+        return;
     }
     let now = env.sys.clock.now_us();
     let Some(sound) = env.ext.try_get_mut::<Sound>() else {
-        return true;
+        return;
     };
-    if !sound.audio.pause_pcm(stream, paused, now) {
-        return false;
-    }
+    sound.audio.pause_pcm(stream, paused, now);
     session(env, id).audio_paused = paused;
-    true
 }
 
 fn process_update(
@@ -674,7 +675,6 @@ fn process_update(
             !session(env, id).pending_audio.is_empty(),
         );
         let s = session(env, id);
-        s.next_video_deadline = Some(next_deadline);
         if update.video.is_some() {
             s.video_rendered = true;
         }
@@ -741,13 +741,8 @@ fn wait(env: &mut Env<'_>, id: u32, deadline: Option<u64>) -> Outcome {
 
 fn finish(env: &mut Env<'_>, id: u32) -> Outcome {
     let audio = state(env).sessions.get(&id).and_then(|s| s.audio);
-    if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>())
-        && !sound.audio.remove_pcm(stream)
-    {
-        // Retain ownership until the mixer accepts removal, including aborts.
-        session(env, id).stopping = true;
-        let deadline = env.sys.clock.now_us() + POLL_US;
-        return wait(env, id, Some(deadline));
+    if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>()) {
+        sound.audio.remove_pcm(stream);
     }
     feed_update(env, id, |feed| feed.stopping = true);
     if let Some(s) = state(env).sessions.remove(&id) {
@@ -783,11 +778,8 @@ fn begin_segment(env: &mut Env<'_>, id: u32) -> Outcome {
         (s.graph, s.splitter, s.video, s.audio, s.audio_guest);
     if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>())
         && flush
-        && !sound.audio.flush_pcm(stream)
     {
-        // Do not consume the generation or seek the decoder before admission.
-        let deadline = env.sys.clock.now_us() + POLL_US;
-        return wait(env, id, Some(deadline));
+        sound.audio.flush_pcm(stream);
     }
     let direct: Vec<_> = match video {
         Some(VideoTarget::Guest(pin)) => Some(pin),
@@ -859,6 +851,7 @@ fn begin_segment(env: &mut Env<'_>, id: u32) -> Outcome {
     s.ended = false;
     s.prerolled = false;
     s.video_rendered = false;
+    s.video_device = None;
     s.discontinuity = true;
     s.pending_audio.clear();
     s.updates.clear();
@@ -931,11 +924,8 @@ fn end_of_stream(env: &mut Env<'_>, id: u32) -> Outcome {
         let deadline = env.sys.clock.now_us() + POLL_US;
         return wait(env, id, Some(deadline));
     }
-    if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>())
-        && !sound.audio.end_pcm(stream)
-    {
-        let deadline = env.sys.clock.now_us() + POLL_US;
-        return wait(env, id, Some(deadline));
+    if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>()) {
+        sound.audio.end_pcm(stream);
     }
     if session(env, id).host
         && audio.is_some()
@@ -1005,7 +995,9 @@ fn push_audio(env: &mut Env<'_>, id: u32) {
     let now = clock.guest_us;
     let graph = session(env, id).graph;
     // Use the same instant for graph position and guest PTS, after decoding.
-    let media_us = state(env).graphs[&graph].position(clock).max(0) / 10;
+    // Timed by where sound mixed now lands, it is heard as graph time
+    // reaches it.
+    let media_us = state(env).graphs[&graph].mixed_position(clock).max(0) / 10;
     let Some(stream) = session(env, id).audio else {
         return;
     };
@@ -1215,22 +1207,35 @@ fn deliver(
         log::debug!("DirectShow: no free sample; dropping a frame");
         return then(env);
     };
-    let mut bytes = std::mem::take(&mut session(env, id).video_scratch);
-    convert_into(&frame, &mt, &mut bytes);
     let s = &state(env).samples[&sample];
-    let (buffer, length) = (s.buffer, bytes.len().min(mt.sample_size as usize));
-    let write_ok = env.cpu.write(buffer, &bytes[..length]).is_ok();
-    session(env, id).video_scratch = bytes;
-    if !write_ok {
-        release(env, sample);
-        return then(env);
-    }
+    let (buffer, capacity) = (s.buffer, s.size.min(mt.sample_size) as usize);
+    let length = if let Some(length) = convert_rgb(&frame, &mt, |len| {
+        if len > capacity {
+            return None;
+        }
+        env.cpu.writable_bytes(buffer, len)
+    }) {
+        length
+    } else {
+        let mut bytes = std::mem::take(&mut session(env, id).video_scratch);
+        convert_into(&frame, &mt, &mut bytes);
+        let length = bytes.len().min(capacity);
+        let write = env.cpu.write(buffer, &bytes[..length]);
+        session(env, id).video_scratch = bytes;
+        if write.is_err() {
+            release(env, sample);
+            return then(env);
+        }
+        length
+    };
     let frame_100ns = mt
         .format
         .get(40..48)
         .map_or(0, |b| i64::from_le_bytes(b.try_into().unwrap()))
         .max(1);
+    let context = env.context;
     let session = session(env, id);
+    session.receiving = Some(context);
     let start = frame.pts_us as i64 * 10 - session.segment;
     let discontinuity = std::mem::take(&mut session.discontinuity);
     let s = state(env).samples.get_mut(&sample).unwrap();
@@ -1239,6 +1244,7 @@ fn deliver(
     s.sync_point = true;
     s.discontinuity = discontinuity;
     guest_call(env, mem, 6, vec![sample], move |env, hr| {
+        self::session(env, id).receiving = None;
         release(env, sample);
         if hr & 0x8000_0000 != 0 {
             log::debug!("DirectShow: Receive returned {hr:#x}");
@@ -1247,36 +1253,90 @@ fn deliver(
     })
 }
 
+/// Other threads can redraw the same video between Receive calls. Keep the
+/// association on the stream so it ends with this segment or graph.
+#[cfg(feature = "gpu")]
+pub(crate) fn presented_video(env: &mut Env<'_>, device: (u64, u64)) -> Option<(u32, u32)> {
+    let state = env.ext.try_get_mut::<State>()?;
+    for stream in state.sessions.values_mut() {
+        if stream.stopping || stream.ended {
+            continue;
+        }
+        if stream.receiving == Some(env.context) {
+            stream.video_device = Some(device);
+        }
+        if stream.video_device == Some(device)
+            && let Some(VideoTarget::Guest(pin)) = stream.video
+        {
+            let (w, h, _) = state.pins.get(&pin)?.mt.as_ref()?.video_geometry()?;
+            return Some((w, h.unsigned_abs()));
+        }
+    }
+    None
+}
+
 /// Top-down BGRA into the negotiated RGB layout (bottom-up for positive heights),
 /// reusing `out`'s existing allocation across frames.
 pub(crate) fn convert_into(frame: &VideoFrame, mt: &MediaType, out: &mut Vec<u8>) {
-    if let Some((width, height, bits)) = mt.video_geometry() {
-        let rows = height.unsigned_abs();
-        if width == frame.width && rows == frame.height {
-            let format = match bits {
-                32 => Some(adv_device::media::RgbFormat::Bgrx),
-                24 => Some(adv_device::media::RgbFormat::Bgr24),
-                16 if mt.sub == MEDIASUBTYPE_RGB565 => Some(adv_device::media::RgbFormat::Rgb565),
-                16 => Some(adv_device::media::RgbFormat::Rgb555),
-                _ => None,
-            };
-            if let Some(format) = format {
-                let stride = ((width as usize * format.bytes_per_pixel()) + 3) & !3;
-                let total = stride * rows as usize;
-                out.resize(total, 0);
-                let row_bytes = width as usize * format.bytes_per_pixel();
-                if stride > row_bytes {
-                    for row in out.chunks_mut(stride).take(rows as usize) {
-                        row[row_bytes..].fill(0);
-                    }
-                }
-                if frame.write_rgb(format, height > 0, stride, out) {
-                    return;
-                }
+    if convert_rgb(frame, mt, |len| {
+        out.resize(len, 0);
+        Some(out)
+    })
+    .is_none()
+    {
+        convert_bgra_into(frame.width, frame.height, &frame.bgra(), mt, out);
+    }
+}
+
+fn convert_rgb<'a>(
+    frame: &VideoFrame,
+    mt: &MediaType,
+    buffer: impl FnOnce(usize) -> Option<&'a mut [u8]>,
+) -> Option<usize> {
+    use adv_device::media::RgbFormat;
+
+    let (width, height, bits) = mt.video_geometry()?;
+    if width != frame.width || height.unsigned_abs() != frame.height {
+        return None;
+    }
+    if mt.sub == MEDIASUBTYPE_UYVY {
+        if bits != 16 || !width.is_multiple_of(2) {
+            return None;
+        }
+        let row_bytes = width as usize * 2;
+        let stride = (row_bytes + 3) & !3;
+        let total = stride * frame.height as usize;
+        let out = buffer(total)?;
+        if !frame.write_uyvy(stride, out) {
+            return None;
+        }
+        if stride > row_bytes {
+            for row in out.chunks_mut(stride) {
+                row[row_bytes..].fill(0);
             }
         }
+        return Some(total);
     }
-    convert_bgra_into(frame.width, frame.height, &frame.bgra(), mt, out);
+    let format = match bits {
+        32 => RgbFormat::Bgrx,
+        24 => RgbFormat::Bgr24,
+        16 if mt.sub == MEDIASUBTYPE_RGB565 => RgbFormat::Rgb565,
+        16 => RgbFormat::Rgb555,
+        _ => return None,
+    };
+    let row_bytes = width as usize * format.bytes_per_pixel();
+    let stride = (row_bytes + 3) & !3;
+    let total = stride * frame.height as usize;
+    let out = buffer(total)?;
+    if !frame.write_rgb(format, height > 0, stride, out) {
+        return None;
+    }
+    if stride > row_bytes {
+        for row in out.chunks_mut(stride) {
+            row[row_bytes..].fill(0);
+        }
+    }
+    Some(total)
 }
 
 pub(crate) fn convert_bgra_into(
@@ -1301,6 +1361,39 @@ pub(crate) fn convert_bgra_into(
     );
     if w < width as usize || h < rows as usize || stride > w * bytes_per {
         out.fill(0);
+    }
+    if mt.sub == MEDIASUBTYPE_UYVY {
+        let stride = ((width as usize * 2) + 3) & !3;
+        let total = stride * rows as usize;
+        out.resize(total, 0);
+        out.fill(0);
+        let (w, h) = (
+            (width.min(frame_width) & !1) as usize,
+            rows.min(frame_height) as usize,
+        );
+        for y in 0..h {
+            let src = &bgra[y * frame_width as usize * 4..];
+            let dst = &mut out[y * stride..];
+            for x in (0..w).step_by(2) {
+                let (b0, g0, r0) = (
+                    i32::from(src[x * 4]),
+                    i32::from(src[x * 4 + 1]),
+                    i32::from(src[x * 4 + 2]),
+                );
+                let (b1, g1, r1) = (
+                    i32::from(src[(x + 1) * 4]),
+                    i32::from(src[(x + 1) * 4 + 1]),
+                    i32::from(src[(x + 1) * 4 + 2]),
+                );
+                let y0 = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                let y1 = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                let (r, g, b) = ((r0 + r1) / 2, (g0 + g1) / 2, (b0 + b1) / 2);
+                let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                dst[x * 2..x * 2 + 4].copy_from_slice(&[u, y0, v, y1]);
+            }
+        }
+        return;
     }
     let rgb565 = mt.sub == MEDIASUBTYPE_RGB565;
     for y in 0..h {
@@ -1338,33 +1431,33 @@ pub(crate) fn convert_bgra(
 }
 
 /// Decode for guest filters at the host boundary; their thread delivers
-/// callbacks and samples through guest vtables.
-fn produce(env: &mut Env<'_>, id: u32) {
+/// callbacks and samples through guest vtables. Report newly signaled work so
+/// the owner resumes the consumer before sleeping on the next frame deadline.
+fn produce(env: &mut Env<'_>, id: u32) -> bool {
     let s = session(env, id);
     if s.stopping || s.decoded_end || s.generation != s.seen_generation {
         s.next_video_deadline = None;
-        return;
+        return false;
     }
     let (graph, splitter) = (s.graph, s.splitter);
     let Some(graph_state) = state(env).graphs.get(&graph) else {
         session(env, id).next_video_deadline = None;
-        return;
+        return false;
     };
     if graph_state.state == graph::STOPPED {
         session(env, id).next_video_deadline = None;
-        return;
+        return false;
     }
     let paused = graph_state.members_paused();
+    let clocked = !paused && !graph_state.free_running() && graph_state.rate == 1.0;
     if session(env, id).compressed.is_some() {
-        return;
+        return false;
     }
     if paused && session(env, id).prerolled {
         session(env, id).next_video_deadline = None;
-        return;
+        return false;
     }
-    if !sync_audio_pause(env, id, paused) {
-        return;
-    }
+    sync_audio_pause(env, id, paused);
     if !paused {
         push_audio(env, id);
     }
@@ -1374,6 +1467,10 @@ fn produce(env: &mut Env<'_>, id: u32) {
         s.audio_feed,
     );
     if queued
+        || (clocked
+            && !s.waiting_worker
+            && s.next_video_deadline
+                .is_some_and(|due| due > env.sys.clock.now_us()))
         || feed.is_some_and(|id| {
             state(env)
                 .audio_feeds
@@ -1381,7 +1478,7 @@ fn produce(env: &mut Env<'_>, id: u32) {
                 .is_some_and(|f| f.queue.len() >= GUEST_AUDIO_QUEUE)
         })
     {
-        return;
+        return false;
     }
     let clock = graph::clock_sample(env);
     if let Some(g) = state(env).graphs.get_mut(&graph) {
@@ -1417,7 +1514,7 @@ fn produce(env: &mut Env<'_>, id: u32) {
             );
             let s = session(env, id);
             s.waiting_worker = false;
-            s.next_video_deadline = Some(next_deadline);
+            s.next_video_deadline = update.next_video_us.map(|_| next_deadline);
             Some(Ok(update))
         }
         Some(Err(error)) => {
@@ -1425,6 +1522,7 @@ fn produce(env: &mut Env<'_>, id: u32) {
             Some(Err(error))
         }
     };
+    let mut delivered = false;
     if let Some(mut result) = result {
         let mut host_audio = 0u64;
         let mut guest_audio = Vec::new();
@@ -1464,6 +1562,7 @@ fn produce(env: &mut Env<'_>, id: u32) {
         if !guest_audio.is_empty() {
             env.ext.get_or_default::<Playback>().audio_frames += guest_audio.len() as u64;
             feed_update(env, id, |feed| feed.queue.extend(guest_audio));
+            delivered = true;
         }
         let s = session(env, id);
         if match &result {
@@ -1477,11 +1576,13 @@ fn produce(env: &mut Env<'_>, id: u32) {
             s.updates.push_back(result);
             let wake = s.wake;
             env.sys.set_event(wake);
+            delivered = true;
         }
     }
     if !paused {
         push_audio(env, id);
     }
+    delivered
 }
 
 /// Service native renderers without scheduling a guest streaming thread.
@@ -1500,8 +1601,9 @@ pub(super) fn pump_host<B: adv_cpu::backend::Backend>(
             .flat_map(|s| s.sessions.iter())
             .filter_map(|(&id, s)| (!s.host).then_some(id))
             .collect();
-        for id in &guest {
-            produce(env, *id);
+        let mut delivered = false;
+        for id in guest {
+            delivered |= produce(env, id);
         }
         let ids: Vec<u32> = env
             .ext
@@ -1524,6 +1626,9 @@ pub(super) fn pump_host<B: adv_cpu::backend::Backend>(
                 Outcome::Fail(error) => return Err(error),
                 _ => return Err("native video service requested guest execution".into()),
             }
+        }
+        if delivered {
+            return Ok(Some(now));
         }
         let has_wake = env.sys.poll_wake.is_some();
         Ok(env
@@ -1608,6 +1713,8 @@ mod tests {
                 compressed: None,
                 free_us: None,
                 video_scratch: Vec::new(),
+                receiving: None,
+                video_device: None,
             },
         );
         (m, graph, events, wake)
@@ -1900,11 +2007,38 @@ mod tests {
                 .is_ok()
         );
         let reader = audio.stream().device_reader(1000, 2).unwrap();
+        // A command that changes nothing only takes a command slot.
         for _ in 0..6144 {
-            assert!(audio.set_gain(1, 1.0));
+            audio.send_nothing(1);
         }
-        assert!(!audio.set_gain(1, 1.0));
         (m, graph, audio, reader)
+    }
+
+    /// Fill stream 1's data queue with one-frame blocks until it refuses
+    /// more. The test holds the device reader, so the mixer takes nothing
+    /// until `recover`.
+    fn saturate_stream(audio: &adv_device::AudioControl) {
+        let mut pts = 1_000_000;
+        while audio
+            .push_pcm(PcmBlock {
+                stream_id: 1,
+                guest_pts_us: pts,
+                sample_rate: 1000,
+                channels: 1,
+                samples: vec![0.5],
+            })
+            .is_ok()
+        {
+            pts += 1000;
+        }
+    }
+
+    /// Play out everything queued, two seconds at the test's 1000 Hz.
+    fn play_out(audio: &adv_device::AudioControl, reader: &mut adv_device::DeviceReader) {
+        for _ in 0..4 {
+            reader.read(&mut [0.0; 1000], 0);
+            audio.maintain();
+        }
     }
 
     fn recover(audio: &adv_device::AudioControl, reader: &mut adv_device::DeviceReader) {
@@ -1915,24 +2049,11 @@ mod tests {
     }
 
     #[test]
-    fn saturated_finish_keeps_session_until_removal_is_accepted() {
+    fn finish_past_a_full_command_queue_ends_the_session_at_once() {
         let (mut m, _, audio, mut reader) = audio_session();
         let wake = m.ext.get::<State>().sessions[&1].wake;
-        let outcome = finish(&mut env(&mut m), 1);
-        assert!(m.ext.get::<State>().sessions.contains_key(&1));
-        assert!(m.sys.objects.get(wake).is_some());
-        let Outcome::Block { then, .. } = outcome else {
-            panic!("removal must retry")
-        };
+        assert!(matches!(finish(&mut env(&mut m), 1), Outcome::Return(0)));
         recover(&audio, &mut reader);
-        assert!(matches!(
-            then(
-                &mut env(&mut m),
-                adv_machine::Resume::Woke(adv_machine::WakeReason::Timeout)
-            ),
-            Outcome::Return(0)
-        ));
-        reader.read(&mut [0.0; 2], 0);
         assert!(!m.ext.get::<State>().sessions.contains_key(&1));
         assert!(m.sys.objects.get(wake).is_none());
         assert_eq!(audio.stream().metrics().removals, 1);
@@ -1942,24 +2063,23 @@ mod tests {
     #[test]
     fn graph_pause_holds_queued_pcm_and_resume_plays_it() {
         let (mut m, _, audio, mut reader) = audio_session();
-        // A saturated command queue leaves the pause to the next pass.
-        assert!(!sync_audio_pause(&mut env(&mut m), 1, true));
-        assert!(!m.ext.get::<State>().sessions[&1].audio_paused);
-        recover(&audio, &mut reader);
-        assert!(sync_audio_pause(&mut env(&mut m), 1, true));
+        // A full stream queue takes the pause behind its PCM.
+        saturate_stream(&audio);
+        sync_audio_pause(&mut env(&mut m), 1, true);
         assert!(m.ext.get::<State>().sessions[&1].audio_paused);
+        recover(&audio, &mut reader);
         let mut out = [1.0; 8];
         reader.read(&mut out, 0);
         audio.maintain();
         assert_eq!(out, [0.0; 8]);
-        assert!(sync_audio_pause(&mut env(&mut m), 1, false));
+        sync_audio_pause(&mut env(&mut m), 1, false);
         assert!(!m.ext.get::<State>().sessions[&1].audio_paused);
         reader.read(&mut out, 0);
         assert!(out.iter().any(|sample| *sample != 0.0), "{out:?}");
     }
 
     #[test]
-    fn saturated_seek_does_not_commit_segment_before_flush() {
+    fn seek_past_a_full_command_queue_flushes_the_stream_at_once() {
         let (mut m, _, audio, mut reader) = audio_session();
         let s = m.ext.get_mut::<State>().sessions.get_mut(&1).unwrap();
         s.generation = 2;
@@ -1972,41 +2092,19 @@ mod tests {
             channels: 1,
             samples: vec![0.25],
         });
-        let outcome = begin_segment(&mut env(&mut m), 1);
-        let s = &m.ext.get::<State>().sessions[&1];
-        assert_eq!(s.seen_generation, 1);
-        assert!(s.ended && s.prerolled && !s.discontinuity);
-        assert_eq!(s.pending_audio.len(), 1);
-        let Outcome::Block { then, .. } = outcome else {
-            panic!("flush must retry")
-        };
+        let _ = begin_segment(&mut env(&mut m), 1);
         recover(&audio, &mut reader);
-        let _ = then(
-            &mut env(&mut m),
-            adv_machine::Resume::Woke(adv_machine::WakeReason::Timeout),
-        );
-        reader.read(&mut [0.0; 2], 0);
         assert_eq!(audio.stream().metrics().flushes, 1);
     }
 
     // spec: MEDIA-FAIL-3
     #[test]
-    fn saturated_end_retries_without_early_completion() {
+    fn end_past_a_full_command_queue_is_handed_at_once() {
         let (mut m, graph, audio, mut reader) = audio_session();
-        let outcome = end_of_stream(&mut env(&mut m), 1);
-        assert!(!m.ext.get::<State>().sessions[&1].ended);
-        assert_eq!(m.ext.get::<State>().graphs[&graph].completed, 0);
-        let Outcome::Block { then, .. } = outcome else {
-            panic!("end must retry")
-        };
-        recover(&audio, &mut reader);
-        let _ = then(
-            &mut env(&mut m),
-            adv_machine::Resume::Woke(adv_machine::WakeReason::Timeout),
-        );
-        reader.read(&mut [0.0; 2], 0);
+        let _ = end_of_stream(&mut env(&mut m), 1);
         assert!(m.ext.get::<State>().sessions[&1].ended);
         assert_eq!(m.ext.get::<State>().graphs[&graph].completed, 1);
+        recover(&audio, &mut reader);
         assert_eq!(audio.stream().metrics().ends, 1);
     }
 
@@ -2026,6 +2124,7 @@ mod tests {
                 channels: 1,
                 samples: vec![0.25],
             });
+        saturate_stream(&audio);
         let outcome = end_of_stream(&mut env(&mut m), 1);
         let s = &m.ext.get::<State>().sessions[&1];
         assert!(!s.ended);
@@ -2034,7 +2133,7 @@ mod tests {
         let Outcome::Block { then, .. } = outcome else {
             panic!("PCM must retry")
         };
-        recover(&audio, &mut reader);
+        play_out(&audio, &mut reader);
         let _ = then(
             &mut env(&mut m),
             adv_machine::Resume::Woke(adv_machine::WakeReason::Timeout),
@@ -2042,7 +2141,8 @@ mod tests {
         reader.read(&mut [], 0);
         let s = &m.ext.get::<State>().sessions[&1];
         assert!(s.ended && s.pending_audio.is_empty());
-        assert_eq!(audio.stream().metrics().queued_blocks, 2);
+        // The first block, those filling the data queue, then the pending one.
+        assert_eq!(audio.stream().metrics().queued_blocks, 129);
         assert_eq!(audio.stream().metrics().ends, 1);
     }
 
@@ -2130,29 +2230,23 @@ mod tests {
         crate::dsound::install_with_audio(&mut m, audio.clone()).unwrap();
         let control = query(&mut m, graph, IID_IMEDIACONTROL);
 
-        // Start Run before the audio device activates, then advance guest time 100 ms.
+        // Run before the audio device activates: the device position follows
+        // guest time until a device runs.
         assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
         let guest_t0 = m.sys.clock.now_us();
         m.sys.clock.advance_to(guest_t0 + 100_000);
         assert_eq!(graph::stream_position(&env(&mut m), graph), 1_000_000);
 
-        // Activate live device time mid-run and re-anchor the graph onto it.
-        assert!(clock.start_device(5_000_000));
-        clock.set_live_limit(5_000_000);
-        clock.publish_device(5_000_000, 0);
-        let sample = graph::clock_sample(&env(&mut m));
-        m.ext
-            .get_mut::<State>()
-            .graphs
-            .get_mut(&graph)
-            .unwrap()
-            .sync_origin(sample);
+        // The device starts where the position is.
+        assert!(clock.start_device(guest_t0 + 100_000));
+        clock.set_live_limit(guest_t0 + 100_000);
+        clock.publish_device(guest_t0 + 100_000, 0);
         assert_eq!(graph::stream_position(&env(&mut m), graph), 1_000_000);
 
         // Simulate 1.5 s of real audio playback while clamped guest time only advances 0.4 s.
         m.sys.clock.advance_to(guest_t0 + 500_000);
-        clock.set_live_limit(6_500_000);
-        clock.publish_device(6_500_000, 0);
+        clock.set_live_limit(guest_t0 + 1_600_000);
+        clock.publish_device(guest_t0 + 1_600_000, 0);
         assert_eq!(graph::stream_position(&env(&mut m), graph), 16_000_000);
     }
 

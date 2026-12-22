@@ -38,8 +38,10 @@ A dynamic media build needs the FFmpeg libraries next to the runner or on the li
 
 Wine 11.0 builds with the patches in `tools/wine/patches`; each one's header
 states the Windows behavior it restores. The Windows media modules run
-in the guest, including the patched `msadp32.acm` driver. The host implements the Unix
-interfaces of winegstreamer and winedmo through FFmpeg; GStreamer and Wine's
+in the guest, including the patched `msadp32.acm` driver and Wine Media reader
+stream-name queries. The XAudio2 modules link FAudio with exact buffer
+completion and refill scheduling for streaming voices. The host implements the Unix interfaces of winegstreamer
+and winedmo through FFmpeg. GStreamer and Wine's
 FFmpeg Unix modules are not needed. Build the host runner with `gpu,media`.
 
 On an i386-capable Linux builder with MinGW and i386 FreeType development files,
@@ -72,8 +74,9 @@ bank. `vendor/fluidr3mono/FluidR3Mono_GM.sf3` is unchanged from MuseScore's
 [v2.3.2 sound resources](https://github.com/musescore/MuseScore/tree/v2.3.2/share/sound),
 SHA-256 `cfcd66d89e8386823400eca64934b14fbea7bf48ba1f00d21189af1262794ec2`.
 Its notices are in `vendor/fluidr3mono/LICENSE`. The bundled bank needs no
-runtime downloads or host MIDI setup. Synthesis runs on the execution owner;
-the session pump feeds the shared PCM mixer with 80 ms of lead on device
+runtime downloads or host MIDI setup. Once a device runs, synthesis runs on
+its own thread, which the mixer wakes as its lead falls, and otherwise on the
+execution owner; either feeds the shared PCM mixer with 80 ms of lead on device
 playback time. Native WinMM
 consumes wave headers and sequences MIDI streams independently of guest threads,
 and native `dmsynth.dll` serves DirectMusic software synthesis through the same

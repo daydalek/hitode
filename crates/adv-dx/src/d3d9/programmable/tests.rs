@@ -231,6 +231,33 @@ fn every_declaration_type_is_fetched_by_the_gpu_with_d3d_component_defaults() {
 // spec: GFX-INPUT-1
 #[test]
 fn fixed_pixel_stages_combine_a_second_texture_stage() {
+    // Stage one multiplies CURRENT by TEXTURE and selects the texture alpha.
+    let second = [4, 1 | 2 << 8, 2 | 2 << 8 | 1 << 16, 0];
+    check_fixed_stages(0, 1., [0; 4], second, [32, 128, 128, 128]);
+}
+
+// spec: GFX-FIXED-2
+#[test]
+fn fixed_stages_blend_using_diffuse_and_stage_local_texture_alpha() {
+    // Diffuse alpha is 1/4, the texture alphas are 1 and 1/2. Swap the
+    // weights for RGB and alpha, preserving the argument order in each stage.
+    for (rgb, alpha, want) in [
+        (12, 13, [112, 192, 239, 160]),
+        (13, 12, [112, 160, 223, 120]),
+    ] {
+        let first = [rgb, 2, alpha, 2]; // TEXTURE, DIFFUSE
+        let second = [alpha, 1 | 2 << 8, rgb | 1 << 8 | 2 << 16, 0]; // CURRENT, TEXTURE
+        check_fixed_stages(crate::fixed::STAGE_ARGUMENTS, 0.25, first, second, want);
+    }
+}
+
+fn check_fixed_stages(
+    features: u32,
+    diffuse_alpha: f32,
+    first: [u32; 4],
+    second: [u32; 4],
+    want: [u8; 4],
+) {
     let mut gpu = adv_device::gpu::test_support::request_backend(
         !cfg!(any(target_os = "macos", target_os = "android")),
         GpuBackend::Automatic,
@@ -260,7 +287,7 @@ fn fixed_pixel_stages_combine_a_second_texture_stage() {
         None,
         &[],
         &[(false, 0), (false, 1)],
-        (true, 0, false, 0),
+        (true, 0, false, features),
     )
     .unwrap();
     let program = Program::new(source.into(), vec![false, false]);
@@ -268,17 +295,16 @@ fn fixed_pixel_stages_combine_a_second_texture_stage() {
     let state = DrawState::new(8, 8);
     let mut parameters = [[0; 4]; 40];
     parameters[0] = [8f32.to_bits(), 8f32.to_bits(), 0, 0];
-    // Stage zero modulates diffuse by its texel; alpha always passes.
+    // Compact stage zero modulates diffuse by its texel; alpha always passes.
     parameters[1] = [2, 2, 7, 0];
-    // Stage one: MODULATE(CURRENT, TEXTURE) for color, SELECTARG1(TEXTURE)
-    // for alpha, from coordinate set zero.
-    parameters[13] = [4, 1 | 2 << 8, 2 | 2 << 8 | 1 << 16, 0];
+    parameters[13] = second;
+    parameters[37] = first;
     for ordinal in 0..2 {
         parameters[16 + ordinal] = sampler_parameters(state.sampler);
     }
     let mut vertices = Vec::new();
     for position in [[-1f32, 1.], [-1., -3.], [3., 1.]] {
-        let diffuse = [1f32, 1., 0.5, 1.];
+        let diffuse = [1f32, 1., 0.5, diffuse_alpha];
         vertices.extend([position[0], position[1], 0.5, 1.]);
         vertices.extend(diffuse);
         vertices.extend([0.5, 0.5]);
@@ -319,8 +345,6 @@ fn fixed_pixel_stages_combine_a_second_texture_stage() {
     read.take_completion_job().unwrap()();
     let pixels = read.poll().unwrap().unwrap();
     let got = &pixels[(4 * 8 + 4) * 4..(4 * 8 + 4) * 4 + 4];
-    // Current (0.5, 1, 0.5, 1) times (1, 0.5, 0.25): (0.5, 0.5, 0.125), alpha 0.5.
-    let want = [32u8, 128, 128, 128];
     assert!(
         got.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 2),
         "{got:?} expected {want:?}"
@@ -825,5 +849,185 @@ fn fvf_declaration_maps_blend_and_psize_inputs() {
     assert_eq!(
         (mapped[5].register, mapped[5].offset, mapped[5].format),
         (5, 44, AttributeFormat::Float2)
+    );
+}
+
+#[test]
+fn mrt_binds_clears_and_writes_secondary_target_independently() {
+    let mut f = super::super::stretch::tests::Fixture::new();
+    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
+        return;
+    };
+    let (w, h) = (f.image(f.back).width(), f.image(f.back).height());
+    let rt0 = f.render_target(w, h, 21);
+    let rt1 = f.render_target(w, h, 21);
+
+    // NumSimultaneousRTs is 2.
+    let caps_out = f.packet([0u32; 80]);
+    f.okay("IDirect3DDevice9::GetDeviceCaps", &[f.device, caps_out]);
+    let caps = GuestPtr::<adv_abi::types::D3DCAPS9>::new(caps_out)
+        .read(&f.m.cpu)
+        .unwrap();
+    assert_eq!(caps.NumSimultaneousRTs, 2);
+
+    let status = |f: &mut super::super::stretch::tests::Fixture, method: &str, args: &[u32]| match f
+        .call(method, args)
+    {
+        Outcome::Return(code) => code,
+        _ => panic!("unexpected outcome from {method}"),
+    };
+
+    // Initially slot 1 is unbound -> D3DERR_NOTFOUND.
+    let dev = f.device;
+    let out = f.packet([0u32; 1]);
+    assert_eq!(
+        status(&mut f, "IDirect3DDevice9::GetRenderTarget", &[dev, 1, out]),
+        resources::NOT_FOUND
+    );
+    assert_eq!(f.m.cpu.read_u32(out).unwrap(), 0);
+
+    // Slots 2..=3 accept NULL but reject non-null surfaces; slot >= 4 rejects all.
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 2, 0]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 3, 0]);
+    assert_eq!(
+        status(&mut f, "IDirect3DDevice9::SetRenderTarget", &[dev, 2, rt1]),
+        INVALID
+    );
+    assert_eq!(
+        status(&mut f, "IDirect3DDevice9::SetRenderTarget", &[dev, 4, 0]),
+        INVALID
+    );
+
+    // Bind rt0 on slot 0 and rt1 on slot 1, and verify GetRenderTarget(1) retains it.
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, rt0]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 1, rt1]);
+    f.okay("IDirect3DDevice9::GetRenderTarget", &[f.device, 1, out]);
+    assert_eq!(f.m.cpu.read_u32(out).unwrap(), rt1);
+    assert_eq!(status(&mut f, "IDirect3DSurface9::Release", &[rt1]), 1);
+
+    // Build ps_2_0 writing oC0 = c0 (red) and oC1 = c1 (green).
+    let ps_mrt_words: [u32; 8] = [
+        0xffff_0200,
+        0x0200_0001, // mov oC0, c0
+        0x800f_0800,
+        0xa0e4_0000,
+        0x0200_0001, // mov oC1, c1
+        0x800f_0801,
+        0xa0e4_0001,
+        0x0000_ffff,
+    ];
+    let ps_mrt_data = f.packet(ps_mrt_words);
+    f.okay(
+        "IDirect3DDevice9::CreatePixelShader",
+        &[f.device, ps_mrt_data, out],
+    );
+    let ps_mrt = f.m.cpu.read_u32(out).unwrap();
+
+    // Build ps_2_0 writing only oC0 = c0 (blue).
+    let ps_single_words: [u32; 5] = [
+        0xffff_0200,
+        0x0200_0001, // mov oC0, c0
+        0x800f_0800,
+        0xa0e4_0000,
+        0x0000_ffff,
+    ];
+    let ps_single_data = f.packet(ps_single_words);
+    f.okay(
+        "IDirect3DDevice9::CreatePixelShader",
+        &[f.device, ps_single_data, out],
+    );
+    let ps_single = f.m.cpu.read_u32(out).unwrap();
+
+    // Clear both targets to black in one pass.
+    f.okay("IDirect3DDevice9::BeginScene", &[f.device]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[f.device, 0, 0, 1, 0xff00_0000, 1f32.to_bits(), 0],
+    );
+
+    // Draw fullscreen quad using ps_mrt: c0 = red, c1 = green.
+    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 7, 0]); // ZENABLE = FALSE
+    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 22, 1]); // CULLMODE = NONE
+    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 27, 0]); // ALPHABLENDENABLE = FALSE
+    f.okay("IDirect3DDevice9::SetFVF", &[f.device, 0x04]); // D3DFVF_XYZRHW
+    let verts = f.packet([
+        0.0f32.to_bits(),
+        0.0f32.to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        (w as f32).to_bits(),
+        0.0f32.to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        0.0f32.to_bits(),
+        (h as f32).to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        (w as f32).to_bits(),
+        (h as f32).to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    let c0_red = f.packet([1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()]);
+    let c1_green = f.packet([0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()]);
+    let c0_blue = f.packet([0, 0, 1.0f32.to_bits(), 1.0f32.to_bits()]);
+
+    f.okay("IDirect3DDevice9::SetPixelShader", &[f.device, ps_mrt]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[f.device, 0, c0_red, 1],
+    );
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[f.device, 1, c1_green, 1],
+    );
+    f.okay(
+        "IDirect3DDevice9::DrawPrimitiveUP",
+        &[f.device, 5, 2, verts, 16],
+    );
+    let img0 = f.image(rt0);
+    let img1 = f.image(rt1);
+    let p0 = f.pixels(&img0);
+    let p1 = f.pixels(&img1);
+    // BGRA8: red = [0, 0, 255, 255], green = [0, 255, 0, 255].
+    assert_eq!(&p0[0..4], &[0, 0, 255, 255], "rt0 should be red");
+    assert_eq!(&p1[0..4], &[0, 255, 0, 255], "rt1 should be green");
+
+    // Draw with ps_single (writes only oC0 = blue) while rt1 is still bound:
+    // rt0 turns blue while rt1 must remain green (untouched).
+    f.okay("IDirect3DDevice9::SetPixelShader", &[f.device, ps_single]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[f.device, 0, c0_blue, 1],
+    );
+    f.okay(
+        "IDirect3DDevice9::DrawPrimitiveUP",
+        &[f.device, 5, 2, verts, 16],
+    );
+    assert_eq!(
+        &f.pixels(&img0)[0..4],
+        &[255, 0, 0, 255],
+        "rt0 should be blue"
+    );
+    assert_eq!(
+        &f.pixels(&img1)[0..4],
+        &[0, 255, 0, 255],
+        "rt1 must stay green when shader only writes oC0"
+    );
+
+    // Clear(D3DCLEAR_TARGET) clears both rt0 and rt1 to black.
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[f.device, 0, 0, 1, 0xff00_0000, 1f32.to_bits(), 0],
+    );
+    assert_eq!(&f.pixels(&img0)[0..4], &[0, 0, 0, 255], "rt0 cleared");
+    assert_eq!(&f.pixels(&img1)[0..4], &[0, 0, 0, 255], "rt1 cleared");
+    f.okay("IDirect3DDevice9::EndScene", &[f.device]);
+
+    // Unbinding slot 1 restores D3DERR_NOTFOUND.
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, 0]);
+    assert_eq!(
+        status(&mut f, "IDirect3DDevice9::GetRenderTarget", &[dev, 1, out]),
+        resources::NOT_FOUND
     );
 }

@@ -2,7 +2,7 @@
   import { t } from "../lib/i18n.svelte";
   import { onMount, untrack } from "svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
-  import { prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
+  import { appearance, prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
   import { filterOverride, gameFilter, setGameFilter } from "../lib/upscaling.svelte";
   import { playback } from "../lib/playback";
   import { clampVolume } from "../lib/game-audio";
@@ -14,7 +14,7 @@
   import { pauser, runs } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { canReveal, reveal } from "../lib/reveal";
+  import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import { modal, onOverlayInput, region, shown, type Rect } from "../lib/overlay";
   import { screen, trackScreen, type GameLayout } from "../lib/screen.svelte";
   import { drawerEdgeInset, preferredDrawerSide, type DrawerSide } from "../lib/touch-layout";
@@ -23,6 +23,8 @@
   import FrameEditor from "../components/FrameEditor.svelte";
   import GamepadPanel from "../components/GamepadPanel.svelte";
   import TouchControls from "../components/TouchControls.svelte";
+  import QuickRadial from "../components/QuickRadial.svelte";
+  import RadialEditor from "../components/RadialEditor.svelte";
   import {
     clampAspect,
     clampZoom,
@@ -33,6 +35,7 @@
     rectToCustom,
   } from "../lib/custom-frame";
   import { gamepad } from "../lib/gamepad.svelte";
+  import { spatialNav } from "../lib/spatial-nav.svelte";
   import GuestDialogs, { type GuestDialogSet } from "../components/GuestDialogs.svelte";
   import GuestMenuSheet, { type GuestMenu } from "../components/GuestMenu.svelte";
   import {
@@ -57,9 +60,10 @@
 
   const game = $derived(library.get(gameId));
 
-  type View = "closed" | "menu" | "gamepad" | "confirm";
+  type View = "closed" | "menu" | "gamepad" | "radial" | "confirm";
   let view = $state<View>(untrack(() => runs.takePauseAfterReport(gameId)) ? "menu" : "closed");
   let gamepadPicking = $state(false);
+  let radialPicking = $state(false);
   let editingKeys = $state(false);
   let editingFrame = $state(false);
   const touchHidden = $derived(
@@ -115,6 +119,8 @@
     setup.muted = nextMuted;
     saveGameSetup(gameId, setup);
   }
+  const floating = $derived(appearance.cardMenu);
+  const floatingMenu = $derived(!phone && floating);
   let fps = $derived(prefs.showFps);
   let measuredFps = $state(0);
   type DamageRatios = [number | null, number | null];
@@ -388,6 +394,12 @@
       : undefined,
   );
 
+  // A low controller charge shows on the menu's controller entry. Asked
+  // each time the menu opens: no platform reports charge changes.
+  $effect(() => {
+    if (view === "menu") void gamepad.checkBattery();
+  });
+
   function openMenu(side?: DrawerSide) {
     drawerSide = side ?? preferredSide;
     textBar = false;
@@ -424,7 +436,7 @@
     else if (editingFrame) editingFrame = false;
     else if (forceAsk) forceAsk = false;
     else if (view === "confirm") view = "menu";
-    else if (view === "gamepad") view = "menu";
+    else if (view === "gamepad" || view === "radial") view = "menu";
     else if (view === "menu") view = "closed";
     else return false;
     return true;
@@ -436,6 +448,41 @@
     openMenu(edge);
     backHint = fromBack ? (edge ?? drawerSide) : null;
   }
+
+  function toggleHideControls() {
+    prefs.hideControls = !prefs.hideControls;
+    savePrefs();
+  }
+
+  /** Where the last screenshot went, or why it failed; `key` restarts the fade. */
+  let shotNotice = $state<{ text: string; key: number } | null>(null);
+  let shotSeq = 0;
+  let shooting = false;
+  /** Saves the game's frame, without the overlay, in its screenshot folder (Game files). */
+  async function takeScreenshot() {
+    if (shooting) return;
+    shooting = true;
+    let text: string;
+    try {
+      await call("game_screenshot", { gameId, title: game?.title ?? "" }, null);
+      text = t("截图已保存");
+      void call("haptic_tick", {}, null).catch(() => {});
+    } catch (error) {
+      text = `${t("截图失败")}: ${String(error)}`;
+    } finally {
+      shooting = false;
+    }
+    shotNotice = { text, key: ++shotSeq };
+  }
+
+  $effect(() => {
+    const notice = shotNotice;
+    if (!notice) return;
+    const timer = setTimeout(() => {
+      if (shotNotice === notice) shotNotice = null;
+    }, 2400);
+    return () => clearTimeout(timer);
+  });
 
   function openReport() {
     runs.pauseAfterReport = gameId;
@@ -485,7 +532,8 @@
 
   $effect(() => {
     if (!recallHint) return;
-    const timer = setTimeout(() => (recallHint = false), 2800);
+    // Two lines take longer to read than one.
+    const timer = setTimeout(() => (recallHint = false), 3600);
     return () => clearTimeout(timer);
   });
 
@@ -500,12 +548,17 @@
     }
     const stopPause = onHostEvent("pause", () => togglePause(false));
     const stopGamepadSys = onHostEvent<string>("gamepad_sys", (action) => {
-      if (action === "menu") togglePause(false);
-      else if (action === "kbd") openTextBar();
-      else if (action === "hide") {
-        prefs.hideControls = !prefs.hideControls;
-        savePrefs();
-      }
+      if (action === "menu") {
+        const opening = view === "closed" && !textBar && !editingKeys && !editingFrame && !forceAsk;
+        togglePause(false);
+        if (opening) spatialNav.enterPadMode();
+      } else if (action === "kbd") openTextBar();
+      else if (action === "hide") toggleHideControls();
+      else if (action === "shot") void takeScreenshot();
+    });
+    // Losing the last controller mid-play pauses, unless something is open.
+    const stopGamepadLost = onHostEvent("gamepad_lost", () => {
+      if (view === "closed" && !textBar && !editingKeys && !editingFrame) openMenu();
     });
     // A three-finger tap on the game asks for the keyboard.
     const stopKeyboard = onHostEvent("game_keyboard", () => openTextBar());
@@ -529,6 +582,7 @@
       if (titleBar) void call("set_title_bar", { title: null }, null).catch(() => {});
       stopPause();
       stopGamepadSys();
+      stopGamepadLost();
       stopKeyboard();
       stopDialogs();
       stopMenu();
@@ -620,8 +674,16 @@
    * Without a native game view (a browser preview) there is no game to close.
    */
   function quit() {
-    if (gameView) void runs.stop(gameId);
-    else nav.home();
+    if (gameView) {
+      void runs.stop(gameId);
+    } else {
+      // The mock scene has no game_finished event to restore library focus.
+      if (import.meta.env.DEV && preview && game) {
+        game.lastPlayed = Date.now();
+        library.focus = { afterPlay: gameId };
+      }
+      nav.home();
+    }
   }
 
   /**
@@ -652,7 +714,9 @@
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key !== "Escape" || event.isComposing) return;
-    if (dismissLayer()) event.preventDefault();
+    // The key picker registers its own Back handler above the pause panel.
+    const picking = (view === "gamepad" && gamepadPicking) || (view === "radial" && radialPicking);
+    if (picking ? nav.requestBack() : dismissLayer()) event.preventDefault();
   }
 
   function onTextKey(event: KeyboardEvent) {
@@ -741,6 +805,8 @@
       {#if view === "menu"}
         <div
           class="panel"
+          class:floatingMenu
+          class:drawer={phone && floating}
           class:pop={!phone}
           class:slide={phone}
           class:left={phone && drawerSide === "left"}
@@ -754,10 +820,16 @@
               <h2 id="pz-title" lang="ja">{game?.title ?? t("游戏")}</h2>
               <div class="sub">{t("本次")} {sessionMinutes} {t("分钟")}</div>
             </div>
-            {#if !phone}
-              <button class="primary" onclick={() => (view = "closed")}>{t("继续")}</button>
+            {#if !phone && !floatingMenu}
+              <button class="primary" data-pad-default onclick={() => (view = "closed")}>{t("继续")}</button>
             {/if}
           </div>
+
+          {#snippet lowBattery()}
+            {#if gamepad.lowBattery !== null}
+              <span class="low-battery" title={t("手柄电量低")}>{gamepad.lowBattery}%</span>
+            {/if}
+          {/snippet}
 
           {#snippet discSection()}
             <div class="disc-section">
@@ -788,7 +860,93 @@
             </div>
           {/snippet}
 
+          {#snippet shortcuts()}
+            <div class="action-grid">
+              {#if guestMenu && !guestMenu.popup}
+                <button class="atile" onclick={() => { view = "closed"; menuOpen = true; }}>
+                  <Icon name="menu" size={15} />
+                  <span>{t("游戏菜单")}</span>
+                </button>
+              {/if}
+              {#if gamepad.showInPauseMenu}
+                <button class="atile" aria-label={t("手柄按键")} onclick={() => (view = "gamepad")}>
+                  <Icon name="gamepad" size={15} />
+                  <span>{t(floating ? "手柄" : "手柄按键")}</span>
+                  {@render lowBattery()}
+                </button>
+              {/if}
+              <button class="atile" aria-label={t("快捷轮盘")} onclick={() => (view = "radial")}>
+                <Icon name="radial" size={15} />
+                <span>{t(floating ? "轮盘" : "快捷轮盘")}</span>
+              </button>
+              <button class="atile" onclick={() => void takeScreenshot()}>
+                <Icon name="camera" size={15} />
+                <span>{t("截图")}</span>
+              </button>
+              {#if phone}
+                <button class="atile" aria-label={t("调整画面比例")} onclick={openFrameEditor}>
+                  <Icon name="frame" size={15} />
+                  <span>{t(floating ? "比例" : "调整画面比例")}</span>
+                </button>
+                <button class="atile" aria-label={t("自定义键位")} onclick={openKeyEditor}>
+                  <Icon name="grid" size={15} />
+                  <span>{t(floating ? "键位" : "自定义键位")}</span>
+                </button>
+              {:else if canReveal() && game}
+                <button class="atile" disabled={game.offline !== null} onclick={() => game && reveal(game.path)}>
+                  <Icon name="folder" size={15} />
+                  <span>{t(revealLabel())}</span>
+                </button>
+              {/if}
+              <button class="atile" aria-label={t("输入文字")} onclick={openTextBar}>
+                <Icon name="keyboard" size={15} />
+                <span>{t(floating ? "输入" : "输入文字")}</span>
+              </button>
+              <button class="atile" aria-label={t("报告问题")} onclick={openReport}>
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 14V2.5M3.5 3h8.2l-1.7 3 1.7 3H3.5"></path></svg>
+                <span>{t(floating ? "报告" : "报告问题")}</span>
+              </button>
+            </div>
+          {/snippet}
+          {#snippet toggles()}
+            <div class="toggle-chips">
+              <button
+                type="button"
+                class="tchip"
+                class:on={touchMode === "trackpad"}
+                role="switch"
+                aria-checked={touchMode === "trackpad"}
+                onclick={() => { prefs.touchMode = touchMode === "trackpad" ? "direct" : "trackpad"; savePrefs(); }}
+              >{t("触控板模式")}</button>
+              <button
+                type="button"
+                class="tchip"
+                class:on={prefs.hideControls}
+                role="switch"
+                aria-checked={prefs.hideControls}
+                onclick={() => {
+                  const next = !prefs.hideControls;
+                  prefs.hideControls = next;
+                  pendingRecallHint = next;
+                  savePrefs();
+                }}
+              >{t("隐藏控件")}</button>
+              <button
+                type="button"
+                class="tchip"
+                class:on={fps}
+                role="switch"
+                aria-checked={fps}
+                onclick={() => { prefs.showFps = !fps; savePrefs(); }}
+              >{t("帧率显示")}</button>
+            </div>
+          {/snippet}
+
           <div class="middle">
+            {#if phone && floating}
+              {@render shortcuts()}
+              {@render toggles()}
+            {/if}
             {#if phone && installing && (discs.length > 0 || installing)}
               {@render discSection()}
               <div class="sep"></div>
@@ -838,6 +996,23 @@
                   </div>
                 </div>
               </div>
+              {#if gamepad.showInPauseMenu}
+                <!-- This game's controller preset; the default follows the controller and Settings. -->
+                <div class="prow">
+                  <span>{t("手柄预设")}</span>
+                  <select
+                    class="pselect"
+                    aria-label={t("手柄预设")}
+                    value={gamepad.config.gameProfiles[gameId] ?? ""}
+                    onchange={(e) => gamepad.setGameProfile(gameId, e.currentTarget.value || null)}
+                  >
+                    <option value="">{t("跟随全局")}</option>
+                    {#each gamepad.config.profiles as p (p.id)}
+                      <option value={p.id}>{p.builtin ? t(p.name) : p.name}</option>
+                    {/each}
+                  </select>
+                </div>
+              {/if}
               {#if phone}
                 <div class="prow">
                   <span>{t("键位方案")}</span>
@@ -856,37 +1031,7 @@
                     {/each}
                   </select>
                 </div>
-                <div class="toggle-chips">
-                  <button
-                    type="button"
-                    class="tchip"
-                    class:on={touchMode === "trackpad"}
-                    role="switch"
-                    aria-checked={touchMode === "trackpad"}
-                    onclick={() => { prefs.touchMode = touchMode === "trackpad" ? "direct" : "trackpad"; savePrefs(); }}
-                  >{t("触控板模式")}</button>
-                  <button
-                    type="button"
-                    class="tchip"
-                    class:on={prefs.hideControls}
-                    role="switch"
-                    aria-checked={prefs.hideControls}
-                    onclick={() => {
-                      const next = !prefs.hideControls;
-                      prefs.hideControls = next;
-                      pendingRecallHint = next;
-                      savePrefs();
-                    }}
-                  >{t("隐藏控件")}</button>
-                  <button
-                    type="button"
-                    class="tchip"
-                    class:on={fps}
-                    role="switch"
-                    aria-checked={fps}
-                    onclick={() => { prefs.showFps = !fps; savePrefs(); }}
-                  >{t("帧率显示")}</button>
-                </div>
+                {#if !floating}{@render toggles()}{/if}
               {:else}
                 <div class="prow">
                   <span>{t("帧率显示")}</span>
@@ -896,41 +1041,12 @@
             </div>
             <div class="sep"></div>
           {/if}
-          {#if phone}
-            {#if !installing && discs.length > 0}
+          {#if phone || floatingMenu}
+            {#if (phone && !installing && discs.length > 0) || (floatingMenu && (discs.length > 0 || installing))}
               {@render discSection()}
               <div class="sep"></div>
             {/if}
-            <div class="action-grid">
-              {#if guestMenu && !guestMenu.popup}
-                <button class="atile" onclick={() => { view = "closed"; menuOpen = true; }}>
-                  <Icon name="menu" size={15} />
-                  <span>{t("游戏菜单")}</span>
-                </button>
-              {/if}
-              {#if gamepad.showInPauseMenu}
-                <button class="atile" onclick={() => (view = "gamepad")}>
-                  <Icon name="gamepad" size={15} />
-                  <span>{t("手柄按键")}</span>
-                </button>
-              {/if}
-              <button class="atile" onclick={openFrameEditor}>
-                <Icon name="frame" size={15} />
-                <span>{t("调整画面比例")}</span>
-              </button>
-              <button class="atile" onclick={openKeyEditor}>
-                <Icon name="grid" size={15} />
-                <span>{t("自定义键位")}</span>
-              </button>
-              <button class="atile" onclick={openTextBar}>
-                <Icon name="keyboard" size={15} />
-                <span>{t("输入文字")}</span>
-              </button>
-              <button class="atile" onclick={openReport}>
-                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 14V2.5M3.5 3h8.2l-1.7 3 1.7 3H3.5"></path></svg>
-                <span>{t("报告问题")}</span>
-              </button>
-            </div>
+            {#if !phone || !floating}{@render shortcuts()}{/if}
           {:else}
             <div class="group">
               {#if guestMenu && !guestMenu.popup}
@@ -942,35 +1058,44 @@
               {#if gamepad.showInPauseMenu}
                 <button class="qrow" onclick={() => (view = "gamepad")}>
                   <span>{t("手柄按键…")}</span>
-                  <span class="end"><Icon name="gamepad" /></span>
+                  <span class="end">{@render lowBattery()}<Icon name="gamepad" /></span>
                 </button>
               {/if}
+              <button class="qrow" onclick={() => (view = "radial")}>
+                <span>{t("快捷轮盘…")}</span>
+                <span class="end"><Icon name="radial" /></span>
+              </button>
               <button class="qrow" onclick={openTextBar}>
                 <span>{t("输入文字…")}</span>
                 <span class="end"><Icon name="keyboard" /></span>
               </button>
+              <button class="qrow" onclick={() => void takeScreenshot()}>
+                <span>{t("截图")}</span>
+                <span class="end"><Icon name="camera" /></span>
+              </button>
               <button class="qrow" onclick={openReport}>{t("报告问题…")}</button>
               {#if canReveal() && game}
-                <button class="qrow" disabled={game.offline !== null} onclick={() => game && reveal(game.path)}>{t("在访达中显示")}</button>
+                <button class="qrow" disabled={game.offline !== null} onclick={() => game && reveal(game.path)}>{t(revealLabel())}</button>
               {/if}
             </div>
           {/if}
           </div>
           <div class="sep"></div>
-          {#if phone}
+          {#if phone || floatingMenu}
             <div class="foot-bar">
-              <button class="foot-exit" onclick={() => (view = "confirm")}>{t("退出游戏")}</button>
-              <button class="primary foot-resume" onclick={() => (view = "closed")}>{t("继续")}</button>
+              <button class="foot-exit" onclick={() => (view = "confirm")}><Icon name="exit" />{t("退出游戏")}</button>
+              <button class="primary foot-resume" data-pad-default onclick={() => (view = "closed")}>{t("继续")}</button>
             </div>
           {:else}
             <div class="group" style="padding-bottom: 10px">
-              <button class="qrow danger" onclick={() => (view = "confirm")}>{t("退出游戏")}</button>
+              <button class="qrow" onclick={() => (view = "confirm")}><Icon name="exit" />{t("退出游戏")}</button>
             </div>
           {/if}
         </div>
       {:else if view === "gamepad"}
         <div
-          class="panel gamepad"
+          class="panel gamepad controller"
+          class:drawer={phone && floating}
           class:pop={!phone}
           class:slide={phone}
           class:left={phone && drawerSide === "left"}
@@ -999,9 +1124,39 @@
             />
           </div>
         </div>
+      {:else if view === "radial"}
+        <div
+          class="panel gamepad radial"
+          class:drawer={phone && floating}
+          class:pop={!phone}
+          class:slide={phone}
+          class:left={phone && drawerSide === "left"}
+          style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pz-radial-title"
+        >
+          {#if !(phone && radialPicking)}
+            <div class="head gp-head">
+              <div class="gp-head-left">
+                {#if !radialPicking}
+                  <button type="button" class="quiet gp-back" onclick={() => (view = "menu")}>
+                    <Icon name="chevron-left" size={14} />{t("返回")}
+                  </button>
+                {/if}
+                <h2 id="pz-radial-title">{t("快捷轮盘")}</h2>
+              </div>
+              <button class="primary" onclick={() => (view = "closed")}>{t("继续")}</button>
+            </div>
+          {/if}
+          <div class="middle gp-body" class:gp-picking={radialPicking}>
+            <RadialEditor {gameId} onpickingchange={(v) => (radialPicking = v)} />
+          </div>
+        </div>
       {:else}
         <div
           class="panel confirm"
+          class:drawer={phone && floating}
           class:pop={!phone}
           class:slide={phone}
           class:left={phone && drawerSide === "left"}
@@ -1016,13 +1171,13 @@
           {#if phone}
             <div style="flex: 1"></div>
             <div style="display: flex; flex-direction: column; gap: 8px">
-              <button class="danger-btn" onclick={leave}>{t("退出")}</button>
-              <button class="secondary" onclick={() => (view = "menu")}>{t("取消")}</button>
+              <button class="secondary quit-action" onclick={leave}>{t("退出")}</button>
+              <button class="secondary" data-pad-default onclick={() => (view = "menu")}>{t("取消")}</button>
             </div>
           {:else}
             <div style="display: flex; gap: 8px; margin-top: 18px">
-              <button class="secondary" style="flex: 1" onclick={() => (view = "menu")}>{t("取消")}</button>
-              <button class="danger-btn" style="flex: 1" onclick={leave}>{t("退出")}</button>
+              <button class="secondary" data-pad-default style="flex: 1" onclick={() => (view = "menu")}>{t("取消")}</button>
+              <button class="secondary quit-action" style="flex: 1" onclick={leave}>{t("退出")}</button>
             </div>
           {/if}
         </div>
@@ -1082,6 +1237,27 @@
     </button>
   {/if}
 
+  {#if gameView}
+    <QuickRadial
+      {gameId}
+      layout={effectiveLayout}
+      blocked={view !== "closed" ||
+        textBar ||
+        editingKeys ||
+        editingFrame ||
+        loading ||
+        stopping ||
+        dialogSet.dialogs.length > 0 ||
+        Boolean(guestMenu && (menuOpen || guestMenu.popup))}
+      paused={view !== "closed"}
+      onmenu={() => openMenu()}
+      ontogglemenu={() => togglePause(false)}
+      onkeyboard={openTextBar}
+      onhide={toggleHideControls}
+      onscreenshot={() => void takeScreenshot()}
+    />
+  {/if}
+
   {#if guestMenu && (menuOpen || guestMenu.popup) && view === "closed"}
     <GuestMenuSheet menu={guestMenu} onclose={(cancelled) => {
       if (cancelled && menuOpen && !guestMenu?.popup) openMenu();
@@ -1135,8 +1311,16 @@
 
   {#if recallHint}
     <div class="recall-hint over fade" role="status" aria-live="polite" {@attach shown}>
-      {t(device.platform === "android" ? "使用返回手势或返回键可打开菜单" : "从屏幕左或右边缘向内滑可打开菜单")}
+      <span>{t(device.platform === "android" ? "使用返回手势或返回键可打开菜单" : "从屏幕左或右边缘向内滑可打开菜单")}</span>
+      <!-- With the controls gone, the radial is the way to their keys. -->
+      <span>{t("双指长按呼出快捷轮盘")}</span>
     </div>
+  {/if}
+
+  {#if shotNotice}
+    {#key shotNotice.key}
+      <div class="shot-notice over fade" role="status" aria-live="polite" {@attach shown}>{shotNotice.text}</div>
+    {/key}
   {/if}
 
   {#if backHint}
@@ -1242,7 +1426,7 @@
   }
   .f-int {
     width: 640px;
-    height: 480px;
+    height: 448px;
   }
   .f-stretch {
     width: 100%;
@@ -1460,11 +1644,11 @@
     transition: transform 0.15s ease;
   }
   .sw.on {
-    background: var(--accent);
+    background: var(--accent-fill);
   }
   .sw.on::after {
     transform: translateX(16px);
-    background: #fff;
+    background: var(--on-accent);
   }
   .ibtn {
     all: unset;
@@ -1562,6 +1746,13 @@
     margin-left: auto;
     color: var(--fg3);
     display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .low-battery {
+    color: var(--danger);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
   }
   .disc-section {
     padding: 8px 14px 10px;
@@ -1604,7 +1795,7 @@
     color: var(--fg);
   }
   .disc-chip.on {
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
     font-weight: 500;
   }
@@ -1673,7 +1864,7 @@
     background: var(--sel);
   }
   .disc-bar-btn.on {
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
     font-weight: 600;
   }
@@ -1728,12 +1919,6 @@
     color: var(--danger);
     font-size: 12px;
     max-width: calc(100% - 32px);
-  }
-  .qrow.danger {
-    color: var(--danger);
-  }
-  .qrow.danger:hover {
-    background: rgba(255, 139, 126, 0.1);
   }
   .sep {
     height: 1px;
@@ -1824,6 +2009,24 @@
     outline: 2px solid #8fb0f5;
     outline-offset: 2px;
   }
+  .shot-notice {
+    position: absolute;
+    left: 50%;
+    top: max(14px, var(--safe-top));
+    z-index: 30;
+    transform: translateX(-50%);
+    max-width: calc(100% - 32px);
+    padding: 7px 14px;
+    border-radius: 16px;
+    background: rgba(20, 20, 22, 0.78);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.92);
+    font-size: 12px;
+    text-align: center;
+    pointer-events: none;
+  }
   .recall-hint {
     position: absolute;
     left: 50%;
@@ -1831,7 +2034,12 @@
     transform: translateX(-50%);
     max-width: calc(100% - 32px);
     padding: 7px 14px;
-    border-radius: 999px;
+    border-radius: 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    text-align: center;
     background: rgba(20, 20, 22, 0.78);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
@@ -1916,7 +2124,11 @@
     --panel-w: 420px;
     max-height: none;
   }
+  .game:not(.phone) .panel.radial {
+    height: 448px;
+  }
   .panel.gamepad .gp-head {
+    flex: none;
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
@@ -1960,7 +2172,8 @@
   .gp-body {
     padding: 12px 14px 16px;
     overflow-y: auto;
-    flex: 1 1 0;
+    /* The desktop panel has a maximum height, but no fixed height. */
+    flex: 1 1 auto;
     min-height: 0;
   }
   .gp-body.gp-picking {
@@ -2004,7 +2217,7 @@
     background: var(--sel);
   }
   .tchip.on {
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
   }
   .action-grid {
@@ -2054,17 +2267,150 @@
     padding: 0 12px;
     border-radius: 21px;
     background: var(--field);
-    color: var(--danger);
+    color: var(--fg);
     font-size: 14px;
     font-weight: 500;
-    display: grid;
-    place-items: center;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
     white-space: nowrap;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }
   .foot-exit:active {
-    background: rgba(255, 139, 126, 0.14);
+    background: var(--sel);
+  }
+  :global([data-menu="cards"]) .panel:is(.confirm, .gamepad) {
+    border: none;
+    border-radius: 30px;
+    box-shadow: var(--shadow), 0 20px 52px #0003;
+    overflow: hidden;
+  }
+  :global([data-menu="cards"]) .panel.confirm .quit-action {
+    background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+    color: var(--danger);
+  }
+  :global([data-menu="cards"]) .panel.confirm .quit-action:hover { background: var(--danger-fill); color: white; }
+  :global([data-menu="cards"]) .game:not(.phone) .panel.radial {
+    width: min(520px, calc(100vw - 48px));
+  }
+  :global([data-menu="cards"]) .game:not(.phone) .panel.controller {
+    width: min(944px, calc(100vw - 48px));
+    height: min(740px, calc(100vh - 48px));
+    max-height: none;
+  }
+  :global([data-menu="cards"]) .game:not(.phone) .panel.gamepad .gp-head {
+    padding: 18px 24px 12px;
+    border-bottom: 0;
+  }
+  :global([data-menu="cards"]) .gp-head-left { gap: 14px; }
+  :global([data-menu="cards"]) .gp-back {
+    gap: 4px;
+    padding: 0 12px;
+    min-height: 34px;
+    background: var(--control-fill);
+    border-radius: 99px;
+  }
+  :global([data-menu="cards"]) .gp-back:hover { background: var(--sel); }
+  :global([data-menu="cards"]) .gp-body { container-type: inline-size; }
+  :global([data-menu="cards"]) .game:not(.phone) .gp-body:not(.gp-picking) { padding: 10px 24px 24px; }
+  :is(.floatingMenu, .drawer) .pselect { background: var(--control-fill); border: 0; border-radius: 99px; }
+
+  .game:not(.phone) .panel:not(.floatingMenu, .gamepad) { max-height: calc(100% - 32px); overflow-y: auto; }
+  .panel.floatingMenu {
+    /* Leave room inside the scroller for the primary button's shadow. */
+    width: min(528px, 100vw);
+    padding: 22px 24px;
+    max-height: 100vh;
+    overflow-y: auto;
+    scrollbar-width: none;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+    border-radius: 0;
+  }
+  .floatingMenu .head {
+    padding: 24px 28px 8px;
+    background: var(--panel);
+    border-radius: var(--panel-radius) var(--panel-radius) 0 0;
+  }
+  .floatingMenu h2 { font-size: 20px; overflow-wrap: anywhere; text-wrap: balance; }
+  .floatingMenu .middle { display: contents; }
+  .floatingMenu .sep { display: none; }
+  .floatingMenu .rows {
+    background: var(--panel);
+    box-shadow: 0 -2px var(--panel);
+    border-radius: 0 0 var(--panel-radius) var(--panel-radius);
+    padding: 0 28px 16px;
+  }
+  .floatingMenu .rows:has(~ .rows) { border-radius: 0; padding-bottom: 0; }
+  .floatingMenu .disc-section { background: var(--panel); margin-top: 14px; border-radius: 24px; }
+  :is(.floatingMenu, .drawer) .seg { background: var(--control-fill); padding: 4px; }
+  :is(.floatingMenu, .drawer) .seg, :is(.floatingMenu, .drawer) .seg button { border-radius: 99px; }
+  :is(.floatingMenu, .drawer) .atile, :is(.floatingMenu, .drawer) .tchip:not(.on) {
+    background: var(--control-fill);
+    color: var(--fg);
+  }
+  :is(.floatingMenu, .drawer) .atile:hover { background: var(--sel); }
+  :is(.floatingMenu, .drawer) .atile:active { background: var(--accent-fill); color: var(--on-accent); }
+  :is(.floatingMenu, .drawer) .atile :global(svg) { width: 18px; height: 18px; }
+  .floatingMenu .prow { min-height: 48px; }
+  .floatingMenu .foot-resume { flex: 2.4; }
+
+  .floatingMenu .slider:not(.muted) :is(.thumb, .rfill) { background: var(--accent); }
+  .floatingMenu .action-grid {
+    margin-block: 14px;
+    padding: 12px;
+    border-radius: var(--panel-radius);
+    background: var(--panel);
+    grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
+  }
+  .floatingMenu .atile {
+    height: auto;
+    min-height: 70px;
+    border-radius: 20px;
+    padding: 8px 4px;
+    white-space: normal;
+    text-align: center;
+    flex-direction: column;
+    overflow-wrap: anywhere;
+  }
+  .floatingMenu .foot-bar { padding: 0; gap: 14px; }
+  .floatingMenu .foot-exit { background: var(--panel); }
+  .floatingMenu .foot-exit:hover { background: var(--control-fill); }
+  .floatingMenu .foot-exit:active { background: var(--sel); }
+  .floatingMenu .foot-bar button { height: 52px; border-radius: 26px; }
+  /* On short desktop windows put shortcuts beside the settings card. */
+  @media (min-width: 600px) and (max-height: 630px) {
+    .panel.floatingMenu {
+      display: grid;
+      grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+      column-gap: 14px;
+      width: min(728px, 100vw);
+    }
+    .floatingMenu h2 { font-size: 18px; }
+    .floatingMenu .head { grid-column: 1; padding: 18px 20px 8px; border-radius: 28px 28px 0 0; }
+    .floatingMenu .rows { grid-column: 1; padding-inline: 20px; }
+    .floatingMenu .prow { min-height: 42px; flex-wrap: wrap; gap: 6px; }
+    .floatingMenu .action-grid {
+      grid-column: 2;
+      grid-row: 1 / 4;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-auto-rows: 1fr;
+      margin: 0;
+    }
+    .floatingMenu .atile:last-child:nth-child(odd) { grid-column: 1 / -1; flex-direction: row; }
+    .floatingMenu .disc-section, .floatingMenu .foot-bar { grid-column: 1 / -1; }
+    .floatingMenu .foot-bar { padding-top: 14px; }
+  }
+  @media (min-width: 600px) and (max-height: 465px) {
+    .panel.floatingMenu { padding-block: 12px 20px; }
+    .floatingMenu .head { padding-block: 12px 4px; }
+    .floatingMenu .rows { padding-bottom: 8px; }
+    .floatingMenu .prow { min-height: 38px; }
+    .floatingMenu .foot-bar { padding-top: 10px; }
+    .floatingMenu .foot-bar button { height: 44px; }
   }
   .foot-resume {
     flex: 1.5;
@@ -2240,6 +2586,87 @@
     .phone .disc-section {
       padding: 10px 20px;
     }
+  }
+  /* Keep the floating drawer clear of the camera on either swipe edge. */
+  .phone .panel.drawer {
+    --edge: max(var(--safe-right), var(--drawer-inset, 0px));
+    --space: 14px;
+    top: max(var(--space), var(--safe-top));
+    bottom: max(var(--space), var(--safe-bottom));
+    right: calc(var(--space) + var(--edge));
+    padding: 0;
+    width: min(380px, calc(100% - var(--edge) - var(--space) * 2));
+    border-radius: 34px;
+    box-shadow: 0 18px 52px #0004;
+    overflow: hidden;
+  }
+  .phone .panel.drawer.left {
+    --edge: max(var(--safe-left), var(--drawer-inset, 0px));
+    left: calc(var(--space) + var(--edge));
+    right: auto;
+  }
+  .phone .panel.drawer.confirm { padding: 24px 20px 16px; overflow-y: auto; }
+  .phone .panel.drawer.gamepad { width: min(420px, calc(100% - var(--edge) - var(--space) * 2)); }
+  .phone .drawer .head { padding: 18px 20px 10px; border: 0; }
+  .phone .drawer .title { flex-direction: column; align-items: stretch; gap: 2px; }
+  .phone .drawer .title h2 { flex: auto; font-size: 17px; }
+  .phone .drawer .action-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    padding: 4px 16px;
+    gap: 8px;
+  }
+  .phone .drawer .action-grid:has(.atile:nth-child(6):last-child) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .phone .drawer .atile {
+    flex-direction: column;
+    height: auto;
+    min-height: 64px;
+    border-radius: 20px;
+    gap: 6px;
+    padding: 6px 3px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+  .phone .drawer .atile:nth-child(7):last-child { grid-column: span 2; }
+  .phone .drawer .toggle-chips { padding: 8px 16px 12px; }
+  .phone .drawer .tchip {
+    min-height: 40px;
+    height: auto;
+    padding-block: 6px;
+    border-radius: 20px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .phone .drawer .rows { padding-inline: 16px; }
+  .phone .drawer .prow { min-height: 46px; gap: 6px; flex-wrap: wrap; }
+  .phone .drawer .seg { max-width: 100%; flex-wrap: wrap; }
+  .phone .drawer .seg button { border-radius: 99px; }
+  .phone .drawer .sep { display: none; }
+  .phone .drawer .foot-bar {
+    flex: none;
+    padding: 8px;
+    margin: 4px 10px 10px;
+    border-radius: 99px;
+    box-shadow: var(--shadow);
+  }
+  .phone .drawer .foot-exit { background: var(--control-fill); }
+  .phone .drawer .foot-bar button { min-height: 46px; border-radius: 99px; }
+  .phone .drawer .foot-resume { box-shadow: var(--button-shadow); }
+  @media (max-height: 450px) {
+    .phone .drawer .head { padding-block: 10px 6px; }
+    .phone .drawer .title { flex-direction: row; align-items: baseline; gap: 8px; }
+    .phone .drawer .atile { min-height: 54px; border-radius: 16px; }
+    .phone .drawer .toggle-chips { padding-block: 6px; }
+    .phone .drawer .tchip { min-height: 36px; }
+    .phone .drawer .foot-bar { padding: 6px; margin-block: 4px 8px; }
+  }
+  @media (max-height: 380px) {
+    .phone .panel.drawer { --space: 6px; }
+    .phone .drawer .head { padding-block: 8px; }
+    .phone .drawer .atile { min-height: 52px; }
+    .phone .drawer .foot-bar { margin-bottom: 4px; padding: 4px; }
   }
   .phone .fps {
     top: 10px;

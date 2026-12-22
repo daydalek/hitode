@@ -15,6 +15,68 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
+/// Original pixel edges, before clipping either image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct BlitMapping {
+    pub source: [i32; 4],
+    pub destination: [i32; 4],
+}
+impl BlitMapping {
+    pub fn between(source: Rect, destination: Rect) -> Self {
+        let edges = |r: Rect| {
+            [
+                r.x as i32,
+                r.y as i32,
+                (r.x + r.w) as i32,
+                (r.y + r.h) as i32,
+            ]
+        };
+        Self {
+            source: edges(source),
+            destination: edges(destination),
+        }
+    }
+
+    /// Map destination pixel coordinates to source texels for both rendering
+    /// and consumers tracking which texels a subregion will read.
+    pub fn sampling(self, filter: Filter, extent: [u32; 2]) -> ([f64; 2], [f64; 2]) {
+        let axis = |i: usize| {
+            let s = f64::from(self.source[i]);
+            let d = f64::from(self.destination[i]);
+            let src = f64::from(self.source[i + 2]) - s;
+            let dst = f64::from(self.destination[i + 2]) - d;
+            let (origin, step) = if filter == Filter::Linear && dst > src {
+                if src == 1. {
+                    (s + 0.5, 0.)
+                } else {
+                    // Preserve the measured phase only on a full image axis.
+                    // Every crop spans the centres of its first and last texels.
+                    let step = (src - 1.) / (dst - 1.);
+                    let full = s == 0. && src == f64::from(extent[i]);
+                    (if full { s } else { s + (1. - step) * 0.5 }, step)
+                }
+            } else {
+                (s, src / dst)
+            };
+            (step, origin - d * step)
+        };
+        let (sx, ox) = axis(0);
+        let (sy, oy) = axis(1);
+        ([sx, sy], [ox, oy])
+    }
+
+    fn uv(self, image: &Image, region: Rect, filter: Filter) -> [f32; 4] {
+        let (scale, offset) = self.sampling(filter, [image.width(), image.height()]);
+        let axis = |i: usize, start: u32, length: u32, total: u32| {
+            let at = |x| ((offset[i] + f64::from(x) * scale[i]) / f64::from(total)) as f32;
+            (at(start), at(start + length))
+        };
+        let (u0, u1) = axis(0, region.x, region.w, image.width());
+        let (v0, v1) = axis(1, region.y, region.h, image.height());
+        [u0, v0, u1, v1]
+    }
+}
+
 const MAX_UPLOAD: usize = 16 << 20;
 const MAX_READBACKS: usize = 8;
 const CONSTANT_SIZE: usize = std::mem::size_of::<gpu::ConstantBlock>();
@@ -259,11 +321,15 @@ pub(super) enum WorkerItem {
     Blit {
         facade: u64,
         source: Image,
-        rectangle: Rect,
+        mapping: BlitMapping,
         destination: Image,
         region: Rect,
         filter: Filter,
         clip: Option<Rect>,
+    },
+    CopyFront {
+        swap: Arc<backing::Swap>,
+        destination: adv_gpu::Image,
     },
     Copy {
         facade: u64,
@@ -289,6 +355,7 @@ pub(super) enum WorkerItem {
     DiscardDepth(Depth),
     PresentSwap {
         image: Image,
+        base_video: Option<(u32, u32)>,
         damage: Region,
         serial: u64,
         video: Arc<[crate::frame::VideoPlane]>,
@@ -583,18 +650,19 @@ impl WorkerHandle {
         Ok(())
     }
 
-    pub(super) fn admit_present(&self, nonblocking: bool) -> Result<(), Error> {
+    pub(super) fn admit_present(&self, nonblocking: bool, limit: usize) -> Result<(), Error> {
+        let limit = limit.clamp(1, MAX_IN_FLIGHT_FRAMES);
         if self.shared.owner_closed.load(Ordering::Acquire) {
             return Err(Error::Device("GPU owner stopped".into()));
         }
-        if self.shared.in_flight_frames.load(Ordering::Acquire) < MAX_IN_FLIGHT_FRAMES {
+        if self.shared.in_flight_frames.load(Ordering::Acquire) < limit {
             return Ok(());
         }
         self.flush_batch();
         if self.shared.owner_closed.load(Ordering::Acquire) {
             return Err(Error::Device("GPU owner stopped".into()));
         }
-        if self.shared.in_flight_frames.load(Ordering::Acquire) < MAX_IN_FLIGHT_FRAMES {
+        if self.shared.in_flight_frames.load(Ordering::Acquire) < limit {
             return Ok(());
         }
         if nonblocking {
@@ -607,7 +675,7 @@ impl WorkerHandle {
         q.space_waiters += 1;
         while !q.closed
             && !self.shared.owner_closed.load(Ordering::Acquire)
-            && self.shared.in_flight_frames.load(Ordering::Acquire) >= MAX_IN_FLIGHT_FRAMES
+            && self.shared.in_flight_frames.load(Ordering::Acquire) >= limit
         {
             q = self.shared.space_cv.wait(q).unwrap();
         }
@@ -775,7 +843,7 @@ struct CachedPsUniform {
 struct WorkerState {
     device: adv_gpu::Device,
     stream: Producer,
-    target: Option<(ImageId, Option<Depth>)>,
+    target: Option<(smallvec::SmallVec<[ImageId; 1]>, Option<Depth>)>,
     /// Looked up several times per command, so it uses a fast hasher.
     facades: rustc_hash::FxHashMap<u64, FacadeState>,
     shared: Arc<WorkerShared>,
@@ -1071,7 +1139,7 @@ impl WorkerState {
             WorkerItem::Blit {
                 facade,
                 source,
-                rectangle,
+                mapping,
                 destination,
                 region,
                 filter,
@@ -1080,16 +1148,11 @@ impl WorkerState {
                 if self.facade_failure(facade).is_some() {
                     return Ok(());
                 }
-                self.blit_validated(
-                    facade,
-                    &source,
-                    rectangle,
-                    &destination,
-                    region,
-                    filter,
-                    clip,
-                )
-                .map_err(|error| (facade, error))?;
+                self.blit_validated(facade, &source, mapping, &destination, region, filter, clip)
+                    .map_err(|error| (facade, error))?;
+            }
+            WorkerItem::CopyFront { swap, destination } => {
+                self.stream.push(Command::CopyFront { swap, destination });
             }
             WorkerItem::Copy {
                 facade,
@@ -1117,7 +1180,7 @@ impl WorkerState {
                     }
                     return Ok(());
                 }
-                let row = upload_row_bytes(&image, rectangle);
+                let row = image_row_bytes(&image, rectangle);
                 let src = bytes.as_slice();
                 let ring_bytes = self.stream.bytes(row * rectangle.h, 256, |out| {
                     if pitch == row && src.len() >= (row * rectangle.h) as usize {
@@ -1163,6 +1226,7 @@ impl WorkerState {
             }
             WorkerItem::PresentSwap {
                 image,
+                base_video,
                 damage,
                 serial,
                 video,
@@ -1172,6 +1236,7 @@ impl WorkerState {
                 // so the unbounded stream cannot accumulate frames ahead of display.
                 self.stream.push(Command::PresentSwap {
                     image,
+                    base_video,
                     damage,
                     serial,
                     video,
@@ -1226,7 +1291,7 @@ impl WorkerState {
                         self.blit_validated(
                             facade,
                             &source,
-                            area,
+                            BlitMapping::between(area, area),
                             &destination,
                             area,
                             Filter::Nearest,
@@ -1311,16 +1376,22 @@ impl WorkerState {
     }
 
     fn select(&mut self, _facade: u64, target: &Target) {
-        let same = self.target.as_ref().is_some_and(|(image, depth)| {
-            *image == target.image.id()
+        let same = self.target.as_ref().is_some_and(|(images, depth)| {
+            images.len() == 1 + target.extra_colors().len()
+                && images
+                    .iter()
+                    .zip(target.colors())
+                    .all(|(a, b)| *a == b.id())
                 && super::resources::same_depth(depth.as_ref(), target.depth.as_ref())
         });
         if !same {
+            let colors: super::stream::Colors = target.colors().cloned().collect();
+            let ids: smallvec::SmallVec<[ImageId; 1]> = colors.iter().map(Image::id).collect();
             self.stream.push(Command::Target {
-                colors: smallvec::smallvec![target.image.clone()],
+                colors,
                 depth: target.depth.clone(),
             });
-            self.target = Some((target.image.id(), target.depth.clone()));
+            self.target = Some((ids, target.depth.clone()));
         }
     }
 
@@ -1364,7 +1435,13 @@ impl WorkerState {
                 lod_max: if spec.mip.is_some() {
                     u16::MAX
                 } else {
-                    (spec.first_level.min(255) * 256) as u16
+                    // Metal and Vulkan clamp implicit LOD to [lod_min, lod_max]
+                    // before choosing min vs mag filter. Clamping lod_max to 0
+                    // forces LOD <= 0 and always selects magFilter even when
+                    // minifying. With nearest mip filtering, +0.25 (64/256)
+                    // stays strictly below the 0.5 mip transition while letting
+                    // positive LOD select minFilter on the pinned mip level.
+                    (spec.first_level.min(255) * 256) as u16 + 64
                 },
                 anisotropy: 1,
                 compare: None,
@@ -1390,7 +1467,8 @@ impl WorkerState {
             return Ok(());
         }
         self.select(facade, target);
-        let colors = [color_format(&target.image)];
+        let colors: smallvec::SmallVec<[adv_gpu::Format; 1]> =
+            target.colors().map(color_format).collect();
         let depth = target
             .depth
             .as_ref()
@@ -1556,7 +1634,8 @@ impl WorkerState {
             .depth
             .as_ref()
             .map(|d| backing::depth_format(d.format()));
-        let colors = [color_format(&target.image)];
+        let colors: smallvec::SmallVec<[adv_gpu::Format; 1]> =
+            target.colors().map(color_format).collect();
         let pipelines = &mut self.facades.get_mut(&facade).unwrap().pipelines;
         let pipeline =
             pipelines.programmable(&self.device, draw, state, &colors, depth, &sampling)?;
@@ -1789,40 +1868,13 @@ impl WorkerState {
         &mut self,
         facade: u64,
         source: &Image,
-        rectangle: Rect,
+        mapping: BlitMapping,
         destination: &Image,
         region: Rect,
         filter: Filter,
         clip: Option<Rect>,
     ) -> Result<(), Error> {
-        let coordinates = |src: u32, dst: u32| {
-            if filter == Filter::Nearest || dst <= src {
-                (0., 1.)
-            } else if src == 1 {
-                (0.5, 0.5)
-            } else {
-                (
-                    0.,
-                    dst as f32 * (src - 1) as f32 / (src as f32 * (dst - 1) as f32),
-                )
-            }
-        };
-        let (u0, u1) = if rectangle.w == region.w {
-            (
-                rectangle.x as f32 / source.width() as f32,
-                (rectangle.x + rectangle.w) as f32 / source.width() as f32,
-            )
-        } else {
-            coordinates(rectangle.w, region.w)
-        };
-        let (v0, v1) = if rectangle.h == region.h {
-            (
-                rectangle.y as f32 / source.height() as f32,
-                (rectangle.y + rectangle.h) as f32 / source.height() as f32,
-            )
-        } else {
-            coordinates(rectangle.h, region.h)
-        };
+        let [u0, v0, u1, v1] = mapping.uv(source, region, filter);
         let x0 = region.x as f32 * 2. / destination.width() as f32 - 1.;
         let x1 = (region.x + region.w) as f32 * 2. / destination.width() as f32 - 1.;
         let y0 = 1. - region.y as f32 * 2. / destination.height() as f32;
@@ -1842,6 +1894,7 @@ impl WorkerState {
         ];
         let target = Target {
             image: destination.clone(),
+            extra_colors: None,
             depth: None,
         };
         let mut state = DrawState::new(destination.width(), destination.height());
@@ -1899,7 +1952,8 @@ impl WorkerState {
             at: (region.x, region.y),
         });
         if let Some(f) = self.facades.get_mut(&facade) {
-            f.stats.image_copy_bytes += u64::from(rectangle.w) * u64::from(rectangle.h) * 4;
+            f.stats.image_copy_bytes +=
+                u64::from(image_row_bytes(source, rectangle)) * u64::from(rectangle.h);
         }
     }
 
@@ -1910,15 +1964,11 @@ impl WorkerState {
         pitch: u32,
         source: super::stream::UploadSource,
     ) {
-        let mip = match &image.storage {
-            Storage::Fixed { level, .. } => level.unwrap_or(0),
-            Storage::Swap(_) => 0,
-        };
         self.stream.push(Command::Upload {
             source,
             pitch,
             image: image.clone(),
-            mip,
+            mip: image.base_mip(),
             rect: adv_gpu::Rect {
                 x: rectangle.x,
                 y: rectangle.y,
@@ -1964,9 +2014,15 @@ impl WorkerState {
                 alpha: image.alpha_mode(),
             };
             for &area in regions {
-                if let Err(error) =
-                    self.blit_validated(facade, image, area, &scratch, area, Filter::Nearest, None)
-                {
+                if let Err(error) = self.blit_validated(
+                    facade,
+                    image,
+                    BlitMapping::between(area, area),
+                    &scratch,
+                    area,
+                    Filter::Nearest,
+                    None,
+                ) {
                     transfer.finish(Err(error));
                     return;
                 }
@@ -2022,18 +2078,15 @@ impl WorkerState {
     }
 }
 
-fn upload_row_bytes(image: &Image, r: Rect) -> u32 {
-    let bpp = match &image.storage {
-        Storage::Fixed { image, .. } => match image.desc().format {
-            adv_gpu::Format::R8Unorm => 1,
-            adv_gpu::Format::B5g6r5Unorm
-            | adv_gpu::Format::Bgr5a1Unorm
-            | adv_gpu::Format::Bgra4Unorm
-            | adv_gpu::Format::Abgr4Unorm => 2,
-            adv_gpu::Format::Bgra8Unorm => 4,
-            _ => unreachable!("executor image format"),
-        },
-        Storage::Swap(_) => 4,
+fn image_row_bytes(image: &Image, r: Rect) -> u32 {
+    let bpp = match color_format(image) {
+        adv_gpu::Format::R8Unorm => 1,
+        adv_gpu::Format::B5g6r5Unorm
+        | adv_gpu::Format::Bgr5a1Unorm
+        | adv_gpu::Format::Bgra4Unorm
+        | adv_gpu::Format::Abgr4Unorm => 2,
+        adv_gpu::Format::Bgra8Unorm | adv_gpu::Format::Rgba8Unorm => 4,
+        _ => unreachable!("executor image format"),
     };
     r.w * bpp
 }
@@ -2249,7 +2302,7 @@ impl Gpu {
         {
             return Err(invalid("invalid vertex data or upload size"));
         }
-        if image.is_some_and(|image| image.shares_storage(&target.image)) {
+        if image.is_some_and(|image| target.colors().any(|c| image.shares_storage(c))) {
             return Err(invalid("render target cannot sample itself"));
         }
         normalize(target, &mut state);
@@ -2427,7 +2480,7 @@ impl Gpu {
             if binding
                 .image
                 .as_ref()
-                .is_some_and(|image| image.shares_storage(&target.image))
+                .is_some_and(|image| target.colors().any(|c| image.shares_storage(c)))
             {
                 return Err(invalid("render target cannot sample itself"));
             }
@@ -2491,31 +2544,86 @@ impl Gpu {
             {
                 self.enqueue_copy(source, rectangle, destination, region)
             } else {
-                self.enqueue_blit(source, rectangle, destination, region, Filter::Nearest)
+                self.enqueue_blit(
+                    source,
+                    BlitMapping::between(rectangle, region),
+                    destination,
+                    region,
+                    Filter::Nearest,
+                )
             };
         }
-        if rectangle != whole(source) || filter != Filter::Linear {
-            return Err(Error::Unavailable(
-                "scaled blits require full-source LINEAR filtering".into(),
-            ));
-        }
-        self.enqueue_blit(source, rectangle, destination, region, filter)
+        self.enqueue_blit(
+            source,
+            BlitMapping::between(rectangle, region),
+            destination,
+            region,
+            filter,
+        )
+    }
+
+    /// The swap's last publication is distinct from the writable image.
+    /// Resolve it in queue order, before the next Present can recycle it.
+    pub(crate) fn snapshot_front(&mut self, image: &mut Image) -> Result<(), Error> {
+        let Storage::Swap(swap) = &image.storage else {
+            return Ok(());
+        };
+        self.check()?;
+        self.execution.worker.admit_cmd(0, self.wake.get())?;
+        use adv_gpu::resource::Usage;
+        let destination = self
+            .device
+            .create_image(&backing::image_desc(
+                swap.size,
+                backing::swap_format(),
+                Usage::COPY_DST | Usage::COPY_SRC | Usage::SAMPLED,
+            ))
+            .map_err(gpu_error)?;
+        self.execution.worker.push(
+            WorkerItem::CopyFront {
+                swap: swap.clone(),
+                destination: destination.clone(),
+            },
+            0,
+        );
+        *image = Image {
+            alpha: image.alpha,
+            ..Image::from_native(destination)
+        };
+        Ok(())
     }
 
     /// Copy an output image to a different extent with point sampling.
     pub fn point_copy(&mut self, source: &Image, destination: &Image) -> Result<(), Error> {
-        let (input, output) = (whole(source), whole(destination));
-        if (input.w, input.h) == (output.w, output.h) {
-            self.blit(source, input, destination, output, Filter::Nearest)
-        } else {
-            self.enqueue_blit(source, input, destination, output, Filter::Nearest)
+        self.blit(
+            source,
+            whole(source),
+            destination,
+            whole(destination),
+            Filter::Nearest,
+        )
+    }
+
+    /// Only the visible region is written. Sampling retains the original mapping.
+    pub fn blit_mapped(
+        &mut self,
+        source: &Image,
+        mapping: BlitMapping,
+        destination: &Image,
+        region: Rect,
+        filter: Filter,
+    ) -> Result<(), Error> {
+        rectangle_in(destination, region)?;
+        if source.shares_storage(destination) {
+            return Err(invalid("image cannot blit onto itself"));
         }
+        self.enqueue_blit(source, mapping, destination, region, filter)
     }
 
     fn enqueue_blit(
         &mut self,
         source: &Image,
-        rectangle: Rect,
+        mapping: BlitMapping,
         destination: &Image,
         region: Rect,
         filter: Filter,
@@ -2527,7 +2635,7 @@ impl Gpu {
             WorkerItem::Blit {
                 facade: self.facade_id,
                 source: source.clone(),
-                rectangle,
+                mapping,
                 destination: destination.clone(),
                 region,
                 filter,
@@ -2572,7 +2680,13 @@ impl Gpu {
             if !(color_blit(source) && color_blit(destination)) {
                 return Err(invalid("copy formats differ"));
             }
-            return self.enqueue_blit(source, rectangle, destination, region, Filter::Nearest);
+            return self.enqueue_blit(
+                source,
+                BlitMapping::between(rectangle, region),
+                destination,
+                region,
+                Filter::Nearest,
+            );
         }
         self.enqueue_copy(source, rectangle, destination, region)
     }
@@ -2598,6 +2712,10 @@ impl Gpu {
         );
         Ok(())
     }
+    /// Source size of video already drawn into the next swap image.
+    pub fn set_base_video(&mut self, size: Option<(u32, u32)>) {
+        self.base_video = size;
+    }
     pub fn present(
         &mut self,
         image: &Image,
@@ -2610,7 +2728,9 @@ impl Gpu {
         self.stream.0.borrow().admit()?;
         self.check()?;
         if !self.wake.get() {
-            self.execution.worker.admit_present(false)?;
+            self.execution
+                .worker
+                .admit_present(false, MAX_IN_FLIGHT_FRAMES)?;
         }
         self.present_admitted(image, damage, serial, video, windows);
         Ok(())
@@ -2618,17 +2738,20 @@ impl Gpu {
 
     /// Check the shared present queue without waiting on its condition variable.
     pub fn try_admit_present(&self) -> Result<(), Error> {
-        #[cfg(feature = "test-support")]
-        self.stream.0.borrow().admit()?;
-        self.check()?;
-        self.execution.worker.admit_present(true)
+        self.admit_present_with_limit(u32::MAX, true)
+    }
+
+    /// Override admission across a transaction that borrows the GPU in stages.
+    /// Restore the returned policy before returning control to the caller.
+    pub fn replace_nonblocking_admission(&self, enabled: bool) -> bool {
+        self.wake.replace(enabled)
     }
 
     /// Apply nonblocking worker admission for a presentation transaction.
     pub fn with_nonblocking_admission<T>(&mut self, submit: impl FnOnce(&mut Self) -> T) -> T {
-        let wake = self.wake.replace(true);
+        let wake = self.replace_nonblocking_admission(true);
         let result = submit(self);
-        self.wake.set(wake);
+        self.replace_nonblocking_admission(wake);
         result
     }
 
@@ -2642,6 +2765,7 @@ impl Gpu {
     ) {
         self.execution.worker.push_present(WorkerItem::PresentSwap {
             image: image.clone(),
+            base_video: self.base_video.take(),
             damage,
             serial,
             video,
@@ -3444,6 +3568,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         let destination = make_image(&gpu);
         let target = Target {
             image: source.clone(),
+            extra_colors: None,
             depth: None,
         };
         let mut instanced = ProgrammableDraw {
@@ -3480,6 +3605,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         gpu.clear(
             &Target {
                 image: source.clone(),
+                extra_colors: None,
                 depth: Some(depth.clone()),
             },
             None,
@@ -3507,6 +3633,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         let image = make_image(&gpu);
         let target = Target {
             image: image.clone(),
+            extra_colors: None,
             depth: None,
         };
         gpu.clear(&target, Some([0., 1., 0., 1.]), None).unwrap();
@@ -3539,6 +3666,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         gpu.clear(
             &Target {
                 image: first.clone(),
+                extra_colors: None,
                 depth: None,
             },
             Some([1., 0., 0., 1.]),
@@ -3819,11 +3947,18 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         // verify admit_present returns Error::Busy without blocking, and wake signals on drain.
         let wake = Arc::new(adv_sync::WakeEvent::new().unwrap());
         gpu.set_wake(Some(wake.clone()));
-        gpu.execution
-            .worker
-            .shared
-            .in_flight_frames
-            .store(MAX_IN_FLIGHT_FRAMES, Ordering::Release);
+        let frames = &gpu.execution.worker.shared.in_flight_frames;
+        frames.store(1, Ordering::Release);
+        assert!(matches!(
+            gpu.admit_present_with_limit(1, false),
+            Err(Error::Busy)
+        ));
+        gpu.admit_present_with_limit(2, false).unwrap();
+        frames.store(MAX_IN_FLIGHT_FRAMES, Ordering::Release);
+        assert!(matches!(
+            gpu.admit_present_with_limit(30, true),
+            Err(Error::Busy)
+        ));
         assert!(matches!(gpu.admit_present(), Err(Error::Busy)));
         gpu.execution
             .worker
@@ -4186,7 +4321,9 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             MAX_IN_FLIGHT_FRAMES
         );
         assert!(matches!(
-            gpu.execution.worker.admit_present(true),
+            gpu.execution
+                .worker
+                .admit_present(true, MAX_IN_FLIGHT_FRAMES),
             Err(Error::Busy)
         ));
 
@@ -4195,7 +4332,10 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         release_tx.send(()).unwrap();
         assert!(wake.wait(Some(std::time::Duration::from_secs(10))).unwrap());
         assert_ne!(wake.generation(), gen_before);
-        gpu.execution.worker.admit_present(true).unwrap();
+        gpu.execution
+            .worker
+            .admit_present(true, MAX_IN_FLIGHT_FRAMES)
+            .unwrap();
 
         for _ in 1..MAX_IN_FLIGHT_FRAMES {
             release_tx.send(()).unwrap();
@@ -4263,6 +4403,122 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
                 .uniform_reuses
                 .load(Ordering::Relaxed),
             5
+        );
+    }
+
+    // spec: GFX-SAMPLER-1
+    #[test]
+    fn unmipped_sampler_uses_min_filter_on_minification_and_mag_filter_on_magnification() {
+        let Some(mut gpu) = executor() else { return };
+        // 4x4 texture with 2 mip levels:
+        // - level 0: alternating black/white vertical columns
+        // - level 1 (2x2): solid red (BGRA = 0, 0, 255, 255) to detect accidental mip selection
+        let image = gpu.image_levels(4, 4, 2).unwrap();
+        let mut level0 = Vec::with_capacity(4 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..4 {
+                let c = if x % 2 == 0 { 0u8 } else { 255u8 };
+                level0.extend_from_slice(&[c, c, c, 255]);
+            }
+        }
+        gpu.upload(
+            &image,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+            16,
+            &level0,
+        )
+        .unwrap();
+        let mip1 = image.mip_level(1).unwrap();
+        let level1: Vec<u8> = [0u8, 0, 255, 255].repeat(4);
+        gpu.upload(
+            &mip1,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2,
+            },
+            8,
+            &level1,
+        )
+        .unwrap();
+
+        let sampler = gpu::Sampler {
+            min: Filter::Linear,
+            mag: Filter::Nearest,
+            mip: None,
+            first_level: 0,
+            u: gpu::Address::Clamp,
+            v: gpu::Address::Clamp,
+            border_color: 0,
+        };
+
+        // Minification (4x4 -> 2x2): pixel (0, 0) samples u=0.25 (halfway between
+        // black texel 0 and white texel 1) and must use min=Linear on mip 0 (~128 gray),
+        // neither Nearest (0 or 255) nor mip 1 (red).
+        let min_target = gpu.target(2, 2, false).unwrap();
+        let mut min_state = DrawState::new(2, 2);
+        min_state.texture_op = gpu::TextureOp::Texture;
+        min_state.alpha_texture_op = gpu::TextureOp::Texture;
+        min_state.sampler = sampler;
+        gpu.draw(&min_target, &quad([1.; 4]), Some(&image), min_state)
+            .unwrap();
+        let min_px = read(&mut gpu, &min_target.image);
+        assert!(
+            (110..=145).contains(&min_px[0])
+                && (110..=145).contains(&min_px[1])
+                && (110..=145).contains(&min_px[2]),
+            "minified draw with min=Linear, mag=Nearest, mip=None must linearly filter mip 0, got BGRA {:?}",
+            &min_px[..4]
+        );
+
+        // Magnification (4x4 -> 8x8): pixel (1, 0) samples u=0.1875 (25% from black
+        // texel 0 toward white texel 1) and must use mag=Nearest on mip 0 (pure black).
+        let mag_target = gpu.target(8, 8, false).unwrap();
+        let mut mag_state = DrawState::new(8, 8);
+        mag_state.texture_op = gpu::TextureOp::Texture;
+        mag_state.alpha_texture_op = gpu::TextureOp::Texture;
+        mag_state.sampler = sampler;
+        gpu.draw(&mag_target, &quad([1.; 4]), Some(&image), mag_state)
+            .unwrap();
+        let mag_px = read(&mut gpu, &mag_target.image);
+        assert_eq!(
+            &mag_px[4..8],
+            &[0, 0, 0, 255],
+            "magnified draw with min=Linear, mag=Nearest, mip=None must use Nearest"
+        );
+
+        // Reverse pair (min=Nearest, mag=Linear, mip=None): minification must stay
+        // point-sampled on mip 0 (0 or 255, not mip 1 red) while magnification blends.
+        let reverse = gpu::Sampler {
+            min: Filter::Nearest,
+            mag: Filter::Linear,
+            ..sampler
+        };
+        min_state.sampler = reverse;
+        gpu.draw(&min_target, &quad([1.; 4]), Some(&image), min_state)
+            .unwrap();
+        let rev_min_px = read(&mut gpu, &min_target.image);
+        assert!(
+            rev_min_px[..4] == [0, 0, 0, 255] || rev_min_px[..4] == [255, 255, 255, 255],
+            "minified draw with min=Nearest, mag=Linear, mip=None must use Nearest on mip 0, got BGRA {:?}",
+            &rev_min_px[..4]
+        );
+        mag_state.sampler = reverse;
+        gpu.draw(&mag_target, &quad([1.; 4]), Some(&image), mag_state)
+            .unwrap();
+        let rev_mag_px = read(&mut gpu, &mag_target.image);
+        assert!(
+            (45..=85).contains(&rev_mag_px[4])
+                && (45..=85).contains(&rev_mag_px[5])
+                && (45..=85).contains(&rev_mag_px[6]),
+            "magnified draw with min=Nearest, mag=Linear, mip=None must linearly filter mip 0, got BGRA {:?}",
+            &rev_mag_px[4..8]
         );
     }
 }

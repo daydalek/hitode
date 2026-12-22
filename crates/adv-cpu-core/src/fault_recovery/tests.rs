@@ -23,6 +23,13 @@ unsafe extern "C" {
     fn adv_posix_fault_pc(context: *const c_void) -> usize;
     fn adv_posix_fault_set_pc(context: *mut c_void, pc: usize);
     fn adv_posix_fault_synchronous(signal: i32, code: i32) -> i32;
+    #[cfg(not(target_os = "macos"))]
+    fn adv_posix_fault_fp(
+        context: *const c_void,
+        control: *mut u32,
+        status: *mut u32,
+        vectors: *mut u8,
+    ) -> i32;
 }
 static CHAIN_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CHAIN_SIGNAL: AtomicUsize = AtomicUsize::new(0);

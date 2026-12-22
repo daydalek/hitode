@@ -59,12 +59,19 @@ pub struct RenderPassDesc<'a> {
     /// The only region the pass may change, normally the damage being redrawn.
     /// Load operations (including `Clear` and `DontCare`), draws and stores
     /// apply inside it only; every attachment keeps its contents outside it.
-    /// Vulkan passes it as `renderArea`. Metal clamps every scissor to it, and
-    /// where its load actions would act on the whole attachment (a `Clear`
-    /// with an area smaller than the target) it loads and clears the area with
-    /// a draw instead; `DontCare` loads without clearing so contents outside
-    /// the area stay preserved. Loads and stores outside it are not paid on
-    /// either backend.
+    /// Metal clamps every scissor to it, and where its load actions would act
+    /// on the whole attachment (a `Clear` with an area smaller than the
+    /// target) it loads and clears the area with a draw instead; `DontCare`
+    /// loads without clearing so contents outside the area stay preserved.
+    /// Vulkan passes `area` as `renderArea`, expanded outward to multiples of
+    /// [`crate::Limits::render_area_granularity`] (clamped to the attachment
+    /// extent) whenever no color attachment has a resolve target. When
+    /// expanded, non-transient attachments promote `Clear` and `DontCare`
+    /// loads to `Load` (replaying `Clear` inside the original `area` via
+    /// `vkCmdClearAttachments`) and promote `DontCare` stores to `Store` so
+    /// the expanded border stays intact while draws remain scissored to
+    /// `area`; resolve passes are not expanded so undefined transient MSAA
+    /// samples are not resolved into the border.
     pub area: Rect,
     /// Write GPU timestamps at the pass's start and end into `(set, first)` and
     /// `(set, first + 1)`. Needs [`crate::Features::TIMESTAMPS`]. Timestamps
@@ -93,9 +100,9 @@ pub struct ComputePassDesc<'a> {
 /// On the modern Vulkan tier every image, buffer and sampler holds a fixed
 /// index in one bindless heap (descriptor indexing, update after bind), and
 /// `bind` writes that index and any offset into the draw's push constants: no
-/// descriptor work per draw. On that tier, pipelines accessing storage buffers
-/// atomically use classic descriptor sets for every binding, avoiding heap-indexed atomics
-/// and stale push-descriptor offsets when switching from a heap pipeline.
+/// descriptor work per draw. Storage atomics and component pointers into
+/// writable storage vectors use classic sets for the whole pipeline. This avoids
+/// unsupported heap accesses and stale push-descriptor offsets on tier changes.
 /// Older drivers use push descriptors (Adreno 6xx)
 /// or descriptor sets cached by content (Mali G76). On Metal each slot owns a
 /// fixed argument index; `bind` records the resource and each draw issues
@@ -168,7 +175,7 @@ impl Encoder {
         #[cfg(not(target_vendor = "apple"))]
         self.inner.render_pass(desc, slots, 0)
     }
-    /// Render one compact draw with the attachments required by its pipeline.
+    /// Begin a compact pass with the attachments required by its first pipeline.
     pub fn render_pass_for_pipeline<'e>(
         &'e mut self,
         desc: &RenderPassDesc<'_>,

@@ -33,6 +33,7 @@
     setGameKeyProfile,
   } from "../lib/key-layouts.svelte";
   import { modal, region } from "../lib/overlay";
+  import { isCtrl, lockCtrl, onCtrlUnlocked } from "../lib/ctrl-lock";
   import type { GameLayout } from "../lib/screen.svelte";
   import { attachControl, suppressLongPress, tap } from "../lib/tap";
 
@@ -125,10 +126,18 @@
     }
   }
 
+  /** A latching key's edge; a latched Ctrl lets go at the next touch on the game (ctrl-lock.ts). */
+  function latchEdge(binding: KeyBinding, down: boolean) {
+    if (isCtrl(binding)) lockCtrl(down);
+    else sendBindingEdge(binding, down);
+  }
+
   function releaseAllActive() {
     for (const item of profile.items) {
       if (item.type === "key") {
-        if ((heldCounts[item.id] ?? 0) > 0 || latchedIds[item.id]) {
+        if (latchedIds[item.id]) {
+          latchEdge(item.binding, false);
+        } else if ((heldCounts[item.id] ?? 0) > 0) {
           sendBindingEdge(item.binding, false);
         }
       } else {
@@ -212,7 +221,16 @@
     });
   });
 
+  const stopUnlocked = onCtrlUnlocked(() => {
+    latchedIds = Object.fromEntries(
+      Object.entries(latchedIds).filter(([id]) => {
+        const item = findKeyItem(id);
+        return !item || !isCtrl(item.binding);
+      }),
+    );
+  });
   onDestroy(() => {
+    stopUnlocked();
     if (idleTimer !== undefined) clearTimeout(idleTimer);
     releaseAllActive();
   });
@@ -262,7 +280,7 @@
       haptic();
       const next = !latchedIds[item.id];
       latchedIds = { ...latchedIds, [item.id]: next };
-      sendBindingEdge(b, next);
+      latchEdge(b, next);
       return;
     }
   }
@@ -1203,7 +1221,7 @@
   .guide-v,
   .guide-h {
     position: absolute;
-    background: rgba(130, 175, 255, 0.55);
+    background: rgba(255, 255, 255, 0.55);
     pointer-events: none;
   }
   .guide-v {
@@ -1246,14 +1264,14 @@
   }
   .vkey.active,
   .vkey[data-pressed="true"] {
-    background: rgba(94, 140, 244, 0.34);
-    border-color: rgba(146, 182, 255, 0.78);
+    background: rgba(255, 255, 255, 0.34);
+    border-color: rgba(255, 255, 255, 0.78);
     color: #fff;
     transform: scale(0.95);
   }
   .vkey.latched {
-    background: rgba(94, 140, 244, 0.4);
-    border-color: rgba(154, 188, 255, 0.88);
+    background: rgba(255, 255, 255, 0.4);
+    border-color: rgba(255, 255, 255, 0.88);
     transform: none;
   }
 
@@ -1267,8 +1285,8 @@
     background: rgba(255, 255, 255, 0.42);
   }
   .vkey.latched .latch-dot {
-    background: #9ec0ff;
-    box-shadow: 0 0 6px rgba(158, 192, 255, 0.9);
+    background: #fff;
+    box-shadow: 0 0 6px rgba(255, 255, 255, 0.9);
   }
 
   .dpad {
@@ -1315,8 +1333,8 @@
       border-color 0.1s ease;
   }
   .dp-puck.active {
-    background: rgba(94, 140, 244, 0.34);
-    border-color: rgba(146, 182, 255, 0.82);
+    background: rgba(255, 255, 255, 0.34);
+    border-color: rgba(255, 255, 255, 0.82);
     transition:
       background-color 0.08s ease,
       border-color 0.08s ease;
@@ -1327,7 +1345,7 @@
     stroke-linecap: round;
   }
   .dp-diag.on {
-    stroke: #9ec0ff;
+    stroke: #fff;
     stroke-width: 2.2;
   }
   .dp-dir path {
@@ -1343,19 +1361,19 @@
     font-weight: 600;
   }
   .dp-dir.on path {
-    stroke: #9ec0ff;
+    stroke: #fff;
     stroke-width: 2.6;
   }
   .dp-dir.on text {
-    fill: #b8d2ff;
+    fill: #fff;
   }
 
   .edit-item {
     cursor: grab;
   }
   .edit-item.selected {
-    border-color: #8fb4ff;
-    box-shadow: 0 0 0 2px rgba(130, 172, 255, 0.42), 0 8px 24px rgba(0, 0, 0, 0.38);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.42), 0 8px 24px rgba(0, 0, 0, 0.38);
   }
 
   .toolbar {
@@ -1406,7 +1424,7 @@
     height: 32px;
     padding: 0 14px;
     border-radius: 999px;
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
     font-size: 12.5px;
     font-weight: 600;
@@ -1541,7 +1559,7 @@
     height: 30px;
     padding: 0 10px;
     border-radius: 7px;
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
     font-size: 12px;
     font-weight: 600;
@@ -1593,7 +1611,7 @@
     transition: transform 0.15s ease;
   }
   .mini-sw.on {
-    background: var(--accent);
+    background: var(--accent-fill);
   }
   .mini-sw.on::after {
     transform: translateX(14px);
@@ -1712,7 +1730,7 @@
     transform: scale(0.96);
   }
   .kchip.on {
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
     font-weight: 500;
   }

@@ -26,7 +26,7 @@ target/scratch/<agent>/          # one-off scripts and intermediate files
 |---|---|---|
 | Startup hangs, error box, early exit | `sample_matrix.py --wine <dist> --only <id> --trace`, then the first failure in the report | `trace_hresult.py` summarizes failed HRESULTs. |
 | Smoke test after a personality change | `sample_matrix.py --wine <dist> --quick` over `tools/performance/startup-smoke.json`, then `matrix_gate.py --require-frames --frame-tolerance 1` | One game per engine for 10 seconds. A run with zero frames or a new structural warning is a regression. |
-| Wrong behavior after some interaction | Reproduce up to that step with a `play_session.py` schedule | `--trace` keeps `api.trace`. The control command `memory ADDR LEN` reads guest memory. |
+| Wrong behavior after some interaction | Explore to that step in a `hitode_control.py` session, then replay its `schedule.jsonl` with `play_session.py` | `--trace` keeps `api.trace`. The control command `memory ADDR LEN` reads guest memory. |
 | Wrong picture | A `checkpoint` or `capture` | `--gpu-software` compares adapters, and `trace_hresult.py` shows rendering failures. |
 
 Authored fixtures and generators for one area:
@@ -56,6 +56,7 @@ Authored fixtures and generators for one area:
 |---|---|---|
 | Uneven animation intervals, slow Ctrl skip, long first start | `play_session.py --wine <dist> --binary <runner> --exe <exe> --schedule <schedule> --output <run> --frame-budget` | Summarizes presentation runs, load boundaries and Ctrl commits per second. `--frame-budget` reads the clock twice per host call, so leave it off when timing startup. |
 | Slow, stuttering or slow skipping in a game | The attribution workflow below | |
+| Comparing two builds on a busy machine | `frame_host.py <schedule> --from-s A --to-s B --one-period` on a `--schedule-profile` trace (macOS) | Owner-thread host instructions per guest frame do not depend on load, core type or frequency. Compare instructions, not time. |
 | Heap allocation cost | `heap_service` example in `adv-os` | `large` and `metadata` select other workloads. |
 | Slow D3D9 system memory texture upload | `benchmark_update_texture` in `adv-dx`, run with `--ignored` | Semantic tests sit beside it. |
 | Wait precision | `wait_precision` example in `adv-sync` | `--no-time-skip` checks the Ctrl policy. |
@@ -73,7 +74,7 @@ Authored fixtures and generators for one area:
 | Fixed core exports, ordinals and API set forwarders | `tools/abi/system_exports.py` | Reads PE export and namespace metadata only. |
 | SDK ordinal import identity | `tools/abi/import_ordinals.py --check` | |
 
-The local `--report` audio section counts `CreateSoundBuffer` failures by reason.
+The local `--report` audio section counts `CreateSoundBuffer` failures by reason. Its `pcm` section holds the session mixer's counters: queued and started PCM, flushes, ends and removals, and `missing_stream_frames` and `missing_output_frames` for PCM a stream lacked when the device needed it.
 
 ### Traces
 
@@ -136,6 +137,25 @@ addresses and omit process-specific instruction forms and code sizes.
 - Records: `capture PATH`, `report PATH` and `memory ADDR LEN`.
 - Measurement and flow: `reset-metrics`, `await-frame HASH TIMEOUT_MS ...`, `resume` and `close`.
 
+**Interactive sessions.** `tools/debug/hitode_control.py start` takes the launch options of `play_session.py` (`--binary`, `--exe`, `--wine`, `--output`, `--mode`, `--headless-gpu`, `--audio`, `--seed-data`, `--pin-runner` and the rest), prepares the run folder the same way and starts the runner under a background broker that holds its `--control-stdin`. The call returns once the session serves; the game then keeps running between commands, and each command is one shell call from any terminal or agent:
+
+```
+python3 tools/debug/hitode_control.py start --binary <bin>/adv-run --exe "$ADV_SAMPLES/<game>/<exe>" \
+    --wine <dist> --output target/investigations/<topic>/<run> --headless-gpu [--debug]
+python3 tools/debug/hitode_control.py status                   # frames, focus, visible windows
+python3 tools/debug/hitode_control.py shot title                # prints the PNG's path
+python3 tools/debug/hitode_control.py click 400 300
+python3 tools/debug/hitode_control.py key enter                 # names or virtual key numbers
+python3 tools/debug/hitode_control.py wait --timeout 60 frames 30
+python3 tools/debug/hitode_control.py checkpoint menu reset     # NAME.json, NAME.png, reset-metrics
+python3 tools/debug/hitode_control.py                           # prompt
+python3 tools/debug/hitode_control.py close
+```
+
+- Any control command above passes through and prints its acknowledgement; a failed one exits with status 1. `--pid` picks a session when several run, and `list` shows them.
+- Without `--seconds` the runner has no wall-clock limit, so end each session with `close`. `--debug` also serves the debugger, whose socket `status` names, so `hitode_debug.py` reads the same session.
+- Acknowledged input, waits, checkpoints and `close` are appended to `<run>/schedule.jsonl` with their times since launch; queries are left out. `play_session.py --schedule <run>/schedule.jsonl` replays the explored session into a new run folder.
+
 **Recording play.** `--record-input PATH`, or `ADV_RECORD_INPUT=PATH` for the launcher, writes the player's window input as a `.jsonl` schedule, one `{"at", "command"}` step per line, timed from process start. `play_session.py --schedule PATH.jsonl` replays it headless; add `checkpoint` steps by hand where captures are wanted. Steps run at their recorded time, so a build that runs slower may reach a screen later than the recorded click.
 
 Coordinates are guest canvas coordinates, so they change with the guest resolution and the game's window or full screen setting.
@@ -192,7 +212,7 @@ python tools/survey/module_profile.py <module> [--json <out>]
 
 - `native_sample.py --while-key ctrl` samples only while the key is held, to measure skipping. Count work that a native game spreads over threads against the single Hitode thread.
 - `macos_sample.py code` disassembles the sampled region from `code-<pid>.bin` (needs `capstone`) and splits its host instructions by register role (A64-REG-1): guest memory, `CpuState` and `Runtime` accesses, branches, flags, countdown, x87 state words, floating-point arithmetic and moves. Static counts cover the inline path; samples on the consumer of a load usually wait for the load.
-- `ADV_JIT_MAP_DIR` marks each region row with its form, `a64` or the optimized `a64-opt`, and writes `opt-<pid>.tsv`, which follows each hot loop from its promotion and extent to the first refusal: an excluded instruction, the proof stage that stopped and the instruction it stopped at, or the optimized form's reject. A loop that passes is requested, built and installed. `macos_sample.py loops` lists every form of a guest region by backward branch, innermost first, with host instruction, stack, memory and branch counts, so the optimized and ordinary forms of a unit compare without timing.
+- `ADV_JIT_MAP_DIR` buffers its rows and flushes them whenever a run report is written and when the process exits, so read the files after either. It marks each region row with its form, `a64` or the optimized `a64-opt`, and writes `opt-<pid>.tsv`, which follows each hot loop from its promotion and extent to the first refusal: an excluded instruction, the proof stage that stopped and the instruction it stopped at, or the optimized form's reject. A loop that passes is requested, built and installed. A worker computation proof logs `computation refused` with its stage and the instruction it stopped at, or `computation proved` and whether iterations split. `macos_sample.py loops` lists every form of a guest region by backward branch, innermost first, with host instruction, stack, memory and branch counts, so the optimized and ordinary forms of a unit compare without timing.
 - The opt log adds `resident` rows with `cold`, the guest site EIP, the reason and the cumulative count at powers of two for each head, site and reason. The `checked`, `cut` and `refused` rows give the site and reason for a rebuild. A `declined` row gives the head and the cold reason when a cut would remove every path to a latch. A `demoted` row gives the head, zero-based version index, entry count and estimated iterations at the probation decision. Report diagnostics count resident cold exits and their resulting cuts, refusals and demotions by reason, along with page crossings completed in the form. With the map enabled, `resident_entries` counts entries that passed the resident guards.
 - A `vectorized` row gives the loop head, kernel, batch lane count and affine stream count. A `loopreject` row gives the head and the reason the loop stage left it scalar.
 - `macos_sample.py coverage` joins the samples with `opt-<pid>.tsv`: each hot region with its share, the part spent in the optimized form, its enclosing loop and the furthest step that loop reached, then a summary by step over all runs, each run weighted equally. `unlooped` marks a sampled EIP that no nearby trace loops around. It reads `<run>/samples.tsv` when present: the debugger's `samples` output (`ADV_DEBUG=1`), whose guest rows carry the generated-code PC. It is in process and keeps sampling under load, where `record` can come back empty.

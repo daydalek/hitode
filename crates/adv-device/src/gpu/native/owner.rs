@@ -40,8 +40,6 @@ pub(super) struct Owner {
     join: Option<std::thread::JoinHandle<()>>,
     pub failure: Arc<OnceLock<String>>,
     pub wake: Option<super::stream::Waker>,
-    #[cfg(target_os = "android")]
-    tid: Arc<std::sync::atomic::AtomicI32>,
 }
 impl Owner {
     #[cfg(test)]
@@ -50,14 +48,7 @@ impl Owner {
             wake: None,
             join: None,
             failure: Arc::new(OnceLock::new()),
-            #[cfg(target_os = "android")]
-            tid: Arc::new(std::sync::atomic::AtomicI32::new(0)),
         }
-    }
-    #[cfg(target_os = "android")]
-    pub(super) fn tid(&self) -> Option<i32> {
-        let tid = self.tid.load(std::sync::atomic::Ordering::Acquire);
-        (tid > 0).then_some(tid)
     }
     pub fn start(
         queue: Queue,
@@ -68,18 +59,9 @@ impl Owner {
         let wake = Some(commands.waker());
         let failure = Arc::new(OnceLock::new());
         let owner_failure = failure.clone();
-        #[cfg(target_os = "android")]
-        let tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
-        #[cfg(target_os = "android")]
-        let owner_tid = tid.clone();
         let join = std::thread::Builder::new()
             .name("GPU owner".into())
             .spawn(move || {
-                #[cfg(target_os = "android")]
-                owner_tid.store(
-                    unsafe { libc::gettid() as i32 },
-                    std::sync::atomic::Ordering::Release,
-                );
                 if let Err(error) = run(queue, commands, presenter, Some(worker)) {
                     let _ = owner_failure.set(error.to_string());
                 }
@@ -89,8 +71,6 @@ impl Owner {
             wake,
             join: Some(join),
             failure,
-            #[cfg(target_os = "android")]
-            tid,
         })
     }
 }
@@ -108,30 +88,17 @@ impl Drop for Owner {
             .expect("GPU owner panicked");
     }
 }
-fn high_priority() -> adv_gpu::Result<()> {
-    #[cfg(target_os = "android")]
-    unsafe {
-        // PRIORITY_DISPLAY, matching HWUI; leave core placement to the scheduler.
-        if libc::setpriority(libc::PRIO_PROCESS, 0, -4) != 0 {
-            return Err(adv_gpu::Error::Unavailable(format!(
-                "GPU owner priority: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+fn high_priority() -> adv_gpu::Result<adv_sync::interactive::Interactive> {
+    // PRIORITY_DISPLAY on Android, matching HWUI (HOST-SES-13).
+    let interactive = adv_sync::interactive::enter(adv_sync::interactive::Role::Display);
+    let applied = interactive.applied();
+    if !applied.ok && cfg!(any(target_os = "android", target_vendor = "apple")) {
+        return Err(adv_gpu::Error::Unavailable(format!(
+            "GPU owner priority: {}",
+            std::io::Error::from_raw_os_error(applied.error)
+        )));
     }
-    #[cfg(target_vendor = "apple")]
-    unsafe {
-        unsafe extern "C" {
-            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
-        }
-        let status = pthread_set_qos_class_self_np(0x21, 0);
-        if status != 0 {
-            return Err(adv_gpu::Error::Unavailable(format!(
-                "GPU owner QoS: {status}"
-            )));
-        }
-    }
-    Ok(())
+    Ok(interactive)
 }
 
 #[derive(Default)]
@@ -183,7 +150,7 @@ pub(super) fn run(
     worker: Option<Arc<super::record::WorkerShared>>,
 ) -> adv_gpu::Result<()> {
     let _exit = OwnerExit(worker.clone());
-    high_priority()?;
+    let _interactive = high_priority()?;
     let mut state = State::new_with_worker(queue, presenter, commands.waker(), worker);
     let wake = commands.waker();
     state.presenter.service(&mut state.queue, Some(&wake));
@@ -406,6 +373,17 @@ impl State {
                 self.recycle(chunk, consumer);
             }
             let (chunk, at) = self.cursor;
+            let count = pass::modern_run(&self.chunks[chunk].commands[at..]);
+            if count > 1 {
+                self.encoder();
+                draw_modern_run(
+                    self.encoder.as_mut().unwrap(),
+                    &self.chunks[chunk].commands[at..at + count],
+                    &mut self.uniforms,
+                );
+                self.cursor.1 += count;
+                continue;
+            }
             let command = std::mem::replace(&mut self.chunks[chunk].commands[at], Command::Submit);
             if matches!(
                 command,
@@ -726,6 +704,24 @@ impl State {
                     self.retain_upload(staged);
                 }
             }
+            Command::CopyFront { swap, destination } => {
+                let backing = swap.owner.lock().unwrap();
+                self.encoder().copy_image(
+                    ImageCopy {
+                        image: backing.front(),
+                        mip: 0,
+                        layer: 0,
+                        origin: (0, 0, 0),
+                    },
+                    ImageCopy {
+                        image: &destination,
+                        mip: 0,
+                        layer: 0,
+                        origin: (0, 0, 0),
+                    },
+                    destination.desc().size,
+                );
+            }
             Command::Copy {
                 source,
                 rect,
@@ -789,6 +785,7 @@ impl State {
             }
             Command::PresentSwap {
                 image,
+                base_video,
                 damage,
                 serial,
                 video,
@@ -818,6 +815,7 @@ impl State {
                         serial,
                         base: Base::Gpu {
                             image: swap,
+                            base_video,
                             damage,
                             ready,
                         },
@@ -866,12 +864,7 @@ impl State {
         pipeline: &adv_gpu::RenderPipeline,
     ) -> adv_gpu::Result<()> {
         let draw = &render.draw;
-        for binding in render.vertex.iter().chain(&render.fragment) {
-            binding.retain_uniform(&mut self.uniforms);
-        }
-        if let Some((index, _)) = &draw.index {
-            index.retain(&mut self.uniforms);
-        }
+        render.retain_uniforms(&mut self.uniforms);
         let predicated = draw
             .predicate
             .as_ref()
@@ -1204,6 +1197,43 @@ fn extent(rect: Rect) -> Extent {
         depth_or_layers: 1,
     }
 }
+fn draw_modern_run(
+    encoder: &mut Encoder,
+    commands: &[Command],
+    windows: &mut Vec<super::UniformWindow>,
+) {
+    let Command::DrawModern(first, pipeline) = &commands[0] else {
+        unreachable!()
+    };
+    let mut pass = begin_modern_pass(encoder, &first.draw, pipeline, (true, true));
+    for command in commands {
+        let Command::DrawModern(render, pipeline) = command else {
+            unreachable!()
+        };
+        render.retain_uniforms(windows);
+        encode_modern_draw(
+            &mut pass,
+            (&render.draw, pipeline),
+            (&render.vertex, &render.fragment),
+            &render.draw.arguments,
+            None,
+        );
+    }
+}
+
+fn begin_modern_pass<'a>(
+    encoder: &'a mut Encoder,
+    draw: &modern::ModernDraw,
+    pipeline: &adv_gpu::RenderPipeline,
+    chunk: (bool, bool),
+) -> adv_gpu::RenderPass<'a> {
+    let desc = pass::modern_attachments(draw, chunk);
+    let slots = draw
+        .color_slots
+        .unwrap_or_else(|| ((1u16 << desc.colors.len()) - 1) as u8);
+    encoder.render_pass_for_pipeline(&desc, slots, pipeline)
+}
+
 pub(super) fn draw_modern_pass(
     encoder: &mut Encoder,
     (draw, pipeline): (&modern::ModernDraw, &adv_gpu::RenderPipeline),
@@ -1212,17 +1242,33 @@ pub(super) fn draw_modern_pass(
     statistics: Option<&modern::QuerySlot>,
     chunk: (bool, bool),
 ) {
-    #[cfg(target_vendor = "apple")]
-    let _ = statistics;
     let aliases = || fragment.iter().filter_map(modern::BoundSlot::image_alias);
     for alias in aliases() {
         alias.copy(encoder, false);
     }
-    let desc = pass::modern_attachments(draw, chunk);
-    let slots = draw
-        .color_slots
-        .unwrap_or_else(|| ((1u16 << desc.colors.len()) - 1) as u8);
-    let mut pass = encoder.render_pass_for_pipeline(&desc, slots, pipeline);
+    let mut pass = begin_modern_pass(encoder, draw, pipeline, chunk);
+    encode_modern_draw(
+        &mut pass,
+        (draw, pipeline),
+        (vertex, fragment),
+        arguments,
+        statistics,
+    );
+    drop(pass);
+    for alias in aliases() {
+        alias.copy(encoder, true);
+    }
+}
+
+fn encode_modern_draw(
+    pass: &mut adv_gpu::RenderPass<'_>,
+    (draw, pipeline): (&modern::ModernDraw, &adv_gpu::RenderPipeline),
+    (vertex, fragment): (&[modern::BoundSlot], &[modern::BoundSlot]),
+    arguments: &modern::DrawArguments,
+    statistics: Option<&modern::QuerySlot>,
+) {
+    #[cfg(target_vendor = "apple")]
+    let _ = statistics;
     pass.set_pipeline(pipeline);
     let [x, y, w, h, min, max] = draw.viewport;
     pass.set_viewport(x, y, w, h, min, max);
@@ -1272,10 +1318,6 @@ pub(super) fn draw_modern_pass(
     }
     if draw.occlusion.is_some() {
         pass.end_occlusion();
-    }
-    drop(pass);
-    for alias in aliases() {
-        alias.copy(encoder, true);
     }
 }
 
@@ -1454,6 +1496,7 @@ mod tests {
     fn present(image: &Image, damage: crate::frame::Region, serial: u64) -> Command {
         Command::PresentSwap {
             image: image.clone(),
+            base_video: None,
             damage,
             serial,
             video: Arc::from([]),
@@ -2052,11 +2095,16 @@ struct Color {rgba:vec4<f32>}
         };
         let owner = std::thread::spawn(move || run(queue, consumer, Box::new(presenter), None));
         producer.push(color(&image));
-        for serial in 1..=4 {
-            producer.push(clear(rect(0, 0, 4, 4), [0., 0., serial as f64 / 4., 1.]));
+        // One more present than the pool holds images.
+        let images = u64::from(backing::SWAP_IMAGES);
+        for serial in 1..=images + 1 {
+            producer.push(clear(
+                rect(0, 0, 4, 4),
+                [0., 0., serial as f64 / (images + 1) as f64, 1.],
+            ));
             producer.push(present(&image, whole(&image), serial));
         }
-        for serial in 1..=3 {
+        for serial in 1..=images {
             assert_eq!(frames.recv_timeout(TIMEOUT).unwrap(), serial);
         }
         assert!(frames.recv_timeout(Duration::from_millis(20)).is_err());
@@ -2071,7 +2119,7 @@ struct Color {rgba:vec4<f32>}
         assert!(frames.recv_timeout(Duration::from_millis(20)).is_err());
         drop(display.frames.lock().unwrap().pop_front());
         wake.poke();
-        assert_eq!(frames.recv_timeout(TIMEOUT).unwrap(), 4);
+        assert_eq!(frames.recv_timeout(TIMEOUT).unwrap(), images + 1);
         drop(producer);
         owner.join().unwrap().unwrap();
     }

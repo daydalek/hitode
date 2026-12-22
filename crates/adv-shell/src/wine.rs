@@ -500,6 +500,7 @@ fn display_timings_requested(options: &Options) -> bool {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn run(options: &Options, dist: &Path) -> Result<u8, String> {
+    crate::execution::raise_open_file_limit();
     let wake = WakeEvent::new().map_err(|e| e.to_string())?;
     let mut background =
         adv_sync::background::Builder::new(wake.clone()).map_err(|e| e.to_string())?;
@@ -613,7 +614,7 @@ pub(super) fn run_execution(
         pacer: Some(pacer),
     };
     let debugger = super::debug::start(options, true, wake.clone(), debug_display);
-    let ((exit_code, summary, pending_saves), registry) =
+    let ((exit_code, summary, pending_saves, missing_fonts), registry) =
         watching_registry::<_, RunError>(environment, options, dist, |environment| {
             let session = start(environment, options, dist, wake.clone(), &keys, host)
                 .map_err(|e| RunError::from_message(e, started.elapsed()))?;
@@ -628,8 +629,9 @@ pub(super) fn run_execution(
                 started,
             )?;
             let pending_saves = session.take_save_journal();
+            let missing_fonts = session.unresolved_fonts();
             drop(session);
-            Ok((exit_code, summary, pending_saves))
+            Ok((exit_code, summary, pending_saves, missing_fonts))
         })?;
     let saves =
         pending_saves.and_then(|pending| settle_saves(environment, options, dist, &pending));
@@ -638,6 +640,7 @@ pub(super) fn run_execution(
         summary,
         registry,
         saves,
+        missing_fonts,
     })
 }
 
@@ -784,6 +787,31 @@ fn audio_report(session: &Session, output: &super::audio::AudioOutput) -> String
     )
 }
 
+/// The session mixer's PCM counters, shared by every process of the run.
+fn pcm_report(session: &Session) -> String {
+    let pcm = session.audio_stream().metrics();
+    format!(
+        concat!(
+            "\"pcm\": {{\"queued_blocks\": {}, \"queued_source_frames\": {}, ",
+            "\"playback_starts\": {}, \"flushes\": {}, \"ends\": {}, \"removals\": {}, ",
+            "\"max_stream_queue_us\": {}, \"missing_stream_frames\": {}, ",
+            "\"missing_output_frames\": {}, \"low_lead_events\": {}, ",
+            "\"min_lead_ratio_permille\": {}}}"
+        ),
+        pcm.queued_blocks,
+        pcm.queued_source_frames,
+        pcm.playback_starts,
+        pcm.flushes,
+        pcm.ends,
+        pcm.removals,
+        pcm.max_stream_queue_us,
+        pcm.missing_stream_frames,
+        pcm.missing_output_frames,
+        pcm.low_lead_events,
+        pcm.min_lead_ratio_permille,
+    )
+}
+
 fn report(
     options: &Options,
     session: &Session,
@@ -863,6 +891,7 @@ fn report(
         session.machine.cpu.report_fields(),
         format!("\"performance\": {}", metrics.performance.json()),
         audio_report(session, &metrics.audio),
+        pcm_report(session),
         format!("\"scene_gate\": {}", metrics.gate.json()),
         format!("\"wine_boundaries\": {}", session.boundaries().json(24)),
     ];
@@ -923,11 +952,15 @@ fn report(
             fields.push(format!(
                 concat!(
                     "\"graphics_parity\": {{\"submissions\": {}, \"upload_bytes\": {}, \"readback_bytes\": {}, ",
+                    "\"expanded_passes\": {}, \"promoted_loads\": {}, \"promoted_stores\": {}, ",
                     "\"d3d9\": {}, \"d3d11\": {}}}"
                 ),
                 traffic.submissions,
                 traffic.upload_bytes,
                 traffic.readback_bytes,
+                traffic.expanded_passes,
+                traffic.promoted_loads,
+                traffic.promoted_stores,
                 front(adv_runtime::d3d9_counters(ext)),
                 front(adv_runtime::d3d11_counters(ext))
             ));
@@ -1120,10 +1153,15 @@ fn drive(
         worker.is_none(),
         session.audio_stream(),
     ));
+    // The guest produces the next interactive frame on this thread, in
+    // headless runs too (HOST-SES-13).
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "android")),
+        allow(unused_variables)
+    )]
+    let execution_thread = adv_sync::interactive::enter(adv_sync::interactive::Role::Execution);
     #[cfg(target_os = "android")]
-    let perf_hint = Arc::new(super::performance_hint::PerformanceHint::start(
-        adv_device::gpu::current_owner_tid(),
-    ));
+    let perf_hint = Arc::new(super::performance_hint::PerformanceHint::start());
     #[cfg(target_os = "android")]
     {
         let observer = perf_hint.clone();
@@ -1133,14 +1171,16 @@ fn drive(
             .set_frame_observer(Some(Arc::new(move |work| {
                 observer.on_frame(Instant::now(), work);
             })));
-        metrics.performance.execution_scheduling = Some(super::configure_execution_thread(
+        metrics.performance.execution_scheduling = Some(super::execution_scheduling(
+            execution_thread.applied(),
             perf_hint.is_active(),
             perf_hint.thread_count(),
         ));
     }
-    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-    if worker.is_some() {
-        metrics.performance.execution_scheduling = Some(super::configure_execution_thread());
+    #[cfg(target_vendor = "apple")]
+    {
+        metrics.performance.execution_scheduling =
+            Some(super::execution_scheduling(execution_thread.applied()));
     }
     metrics.since = started;
     let mut control = options
@@ -1180,7 +1220,13 @@ fn drive(
     let result = (|| -> Result<(), String> {
         'run: loop {
             wake.clear_frontend();
-            if worker.as_ref().is_some_and(frontend::Worker::stopped) {
+            if let Some(worker) = worker.as_ref().filter(|w| w.stopped()) {
+                // A force close from the UI ends the run as the window
+                // event does; any other stop leaves the guest stranded.
+                if worker.force_closed() {
+                    user_force_closed = true;
+                    break 'run;
+                }
                 return Err("UI stopped while the guest was running".into());
             }
             sequencer.advance(
@@ -1356,6 +1402,12 @@ fn drive(
                         );
                         let _ = reply.send(snapshot);
                     }
+                    window::Event::Screenshot(path, reply) => {
+                        let saved = session
+                            .capture()
+                            .and_then(|()| super::save_frame(&path, session.frame()));
+                        let _ = reply.send(saved);
+                    }
                     window::Event::SaveSnapshot(reply) => {
                         let _ = reply.send(session.clone_save_journal());
                     }
@@ -1508,7 +1560,13 @@ fn drive(
             #[cfg(target_os = "android")]
             {
                 perf_hint.set_paused(false);
-                perf_hint.attach_owner_tid(adv_device::gpu::current_owner_tid());
+                if perf_hint.refresh_threads() {
+                    metrics.performance.execution_scheduling = Some(super::execution_scheduling(
+                        execution_thread.applied(),
+                        perf_hint.is_active(),
+                        perf_hint.thread_count(),
+                    ));
+                }
             }
             metrics.audio.set_suspended(suspension.sleeping);
             metrics.audio.update();
@@ -2535,6 +2593,11 @@ mod tests {
                 "{report}"
             );
             assert!(report.contains("\"guest_exit_code\": null"), "{report}");
+            assert!(
+                report.contains("\"pcm\": {\"queued_blocks\": ")
+                    && report.contains("\"missing_output_frames\": 0,"),
+                "{report}"
+            );
             if frames {
                 assert!(report.contains("\"frames\": 1,"), "{report}");
             }

@@ -25,6 +25,16 @@ export interface StorageSummary {
   gameFilesBytes: number;
   envBytes: number;
   cacheBytes: number;
+  /** Every game's screenshots (screenshot.rs). */
+  screenshotsBytes: number;
+  coverBytes: number;
+}
+
+/** One game's screenshot folder; storage lists only folders that hold one. */
+export interface ScreenshotFolder {
+  gameId: string;
+  count: number;
+  bytes: number;
 }
 
 export interface GameLocation {
@@ -64,6 +74,20 @@ const MB = 1_048_576;
 const GB = 1_073_741_824;
 
 class GameStorage {
+  orphanCoverBytes = $state(preview ? 262144 : 0);
+
+  async measureUnusedCovers() {
+    this.orphanCoverBytes = await call("cover_orphans", { remove: false }, this.orphanCoverBytes);
+  }
+
+  async cleanUnusedCovers() {
+    const freed = await call("cover_orphans", { remove: true }, this.orphanCoverBytes);
+    if (preview && this.summary) {
+      this.summary.coverBytes = Math.max(0, this.summary.coverBytes - freed);
+      this.orphanCoverBytes = 0;
+    }
+    await Promise.all([this.measureUnusedCovers(), this.refreshSummary()]);
+  }
   folders = $state<GameCopy[]>(preview ? [
     { id: "star-island", directory: `${PREVIEW_IMPORTS}/star-island`, name: "Star Island", bytes: 3.4 * GB },
     { id: "rainy-bookshop", directory: `${PREVIEW_IMPORTS}/rainy-bookshop`, name: "Rainy Bookshop", bytes: 2.1 * GB },
@@ -79,7 +103,14 @@ class GameStorage {
     gameFilesBytes: (3.4 + 2.1 + 1.7) * GB + 680 * MB,
     envBytes: 248 * MB,
     cacheBytes: 148 * MB,
+    screenshotsBytes: 36 * MB,
+    coverBytes: 6 * MB,
   } : null);
+
+  screenshots = $state<ScreenshotFolder[]>(preview ? [
+    { gameId: "g1", count: 8, bytes: 24 * MB },
+    { gameId: "g2", count: 4, bytes: 12 * MB },
+  ] : []);
 
   measured = $state(preview);
   #refreshing: Promise<void> | null = null;
@@ -98,9 +129,31 @@ class GameStorage {
     return this.files.filter((file) => this.linkedFile(file).length === 0);
   }
 
+  /** Screenshots of games no longer in the library. */
+  get orphanScreenshots() {
+    return this.screenshots.filter((folder) => !library.get(folder.gameId));
+  }
+
+  get screenshotBytes() {
+    return this.screenshots.reduce((sum, folder) => sum + folder.bytes, 0);
+  }
+
+  get screenshotCount() {
+    return this.screenshots.reduce((sum, folder) => sum + folder.count, 0);
+  }
+
+  get orphanScreenshotBytes() {
+    return this.orphanScreenshots.reduce((sum, folder) => sum + folder.bytes, 0);
+  }
+
+  screenshotsOf(gameId: string): ScreenshotFolder | null {
+    return this.screenshots.find((folder) => folder.gameId === gameId) ?? null;
+  }
+
   get orphanBytes() {
     return this.orphanFolders.reduce((sum, folder) => sum + folder.bytes, 0)
-      + this.orphanFiles.reduce((sum, file) => sum + file.bytes, 0);
+      + this.orphanFiles.reduce((sum, file) => sum + file.bytes, 0)
+      + this.orphanScreenshotBytes;
   }
 
   #syncPreviewSummary() {
@@ -108,6 +161,7 @@ class GameStorage {
     this.summary = {
       ...this.summary,
       gameFilesBytes: this.total,
+      screenshotsBytes: this.screenshotBytes,
     };
   }
 
@@ -123,9 +177,11 @@ class GameStorage {
       call<GameCopy[]>("list_game_copies", {}, []),
       call<ImportedFile[]>("list_imported_files", {}, []),
       call<StorageSummary | null>("storage_summary", {}, null),
-    ]).then(([copies, files, summary]) => {
+      call<ScreenshotFolder[]>("list_screenshots", {}, []),
+    ]).then(([copies, files, summary, screenshots]) => {
       this.folders = copies;
       this.files = files;
+      this.screenshots = screenshots;
       if (summary) this.summary = summary;
       this.measured = true;
     }).finally(() => { this.#refreshing = null; });
@@ -233,8 +289,31 @@ class GameStorage {
   async deleteOrphans() {
     const copies = [...this.orphanFolders];
     const files = [...this.orphanFiles];
+    const shots = [...this.orphanScreenshots];
     for (const copy of copies) await this.delete(copy);
     for (const file of files) await this.deleteFile(file);
+    for (const folder of shots) await this.deleteScreenshots(folder.gameId);
+  }
+
+  async revealScreenshots(gameId?: string | null) {
+    await call("reveal_screenshots", { gameId: gameId ?? null }, undefined);
+  }
+
+  async deleteScreenshots(gameId: string) {
+    if (!preview) await call("delete_screenshots", { gameId }, undefined);
+    this.screenshots = this.screenshots.filter((folder) => folder.gameId !== gameId);
+    if (preview) this.#syncPreviewSummary();
+    else await this.refreshSummary();
+  }
+
+  async deleteOrphanScreenshots() {
+    const shots = [...this.orphanScreenshots];
+    for (const folder of shots) await this.deleteScreenshots(folder.gameId);
+  }
+
+  async deleteAllScreenshots() {
+    const shots = [...this.screenshots];
+    for (const folder of shots) await this.deleteScreenshots(folder.gameId);
   }
 
   async export(folder: GameCopy): Promise<ExportedCopy | null> {

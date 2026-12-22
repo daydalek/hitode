@@ -29,12 +29,12 @@ fn format(format: TexelFormat) -> adv_gpu::Format {
 }
 
 fn stores(device: &adv_gpu::Device, texel: TexelFormat) -> bool {
-    // The public caps API has no transfer bits; COPY_DST is requested at
-    // resource creation alongside the reported sampled capability.
+    // Stored textures are sampled with both point and linear filters.
+    // COPY_DST is requested at creation because caps have no transfer bits.
     device
         .caps()
         .format(format(texel))
-        .contains(adv_gpu::FormatCaps::SAMPLED)
+        .contains(adv_gpu::FormatCaps::SAMPLED | adv_gpu::FormatCaps::FILTERED)
 }
 
 fn fixed(
@@ -120,6 +120,13 @@ impl Image {
         }
     }
 
+    pub(crate) fn native_image(&self) -> Option<adv_gpu::Image> {
+        match &self.storage {
+            Storage::Fixed { image, .. } => Some(image.clone()),
+            Storage::Swap(_) => None,
+        }
+    }
+
     pub(crate) fn packed_attachment_format(&self) -> Option<adv_gpu::Format> {
         let Storage::Fixed { image, .. } = &self.storage else {
             return None;
@@ -183,6 +190,11 @@ impl Image {
             },
         }
     }
+    /// Level addressed by a surface copy or upload through this view.
+    pub fn base_mip(&self) -> u32 {
+        self.id().level.unwrap_or(0)
+    }
+
     pub fn mip_levels(&self) -> u32 {
         match &self.storage {
             Storage::Fixed { image, level, .. } => {
@@ -255,23 +267,61 @@ impl Depth {
 #[derive(Clone)]
 pub struct Target {
     pub image: Image,
+    pub(super) extra_colors: Option<Box<[Image]>>,
     pub(super) depth: Option<Depth>,
 }
 
 impl Target {
     pub(crate) fn from_parts(image: Image, depth: Option<Depth>) -> Self {
-        Self { image, depth }
+        Self {
+            image,
+            extra_colors: None,
+            depth,
+        }
+    }
+
+    pub fn colors(&self) -> impl Iterator<Item = &Image> {
+        std::iter::once(&self.image).chain(self.extra_colors.iter().flat_map(|s| s.iter()))
+    }
+
+    pub fn extra_colors(&self) -> &[Image] {
+        self.extra_colors.as_deref().unwrap_or(&[])
+    }
+
+    pub fn with_extra_colors(
+        mut self,
+        extra: impl IntoIterator<Item = Image>,
+    ) -> Result<Self, Error> {
+        let size = self.image.size();
+        let extra: Vec<Image> = extra.into_iter().collect();
+        if 1 + extra.len() > adv_gpu::pipeline::MAX_COLOR_TARGETS {
+            return Err(Error::Invalid("too many color attachments".into()));
+        }
+        if extra.iter().any(|image| image.size() != size) {
+            return Err(Error::Invalid(
+                "secondary color attachment dimensions must match slot 0".into(),
+            ));
+        }
+        self.extra_colors = (!extra.is_empty()).then(|| extra.into_boxed_slice());
+        Ok(self)
     }
 
     pub fn same_attachments(&self, other: &Self) -> bool {
         self.image.id() == other.image.id()
             && self.image.alpha_mode() == other.image.alpha_mode()
+            && self.extra_colors().len() == other.extra_colors().len()
+            && self
+                .extra_colors()
+                .iter()
+                .zip(other.extra_colors())
+                .all(|(a, b)| a.id() == b.id() && a.alpha_mode() == b.alpha_mode())
             && same_depth(self.depth.as_ref(), other.depth.as_ref())
     }
 
     pub fn mip_level(&self, level: u32) -> Result<Self, Error> {
         Self {
             image: self.image.mip_level(level)?,
+            extra_colors: None,
             depth: None,
         }
         .with_depth(self.depth.clone())
@@ -423,18 +473,38 @@ impl Gpu {
                     DepthFormat::Float32,
                 )))
             }),
+            extra_colors: None,
         })
     }
     pub fn target_levels(&self, width: u32, height: u32, levels: u32) -> Result<Target, Error> {
+        self.color_target_levels(width, height, levels, TexelFormat::Bgra8)
+    }
+
+    pub fn supports_color_target(&self, texel: TexelFormat) -> bool {
+        use adv_gpu::FormatCaps as C;
+        self.device
+            .caps()
+            .format(format(texel))
+            .contains(C::COLOR | C::BLEND | C::SAMPLED | C::FILTERED)
+    }
+
+    pub fn color_target_levels(
+        &self,
+        width: u32,
+        height: u32,
+        levels: u32,
+        texel: TexelFormat,
+    ) -> Result<Target, Error> {
         Ok(Target {
             image: fixed(
                 &self.device,
                 width,
                 height,
                 levels,
-                TexelFormat::Bgra8,
+                texel,
                 Usage::SAMPLED | Usage::COPY_DST | Usage::COLOR | Usage::COPY_SRC,
             )?,
+            extra_colors: None,
             depth: None,
         })
     }
@@ -479,6 +549,7 @@ impl Gpu {
     ) -> Result<Target, Error> {
         Ok(Target {
             image: self.texture(width, height, levels, texel)?,
+            extra_colors: None,
             depth: None,
         })
     }

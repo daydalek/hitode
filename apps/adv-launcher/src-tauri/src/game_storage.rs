@@ -65,6 +65,8 @@ pub(crate) struct StorageSummary {
     env_bytes: u64,
     cache_bytes: u64,
     save_backups_bytes: u64,
+    screenshots_bytes: u64,
+    cover_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -99,7 +101,7 @@ fn files_dir(app: &AppHandle) -> io::Result<PathBuf> {
         .join("files"))
 }
 
-fn real_directory(path: &Path) -> io::Result<bool> {
+pub(crate) fn real_directory(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta.is_dir()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -217,7 +219,6 @@ fn run_startup_maintenance(
     data_dir: &Path,
     cache_dir: &Path,
     known_games: &HashSet<String>,
-    referenced_covers: &HashSet<String>,
     current_runtime_id: Option<&str>,
 ) {
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -230,7 +231,6 @@ fn run_startup_maintenance(
     let _ = prune_wine_mount_temps(&data_dir.join("wine"));
     let _ = clear_legacy_gpu_caches(&data_dir.join("games"));
     let _ = prune_orphan_gpu_caches(&cache_dir.join("gpu"), known_games);
-    let _ = crate::covers::prune_orphans(data_dir, referenced_covers);
     let _ =
         crate::save_sets::prune_and_gc_locked(data_dir, None, std::time::Duration::from_secs(600));
     #[cfg(target_os = "ios")]
@@ -270,11 +270,7 @@ pub(crate) fn startup_maintenance(app: &AppHandle) {
     let Ok(cache_dir) = app.path().app_cache_dir() else {
         return;
     };
-    let (known_games, referenced_covers) = {
-        let state = app.state::<Mutex<Library>>();
-        let library = state.lock().unwrap();
-        (library.game_ids(), library.referenced_covers())
-    };
+    let app = app.clone();
     let Ok(files) = app.state::<Activity>().acquire() else {
         return;
     };
@@ -284,13 +280,13 @@ pub(crate) fn startup_maintenance(app: &AppHandle) {
     let current_runtime_id: Option<&str> = None;
     tauri::async_runtime::spawn_blocking(move || {
         let _files = files;
-        run_startup_maintenance(
-            &data_dir,
-            &cache_dir,
-            &known_games,
-            &referenced_covers,
-            current_runtime_id,
-        );
+        let known_games = {
+            let state = app.state::<Mutex<Library>>();
+            let library = state.lock().unwrap();
+            let _ = crate::covers::prune_orphans(&data_dir, &library.referenced_covers());
+            library.game_ids()
+        };
+        run_startup_maintenance(&data_dir, &cache_dir, &known_games, current_runtime_id);
     });
 }
 
@@ -398,9 +394,11 @@ fn measure_games_dir(games_root: &Path) -> io::Result<(u64, u64)> {
 fn measure_storage(
     data_dir: &Path,
     cache_dir: &Path,
-    ios_drive: Option<&Path>,
+    ios_documents: Option<&Path>,
     current_runtime_id: Option<&str>,
 ) -> io::Result<StorageSummary> {
+    let mut cover_bytes = 0u64;
+    let mut screenshots_bytes = 0u64;
     let mut game_files_bytes = 0u64;
     let mut env_bytes = 0u64;
     let mut cache_bytes = real_dir_bytes(&cache_dir.join("gpu"))?;
@@ -531,6 +529,10 @@ fn measure_storage(
                     cache_bytes = cache_bytes.saturating_add(games_cache);
                 }
                 Some("save-store") if kind.is_dir() => {}
+                Some(crate::covers::DIR) if kind.is_dir() => cover_bytes = folder_bytes(&path)?,
+                Some("screenshots") if kind.is_dir() => {
+                    screenshots_bytes = screenshots_bytes.saturating_add(folder_bytes(&path)?);
+                }
                 _ => {
                     let bytes = if kind.is_dir() {
                         folder_bytes(&path).unwrap_or(0)
@@ -545,8 +547,10 @@ fn measure_storage(
         }
     }
 
-    if let Some(drive) = ios_drive {
-        env_bytes = env_bytes.saturating_add(real_dir_bytes(drive)?);
+    if let Some(documents) = ios_documents {
+        env_bytes = env_bytes.saturating_add(real_dir_bytes(&documents.join("C"))?);
+        screenshots_bytes =
+            screenshots_bytes.saturating_add(real_dir_bytes(&documents.join("Screenshots"))?);
     }
 
     let save_backups_bytes = crate::save_sets::total_save_store_bytes(data_dir);
@@ -556,6 +560,8 @@ fn measure_storage(
         env_bytes,
         cache_bytes,
         save_backups_bytes,
+        screenshots_bytes,
+        cover_bytes,
     })
 }
 
@@ -631,13 +637,24 @@ fn delete_file(root: &Path, id: &str) -> io::Result<()> {
 }
 
 #[tauri::command]
+pub(crate) async fn cover_orphans(app: AppHandle, remove: bool) -> Reply<u64> {
+    let dir = app.path().app_data_dir().map_err(error)?;
+    worker(move || {
+        let state = app.state::<Mutex<Library>>();
+        let library = state.lock().unwrap();
+        crate::covers::orphan_bytes(&dir, &library.referenced_covers(), remove)
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn storage_summary(app: AppHandle) -> Reply<StorageSummary> {
     let data_dir = app.path().app_data_dir().map_err(error)?;
     let cache_dir = app.path().app_cache_dir().map_err(error)?;
     #[cfg(target_os = "ios")]
-    let ios_drive = app.path().document_dir().ok().map(|d| d.join("C"));
+    let ios_documents = app.path().document_dir().ok();
     #[cfg(not(target_os = "ios"))]
-    let ios_drive: Option<PathBuf> = None;
+    let ios_documents: Option<PathBuf> = None;
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
     let current_runtime_id = crate::distribution::current_id();
     #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
@@ -646,7 +663,7 @@ pub(crate) async fn storage_summary(app: AppHandle) -> Reply<StorageSummary> {
         measure_storage(
             &data_dir,
             &cache_dir,
-            ios_drive.as_deref(),
+            ios_documents.as_deref(),
             current_runtime_id,
         )
     })
@@ -698,7 +715,7 @@ pub(crate) async fn clear_game_cache(app: AppHandle) -> Reply<()> {
     .await
 }
 
-fn copy_id(name: &str) -> bool {
+pub(crate) fn copy_id(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -801,11 +818,11 @@ fn list(root: &Path) -> io::Result<Vec<GameCopy>> {
     Ok(copies)
 }
 
-fn error(e: impl std::fmt::Display) -> String {
+pub(crate) fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-async fn worker<T: Send + 'static>(
+pub(crate) async fn worker<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Reply<T> {
     tauri::async_runtime::spawn_blocking(work)
@@ -1217,7 +1234,8 @@ mod tests {
 
         let known_games = HashSet::from(["active".to_owned()]);
         let known_covers = HashSet::from(["v1-0123456789abcdef.png".to_owned()]);
-        run_startup_maintenance(&data, &cache, &known_games, &known_covers, None);
+        crate::covers::prune_orphans(&data, &known_covers).unwrap();
+        run_startup_maintenance(&data, &cache, &known_games, None);
 
         assert!(cache.join("gpu/vulkan-health.bin").is_file());
         assert!(cache.join("gpu/active/a.native").is_file());
@@ -1229,7 +1247,7 @@ mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 
-    // spec: HOST-LIB-7, HOST-LIB-8
+    // spec: HOST-LIB-7, HOST-LIB-8, HOST-SES-14
     #[test]
     fn storage_summary_single_game_cache_and_imported_files_avoid_links() {
         let base = std::env::temp_dir().join(format!("hitode-summary-{}", std::process::id()));
@@ -1279,9 +1297,14 @@ mod tests {
         fs::create_dir_all(cache.join("webview")).unwrap();
         fs::write(cache.join("webview/index"), vec![0u8; 11]).unwrap();
 
+        fs::create_dir_all(data.join("screenshots/g1")).unwrap();
+        fs::write(data.join("screenshots/g1/a.png"), vec![0u8; 9]).unwrap();
+
         let summary = measure_storage(&data, &cache, None, Some("current")).unwrap();
+        assert_eq!(summary.screenshots_bytes, 9);
+        assert_eq!(summary.cover_bytes, 20);
         assert_eq!(summary.game_files_bytes, 100 + 200 + 30);
-        assert_eq!(summary.env_bytes, 40 + 60 + 20 + 10 + 12 + 13 + 11);
+        assert_eq!(summary.env_bytes, 40 + 60 + 10 + 12 + 13 + 11);
         assert_eq!(summary.cache_bytes, 50 + 70 + 17 + 25 + 80 + 90 + 15);
 
         // Android layout: cache_dir sits inside data_dir and must not be double-counted.
@@ -1290,7 +1313,7 @@ mod tests {
         fs::write(nested_cache.join("gpu/g1/s.bin"), vec![0u8; 33]).unwrap();
         let nested = measure_storage(&data, &nested_cache, None, Some("current")).unwrap();
         assert_eq!(nested.game_files_bytes, 100 + 200 + 30);
-        assert_eq!(nested.env_bytes, 40 + 60 + 20 + 10 + 12 + 13);
+        assert_eq!(nested.env_bytes, 40 + 60 + 10 + 12 + 13);
         assert_eq!(nested.cache_bytes, 50 + 70 + 17 + 25 + 33);
         fs::remove_dir_all(&nested_cache).unwrap();
 

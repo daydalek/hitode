@@ -45,7 +45,8 @@ fn capture(env: &mut Env<'_>) -> Outcome {
 fn fixture(traced: bool) -> Fixture {
     let mut f = Fixture::with_native(ObjectLimits::default(), true);
     let state = f.m.ext.get_mut::<State>();
-    state.provider.present_copy = |ext, surface, _, gpu| {
+    state.provider.present_copy = |env, _, surface, _, gpu| {
+        let ext = &mut *env.ext;
         let image = (ext.get::<State>().provider.target)(ext, surface)
             .unwrap()
             .image;
@@ -54,9 +55,9 @@ fn fixture(traced: bool) -> Fixture {
         ext.get_mut::<Evidence>().frames.push(frame);
         Ok(serial)
     };
-    state.provider.present = |ext, surface, _, gpu| {
-        let copy = ext.get::<State>().provider.present_copy;
-        copy(ext, surface, None, gpu)
+    state.provider.present = |env, hwnd, surface, _, gpu| {
+        let copy = env.ext.get::<State>().provider.present_copy;
+        copy(env, hwnd, surface, None, gpu)
     };
     state.provider.presentation_serial = |_| None;
     let registry = f.m.sys.thunks.resolver_mut::<Registry>().unwrap();
@@ -644,6 +645,27 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
             ("IDirect3DDevice9::SetTexture", vec![this, 0, 0]),
             ("IDirect3DDevice9::SetTexture", vec![this, 0, tex]),
             ("IDirect3DDevice9::SetTexture", vec![this, 0, tex]), // redundant clean
+            (
+                "IDirect3DTexture9::GetLevelDesc",
+                vec![tex, 0, out_buf + 220],
+            ),
+            (
+                "IDirect3DTexture9::GetLevelDesc",
+                vec![tex, 9, out_buf + 220],
+            ),
+            ("IDirect3DTexture9::GetLevelDesc", vec![tex, 0, 0]),
+            (
+                "IDirect3DDevice9::SetNPatchMode",
+                vec![this, 0f32.to_bits()],
+            ),
+            (
+                "IDirect3DDevice9::SetNPatchMode",
+                vec![this, 2f32.to_bits()],
+            ),
+            (
+                "IDirect3DDevice9::SetNPatchMode",
+                vec![this, f32::NAN.to_bits()],
+            ),
             ("IDirect3DStateBlock9::Capture", vec![sb]),
             ("IDirect3DStateBlock9::Apply", vec![sb]),
             ("IDirect3DStateBlock9::Apply", vec![sb]), // unchanged apply
@@ -684,7 +706,7 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
         assert_eq!(hot.shaders.textures[0], None);
         keys.push(hot.fixed.key());
         versions.push(hot.versions);
-        fingerprints.push(hot.fingerprints);
+        fingerprints.push(hot.fingerprints());
     }
 
     assert_eq!(results[0], results[1]);
@@ -1017,6 +1039,7 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
     let sender = builder.sender(8, 8).unwrap();
     let _service = builder.start().unwrap();
     let provider = SurfaceProvider {
+        front_image: |_, _| unreachable!(),
         allocator: test_allocator(),
         dc: test_dc(),
         insert: |ext, target| {
@@ -1039,15 +1062,14 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
             *ext.get_mut::<Surfaces>().targets.get_mut(&surface).unwrap() = target;
             Ok(())
         },
-        present: |_, _, _, _| Ok(0),
-        present_copy: |_, _, _, _| Ok(0),
+        present: |_, _, _, _, _| Ok(0),
+        present_copy: |_, _, _, _, _| Ok(0),
         repeat: |_, _| Ok(0),
         presentation_serial: |_| Some(0),
         vsync: |_| None,
         guest_frame_wait: |_| false,
         window: |_, _, _, _| Some((16, 12)),
         visible: |_, _, _, _| Some(false),
-        window_presented: |_, _| {},
         fast_forward: |_| false,
         display: |_| (16, 12, 60),
         monitor: 0x0001_0001,
@@ -1374,6 +1396,12 @@ fn direct_unavailable_options_are_reported_once_by_the_full_handler() {
     let returned: [u32; 3] = GuestPtr::new(results).read(&f.m.cpu).unwrap();
     assert_eq!(returned, [UNAVAILABLE; 3]);
     let diagnostics = f.m.ext.get::<adv_abi::ApiDiagnostics>();
+    assert!(
+        diagnostics
+            .warnings
+            .keys()
+            .any(|(_, reason)| reason.contains("Stage=0x0; Type=0x1; Value=0x8"))
+    );
     assert_eq!(diagnostics.warnings.len(), 3);
     assert_eq!(diagnostics.warnings.values().sum::<u64>(), 3);
 }

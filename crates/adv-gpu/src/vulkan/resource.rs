@@ -488,10 +488,9 @@ impl Image {
         if self.core.conversion.is_some() {
             info = info.push_next(&mut conversion);
         }
-        let handle = self
-            .core
-            .context
-            .result(unsafe { self.core.context.device.create_image_view(&info, None) })?;
+        let handle = self.core.context.result("image view", unsafe {
+            self.core.context.device.create_image_view(&info, None)
+        })?;
         #[cfg(feature = "counters")]
         self.core
             .context
@@ -534,6 +533,9 @@ pub(super) fn layers(desc: &ImageDesc) -> u32 {
     }
 }
 impl ImageView {
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub(crate) fn format(&self) -> Format {
         self.0.format
     }
@@ -619,15 +621,12 @@ impl Device {
                 usage |= native;
             }
         }
-        let handle = self.0.result_in(
-            unsafe {
-                self.0.device.create_buffer(
-                    &vk::BufferCreateInfo::default().size(desc.size).usage(usage),
-                    None,
-                )
-            },
-            &format!("buffer: {}", desc.label),
-        )?;
+        let handle = self.0.result(&format!("buffer: {}", desc.label), unsafe {
+            self.0.device.create_buffer(
+                &vk::BufferCreateInfo::default().size(desc.size).usage(usage),
+                None,
+            )
+        })?;
         #[cfg(feature = "counters")]
         self.0.creations.buffers.fetch_add(1, Ordering::Relaxed);
         let requirements = unsafe { self.0.device.get_buffer_memory_requirements(handle) };
@@ -643,7 +642,7 @@ impl Device {
                 return Err(e);
             }
         };
-        if let Err(e) = self.0.result(unsafe {
+        if let Err(e) = self.0.result("bind buffer memory", unsafe {
             self.0
                 .device
                 .bind_buffer_memory(handle, allocation.memory(), allocation.offset())
@@ -785,7 +784,7 @@ impl Device {
         }
         let handle = self
             .0
-            .result(unsafe { self.0.device.create_image(&info, None) })?;
+            .result("image", unsafe { self.0.device.create_image(&info, None) })?;
         let requirements = unsafe { self.0.device.get_image_memory_requirements(handle) };
         let allocation =
             match self
@@ -800,7 +799,7 @@ impl Device {
                     return Err(e);
                 }
             };
-        if let Err(e) = self.0.result(unsafe {
+        if let Err(e) = self.0.result("bind image memory", unsafe {
             self.0
                 .device
                 .bind_image_memory(handle, allocation.memory(), allocation.offset())
@@ -847,10 +846,9 @@ impl Device {
                 .x_chroma_offset(location)
                 .y_chroma_offset(location)
                 .chroma_filter(vk::Filter::NEAREST);
-            core.conversion =
-                Some(self.0.result(unsafe {
-                    self.0.device.create_sampler_ycbcr_conversion(&info, None)
-                })?);
+            core.conversion = Some(self.0.result("ycbcr conversion", unsafe {
+                self.0.device.create_sampler_ycbcr_conversion(&info, None)
+            })?);
         }
         Image::wrap(core)
     }
@@ -878,6 +876,13 @@ impl Device {
             Address::Border => vk::SamplerAddressMode::CLAMP_TO_BORDER,
             Address::MirrorOnce => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
         };
+        let lod_bias = f32::from(desc.lod_bias) / 256.0;
+        if lod_bias != 0.0 && lod_bias.abs() > self.0.native_limits.max_sampler_lod_bias {
+            return Err(Error::Invalid(format!(
+                "sampler LOD bias {lod_bias} exceeds limit {}",
+                self.0.native_limits.max_sampler_lod_bias
+            )));
+        }
         let info = vk::SamplerCreateInfo::default()
             .min_filter(filter(desc.min))
             .mag_filter(filter(desc.mag))
@@ -889,7 +894,7 @@ impl Device {
             .address_mode_u(address(desc.address[0]))
             .address_mode_v(address(desc.address[1]))
             .address_mode_w(address(desc.address[2]))
-            .mip_lod_bias(f32::from(desc.lod_bias) / 256.0)
+            .mip_lod_bias(lod_bias)
             .min_lod(f32::from(desc.lod_min) / 256.0)
             .max_lod(f32::from(desc.lod_max) / 256.0)
             .anisotropy_enable(desc.anisotropy > 1)
@@ -905,9 +910,9 @@ impl Device {
                 BorderColor::OpaqueBlack => vk::BorderColor::FLOAT_OPAQUE_BLACK,
                 BorderColor::OpaqueWhite => vk::BorderColor::FLOAT_OPAQUE_WHITE,
             });
-        let handle = self
-            .0
-            .result(unsafe { self.0.device.create_sampler(&info, None) })?;
+        let handle = self.0.result("sampler", unsafe {
+            self.0.device.create_sampler(&info, None)
+        })?;
         let mut core = SamplerCore {
             index: None,
             context: self.0.clone(),
@@ -953,10 +958,9 @@ impl Device {
             } else {
                 vk::QueryPipelineStatisticFlags::empty()
             });
-        let handle = self.0.result_in(
-            unsafe { self.0.device.create_query_pool(&info, None) },
-            "query pool",
-        )?;
+        let handle = self.0.result("query pool", unsafe {
+            self.0.device.create_query_pool(&info, None)
+        })?;
         let period = unsafe {
             self.0
                 .instance
