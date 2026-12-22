@@ -59,7 +59,6 @@ pub struct SwapchainLayer<'a> {
 struct FrameSync {
     command: vk::CommandBuffer,
     image_available: vk::Semaphore,
-    render_finished: vk::Semaphore,
     in_flight: vk::Fence,
 }
 
@@ -67,11 +66,14 @@ struct FrameSync {
 /// Wayland or X11.
 pub struct LinuxSurface {
     device: crate::Device,
+    queue: Arc<queue::Shared>,
     surface_loader: ash::khr::surface::Instance,
     swapchain_loader: ash::khr::swapchain::Device,
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
-    images: Vec<vk::Image>,
+    // Presentation does not signal a submission fence. Reacquiring an image
+    // orders reuse of that image's present-wait semaphore.
+    images: Vec<(vk::Image, vk::Semaphore)>,
     extent: (u32, u32),
     dirty: bool,
     pool: vk::CommandPool,
@@ -102,6 +104,11 @@ impl LinuxSurface {
                 "Vulkan device does not support VK_KHR_swapchain".into(),
             ));
         }
+        let queue = ctx
+            .queue
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| Error::DeviceLost("Vulkan queue has been dropped".into()))?;
         let surface = unsafe { create_surface(&ctx.entry, &ctx.instance, display, window)? };
         let surface_loader = ash::khr::surface::Instance::new(&ctx.entry, &ctx.instance);
         let supported = unsafe {
@@ -151,17 +158,9 @@ impl LinuxSurface {
             let created = unsafe {
                 (|| -> std::result::Result<FrameSync, vk::Result> {
                     let image_available = ctx.device.create_semaphore(&sem_info, None)?;
-                    let render_finished = match ctx.device.create_semaphore(&sem_info, None) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            ctx.device.destroy_semaphore(image_available, None);
-                            return Err(e);
-                        }
-                    };
                     let in_flight = match ctx.device.create_fence(&fence_info, None) {
                         Ok(f) => f,
                         Err(e) => {
-                            ctx.device.destroy_semaphore(render_finished, None);
                             ctx.device.destroy_semaphore(image_available, None);
                             return Err(e);
                         }
@@ -169,7 +168,6 @@ impl LinuxSurface {
                     Ok(FrameSync {
                         command,
                         image_available,
-                        render_finished,
                         in_flight,
                     })
                 })()
@@ -180,7 +178,6 @@ impl LinuxSurface {
                     unsafe {
                         for f in frames {
                             ctx.device.destroy_fence(f.in_flight, None);
-                            ctx.device.destroy_semaphore(f.render_finished, None);
                             ctx.device.destroy_semaphore(f.image_available, None);
                         }
                         ctx.device.destroy_command_pool(pool, None);
@@ -193,6 +190,7 @@ impl LinuxSurface {
 
         let mut this = Self {
             device,
+            queue,
             surface_loader,
             swapchain_loader,
             surface,
@@ -221,18 +219,8 @@ impl LinuxSurface {
         }
     }
 
-    fn wait_all_in_flight(&self) {
-        let ctx = &self.device.inner.0;
-        let fences: Vec<vk::Fence> = self.frames.iter().map(|f| f.in_flight).collect();
-        if !fences.is_empty() {
-            let _ = unsafe { ctx.device.wait_for_fences(&fences, true, u64::MAX) };
-        }
-    }
-
     fn recreate_swapchain(&mut self, requested: (u32, u32)) -> Result<()> {
         let ctx = &self.device.inner.0;
-        self.wait_all_in_flight();
-
         let caps = unsafe {
             self.surface_loader
                 .get_physical_device_surface_capabilities(ctx.physical, self.surface)
@@ -271,26 +259,10 @@ impl LinuxSurface {
             })
             .unwrap_or(formats[0]);
 
-        let extent = if caps.current_extent.width != u32::MAX
-            && caps.current_extent.height != u32::MAX
-            && caps.current_extent.width > 0
-            && caps.current_extent.height > 0
-        {
-            caps.current_extent
-        } else {
-            vk::Extent2D {
-                width: requested.0.clamp(
-                    caps.min_image_extent.width.max(1),
-                    caps.max_image_extent.width.max(1),
-                ),
-                height: requested.1.clamp(
-                    caps.min_image_extent.height.max(1),
-                    caps.max_image_extent.height.max(1),
-                ),
-            }
-        };
+        let extent = swapchain_extent(&caps, requested);
         if extent.width == 0 || extent.height == 0 {
             self.extent = (0, 0);
+            self.dirty = true;
             return Ok(());
         }
 
@@ -335,6 +307,12 @@ impl LinuxSurface {
         };
 
         let old = self.swapchain;
+        if old != vk::SwapchainKHR::null() {
+            // Only on retirement, never per frame. Without maintenance present
+            // fences, idle is not a portable proof of display-engine completion.
+            self.queue.drain_device()?;
+        }
+
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(min_images)
@@ -349,27 +327,38 @@ impl LinuxSurface {
             .present_mode(vk::PresentModeKHR::FIFO)
             .clipped(true)
             .old_swapchain(old);
-        let new_swapchain = unsafe {
-            self.swapchain_loader
-                .create_swapchain(&info, None)
-                .map_err(|e| vk_error_at(e, "create_swapchain"))?
-        };
+        // Vulkan retires oldSwapchain even if creation fails. No subsequent
+        // attempt may acquire from it or pass it as oldSwapchain again.
+        let created = unsafe { self.swapchain_loader.create_swapchain(&info, None) };
+        self.swapchain = vk::SwapchainKHR::null();
+        self.extent = (0, 0);
         if old != vk::SwapchainKHR::null() {
             unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
         }
-        self.swapchain = new_swapchain;
-        self.images = unsafe {
-            self.swapchain_loader
-                .get_swapchain_images(new_swapchain)
-                .map_err(|e| vk_error_at(e, "get_swapchain_images"))?
-        };
+        // Keep even a partly initialized generation owned for retry or drop.
+        self.dirty = true;
+        for (_, finished) in self.images.drain(..) {
+            unsafe { ctx.device.destroy_semaphore(finished, None) };
+        }
+        self.swapchain = created.map_err(|e| vk_error_at(e, "create_swapchain"))?;
+        let images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain) }
+            .map_err(|e| vk_error_at(e, "get_swapchain_images"))?;
+        for image in images {
+            let finished = unsafe {
+                ctx.device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+            }
+            .map_err(|e| vk_error_at(e, "create_present_semaphore"))?;
+            self.images.push((image, finished));
+        }
         self.extent = (extent.width, extent.height);
         self.dirty = false;
         Ok(())
     }
 
     /// Acquires a swapchain image, clears `background`, blits `layers` in order,
-    /// and presents. Returns `Ok(false)` when the window has zero extent.
+    /// and presents. Returns `Ok(false)` if no presentation was queued (zero
+    /// extent or an out-of-date swapchain).
     pub fn present(
         &mut self,
         background: [f32; 3],
@@ -393,14 +382,9 @@ impl LinuxSurface {
             }
         }
 
-        let Some(queue_shared) = ctx.queue.get().and_then(Weak::upgrade) else {
-            return Err(Error::DeviceLost("Vulkan queue has been dropped".into()));
-        };
-
         let slot = self.frame_index;
         let frame_fence = self.frames[slot].in_flight;
         let image_available = self.frames[slot].image_available;
-        let render_finished = self.frames[slot].render_finished;
         let cmd = self.frames[slot].command;
 
         unsafe {
@@ -420,7 +404,7 @@ impl LinuxSurface {
             Ok(pair) => pair,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.recreate_swapchain(target_extent)?;
-                if self.swapchain == vk::SwapchainKHR::null() {
+                if self.extent == (0, 0) {
                     return Ok(false);
                 }
                 unsafe {
@@ -437,13 +421,13 @@ impl LinuxSurface {
             Err(error) => return Err(vk_error_at(error, "acquire_next_image")),
         };
 
-        let dst_image = self.images[image_index as usize];
+        let (dst_image, render_finished) = self.images[image_index as usize];
         let (dst_w, dst_h) = self.extent;
 
         // Serialize command recording & submission against `Queue` so every
         // `ImageCore::states` entry stays consistent and `vkQueueSubmit` /
         // `vkQueuePresentKHR` observe external synchronization on `handle`.
-        let _queue_lock = queue_shared.state.lock().unwrap();
+        let _queue_lock = self.queue.state.lock().unwrap();
 
         unsafe {
             ctx.device
@@ -641,7 +625,7 @@ impl LinuxSurface {
 
         unsafe {
             ctx.device
-                .queue_submit(queue_shared.handle, &[submit], frame_fence)
+                .queue_submit(self.queue.handle, &[submit], frame_fence)
                 .map_err(|e| vk_error_at(e, "queue_submit"))?;
         }
 
@@ -651,42 +635,61 @@ impl LinuxSurface {
             .wait_semaphores(&signal_semaphores)
             .swapchains(&swapchains)
             .image_indices(&indices);
-        match unsafe {
+        let queued = match unsafe {
             self.swapchain_loader
-                .queue_present(queue_shared.handle, &present_info)
+                .queue_present(self.queue.handle, &present_info)
         } {
             Ok(present_suboptimal) => {
                 if suboptimal || present_suboptimal {
                     self.dirty = true;
                 }
+                true
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.dirty = true;
+                false
             }
             Err(error) => return Err(vk_error_at(error, "queue_present")),
-        }
+        };
 
         self.frame_index = (self.frame_index + 1) % self.frames.len();
-        Ok(true)
+        Ok(queued)
     }
 }
 
 impl Drop for LinuxSurface {
     fn drop(&mut self) {
         let ctx = &self.device.inner.0;
-        self.wait_all_in_flight();
+        let _ = self.queue.drain_device();
         unsafe {
+            for (_, finished) in self.images.drain(..) {
+                ctx.device.destroy_semaphore(finished, None);
+            }
             if self.swapchain != vk::SwapchainKHR::null() {
                 self.swapchain_loader
                     .destroy_swapchain(self.swapchain, None);
             }
             for f in &self.frames {
                 ctx.device.destroy_fence(f.in_flight, None);
-                ctx.device.destroy_semaphore(f.render_finished, None);
                 ctx.device.destroy_semaphore(f.image_available, None);
             }
             ctx.device.destroy_command_pool(self.pool, None);
             self.surface_loader.destroy_surface(self.surface, None);
+        }
+    }
+}
+
+fn swapchain_extent(caps: &vk::SurfaceCapabilitiesKHR, requested: (u32, u32)) -> vk::Extent2D {
+    if caps.current_extent.width != u32::MAX && caps.current_extent.height != u32::MAX {
+        caps.current_extent
+    } else {
+        vk::Extent2D {
+            width: requested
+                .0
+                .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+            height: requested
+                .1
+                .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
         }
     }
 }
@@ -740,5 +743,28 @@ unsafe fn create_surface(
         _ => Err(Error::Unavailable(
             "unsupported Linux display/window handle combination".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: HOST-VIEW-11
+    #[test]
+    fn fixed_or_ranged_minimized_surfaces_do_not_create_a_one_pixel_swapchain() {
+        let size = |width, height| vk::Extent2D { width, height };
+        let mut caps = vk::SurfaceCapabilitiesKHR::default()
+            .current_extent(size(0, 0))
+            .max_image_extent(size(1920, 1080));
+        assert_eq!(swapchain_extent(&caps, (800, 600)), size(0, 0));
+        caps.current_extent = size(640, 480);
+        assert_eq!(swapchain_extent(&caps, (800, 600)), size(640, 480));
+        caps.current_extent = size(u32::MAX, u32::MAX);
+        caps.max_image_extent = size(0, 0);
+        assert_eq!(swapchain_extent(&caps, (800, 600)), size(0, 0));
+        caps.min_image_extent = size(16, 16);
+        caps.max_image_extent = size(800, 600);
+        assert_eq!(swapchain_extent(&caps, (1920, 1)), size(800, 16));
     }
 }

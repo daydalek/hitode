@@ -139,13 +139,7 @@ impl Queue {
                         }
                     }
                 }
-                if backend
-                    .context
-                    .result("device wait idle", unsafe {
-                        backend.context.device.device_wait_idle()
-                    })
-                    .is_ok()
-                {
+                if backend.drain_device().is_ok() {
                     backend.dispatch_callbacks(&mut ready);
                 }
                 backend.cancel_callbacks();
@@ -497,11 +491,18 @@ impl Shared {
         self.poll_with_budget(Some(REAP_BUDGET_PER_POLL))
     }
 
-    fn wait_idle(&self) -> Result<()> {
-        self.context.check()?;
+    // A Linux surface may still submit while the public Queue is waiting or
+    // shutting down. Release the external-synchronization lock before polling.
+    pub(super) fn drain_device(&self) -> Result<()> {
+        let _lock = self.state.lock().unwrap();
         self.context.result("device wait idle", unsafe {
             self.context.device.device_wait_idle()
-        })?;
+        })
+    }
+
+    fn wait_idle(&self) -> Result<()> {
+        self.context.check()?;
+        self.drain_device()?;
         let _ = self.poll_with_budget(None)?;
         self.context.reap(u64::MAX);
         Ok(())

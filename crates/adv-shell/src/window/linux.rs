@@ -134,6 +134,7 @@ pub struct GameView {
     cursor: Cell<(f64, f64)>,
     buttons: Cell<u32>,
     modifiers: Cell<Modifiers>,
+    fullscreen_enter: Cell<bool>,
     toggle_control: Cell<bool>,
     control_latched: Cell<bool>,
     video_cursor_regions: RefCell<Arc<[adv_runtime::VideoCursorRegion]>>,
@@ -163,6 +164,7 @@ impl GameView {
             cursor: Cell::new((0.0, 0.0)),
             buttons: Cell::new(0),
             modifiers: Cell::new(Modifiers::default()),
+            fullscreen_enter: Cell::new(false),
             toggle_control: Cell::new(false),
             control_latched: Cell::new(false),
             video_cursor_regions: RefCell::new(Arc::from([])),
@@ -735,11 +737,10 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
                 let mods = view.modifiers.get().state();
                 let alt = mods.alt_key() && !mods.control_key();
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if down
-                        && !event.repeat
-                        && (code == KeyCode::F11 || (alt && code == KeyCode::Enter))
-                    {
-                        view.toggle_fullscreen();
+                    if keys::fullscreen_key(code, down, event.repeat, alt, &view.fullscreen_enter) {
+                        if down && !event.repeat {
+                            view.toggle_fullscreen();
+                        }
                         return;
                     }
                     if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight)
