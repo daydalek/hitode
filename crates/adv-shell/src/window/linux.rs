@@ -48,6 +48,8 @@ pub(crate) struct Hub {
     pub(crate) scaling: Cell<crate::Scaling>,
     active: Cell<bool>,
     paused: Cell<bool>,
+    close_requested: Cell<bool>,
+    minimized: Cell<bool>,
 }
 
 impl Hub {
@@ -58,6 +60,8 @@ impl Hub {
             scaling: Cell::new(crate::Scaling::Fit),
             active: Cell::new(true),
             paused: Cell::new(false),
+            close_requested: Cell::new(false),
+            minimized: Cell::new(false),
         }
     }
 
@@ -88,7 +92,27 @@ impl Hub {
     }
 
     pub(crate) fn request_close(&self) {
-        self.push(Event::Close);
+        if self.close_requested.replace(true) {
+            self.force_close();
+        } else {
+            self.push(Event::Close);
+        }
+    }
+
+    pub(crate) fn minimized(&self, minimized: bool, canvas: (u32, u32)) {
+        if self.minimized.replace(minimized) == minimized {
+            return;
+        }
+        self.push(Event::Input {
+            message: 5,
+            wparam: u32::from(minimized),
+            lparam: if minimized {
+                0
+            } else {
+                canvas.0.min(65535) | canvas.1.min(65535) << 16
+            },
+        });
+        self.push(Event::Repaint);
     }
 
     pub(crate) fn force_close(&self) {
@@ -280,23 +304,35 @@ impl GameView {
         let mut ui = self.host_ui.borrow_mut();
         if let WindowEvent::CursorMoved { position, .. } = event {
             self.host_cursor.set((id, position.x, position.y));
+            ui.pointer(id, position.x, position.y, None, &|event| hub.push(event));
         }
         if let WindowEvent::MouseInput {
-            state: ElementState::Pressed,
+            state,
             button: MouseButton::Left,
             ..
         } = event
         {
             let (cursor_id, x, y) = self.host_cursor.get();
             if cursor_id == id {
-                ui.pointer(id, x, y, true, &|event| hub.push(event));
+                ui.pointer(id, x, y, Some(*state == ElementState::Pressed), &|event| {
+                    hub.push(event)
+                });
             }
         }
         ui.event(id, event, &|event| hub.push(event));
     }
 
+    pub(crate) fn host_ui_open(&self) -> bool {
+        self.host_ui.borrow().open()
+    }
+
     pub(crate) fn blocks_game(&self) -> bool {
         self.host_ui.borrow().blocks_game()
+    }
+
+    pub(crate) fn sync_minimized(&self) {
+        let minimized = self.window.is_minimized().unwrap_or(false);
+        self.hub.minimized(minimized, self.canvas.get());
     }
 
     pub(crate) fn fast_forward_toggle(&self) -> bool {
@@ -615,6 +651,11 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
         };
         if view.host_ui_owns(window_id) {
             view.host_ui_event(window_id, &event);
+            if matches!(event, WindowEvent::Focused(true))
+                && let Some(session) = self.session.as_ref()
+            {
+                session.set_active(true);
+            }
             self.drive(event_loop);
             return;
         }
@@ -642,6 +683,10 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
             }
             WindowEvent::Resized(size) => {
                 view.on_resized(size.width, size.height);
+                view.sync_minimized();
+            }
+            WindowEvent::Occluded(_) => {
+                view.sync_minimized();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 view.on_scale_changed(scale_factor);
@@ -649,9 +694,12 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
                 view.on_resized(size.width, size.height);
             }
             WindowEvent::Focused(focused) => {
-                if let Some(session) = self.session.as_ref() {
+                if let Some(session) = self.session.as_ref()
+                    && (focused || !view.host_ui_open())
+                {
                     session.set_active(focused);
                 }
+                view.sync_minimized();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 view.modifiers.set(modifiers);
