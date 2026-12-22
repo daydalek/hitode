@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -89,6 +89,20 @@ impl HostUi {
                 .is_some_and(|popup| popup.window.id() == id)
     }
 
+    pub(super) fn focused(&self) -> bool {
+        self.dialogs
+            .values()
+            .any(|dialog| dialog.window.has_focus())
+            || self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.window.has_focus())
+            || self
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.window.has_focus())
+    }
+
     pub(super) fn sync(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -120,6 +134,7 @@ impl HostUi {
                 continue;
             }
             if let Some(dialog) = self.dialogs.get_mut(&source.target.hwnd) {
+                dialog.set_owner(owner);
                 dialog.update(source)?;
             } else {
                 self.dialogs.insert(
@@ -195,24 +210,25 @@ impl HostUi {
         id: WindowId,
         x: f64,
         y: f64,
-        pressed: bool,
+        pressed: Option<bool>,
         push: &dyn Fn(super::Event),
     ) {
-        if !pressed {
-            return;
-        }
         if let Some(menu) = self.menu.as_mut()
             && menu.window.id() == id
         {
-            let scale = menu.window.scale_factor().max(1.0);
-            menu.press(x / scale, y / scale, push);
+            if pressed == Some(true) {
+                let scale = menu.window.scale_factor().max(1.0);
+                menu.press(x / scale, y / scale, push);
+            }
             return;
         }
         if let Some(popup) = self.popup.as_mut()
             && popup.window.id() == id
         {
-            let scale = popup.window.scale_factor().max(1.0);
-            popup.press(x / scale, y / scale, push);
+            if pressed == Some(true) {
+                let scale = popup.window.scale_factor().max(1.0);
+                popup.press(x / scale, y / scale, push);
+            }
             return;
         }
         if let Some(dialog) = self
@@ -221,7 +237,7 @@ impl HostUi {
             .find(|dialog| dialog.window.id() == id)
         {
             let scale = dialog.window.scale_factor().max(1.0);
-            dialog.press(x / scale, y / scale, push);
+            dialog.pointer(x / scale, y / scale, pressed, push);
         }
     }
 }
@@ -233,6 +249,12 @@ struct HostDialog {
     focus: Option<DialogTarget>,
     edit: String,
     font: Option<Font>,
+    open_list: Option<DialogTarget>,
+    tracking: Option<DialogTarget>,
+    track_now: i32,
+    shift: bool,
+    owner_origin: (i32, i32),
+    list_scroll: BTreeMap<u32, i32>,
 }
 
 impl HostDialog {
@@ -248,11 +270,11 @@ impl HostDialog {
             .with_title(source.text.clone())
             .with_inner_size(LogicalSize::new(f64::from(width), f64::from(height)))
             .with_resizable(false);
-        if let Ok(origin) = owner.outer_position() {
-            let scale = owner.scale_factor().max(1.0);
+        let owner_origin = owner_logical_origin(owner);
+        if let Some(origin) = owner_origin {
             attrs = attrs.with_position(LogicalPosition::new(
-                f64::from(origin.x) / scale + f64::from(source.rect.left),
-                f64::from(origin.y) / scale + f64::from(source.rect.top),
+                origin.0 + f64::from(source.rect.left),
+                origin.1 + f64::from(source.rect.top),
             ));
         }
         let window = Arc::new(
@@ -286,7 +308,16 @@ impl HostDialog {
             focus,
             edit,
             font,
+            open_list: None,
+            tracking: None,
+            track_now: 0,
+            shift: false,
+            owner_origin: owner_origin
+                .map(|origin| (origin.0.round() as i32, origin.1.round() as i32))
+                .unwrap_or((0, 0)),
+            list_scroll: BTreeMap::new(),
         };
+        dialog.reveal_lists();
         dialog.paint()?;
         if source.enabled {
             dialog.window.focus_window();
@@ -294,10 +325,20 @@ impl HostDialog {
         Ok(dialog)
     }
 
+    fn set_owner(&mut self, owner: &Window) {
+        if let Some(origin) = owner_logical_origin(owner) {
+            self.owner_origin = (origin.0.round() as i32, origin.1.round() as i32);
+        }
+    }
+
     fn update(&mut self, source: &DialogWindow) -> Result<(), String> {
         let resized =
             self.source.client_size != source.client_size || self.source.text != source.text;
-        if let Some(focus) = self.focus
+        let guest_focus_changed = self.source.focus != source.focus;
+        if guest_focus_changed {
+            self.focus = snapshot_focus(source);
+            self.edit = edit_buffer(source, self.focus);
+        } else if let Some(focus) = self.focus
             && let Some(control) = source
                 .controls
                 .iter()
@@ -312,15 +353,54 @@ impl HostDialog {
             self.edit = control.text.clone();
         }
         self.source = source.clone();
+        self.reveal_lists();
         if resized {
-            let width = source.client_size.0.max(80) as u32;
-            let height = source.client_size.1.max(40) as u32;
+            self.window.set_title(&source.text);
+        }
+        self.fit_window();
+        self.paint()
+    }
+
+    fn reveal_lists(&mut self) {
+        for (control, rect) in placed_controls(&self.source) {
+            if control.kind != ControlKind::List {
+                continue;
+            }
+            let rows = list_rows(rect);
+            let scroll = self
+                .list_scroll
+                .get(&control.target.hwnd)
+                .copied()
+                .unwrap_or(0);
+            self.list_scroll.insert(
+                control.target.hwnd,
+                reveal_selection(scroll, control.selection, control.items.len(), rows),
+            );
+        }
+    }
+
+    fn fit_window(&self) {
+        let width = self.source.client_size.0.max(80) as u32;
+        let mut height = self.source.client_size.1.max(40) as u32;
+        if let Some(target) = self.open_list
+            && let Some((control, rect)) = placed_controls(&self.source)
+                .into_iter()
+                .find(|(control, _)| control.target == target)
+        {
+            let drop = rect.bottom.max(0) as u32 + 16 * control.items.len() as u32;
+            height = height.max(drop);
+        }
+        let scale = self.window.scale_factor().max(1.0);
+        let size = self.window.inner_size();
+        let want = (
+            (f64::from(width) * scale).round() as u32,
+            (f64::from(height) * scale).round() as u32,
+        );
+        if (size.width, size.height) != want {
             let _ = self
                 .window
                 .request_inner_size(LogicalSize::new(f64::from(width), f64::from(height)));
-            self.window.set_title(&source.text);
         }
-        self.paint()
     }
 
     fn event(&mut self, event: &WindowEvent, push: &dyn Fn(super::Event)) {
@@ -344,8 +424,23 @@ impl HostDialog {
                     self.source.target,
                 )));
             }
+            WindowEvent::Moved(position) => {
+                let scale = self.window.scale_factor().max(1.0);
+                let (x, y) = guest_dialog_origin(position.x, position.y, self.owner_origin, scale);
+                push(super::Event::Dialog(DialogEvent::Move {
+                    target: self.source.target,
+                    x,
+                    y,
+                }));
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.scroll_list(*delta);
+            }
             WindowEvent::RedrawRequested | WindowEvent::ScaleFactorChanged { .. } => {
                 let _ = self.paint();
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.shift = modifiers.state().shift_key();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.key(event, push);
@@ -357,11 +452,30 @@ impl HostDialog {
         }
     }
 
-    fn press(&mut self, x: f64, y: f64, push: &dyn Fn(super::Event)) {
+    fn pointer(&mut self, x: f64, y: f64, pressed: Option<bool>, push: &dyn Fn(super::Event)) {
         if !self.source.enabled {
             return;
         }
+        match pressed {
+            Some(true) => self.press(x, y, push),
+            Some(false) => self.release(push),
+            None => self.drag(x, y, push),
+        }
+    }
+
+    fn press(&mut self, x: f64, y: f64, push: &dyn Fn(super::Event)) {
+        if let Some(target) = self.open_list
+            && let Some(index) = list_index(&self.source, target, x, y, 0)
+        {
+            push(super::Event::Dialog(DialogEvent::Select { target, index }));
+            self.open_list = None;
+            self.fit_window();
+            let _ = self.paint();
+            return;
+        }
         let Some(control) = hit(&self.source, x, y) else {
+            self.open_list = None;
+            self.fit_window();
             return;
         };
         if !control.enabled || !control.visible {
@@ -376,19 +490,108 @@ impl HostDialog {
             ControlKind::Edit => {
                 self.edit = control.text.clone();
             }
-            ControlKind::Combo | ControlKind::List => {
-                let next = if control.items.is_empty() {
-                    -1
+            ControlKind::Combo => {
+                self.open_list = if self.open_list == Some(control.target) {
+                    None
                 } else {
-                    (control.selection + 1).rem_euclid(control.items.len() as i32)
+                    Some(control.target)
                 };
-                push(super::Event::Dialog(DialogEvent::Select {
-                    target: control.target,
-                    index: next,
-                }));
+                self.fit_window();
+            }
+            ControlKind::List => {
+                let scroll = self
+                    .list_scroll
+                    .get(&control.target.hwnd)
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(index) = list_index(&self.source, control.target, x, y, scroll) {
+                    push(super::Event::Dialog(DialogEvent::Select {
+                        target: control.target,
+                        index,
+                    }));
+                }
+            }
+            ControlKind::Track => {
+                self.tracking = Some(control.target);
+                self.track(control.target, x, y, 5, push);
             }
             _ => {}
         }
+        let _ = self.paint();
+    }
+
+    fn scroll_list(&mut self, delta: MouseScrollDelta) {
+        let Some(target) = self.focus else {
+            return;
+        };
+        let Some((control, rect)) = placed_controls(&self.source)
+            .into_iter()
+            .find(|(control, _)| control.target == target && control.kind == ControlKind::List)
+        else {
+            return;
+        };
+        let step = match delta {
+            MouseScrollDelta::LineDelta(_, y) => -y.round() as i32,
+            MouseScrollDelta::PixelDelta(pos) => -(pos.y / 16.0).round() as i32,
+        };
+        if step == 0 {
+            return;
+        }
+        let rows = list_rows(rect);
+        let scroll = self.list_scroll.get(&target.hwnd).copied().unwrap_or(0) + step;
+        self.list_scroll
+            .insert(target.hwnd, clamp_scroll(scroll, control.items.len(), rows));
+        let _ = self.paint();
+    }
+
+    fn drag(&mut self, x: f64, y: f64, push: &dyn Fn(super::Event)) {
+        if let Some(target) = self.tracking {
+            self.track(target, x, y, 5, push);
+        }
+    }
+
+    fn release(&mut self, push: &dyn Fn(super::Event)) {
+        if let Some(target) = self.tracking.take() {
+            let value = self.track_now;
+            push(super::Event::Dialog(DialogEvent::Track {
+                target,
+                value,
+                code: 4,
+            }));
+            push(super::Event::Dialog(DialogEvent::Track {
+                target,
+                value,
+                code: 8,
+            }));
+            let _ = self.paint();
+        }
+    }
+
+    fn track(
+        &mut self,
+        target: DialogTarget,
+        x: f64,
+        y: f64,
+        code: u16,
+        push: &dyn Fn(super::Event),
+    ) {
+        let Some((control, rect)) = placed_controls(&self.source)
+            .into_iter()
+            .find(|(control, _)| control.target == target)
+        else {
+            return;
+        };
+        let Some((min, max)) = control.range else {
+            return;
+        };
+        let vertical = control.style & 0x2 != 0;
+        let value = track_value(x, y, rect, min, max, vertical);
+        self.track_now = value;
+        push(super::Event::Dialog(DialogEvent::Track {
+            target,
+            value,
+            code,
+        }));
         let _ = self.paint();
     }
 
@@ -399,41 +602,26 @@ impl HostDialog {
         let Some(target) = self.focus.or(Some(self.source.target)) else {
             return;
         };
+        let key = match event.logical_key {
+            Key::Named(NamedKey::Tab) => Some(9),
+            Key::Named(NamedKey::Enter) => Some(13),
+            Key::Named(NamedKey::Escape) => Some(27),
+            _ => None,
+        };
+        if let Some(key) = key {
+            push(super::Event::Dialog(DialogEvent::Key {
+                target,
+                key,
+                shift: self.shift,
+            }));
+            return;
+        }
         match event.logical_key {
-            Key::Named(NamedKey::Enter) => {
-                if let Some(control) = self
-                    .source
-                    .controls
-                    .iter()
-                    .find(|control| control.target == target)
-                    && matches!(
-                        control.kind,
-                        ControlKind::Push | ControlKind::Check | ControlKind::Radio
-                    )
-                {
-                    push(super::Event::Dialog(DialogEvent::Click(control.target)));
-                    return;
-                }
-                if let Some(ok) = self
-                    .source
-                    .controls
-                    .iter()
-                    .find(|control| control.kind == ControlKind::Push && control.target.id == 1)
-                {
-                    push(super::Event::Dialog(DialogEvent::Click(ok.target)));
-                }
-            }
-            Key::Named(NamedKey::Escape) => {
-                push(super::Event::Dialog(DialogEvent::Close(self.source.target)));
-            }
             Key::Named(NamedKey::Backspace) => {
                 if self.focused_edit() {
                     self.edit.pop();
                     self.commit_edit(push);
                 }
-            }
-            Key::Named(NamedKey::Tab) => {
-                self.cycle_focus(push);
             }
             _ => {
                 if let Some(text) = event.text.as_deref() {
@@ -472,46 +660,6 @@ impl HostDialog {
         let _ = self.paint();
     }
 
-    fn cycle_focus(&mut self, push: &dyn Fn(super::Event)) {
-        let focusable: Vec<_> = self
-            .source
-            .controls
-            .iter()
-            .filter(|control| {
-                control.visible
-                    && control.enabled
-                    && matches!(
-                        control.kind,
-                        ControlKind::Push
-                            | ControlKind::Check
-                            | ControlKind::Radio
-                            | ControlKind::Edit
-                            | ControlKind::Combo
-                            | ControlKind::List
-                    )
-            })
-            .map(|control| control.target)
-            .collect();
-        if focusable.is_empty() {
-            return;
-        }
-        let next = self
-            .focus
-            .and_then(|current| focusable.iter().position(|target| *target == current))
-            .map(|index| (index + 1) % focusable.len())
-            .unwrap_or(0);
-        self.focus = Some(focusable[next]);
-        if let Some(control) =
-            self.source.controls.iter().find(|control| {
-                control.target == focusable[next] && control.kind == ControlKind::Edit
-            })
-        {
-            self.edit = control.text.clone();
-        }
-        push(super::Event::Dialog(DialogEvent::Focus(focusable[next])));
-        let _ = self.paint();
-    }
-
     fn paint(&mut self) -> Result<(), String> {
         let size = self.window.inner_size();
         let width = size.width.max(1);
@@ -535,6 +683,11 @@ impl HostDialog {
             }
             let edit = (self.focus == Some(control.target) && control.kind == ControlKind::Edit)
                 .then_some(self.edit.as_str());
+            let list_top = self
+                .list_scroll
+                .get(&control.target.hwnd)
+                .copied()
+                .unwrap_or(0);
             draw_control(
                 &mut buffer,
                 width,
@@ -544,6 +697,22 @@ impl HostDialog {
                 self.font.as_ref(),
                 self.focus == Some(control.target),
                 edit,
+                scale,
+                list_top,
+            );
+        }
+        if let Some(target) = self.open_list
+            && let Some((control, rect)) = placed_controls(&self.source)
+                .into_iter()
+                .find(|(control, _)| control.target == target)
+        {
+            draw_drop_list(
+                &mut buffer,
+                width,
+                height,
+                control,
+                rect,
+                self.font.as_ref(),
                 scale,
             );
         }
@@ -1021,6 +1190,159 @@ fn hit(dialog: &DialogWindow, x: f64, y: f64) -> Option<&DialogControl> {
         .map(|(control, _)| control)
 }
 
+fn list_index(
+    dialog: &DialogWindow,
+    target: DialogTarget,
+    x: f64,
+    y: f64,
+    scroll: i32,
+) -> Option<i32> {
+    let (control, rect) = placed_controls(dialog)
+        .into_iter()
+        .find(|(control, _)| control.target == target)?;
+    if control.items.is_empty() {
+        return None;
+    }
+    let top = if control.kind == ControlKind::Combo {
+        rect.bottom
+    } else {
+        rect.top
+    };
+    if x < f64::from(rect.left) || x >= f64::from(rect.right) || y < f64::from(top) {
+        return None;
+    }
+    let row = ((y - f64::from(top)) / 16.0).floor() as i32;
+    let index = if control.kind == ControlKind::Combo {
+        row
+    } else {
+        row + scroll.max(0)
+    };
+    if control.kind == ControlKind::List && row >= list_rows(rect) {
+        return None;
+    }
+    (index >= 0 && (index as usize) < control.items.len()).then_some(index)
+}
+
+const LIST_ROW: i32 = 16;
+
+fn list_rows(rect: Rect) -> i32 {
+    ((rect.bottom - rect.top) / LIST_ROW).max(1)
+}
+
+fn clamp_scroll(scroll: i32, items: usize, rows: i32) -> i32 {
+    scroll.clamp(0, (items as i32 - rows).max(0))
+}
+
+fn reveal_selection(scroll: i32, selection: i32, items: usize, rows: i32) -> i32 {
+    let mut scroll = clamp_scroll(scroll, items, rows);
+    if selection >= 0 {
+        if selection < scroll {
+            scroll = selection;
+        } else if selection >= scroll + rows {
+            scroll = selection - rows + 1;
+        }
+    }
+    clamp_scroll(scroll, items, rows)
+}
+
+fn snapshot_focus(source: &DialogWindow) -> Option<DialogTarget> {
+    source
+        .controls
+        .iter()
+        .find(|control| control.target.hwnd == source.focus)
+        .map(|control| control.target)
+}
+
+fn edit_buffer(source: &DialogWindow, focus: Option<DialogTarget>) -> String {
+    focus
+        .and_then(|target| {
+            source
+                .controls
+                .iter()
+                .find(|control| control.target == target && control.kind == ControlKind::Edit)
+        })
+        .map(|control| control.text.clone())
+        .unwrap_or_default()
+}
+
+fn owner_logical_origin(owner: &Window) -> Option<(f64, f64)> {
+    let origin = owner.outer_position().ok()?;
+    let scale = owner.scale_factor().max(1.0);
+    Some((f64::from(origin.x) / scale, f64::from(origin.y) / scale))
+}
+
+fn guest_dialog_origin(x: i32, y: i32, owner_origin: (i32, i32), scale: f64) -> (i32, i32) {
+    (
+        (f64::from(x) / scale).round() as i32 - owner_origin.0,
+        (f64::from(y) / scale).round() as i32 - owner_origin.1,
+    )
+}
+
+fn track_value(x: f64, y: f64, rect: Rect, min: i32, max: i32, vertical: bool) -> i32 {
+    if max <= min {
+        return min;
+    }
+    let (pos, start, span) = if vertical {
+        (
+            y,
+            f64::from(rect.top),
+            f64::from((rect.bottom - rect.top).max(1)),
+        )
+    } else {
+        (
+            x,
+            f64::from(rect.left),
+            f64::from((rect.right - rect.left).max(1)),
+        )
+    };
+    let t = ((pos - start) / span).clamp(0.0, 1.0);
+    min + ((max - min) as f64 * t).round() as i32
+}
+
+fn draw_drop_list(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    control: &DialogControl,
+    rect: Rect,
+    font: Option<&Font>,
+    scale: f64,
+) {
+    let left = scaled(rect.left.max(0) as u32, scale);
+    let top = scaled(rect.bottom.max(0) as u32, scale);
+    let w = scaled((rect.right - rect.left).max(0) as u32, scale);
+    let row_h = scaled(16, scale).max(1);
+    let h = row_h.saturating_mul(control.items.len() as u32);
+    rect_fill(buffer, width, height, left, top, w, h, EDIT);
+    stroke(buffer, width, height, left, top, w, h, BUTTON_EDGE);
+    for (index, item) in control.items.iter().enumerate() {
+        let row_top = top + index as u32 * row_h;
+        if control.selection == index as i32 {
+            rect_fill(
+                buffer,
+                width,
+                height,
+                left + 1,
+                row_top,
+                w.saturating_sub(2),
+                row_h,
+                MENU_HOT,
+            );
+        }
+        draw_text(
+            buffer,
+            width,
+            height,
+            font,
+            left + scaled(4, scale),
+            row_top + scaled(2, scale),
+            item,
+            TEXT,
+            scale,
+        );
+    }
+}
+
 fn progress_fill(value: i32, min: i32, max: i32, width: u32) -> u32 {
     if max <= min || width <= 2 {
         return 0;
@@ -1040,6 +1362,7 @@ fn draw_control(
     focused: bool,
     edit: Option<&str>,
     scale: f64,
+    list_top: i32,
 ) {
     let left = scaled(rect.left.max(0) as u32, scale);
     let top = scaled(rect.top.max(0) as u32, scale);
@@ -1123,7 +1446,7 @@ fn draw_control(
                 scale,
             );
         }
-        ControlKind::Combo | ControlKind::List => {
+        ControlKind::Combo => {
             rect_fill(buffer, width, height, left, top, w, h, EDIT);
             stroke(
                 buffer,
@@ -1151,6 +1474,90 @@ fn draw_control(
                 color,
                 scale,
             );
+        }
+        ControlKind::List => {
+            rect_fill(buffer, width, height, left, top, w, h, EDIT);
+            stroke(
+                buffer,
+                width,
+                height,
+                left,
+                top,
+                w,
+                h,
+                if focused { 0x0030_60c0 } else { BUTTON_EDGE },
+            );
+            let row_h = scaled(16, scale).max(1);
+            let start = list_top.max(0) as usize;
+            for (row, item) in control.items.iter().enumerate().skip(start) {
+                let index = row - start;
+                let row_top = top + index as u32 * row_h;
+                if row_top >= top + h {
+                    break;
+                }
+                if control.selection == row as i32 {
+                    rect_fill(
+                        buffer,
+                        width,
+                        height,
+                        left + 1,
+                        row_top,
+                        w.saturating_sub(2),
+                        row_h.min(top + h - row_top),
+                        MENU_HOT,
+                    );
+                }
+                draw_text(
+                    buffer,
+                    width,
+                    height,
+                    font,
+                    left + scaled(4, scale),
+                    row_top + scaled(2, scale),
+                    item,
+                    color,
+                    scale,
+                );
+            }
+        }
+        ControlKind::Track => {
+            rect_fill(buffer, width, height, left, top, w, h, FACE);
+            let vertical = control.style & 0x2 != 0;
+            if let Some((min, max)) = control.range
+                && max > min
+            {
+                let span = (max - min) as u32;
+                let pos = (control.value.clamp(min, max) - min) as u32;
+                if vertical {
+                    let thumb =
+                        top + pos.saturating_mul(h.saturating_sub(scaled(8, scale))) / span.max(1);
+                    rect_fill(buffer, width, height, left + w / 2, top, 1, h, BUTTON_EDGE);
+                    rect_fill(
+                        buffer,
+                        width,
+                        height,
+                        left + scaled(2, scale),
+                        thumb,
+                        w.saturating_sub(scaled(4, scale)),
+                        scaled(8, scale),
+                        BUTTON,
+                    );
+                } else {
+                    let thumb =
+                        left + pos.saturating_mul(w.saturating_sub(scaled(8, scale))) / span.max(1);
+                    rect_fill(buffer, width, height, left, top + h / 2, w, 1, BUTTON_EDGE);
+                    rect_fill(
+                        buffer,
+                        width,
+                        height,
+                        thumb,
+                        top + scaled(2, scale),
+                        scaled(8, scale),
+                        h.saturating_sub(scaled(4, scale)),
+                        BUTTON,
+                    );
+                }
+            }
         }
         ControlKind::Label | ControlKind::Group | ControlKind::Frame => {
             if control.kind != ControlKind::Label {
@@ -1626,5 +2033,130 @@ mod tests {
         assert_eq!(progress_fill(-10, 0, 100, 102), 0);
         assert_eq!(progress_fill(150, 0, 100, 102), 100);
         assert_eq!(progress_fill(50, 0, 100, 102), 50);
+    }
+
+    #[test]
+    fn track_value_maps_the_pointer_onto_the_control_range() {
+        let rect = Rect {
+            left: 10,
+            top: 20,
+            right: 110,
+            bottom: 40,
+        };
+        assert_eq!(track_value(10.0, 20.0, rect, 0, 100, false), 0);
+        assert_eq!(track_value(110.0, 20.0, rect, 0, 100, false), 100);
+        assert_eq!(track_value(60.0, 20.0, rect, 0, 100, false), 50);
+    }
+
+    #[test]
+    fn guest_focus_selects_the_edit_buffer_for_the_new_field() {
+        let mut first = control(
+            1,
+            10,
+            ControlKind::Edit,
+            Rect {
+                left: 8,
+                top: 8,
+                right: 80,
+                bottom: 24,
+            },
+        );
+        first.text = "one".into();
+        let mut second = control(
+            1,
+            11,
+            ControlKind::Edit,
+            Rect {
+                left: 8,
+                top: 28,
+                right: 80,
+                bottom: 44,
+            },
+        );
+        second.text = "two".into();
+        let mut dialog = DialogWindow {
+            target: DialogTarget {
+                dialog: 1,
+                hwnd: 1,
+                parent: 0,
+                id: 0,
+                created_us: 0,
+            },
+            owner: 0,
+            owner_enabled: true,
+            class: "#32770".into(),
+            style: 0,
+            ex_style: 0,
+            text: String::new(),
+            rect: Rect::default(),
+            client_size: (120, 80),
+            visible: true,
+            enabled: true,
+            modal: false,
+            focus: 11,
+            font: None,
+            controls: vec![first, second],
+        };
+        let focus = snapshot_focus(&dialog);
+        assert_eq!(focus.map(|target| target.hwnd), Some(11));
+        assert_eq!(edit_buffer(&dialog, focus), "two");
+        dialog.focus = 10;
+        let focus = snapshot_focus(&dialog);
+        assert_eq!(edit_buffer(&dialog, focus), "one");
+    }
+
+    #[test]
+    fn list_hit_testing_follows_the_scrolled_viewport() {
+        let mut list = control(
+            1,
+            20,
+            ControlKind::List,
+            Rect {
+                left: 4,
+                top: 4,
+                right: 80,
+                bottom: 36,
+            },
+        );
+        list.items = (0..8).map(|index| format!("item{index}")).collect();
+        let dialog = DialogWindow {
+            target: DialogTarget {
+                dialog: 1,
+                hwnd: 1,
+                parent: 0,
+                id: 0,
+                created_us: 0,
+            },
+            owner: 0,
+            owner_enabled: true,
+            class: "#32770".into(),
+            style: 0,
+            ex_style: 0,
+            text: String::new(),
+            rect: Rect::default(),
+            client_size: (120, 80),
+            visible: true,
+            enabled: true,
+            modal: false,
+            focus: 20,
+            font: None,
+            controls: vec![list],
+        };
+        assert_eq!(
+            list_index(&dialog, dialog.controls[0].target, 10.0, 6.0, 0),
+            Some(0)
+        );
+        assert_eq!(
+            list_index(&dialog, dialog.controls[0].target, 10.0, 6.0, 5),
+            Some(5)
+        );
+        assert_eq!(reveal_selection(0, 6, 8, 2), 5);
+        assert_eq!(clamp_scroll(9, 8, 2), 6);
+    }
+
+    #[test]
+    fn dialog_moves_report_guest_coordinates_from_the_owner_origin() {
+        assert_eq!(guest_dialog_origin(150, 130, (50, 50), 1.0), (100, 80));
+        assert_eq!(guest_dialog_origin(300, 260, (50, 50), 2.0), (100, 80));
     }
 }

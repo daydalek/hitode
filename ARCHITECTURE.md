@@ -320,7 +320,7 @@ game, and in the prefix's Fonts folder and registry) and applies its own overrid
 The execution owner blocks between games. The launcher prepares the bundled Wine
 distribution off the UI thread; native views and input keep the same shell channels.
 
-On macOS, guest menus appear in the native menu bar and guest dialogs become child windows of the game window. On Linux, the command-line runner shows the same snapshots as host windows beside the game window. Quitting first asks the game to close and waits for it; a second quit forces the stop. Sleep releases the audio stream, and wake rebuilds it. After a run, the launcher can save an anonymous compatibility report whose format `adv-report` defines ([docs/spec/report.md](docs/spec/report.md)). The host contracts are in [docs/spec/host.md](docs/spec/host.md).
+On macOS, guest menus appear in the native menu bar and guest dialogs become child windows of the game window. On Linux, the command-line runner shows the same snapshots as host windows beside the game window. Closing the window or quitting first asks the game to close and waits for it; a second close forces the stop. Sleep releases the audio stream, and wake rebuilds it. After a run, the launcher can save an anonymous compatibility report whose format `adv-report` defines ([docs/spec/report.md](docs/spec/report.md)). The host contracts are in [docs/spec/host.md](docs/spec/host.md).
 
 ## Testing
 
