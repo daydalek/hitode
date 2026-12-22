@@ -144,7 +144,7 @@ Linear samples load texels and weigh them by phases snapped to 1/256, so equal p
 **Rule**: Display targets MUST use presentable pools shared with the platform compositor. Layers MUST receive frames after GPU completion and retain them until the system compositor releases their surfaces. Direct presentation MUST preserve opaque RGB, color space, scaling and frame cadence.
 **Verification**: Test
 
-Each planner pool MUST use indexed leases from one presentable pool in the backend's native color format. Compositor detach and rebuild MUST preserve the same base and video leases without drawing, and releases MUST order pool reuse after their fences; completion notifications MUST wake the owner without polling. The Linux Vulkan compositor acknowledges a skipped serial without reporting it as latched or shown. A queued present supplies a host acceptance time, not a measured panel timestamp.
+Each planner pool MUST use indexed leases from one presentable pool in the backend's native color format. Compositor detach and rebuild MUST preserve the same base and video leases without drawing, and releases MUST order pool reuse after their fences; completion notifications MUST wake the owner without polling. The Linux Vulkan compositor acknowledges a skipped serial without reporting it as latched or shown. A queued present supplies a host acceptance time, not a measured panel timestamp. A fixed or clamped swapchain size MUST remain usable for an unchanged window request. If both the initial acquire and its single retry are out of date, skip that serial and rebuild on the next nonzero request.
 
 ### HOST-VIEW-12 Debug damage overlay
 
@@ -381,7 +381,7 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Rule**: Native menu titles MUST drop mnemonics and the accelerator column. A native menu MUST preserve the window content size and its specific guest target. A hidden popup MUST NOT detach the menu bar.
 **Verification**: Test
 
-The Linux CLI shows a submenu in the existing menu window, with a back row for nested levels. A nested command keeps its guest menu, item position and ID. Opening a menu-bar submenu requests guest initialization even if it has no children yet. Tracked popups expose children already present in the guest snapshot; the host does not populate them.
+The Linux CLI shows a submenu in the existing menu window, with a back row for nested levels. A nested command keeps its guest menu, item position and ID. Opening a menu-bar submenu requests guest initialization even if it has no children yet. Tracked popups expose children already present in the guest snapshot; the host does not populate them. A new popup session requests a fresh host window at its guest anchor, while content updates reuse the open window. Absolute placement is not guaranteed on Wayland.
 
 ### HOST-MENU-2 Native dialog projection
 

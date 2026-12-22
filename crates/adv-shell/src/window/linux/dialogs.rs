@@ -155,15 +155,17 @@ impl HostUi {
                 self.font.clone(),
             )?);
         }
-        if let Some(popup) = self.pending_menu.popup.clone() {
-            if let Some(host) = self.popup.as_mut() {
+        if let Some(popup) = &self.pending_menu.popup {
+            if let Some(host) = self.popup.as_mut()
+                && same_menu_session(&host.bar, &self.pending_menu)
+            {
                 host.update(&self.pending_menu)?;
             } else {
                 self.popup = Some(HostPopup::open(
                     event_loop,
                     owner,
                     &self.pending_menu,
-                    &popup,
+                    popup,
                     self.font.clone(),
                 )?);
             }
@@ -728,6 +730,16 @@ impl MenuRow<'_> {
     }
 }
 
+// A fresh tracking token may reuse the same HWND and HMENU. Only reuse the
+// native popup within that session; opening a replacement requests placement
+// for its own guest anchor.
+fn same_menu_session(old: &MenuBar, new: &MenuBar) -> bool {
+    old.key.window == new.key.window
+        && old.key.menu == new.key.menu
+        && old.popup.as_ref().map(|p| Arc::as_ptr(&p.active))
+            == new.popup.as_ref().map(|p| Arc::as_ptr(&p.active))
+}
+
 impl MenuPath {
     fn resolve<'a>(&self, bar: &'a MenuBar) -> (usize, Option<&'a MenuItem>) {
         let mut parent = None;
@@ -746,14 +758,10 @@ impl MenuPath {
     }
 
     fn update(&mut self, old: &MenuBar, new: &MenuBar) {
-        if old.key.window != new.key.window
-            || old.key.menu != new.key.menu
-            || old.popup.as_ref().map(|p| Arc::as_ptr(&p.active))
-                != new.popup.as_ref().map(|p| Arc::as_ptr(&p.active))
-        {
-            self.0.clear();
-        } else {
+        if same_menu_session(old, new) {
             self.0.truncate(self.resolve(new).0);
+        } else {
+            self.0.clear();
         }
     }
 
@@ -2107,6 +2115,26 @@ mod tests {
         assert_eq!(path.0, [20]);
         path.update(&disabled, &nested_menu(true));
         assert!(path.0.is_empty());
+    }
+
+    // spec: HOST-MENU-1
+    #[test]
+    fn popup_placement_is_reused_only_for_updates_to_the_same_session() {
+        let first = nested_menu(true);
+        let mut update = first.clone();
+        update.key.revision += 1;
+        update.items.reverse();
+        assert!(same_menu_session(&first, &update));
+
+        // The guest can open the same menu elsewhere without publishing an
+        // intervening empty snapshot. The native window must be reopened.
+        let mut replacement = nested_menu(true);
+        let popup = replacement.popup.as_mut().unwrap();
+        popup.x = 120;
+        popup.y = 80;
+        assert!(!same_menu_session(&first, &replacement));
+        update.key.window += 1;
+        assert!(!same_menu_session(&first, &update));
     }
 
     #[test]
