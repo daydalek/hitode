@@ -446,7 +446,9 @@ impl LinuxSurface {
         let _queue_lock = queue_shared.state.lock().unwrap();
 
         unsafe {
-            ctx.device.reset_fences(&[frame_fence]).map_err(|e| vk_error_at(e, "reset_fences"))?;
+            ctx.device
+                .reset_fences(&[frame_fence])
+                .map_err(|e| vk_error_at(e, "reset_fences"))?;
             ctx.device
                 .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| vk_error_at(e, "reset_command_buffer"))?;
@@ -622,7 +624,9 @@ impl LinuxSurface {
                     .image(dst_image)
                     .subresource_range(subresource_range)],
             );
-            ctx.device.end_command_buffer(cmd).map_err(|e| vk_error_at(e, "end_command_buffer"))?;
+            ctx.device
+                .end_command_buffer(cmd)
+                .map_err(|e| vk_error_at(e, "end_command_buffer"))?;
         }
 
         let wait_semaphores = [image_available];
@@ -699,7 +703,11 @@ unsafe fn create_surface(
             let info = vk::WaylandSurfaceCreateInfoKHR::default()
                 .display(d.display.as_ptr())
                 .surface(w.surface.as_ptr());
-            unsafe { loader.create_wayland_surface(&info, None).map_err(|e| vk_error_at(e, "create_wayland_surface")) }
+            unsafe {
+                loader
+                    .create_wayland_surface(&info, None)
+                    .map_err(|e| vk_error_at(e, "create_wayland_surface"))
+            }
         }
         (RawDisplayHandle::Xcb(d), RawWindowHandle::Xcb(w)) => {
             let Some(connection) = d.connection else {
@@ -709,7 +717,11 @@ unsafe fn create_surface(
             let info = vk::XcbSurfaceCreateInfoKHR::default()
                 .connection(connection.as_ptr())
                 .window(w.window.get());
-            unsafe { loader.create_xcb_surface(&info, None).map_err(|e| vk_error_at(e, "create_xcb_surface")) }
+            unsafe {
+                loader
+                    .create_xcb_surface(&info, None)
+                    .map_err(|e| vk_error_at(e, "create_xcb_surface"))
+            }
         }
         (RawDisplayHandle::Xlib(d), RawWindowHandle::Xlib(w)) => {
             let Some(dpy) = d.display else {
@@ -719,7 +731,11 @@ unsafe fn create_surface(
             let info = vk::XlibSurfaceCreateInfoKHR::default()
                 .dpy(dpy.as_ptr().cast())
                 .window(w.window);
-            unsafe { loader.create_xlib_surface(&info, None).map_err(|e| vk_error_at(e, "create_xlib_surface")) }
+            unsafe {
+                loader
+                    .create_xlib_surface(&info, None)
+                    .map_err(|e| vk_error_at(e, "create_xlib_surface"))
+            }
         }
         _ => Err(Error::Unavailable(
             "unsupported Linux display/window handle combination".into(),

@@ -67,6 +67,10 @@ adv-device = { path = "../adv-device", features = ["device", "gpu"] }
 adv-runtime = { path = "../adv-runtime", features = ["gpu"] }
 raw-window-handle = "0.6"
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "x11"] }
+softbuffer = "0.4"
+fontdb = { version = "0.24", default-features = false, features = ["fs"] }
+skrifa = "0.44"
+zeno = "0.3.3"
 libc = "0.2"
 log = "0.4"
 

@@ -95,16 +95,19 @@ fn link_server(build: &cc::Build, apple: bool) {
             .arg(&merged));
     } else {
         let compiler_path = build.get_compiler().path().to_owned();
-        let tools = compiler_path.parent().unwrap_or_else(|| Path::new("")).to_owned();
+        let tools = compiler_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_owned();
         let cross_prefix = compiler_path
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(|name| {
                 for suffix in ["-gcc", "-clang", "-cc"] {
-                    if let Some(prefix) = name.strip_suffix(suffix) {
-                        if !prefix.is_empty() {
-                            return Some(format!("{prefix}-"));
-                        }
+                    if let Some(prefix) = name.strip_suffix(suffix)
+                        && !prefix.is_empty()
+                    {
+                        return Some(format!("{prefix}-"));
                     }
                 }
                 None

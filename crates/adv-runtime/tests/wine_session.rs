@@ -319,7 +319,7 @@ fn program_session(child: bool) {
     let mut text = String::new();
     let _ = output.read_to_string(&mut text);
     let state = std::fs::read_to_string(
-        root.join("session/drive_c/Users/Player/AppData/Roaming/SilkysPlus/d3d9/d3d9_inst.xml"),
+        root.join("session/drive_c/users/Player/AppData/Roaming/SilkysPlus/d3d9/d3d9_inst.xml"),
     )
     .unwrap();
     assert!(
