@@ -1,6 +1,7 @@
 //! Linux physical keys (`winit::keyboard::KeyCode`) mapped to Win32 virtual
 //! keys and set 1 scan codes (with `0xe0` in the high byte for extended keys).
 
+use std::cell::Cell;
 use winit::keyboard::KeyCode;
 
 /// One physical key: the virtual key a Win32 message carries, and its set 1
@@ -133,6 +134,27 @@ pub(super) fn key(code: KeyCode) -> Option<Key> {
     Some(Key { vk, scan })
 }
 
+/// A press belongs to the fullscreen shortcut until its release, even if Alt
+/// changes in between. A fresh press decides anew after a lost key-up.
+pub(super) fn fullscreen_key(
+    code: KeyCode,
+    down: bool,
+    repeat: bool,
+    alt: bool,
+    enter: &Cell<bool>,
+) -> bool {
+    match code {
+        KeyCode::F11 => true,
+        KeyCode::Enter if down && !repeat => {
+            enter.set(alt);
+            alt
+        }
+        KeyCode::Enter if down => enter.get(),
+        KeyCode::Enter => enter.replace(false),
+        _ => false,
+    }
+}
+
 pub(super) const WM_KEYDOWN: u32 = 0x100;
 pub(super) const WM_KEYUP: u32 = 0x101;
 pub(super) const WM_SYSKEYDOWN: u32 = 0x104;
@@ -159,6 +181,21 @@ pub(super) fn message(key: Key, down: bool, repeat: bool, alt: bool) -> (u32, u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-VIEW-5
+    #[test]
+    fn fullscreen_gestures_do_not_leak_repeats_or_releases() {
+        let enter = Cell::new(false);
+        for code in [KeyCode::Enter, KeyCode::F11] {
+            assert!(fullscreen_key(code, true, false, true, &enter));
+            assert!(fullscreen_key(code, true, true, false, &enter));
+            assert!(fullscreen_key(code, false, false, false, &enter));
+        }
+        // Holding ordinary Enter, then pressing Alt must not steal its key-up.
+        assert!(!fullscreen_key(KeyCode::Enter, true, false, false, &enter));
+        assert!(!fullscreen_key(KeyCode::Enter, true, true, true, &enter));
+        assert!(!fullscreen_key(KeyCode::Enter, false, false, true, &enter));
+    }
 
     #[test]
     fn linux_keycodes_match_win32_vk_and_set1_scancodes() {

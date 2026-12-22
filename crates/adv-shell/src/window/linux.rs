@@ -134,6 +134,7 @@ pub struct GameView {
     cursor: Cell<(f64, f64)>,
     buttons: Cell<u32>,
     modifiers: Cell<Modifiers>,
+    fullscreen_enter: Cell<bool>,
     toggle_control: Cell<bool>,
     control_latched: Cell<bool>,
     video_cursor_regions: RefCell<Arc<[adv_runtime::VideoCursorRegion]>>,
@@ -163,6 +164,7 @@ impl GameView {
             cursor: Cell::new((0.0, 0.0)),
             buttons: Cell::new(0),
             modifiers: Cell::new(Modifiers::default()),
+            fullscreen_enter: Cell::new(false),
             toggle_control: Cell::new(false),
             control_latched: Cell::new(false),
             video_cursor_regions: RefCell::new(Arc::from([])),
@@ -527,6 +529,24 @@ impl Drop for WakeBridge {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WindowTarget {
+    Game,
+    Auxiliary,
+}
+
+fn window_target(
+    id: WindowId,
+    game: WindowId,
+    owns: impl FnOnce(WindowId) -> bool,
+) -> Option<WindowTarget> {
+    if id == game {
+        Some(WindowTarget::Game)
+    } else {
+        owns(id).then_some(WindowTarget::Auxiliary)
+    }
+}
+
 struct LinuxCliApp {
     options: Option<Options>,
     proxy: EventLoopProxy<UserEvent>,
@@ -659,13 +679,18 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
         let Some(view) = self.view.as_ref() else {
             return;
         };
-        if view.host_ui_owns(window_id) {
-            view.host_ui_event(window_id, &event);
-            if matches!(event, WindowEvent::Focused(_)) {
-                self.focus_check.set(true);
+        match window_target(window_id, view.window.id(), |id| view.host_ui_owns(id)) {
+            Some(WindowTarget::Game) => {}
+            Some(WindowTarget::Auxiliary) => {
+                view.host_ui_event(window_id, &event);
+                if matches!(event, WindowEvent::Focused(_)) {
+                    self.focus_check.set(true);
+                }
+                self.drive(event_loop);
+                return;
             }
-            self.drive(event_loop);
-            return;
+            // A replaced popup may still have events queued for its old native window.
+            None => return,
         }
         if view.blocks_game()
             && !matches!(
@@ -735,11 +760,10 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
                 let mods = view.modifiers.get().state();
                 let alt = mods.alt_key() && !mods.control_key();
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if down
-                        && !event.repeat
-                        && (code == KeyCode::F11 || (alt && code == KeyCode::Enter))
-                    {
-                        view.toggle_fullscreen();
+                    if keys::fullscreen_key(code, down, event.repeat, alt, &view.fullscreen_enter) {
+                        if down && !event.repeat {
+                            view.toggle_fullscreen();
+                        }
                         return;
                     }
                     if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight)
@@ -839,4 +863,24 @@ pub(crate) fn run_cli(options: Options) -> Result<u8, String> {
         })
         .map(|finished| finished.exit_code)
         .map_err(|error| error.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: HOST-MENU-1
+    #[test]
+    fn events_from_a_retired_popup_are_not_routed_to_the_game() {
+        let game = WindowId::from(1);
+        let old_popup = WindowId::from(2);
+        let new_popup = WindowId::from(3);
+        let owns = |id| id == new_popup;
+        assert_eq!(window_target(old_popup, game, owns), None);
+        assert_eq!(
+            window_target(new_popup, game, owns),
+            Some(WindowTarget::Auxiliary)
+        );
+        assert_eq!(window_target(game, game, owns), Some(WindowTarget::Game));
+    }
 }

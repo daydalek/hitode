@@ -45,12 +45,7 @@ impl SwapchainCompositor {
 
     fn current_extent(&self) -> (u32, u32) {
         let packed = self.view_size.load(Ordering::Acquire);
-        let extent = ((packed >> 32) as u32, packed as u32);
-        if extent.0 > 0 && extent.1 > 0 {
-            extent
-        } else {
-            self.surface.extent()
-        }
+        ((packed >> 32) as u32, packed as u32)
     }
 
     fn blit_layer<'a>(
@@ -169,15 +164,10 @@ impl Compositor for SwapchainCompositor {
         let extent = self.current_extent();
         let result = self.surface.present(layers.background, extent, &blits);
         match result {
-            Ok(_) => {
+            Ok(queued) => {
                 self.showing = next_showing;
                 self.released.extend(newly_released);
-                let now = Instant::now();
-                self.presented.push(Presented {
-                    serial,
-                    latched: Some(now),
-                    shown: Some(now),
-                });
+                self.presented.push(present_result(serial, queued));
                 if let Some(wake) = &self.wake {
                     wake();
                 }
@@ -191,5 +181,30 @@ impl Compositor for SwapchainCompositor {
     fn drain(&mut self, presented: &mut Vec<Presented>, released: &mut Vec<Released>) {
         presented.append(&mut self.presented);
         released.append(&mut self.released);
+    }
+}
+
+fn present_result(serial: u64, queued: bool) -> Presented {
+    Presented {
+        serial,
+        latched: queued.then(Instant::now),
+        // WSI accepted the present; no actual panel timestamp was requested.
+        shown: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: HOST-VIEW-11
+    #[test]
+    fn skipped_serial_is_acknowledged_without_being_reported_as_displayed() {
+        let skipped = present_result(17, false);
+        assert_eq!(skipped.serial, 17);
+        assert_eq!((skipped.latched, skipped.shown), (None, None));
+        let submitted = present_result(18, true);
+        assert!(submitted.latched.is_some());
+        assert_eq!(submitted.shown, None);
     }
 }

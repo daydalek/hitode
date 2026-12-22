@@ -155,15 +155,17 @@ impl HostUi {
                 self.font.clone(),
             )?);
         }
-        if let Some(popup) = self.pending_menu.popup.clone() {
-            if let Some(host) = self.popup.as_mut() {
-                host.update(&self.pending_menu, &popup)?;
+        if let Some(popup) = &self.pending_menu.popup {
+            if let Some(host) = self.popup.as_mut()
+                && same_menu_session(&host.bar, &self.pending_menu)
+            {
+                host.update(&self.pending_menu)?;
             } else {
                 self.popup = Some(HostPopup::open(
                     event_loop,
                     owner,
                     &self.pending_menu,
-                    &popup,
+                    popup,
                     self.font.clone(),
                 )?);
             }
@@ -254,7 +256,7 @@ struct HostDialog {
     track_now: i32,
     shift: bool,
     owner_origin: (i32, i32),
-    list_scroll: BTreeMap<u32, i32>,
+    list_scroll: BTreeMap<u32, ListViewport>,
 }
 
 impl HostDialog {
@@ -317,7 +319,7 @@ impl HostDialog {
                 .unwrap_or((0, 0)),
             list_scroll: BTreeMap::new(),
         };
-        dialog.reveal_lists();
+        dialog.sync_lists();
         dialog.paint()?;
         if source.enabled {
             dialog.window.focus_window();
@@ -353,7 +355,7 @@ impl HostDialog {
             self.edit = control.text.clone();
         }
         self.source = source.clone();
-        self.reveal_lists();
+        self.sync_lists();
         if resized {
             self.window.set_title(&source.text);
         }
@@ -361,22 +363,19 @@ impl HostDialog {
         self.paint()
     }
 
-    fn reveal_lists(&mut self) {
-        for (control, rect) in placed_controls(&self.source) {
-            if control.kind != ControlKind::List {
-                continue;
-            }
-            let rows = list_rows(rect);
-            let scroll = self
-                .list_scroll
-                .get(&control.target.hwnd)
-                .copied()
-                .unwrap_or(0);
-            self.list_scroll.insert(
-                control.target.hwnd,
-                reveal_selection(scroll, control.selection, control.items.len(), rows),
-            );
-        }
+    fn sync_lists(&mut self) {
+        self.list_scroll = self
+            .source
+            .controls
+            .iter()
+            .filter(|c| c.kind == ControlKind::List)
+            .map(|c| {
+                (
+                    c.target.hwnd,
+                    ListViewport::updated(self.list_scroll.get(&c.target.hwnd), c),
+                )
+            })
+            .collect();
     }
 
     fn fit_window(&self) {
@@ -502,8 +501,7 @@ impl HostDialog {
                 let scroll = self
                     .list_scroll
                     .get(&control.target.hwnd)
-                    .copied()
-                    .unwrap_or(0);
+                    .map_or(0, |v| v.top);
                 if let Some(index) = list_index(&self.source, control.target, x, y, scroll) {
                     push(super::Event::Dialog(DialogEvent::Select {
                         target: control.target,
@@ -538,9 +536,10 @@ impl HostDialog {
             return;
         }
         let rows = list_rows(rect);
-        let scroll = self.list_scroll.get(&target.hwnd).copied().unwrap_or(0) + step;
-        self.list_scroll
-            .insert(target.hwnd, clamp_scroll(scroll, control.items.len(), rows));
+        let Some(viewport) = self.list_scroll.get_mut(&target.hwnd) else {
+            return;
+        };
+        viewport.top = clamp_scroll(viewport.top.saturating_add(step), control.items.len(), rows);
         let _ = self.paint();
     }
 
@@ -675,7 +674,7 @@ impl HostDialog {
             .surface
             .buffer_mut()
             .map_err(|error| format!("Linux dialog buffer: {error}"))?;
-        fill(&mut buffer, width, height, FACE);
+        let mut canvas = Canvas::new(&mut buffer, width, height, scale, FACE);
         let placed = placed_controls(&self.source);
         for (control, rect) in placed {
             if !control.visible || control.kind == ControlKind::Container {
@@ -686,18 +685,14 @@ impl HostDialog {
             let list_top = self
                 .list_scroll
                 .get(&control.target.hwnd)
-                .copied()
-                .unwrap_or(0);
+                .map_or(0, |v| v.top);
             draw_control(
-                &mut buffer,
-                width,
-                height,
+                &mut canvas,
                 control,
                 rect,
                 self.font.as_ref(),
                 self.focus == Some(control.target),
                 edit,
-                scale,
                 list_top,
             );
         }
@@ -706,15 +701,7 @@ impl HostDialog {
                 .into_iter()
                 .find(|(control, _)| control.target == target)
         {
-            draw_drop_list(
-                &mut buffer,
-                width,
-                height,
-                control,
-                rect,
-                self.font.as_ref(),
-                scale,
-            );
+            draw_drop_list(&mut canvas, control, rect, self.font.as_ref());
         }
         buffer
             .present()
@@ -722,11 +709,170 @@ impl HostDialog {
     }
 }
 
+/// Keep guest submenu handles, not row numbers: WM_INITMENUPOPUP may
+/// repopulate or reorder the tree while a submenu is open.
+#[derive(Default)]
+struct MenuPath(Vec<u32>);
+
+#[derive(Clone, Copy)]
+enum MenuRow<'a> {
+    Back(&'a MenuItem),
+    Item(usize, &'a MenuItem),
+}
+
+impl MenuRow<'_> {
+    fn label(self) -> String {
+        match self {
+            Self::Back(parent) => format!("‹ {}", menu_text(parent)),
+            Self::Item(_, item) if item.submenu != 0 => format!("{} ›", menu_text(item)),
+            Self::Item(_, item) => menu_text(item),
+        }
+    }
+}
+
+// A fresh tracking token may reuse the same HWND and HMENU. Only reuse the
+// native popup within that session; opening a replacement requests placement
+// for its own guest anchor.
+fn same_menu_session(old: &MenuBar, new: &MenuBar) -> bool {
+    old.key.window == new.key.window
+        && old.key.menu == new.key.menu
+        && old.popup.as_ref().map(|p| Arc::as_ptr(&p.active))
+            == new.popup.as_ref().map(|p| Arc::as_ptr(&p.active))
+}
+
+impl MenuPath {
+    fn resolve<'a>(&self, bar: &'a MenuBar) -> (usize, Option<&'a MenuItem>) {
+        let mut parent = None;
+        let mut items = &bar.items;
+        for (depth, &handle) in self.0.iter().enumerate() {
+            let Some(item) = items
+                .iter()
+                .find(|i| i.submenu == handle && item_enabled(bar, i))
+            else {
+                return (depth, parent);
+            };
+            parent = Some(item);
+            items = &item.children;
+        }
+        (self.0.len(), parent)
+    }
+
+    fn update(&mut self, old: &MenuBar, new: &MenuBar) {
+        if same_menu_session(old, new) {
+            self.0.truncate(self.resolve(new).0);
+        } else {
+            self.0.clear();
+        }
+    }
+
+    fn rows<'a>(&self, bar: &'a MenuBar) -> impl Iterator<Item = MenuRow<'a>> + use<'a> {
+        let (depth, parent) = self.resolve(bar);
+        let popup = bar.popup.is_some();
+        let items = parent.map_or_else(
+            || if popup { bar.items.as_slice() } else { &[] },
+            |item| item.children.as_slice(),
+        );
+        let back = parent.filter(|_| popup || depth > 1).map(MenuRow::Back);
+        back.into_iter().chain(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| MenuRow::Item(i, item)),
+        )
+    }
+
+    fn top(&mut self, bar: &MenuBar, index: usize, push: &dyn Fn(super::Event)) {
+        let item = &bar.items[index];
+        if !item_enabled(bar, item) {
+            return;
+        }
+        let close = self.0.first() == Some(&item.submenu);
+        let first = self.0.is_empty();
+        self.0.clear();
+        if close {
+            return;
+        }
+        if first && item.submenu != 0 {
+            push(super::Event::Menu(MenuEvent::Initialize {
+                window: bar.key.window,
+                root: bar.key.menu,
+                menu: bar.key.menu,
+                position: None,
+            }));
+        }
+        self.activate(bar, MenuRow::Item(index, item), push);
+    }
+
+    fn activate(&mut self, bar: &MenuBar, row: MenuRow<'_>, push: &dyn Fn(super::Event)) {
+        match row {
+            MenuRow::Back(_) => {
+                self.0.pop();
+            }
+            MenuRow::Item(_, item) if !item_enabled(bar, item) => {}
+            MenuRow::Item(position, item) if item.submenu != 0 => {
+                self.0.push(item.submenu);
+                push(super::Event::Menu(MenuEvent::Initialize {
+                    window: bar.key.window,
+                    root: bar.key.menu,
+                    menu: item.submenu,
+                    position: Some(position as u16),
+                }));
+            }
+            MenuRow::Item(_, item) => {
+                self.0.clear();
+                push(super::Event::Menu(MenuEvent::Command(item.command)));
+            }
+        }
+    }
+
+    fn press(&mut self, bar: &MenuBar, row: usize, push: &dyn Fn(super::Event)) {
+        if let Some(entry) = self.rows(bar).nth(row) {
+            self.activate(bar, entry, push);
+        }
+    }
+}
+
+fn paint_menu_rows(
+    canvas: &mut Canvas<'_>,
+    font: Option<&Font>,
+    bar: &MenuBar,
+    path: &MenuPath,
+    start: u32,
+) {
+    let scale = canvas.scale;
+    for (index, row) in path.rows(bar).enumerate() {
+        let top = start + index as u32 * BAR_HEIGHT;
+        let color = match row {
+            MenuRow::Item(_, item) if separator(item) => {
+                rect_fill(
+                    canvas,
+                    scaled(8, scale),
+                    scaled(top + BAR_HEIGHT / 2, scale),
+                    canvas.width.saturating_sub(scaled(16, scale)),
+                    1,
+                    BUTTON_EDGE,
+                );
+                continue;
+            }
+            MenuRow::Item(_, item) if !item_enabled(bar, item) => DISABLED,
+            _ => TEXT,
+        };
+        draw_text(
+            canvas,
+            font,
+            scaled(10, scale),
+            scaled(top + 5, scale),
+            &row.label(),
+            color,
+        );
+    }
+}
+
 struct HostMenu {
     window: Arc<Window>,
     surface: Surface<Arc<Window>, Arc<Window>>,
     bar: MenuBar,
-    open: Option<usize>,
+    path: MenuPath,
     logical_width: u32,
     font: Option<Font>,
 }
@@ -767,7 +913,7 @@ impl HostMenu {
             window,
             surface,
             bar: bar.clone(),
-            open: None,
+            path: MenuPath::default(),
             logical_width,
             font,
         };
@@ -778,11 +924,9 @@ impl HostMenu {
     fn update(&mut self, bar: &MenuBar, owner: &Window) -> Result<(), String> {
         let width = logical_width(owner).max(160);
         let changed = self.bar != *bar || self.logical_width != width;
+        self.path.update(&self.bar, bar);
         self.bar = bar.clone();
         self.logical_width = width;
-        if self.open.is_some_and(|index| index >= self.bar.items.len()) {
-            self.open = None;
-        }
         if changed {
             self.resize();
             self.paint()?;
@@ -791,11 +935,7 @@ impl HostMenu {
     }
 
     fn resize(&self) {
-        let rows = self
-            .open
-            .and_then(|index| self.bar.items.get(index))
-            .map(|item| visible_rows(&item.children))
-            .unwrap_or(0);
+        let rows = self.path.rows(&self.bar).count() as u32;
         let height = BAR_HEIGHT + rows * BAR_HEIGHT;
         let _ = self.window.request_inner_size(LogicalSize::new(
             f64::from(self.logical_width),
@@ -832,25 +972,7 @@ impl HostMenu {
                 let label = menu_text(item);
                 let width = item_width(self.font.as_ref(), &label);
                 if (x as u32) >= left && (x as u32) < left + width {
-                    if !item_enabled(&self.bar, item) {
-                        return;
-                    }
-                    if item.children.is_empty() {
-                        push(super::Event::Menu(MenuEvent::Command(item.command)));
-                        self.open = None;
-                    } else {
-                        push(super::Event::Menu(MenuEvent::Initialize {
-                            window: self.bar.key.window,
-                            root: self.bar.key.menu,
-                            menu: item.submenu,
-                            position: Some(index as u16),
-                        }));
-                        self.open = if self.open == Some(index) {
-                            None
-                        } else {
-                            Some(index)
-                        };
-                    }
+                    self.path.top(&self.bar, index, push);
                     self.resize();
                     let _ = self.paint();
                     return;
@@ -859,22 +981,10 @@ impl HostMenu {
             }
             return;
         }
-        let Some(index) = self.open else {
-            return;
-        };
-        let Some(item) = self.bar.items.get(index) else {
-            return;
-        };
         let row = ((y - BAR_HEIGHT) / BAR_HEIGHT) as usize;
-        if let Some(child) = visible_children(&item.children).get(row)
-            && item_enabled(&self.bar, child)
-            && child.children.is_empty()
-        {
-            push(super::Event::Menu(MenuEvent::Command(child.command)));
-            self.open = None;
-            self.resize();
-            let _ = self.paint();
-        }
+        self.path.press(&self.bar, row, push);
+        self.resize();
+        let _ = self.paint();
     }
 
     fn paint(&mut self) -> Result<(), String> {
@@ -892,20 +1002,18 @@ impl HostMenu {
             .surface
             .buffer_mut()
             .map_err(|error| format!("Linux menu buffer: {error}"))?;
-        fill(&mut buffer, width, height, MENU);
+        let mut canvas = Canvas::new(&mut buffer, width, height, scale, MENU);
         let mut left = 8u32;
-        for (index, item) in self.bar.items.iter().enumerate() {
+        for item in &self.bar.items {
             if separator(item) {
                 continue;
             }
             let label = menu_text(item);
             let item_width = item_width(self.font.as_ref(), &label);
             let enabled = item_enabled(&self.bar, item);
-            if self.open == Some(index) {
+            if self.path.0.first() == Some(&item.submenu) {
                 rect_fill(
-                    &mut buffer,
-                    width,
-                    height,
+                    &mut canvas,
                     scaled(left, scale),
                     0,
                     scaled(item_width, scale),
@@ -914,53 +1022,22 @@ impl HostMenu {
                 );
             }
             draw_text(
-                &mut buffer,
-                width,
-                height,
+                &mut canvas,
                 self.font.as_ref(),
                 scaled(left + 6, scale),
                 scaled(5, scale),
                 &label,
                 if enabled { TEXT } else { DISABLED },
-                scale,
             );
             left += item_width;
         }
-        if let Some(index) = self.open
-            && let Some(item) = self.bar.items.get(index)
-        {
-            for (row, child) in visible_children(&item.children).iter().enumerate() {
-                let top = BAR_HEIGHT + row as u32 * BAR_HEIGHT;
-                if separator(child) {
-                    rect_fill(
-                        &mut buffer,
-                        width,
-                        height,
-                        scaled(8, scale),
-                        scaled(top + BAR_HEIGHT / 2, scale),
-                        width.saturating_sub(scaled(16, scale)),
-                        1,
-                        BUTTON_EDGE,
-                    );
-                    continue;
-                }
-                draw_text(
-                    &mut buffer,
-                    width,
-                    height,
-                    self.font.as_ref(),
-                    scaled(10, scale),
-                    scaled(top + 5, scale),
-                    &menu_text(child),
-                    if item_enabled(&self.bar, child) {
-                        TEXT
-                    } else {
-                        DISABLED
-                    },
-                    scale,
-                );
-            }
-        }
+        paint_menu_rows(
+            &mut canvas,
+            self.font.as_ref(),
+            &self.bar,
+            &self.path,
+            BAR_HEIGHT,
+        );
         buffer
             .present()
             .map_err(|error| format!("Linux menu present: {error}"))
@@ -971,6 +1048,7 @@ struct HostPopup {
     window: Arc<Window>,
     surface: Surface<Arc<Window>, Arc<Window>>,
     bar: MenuBar,
+    path: MenuPath,
     font: Option<Font>,
 }
 
@@ -982,14 +1060,11 @@ impl HostPopup {
         popup: &PopupPresentation,
         font: Option<Font>,
     ) -> Result<Self, String> {
-        let rows = visible_rows(&bar.items).max(1);
-        let width = popup_width(font.as_ref(), &bar.items);
+        let path = MenuPath::default();
+        let (width, height) = popup_size(&path, bar, font.as_ref());
         let mut attrs = WindowAttributes::default()
             .with_title("Popup")
-            .with_inner_size(LogicalSize::new(
-                f64::from(width),
-                f64::from(rows * BAR_HEIGHT),
-            ))
+            .with_inner_size(LogicalSize::new(f64::from(width), f64::from(height)))
             .with_resizable(false)
             .with_decorations(false);
         if let Ok(origin) = owner.outer_position() {
@@ -1012,22 +1087,25 @@ impl HostPopup {
             window,
             surface,
             bar: bar.clone(),
+            path,
             font,
         };
         host.paint()?;
         Ok(host)
     }
 
-    fn update(&mut self, bar: &MenuBar, popup: &PopupPresentation) -> Result<(), String> {
-        let rows = visible_rows(&bar.items).max(1);
-        let width = popup_width(self.font.as_ref(), &bar.items);
+    fn update(&mut self, bar: &MenuBar) -> Result<(), String> {
+        self.path.update(&self.bar, bar);
         self.bar = bar.clone();
-        let _ = self.window.request_inner_size(LogicalSize::new(
-            f64::from(width),
-            f64::from(rows * BAR_HEIGHT),
-        ));
-        let _ = popup;
+        self.resize();
         self.paint()
+    }
+
+    fn resize(&self) {
+        let (w, h) = popup_size(&self.path, &self.bar, self.font.as_ref());
+        let _ = self
+            .window
+            .request_inner_size(LogicalSize::new(f64::from(w), f64::from(h)));
     }
 
     fn event(&mut self, event: &WindowEvent, push: &dyn Fn(super::Event)) {
@@ -1047,12 +1125,9 @@ impl HostPopup {
 
     fn press(&mut self, _x: f64, y: f64, push: &dyn Fn(super::Event)) {
         let row = (y.max(0.0) as u32 / BAR_HEIGHT) as usize;
-        if let Some(item) = visible_children(&self.bar.items).get(row)
-            && item_enabled(&self.bar, item)
-            && item.children.is_empty()
-        {
-            push(super::Event::Menu(MenuEvent::Command(item.command)));
-        }
+        self.path.press(&self.bar, row, push);
+        self.resize();
+        let _ = self.paint();
     }
 
     fn paint(&mut self) -> Result<(), String> {
@@ -1070,38 +1145,8 @@ impl HostPopup {
             .surface
             .buffer_mut()
             .map_err(|error| format!("Linux popup buffer: {error}"))?;
-        fill(&mut buffer, width, height, MENU);
-        for (row, item) in visible_children(&self.bar.items).iter().enumerate() {
-            let top = row as u32 * BAR_HEIGHT;
-            if separator(item) {
-                rect_fill(
-                    &mut buffer,
-                    width,
-                    height,
-                    scaled(8, scale),
-                    scaled(top + BAR_HEIGHT / 2, scale),
-                    width.saturating_sub(scaled(16, scale)),
-                    1,
-                    BUTTON_EDGE,
-                );
-                continue;
-            }
-            draw_text(
-                &mut buffer,
-                width,
-                height,
-                self.font.as_ref(),
-                scaled(10, scale),
-                scaled(top + 5, scale),
-                &menu_text(item),
-                if item_enabled(&self.bar, item) {
-                    TEXT
-                } else {
-                    DISABLED
-                },
-                scale,
-            );
-        }
+        let mut canvas = Canvas::new(&mut buffer, width, height, scale, MENU);
+        paint_menu_rows(&mut canvas, self.font.as_ref(), &self.bar, &self.path, 0);
         buffer
             .present()
             .map_err(|error| format!("Linux popup present: {error}"))
@@ -1129,27 +1174,17 @@ fn item_enabled(bar: &MenuBar, item: &MenuItem) -> bool {
     bar.key.enabled && item.supported && item.flags & 3 == 0 && !separator(item)
 }
 
-fn visible_children(items: &[MenuItem]) -> Vec<&MenuItem> {
-    items.iter().collect()
-}
-
-fn visible_rows(items: &[MenuItem]) -> u32 {
-    items.len() as u32
-}
-
 fn item_width(font: Option<&Font>, label: &str) -> u32 {
     font.map(|font| font.width(label, 1.0) + 16)
         .unwrap_or_else(|| label.chars().count() as u32 * 8 + 16)
         .max(40)
 }
 
-fn popup_width(font: Option<&Font>, items: &[MenuItem]) -> u32 {
-    items
-        .iter()
-        .map(|item| item_width(font, &menu_text(item)))
-        .max()
-        .unwrap_or(80)
-        .max(80)
+fn popup_size(path: &MenuPath, bar: &MenuBar, font: Option<&Font>) -> (u32, u32) {
+    let (width, rows) = path.rows(bar).fold((80, 0), |(width, rows), row| {
+        (width.max(item_width(font, &row.label())), rows + 1)
+    });
+    (width, rows.max(1) * BAR_HEIGHT)
 }
 
 fn placed_controls(dialog: &DialogWindow) -> Vec<(&DialogControl, Rect)> {
@@ -1245,6 +1280,46 @@ fn reveal_selection(scroll: i32, selection: i32, items: usize, rows: i32) -> i32
     clamp_scroll(scroll, items, rows)
 }
 
+struct ListViewport {
+    target: DialogTarget,
+    selection: Option<usize>,
+    top: i32,
+}
+
+impl ListViewport {
+    fn updated(previous: Option<&Self>, control: &DialogControl) -> Self {
+        let selection = selected_index(control);
+        let rows = list_rows(control.rect);
+        let count = control.items.len();
+        let previous = previous.filter(|v| v.target == control.target);
+        let top = previous.map_or(0, |v| v.top);
+        // Only a new or changed guest selection asks to reveal a row. A
+        // passive snapshot must not undo the user's wheel scroll.
+        let top = if let Some(i) = selection
+            && previous.is_none_or(|v| v.selection != selection)
+        {
+            reveal_selection(top, i as i32, count, rows)
+        } else {
+            clamp_scroll(top, count, rows)
+        };
+        Self {
+            target: control.target,
+            selection,
+            top,
+        }
+    }
+}
+
+fn selected_index(control: &DialogControl) -> Option<usize> {
+    usize::try_from(control.selection)
+        .ok()
+        .filter(|&i| i < control.items.len())
+}
+
+fn combo_caption(control: &DialogControl) -> &str {
+    selected_index(control).map_or(control.text.as_str(), |i| control.items[i].as_str())
+}
+
 fn snapshot_focus(source: &DialogWindow) -> Option<DialogTarget> {
     source
         .controls
@@ -1300,28 +1375,24 @@ fn track_value(x: f64, y: f64, rect: Rect, min: i32, max: i32, vertical: bool) -
 }
 
 fn draw_drop_list(
-    buffer: &mut [u32],
-    width: u32,
-    height: u32,
+    canvas: &mut Canvas<'_>,
     control: &DialogControl,
     rect: Rect,
     font: Option<&Font>,
-    scale: f64,
 ) {
+    let scale = canvas.scale;
     let left = scaled(rect.left.max(0) as u32, scale);
     let top = scaled(rect.bottom.max(0) as u32, scale);
     let w = scaled((rect.right - rect.left).max(0) as u32, scale);
     let row_h = scaled(16, scale).max(1);
     let h = row_h.saturating_mul(control.items.len() as u32);
-    rect_fill(buffer, width, height, left, top, w, h, EDIT);
-    stroke(buffer, width, height, left, top, w, h, BUTTON_EDGE);
+    rect_fill(canvas, left, top, w, h, EDIT);
+    stroke(canvas, left, top, w, h, BUTTON_EDGE);
     for (index, item) in control.items.iter().enumerate() {
         let row_top = top + index as u32 * row_h;
         if control.selection == index as i32 {
             rect_fill(
-                buffer,
-                width,
-                height,
+                canvas,
                 left + 1,
                 row_top,
                 w.saturating_sub(2),
@@ -1330,15 +1401,12 @@ fn draw_drop_list(
             );
         }
         draw_text(
-            buffer,
-            width,
-            height,
+            canvas,
             font,
             left + scaled(4, scale),
             row_top + scaled(2, scale),
             item,
             TEXT,
-            scale,
         );
     }
 }
@@ -1353,17 +1421,15 @@ fn progress_fill(value: i32, min: i32, max: i32, width: u32) -> u32 {
 }
 
 fn draw_control(
-    buffer: &mut [u32],
-    width: u32,
-    height: u32,
+    canvas: &mut Canvas<'_>,
     control: &DialogControl,
     rect: Rect,
     font: Option<&Font>,
     focused: bool,
     edit: Option<&str>,
-    scale: f64,
     list_top: i32,
 ) {
+    let scale = canvas.scale;
     let left = scaled(rect.left.max(0) as u32, scale);
     let top = scaled(rect.top.max(0) as u32, scale);
     let w = scaled((rect.right - rect.left).max(0) as u32, scale);
@@ -1371,26 +1437,21 @@ fn draw_control(
     let color = if control.enabled { TEXT } else { DISABLED };
     match control.kind {
         ControlKind::Push => {
-            rect_fill(buffer, width, height, left, top, w, h, BUTTON);
-            stroke(buffer, width, height, left, top, w, h, BUTTON_EDGE);
+            rect_fill(canvas, left, top, w, h, BUTTON);
+            stroke(canvas, left, top, w, h, BUTTON_EDGE);
             draw_text(
-                buffer,
-                width,
-                height,
+                canvas,
                 font,
                 left + scaled(6, scale),
                 top + h.saturating_sub(scaled(16, scale)) / 2,
                 &control.caption(),
                 color,
-                scale,
             );
         }
         ControlKind::Check | ControlKind::Radio => {
             let box_size = scaled(12, scale).min(h);
             stroke(
-                buffer,
-                width,
-                height,
+                canvas,
                 left,
                 top + scaled(2, scale),
                 box_size,
@@ -1399,9 +1460,7 @@ fn draw_control(
             );
             if control.check != 0 {
                 rect_fill(
-                    buffer,
-                    width,
-                    height,
+                    canvas,
                     left + scaled(3, scale),
                     top + scaled(5, scale),
                     box_size.saturating_sub(scaled(6, scale)),
@@ -1410,23 +1469,18 @@ fn draw_control(
                 );
             }
             draw_text(
-                buffer,
-                width,
-                height,
+                canvas,
                 font,
                 left + box_size + scaled(6, scale),
                 top + scaled(2, scale),
                 &control.caption(),
                 color,
-                scale,
             );
         }
         ControlKind::Edit | ControlKind::Text => {
-            rect_fill(buffer, width, height, left, top, w, h, EDIT);
+            rect_fill(canvas, left, top, w, h, EDIT);
             stroke(
-                buffer,
-                width,
-                height,
+                canvas,
                 left,
                 top,
                 w,
@@ -1435,52 +1489,38 @@ fn draw_control(
             );
             let text = edit.unwrap_or(&control.text);
             draw_text(
-                buffer,
-                width,
-                height,
+                canvas,
                 font,
                 left + scaled(4, scale),
                 top + scaled(3, scale),
                 text,
                 color,
-                scale,
             );
         }
         ControlKind::Combo => {
-            rect_fill(buffer, width, height, left, top, w, h, EDIT);
+            rect_fill(canvas, left, top, w, h, EDIT);
             stroke(
-                buffer,
-                width,
-                height,
+                canvas,
                 left,
                 top,
                 w,
                 h,
                 if focused { 0x0030_60c0 } else { BUTTON_EDGE },
             );
-            let text = control
-                .items
-                .get(control.selection.max(0) as usize)
-                .map(String::as_str)
-                .unwrap_or(control.text.as_str());
+            let text = combo_caption(control);
             draw_text(
-                buffer,
-                width,
-                height,
+                canvas,
                 font,
                 left + scaled(4, scale),
                 top + scaled(3, scale),
                 text,
                 color,
-                scale,
             );
         }
         ControlKind::List => {
-            rect_fill(buffer, width, height, left, top, w, h, EDIT);
+            rect_fill(canvas, left, top, w, h, EDIT);
             stroke(
-                buffer,
-                width,
-                height,
+                canvas,
                 left,
                 top,
                 w,
@@ -1497,9 +1537,7 @@ fn draw_control(
                 }
                 if control.selection == row as i32 {
                     rect_fill(
-                        buffer,
-                        width,
-                        height,
+                        canvas,
                         left + 1,
                         row_top,
                         w.saturating_sub(2),
@@ -1508,20 +1546,17 @@ fn draw_control(
                     );
                 }
                 draw_text(
-                    buffer,
-                    width,
-                    height,
+                    canvas,
                     font,
                     left + scaled(4, scale),
                     row_top + scaled(2, scale),
                     item,
                     color,
-                    scale,
                 );
             }
         }
         ControlKind::Track => {
-            rect_fill(buffer, width, height, left, top, w, h, FACE);
+            rect_fill(canvas, left, top, w, h, FACE);
             let vertical = control.style & 0x2 != 0;
             if let Some((min, max)) = control.range
                 && max > min
@@ -1531,11 +1566,9 @@ fn draw_control(
                 if vertical {
                     let thumb =
                         top + pos.saturating_mul(h.saturating_sub(scaled(8, scale))) / span.max(1);
-                    rect_fill(buffer, width, height, left + w / 2, top, 1, h, BUTTON_EDGE);
+                    rect_fill(canvas, left + w / 2, top, 1, h, BUTTON_EDGE);
                     rect_fill(
-                        buffer,
-                        width,
-                        height,
+                        canvas,
                         left + scaled(2, scale),
                         thumb,
                         w.saturating_sub(scaled(4, scale)),
@@ -1545,11 +1578,9 @@ fn draw_control(
                 } else {
                     let thumb =
                         left + pos.saturating_mul(w.saturating_sub(scaled(8, scale))) / span.max(1);
-                    rect_fill(buffer, width, height, left, top + h / 2, w, 1, BUTTON_EDGE);
+                    rect_fill(canvas, left, top + h / 2, w, 1, BUTTON_EDGE);
                     rect_fill(
-                        buffer,
-                        width,
-                        height,
+                        canvas,
                         thumb,
                         top + scaled(2, scale),
                         scaled(8, scale),
@@ -1561,29 +1592,24 @@ fn draw_control(
         }
         ControlKind::Label | ControlKind::Group | ControlKind::Frame => {
             if control.kind != ControlKind::Label {
-                stroke(buffer, width, height, left, top, w, h, BUTTON_EDGE);
+                stroke(canvas, left, top, w, h, BUTTON_EDGE);
             }
             draw_text(
-                buffer,
-                width,
-                height,
+                canvas,
                 font,
                 left + scaled(2, scale),
                 top + scaled(2, scale),
                 &control.caption(),
                 color,
-                scale,
             );
         }
         ControlKind::Progress => {
-            rect_fill(buffer, width, height, left, top, w, h, EDIT);
-            stroke(buffer, width, height, left, top, w, h, BUTTON_EDGE);
+            rect_fill(canvas, left, top, w, h, EDIT);
+            stroke(canvas, left, top, w, h, BUTTON_EDGE);
             if let Some((min, max)) = control.range {
                 let filled = progress_fill(control.value, min, max, w);
                 rect_fill(
-                    buffer,
-                    width,
-                    height,
+                    canvas,
                     left + 1,
                     top + 1,
                     filled,
@@ -1594,7 +1620,7 @@ fn draw_control(
         }
         ControlKind::Image => {
             if let Some(image) = &control.image {
-                blit_bgra(buffer, width, height, left, top, image);
+                blit_bgra(canvas, left, top, image);
             }
         }
         _ => {}
@@ -1614,55 +1640,48 @@ fn menu_text(item: &MenuItem) -> String {
     title
 }
 
-fn fill(buffer: &mut [u32], width: u32, height: u32, color: u32) {
-    let n = ((width * height) as usize).min(buffer.len());
-    buffer[..n].fill(color);
-}
-
-fn rect_fill(
-    buffer: &mut [u32],
+// One pixel surface and its logical-to-physical scale for this paint pass.
+struct Canvas<'a> {
+    pixels: &'a mut [u32],
     width: u32,
     height: u32,
-    left: u32,
-    top: u32,
-    w: u32,
-    h: u32,
-    color: u32,
-) {
-    for y in top..top.saturating_add(h).min(height) {
-        for x in left..left.saturating_add(w).min(width) {
-            buffer[(y * width + x) as usize] = color;
+    scale: f64,
+}
+
+impl<'a> Canvas<'a> {
+    fn new(pixels: &'a mut [u32], width: u32, height: u32, scale: f64, background: u32) -> Self {
+        let n = ((width * height) as usize).min(pixels.len());
+        pixels[..n].fill(background);
+        Self {
+            pixels,
+            width,
+            height,
+            scale,
         }
     }
 }
 
-fn stroke(
-    buffer: &mut [u32],
-    width: u32,
-    height: u32,
-    left: u32,
-    top: u32,
-    w: u32,
-    h: u32,
-    color: u32,
-) {
+fn rect_fill(canvas: &mut Canvas<'_>, left: u32, top: u32, w: u32, h: u32, color: u32) {
+    let (width, height) = (canvas.width, canvas.height);
+    for y in top..top.saturating_add(h).min(height) {
+        for x in left..left.saturating_add(w).min(width) {
+            canvas.pixels[(y * width + x) as usize] = color;
+        }
+    }
+}
+
+fn stroke(canvas: &mut Canvas<'_>, left: u32, top: u32, w: u32, h: u32, color: u32) {
     if w == 0 || h == 0 {
         return;
     }
-    rect_fill(buffer, width, height, left, top, w, 1, color);
-    rect_fill(buffer, width, height, left, top + h - 1, w, 1, color);
-    rect_fill(buffer, width, height, left, top, 1, h, color);
-    rect_fill(buffer, width, height, left + w - 1, top, 1, h, color);
+    rect_fill(canvas, left, top, w, 1, color);
+    rect_fill(canvas, left, top + h - 1, w, 1, color);
+    rect_fill(canvas, left, top, 1, h, color);
+    rect_fill(canvas, left + w - 1, top, 1, h, color);
 }
 
-fn blit_bgra(
-    buffer: &mut [u32],
-    width: u32,
-    height: u32,
-    left: u32,
-    top: u32,
-    image: &adv_runtime::DialogImage,
-) {
+fn blit_bgra(canvas: &mut Canvas<'_>, left: u32, top: u32, image: &adv_runtime::DialogImage) {
+    let (width, height) = (canvas.width, canvas.height);
     for y in 0..image.height {
         for x in 0..image.width {
             let dx = left + x;
@@ -1677,33 +1696,30 @@ fn blit_bgra(
             let b = u32::from(image.bgra[at]);
             let g = u32::from(image.bgra[at + 1]);
             let r = u32::from(image.bgra[at + 2]);
-            buffer[(dy * width + dx) as usize] = (r << 16) | (g << 8) | b;
+            canvas.pixels[(dy * width + dx) as usize] = (r << 16) | (g << 8) | b;
         }
     }
 }
 
 fn draw_text(
-    buffer: &mut [u32],
-    width: u32,
-    height: u32,
+    canvas: &mut Canvas<'_>,
     font: Option<&Font>,
     mut x: u32,
     y: u32,
     text: &str,
     color: u32,
-    scale: f64,
 ) {
     let Some(font) = font else {
         return;
     };
     for ch in text.chars() {
-        x += font.blit(buffer, width, height, x, y, ch, color, scale);
+        x += font.blit(canvas, x, y, ch, color);
     }
 }
 
 #[derive(Clone)]
 struct Font {
-    faces: Vec<(Vec<u8>, u32)>,
+    faces: Arc<[(Vec<u8>, u32)]>,
 }
 
 impl Font {
@@ -1740,7 +1756,9 @@ impl Font {
                 faces.push((data, 0));
             }
         }
-        (!faces.is_empty()).then_some(Self { faces })
+        (!faces.is_empty()).then(|| Self {
+            faces: faces.into(),
+        })
     }
 
     fn width(&self, text: &str, scale: f64) -> u32 {
@@ -1751,10 +1769,7 @@ impl Font {
     }
 
     fn advance(&self, ch: char, scale: f64) -> u32 {
-        let Some((data, index, glyph)) = self.face_for(ch) else {
-            return scaled(8, scale);
-        };
-        let Ok(font) = FontRef::from_index(&data, index) else {
+        let Some((font, glyph)) = self.face_for(ch) else {
             return scaled(8, scale);
         };
         font.glyph_metrics(Size::new(13.0 * scale as f32), LocationRef::default())
@@ -1764,42 +1779,28 @@ impl Font {
             .max(1.0) as u32
     }
 
-    fn face_for(&self, ch: char) -> Option<(Vec<u8>, u32, skrifa::GlyphId)> {
-        for (data, index) in &self.faces {
+    fn face_for(&self, ch: char) -> Option<(FontRef<'_>, skrifa::GlyphId)> {
+        for (data, index) in self.faces.iter() {
             let Ok(font) = FontRef::from_index(data, *index) else {
                 continue;
             };
             if let Some(glyph) = font.charmap().map(ch)
                 && glyph.to_u32() != 0
             {
-                return Some((data.clone(), *index, glyph));
+                return Some((font, glyph));
             }
         }
         self.faces.first().and_then(|(data, index)| {
             let font = FontRef::from_index(data, *index).ok()?;
-            Some((
-                data.clone(),
-                *index,
-                font.charmap().map(ch).unwrap_or_default(),
-            ))
+            let glyph = font.charmap().map(ch).unwrap_or_default();
+            Some((font, glyph))
         })
     }
 
-    fn blit(
-        &self,
-        buffer: &mut [u32],
-        width: u32,
-        height: u32,
-        x: u32,
-        y: u32,
-        ch: char,
-        color: u32,
-        scale: f64,
-    ) -> u32 {
-        let Some((data, index, glyph)) = self.face_for(ch) else {
-            return scaled(8, scale);
-        };
-        let Ok(font) = FontRef::from_index(&data, index) else {
+    fn blit(&self, canvas: &mut Canvas<'_>, x: u32, y: u32, ch: char, color: u32) -> u32 {
+        let (width, height) = (canvas.width, canvas.height);
+        let scale = canvas.scale;
+        let Some((font, glyph)) = self.face_for(ch) else {
             return scaled(8, scale);
         };
         let size = Size::new(13.0 * scale as f32);
@@ -1857,7 +1858,7 @@ impl Font {
                     continue;
                 }
                 let at = (dy as u32 * width + dx as u32) as usize;
-                buffer[at] = blend(buffer[at], color, alpha);
+                canvas.pixels[at] = blend(canvas.pixels[at], color, alpha);
             }
         }
         advance
@@ -1906,6 +1907,21 @@ impl OutlinePen for Pen {
 mod tests {
     use super::*;
     use adv_runtime::{DialogTarget, MenuCommand, MenuKey};
+
+    #[test]
+    fn shared_dialog_fonts_keep_fallback_glyphs() {
+        let latin = include_bytes!("../../../../adv-device/tests/fixtures/font-resource.ttf");
+        let japanese =
+            include_bytes!("../../../../adv-device/tests/fixtures/font-resource-japanese.ttf");
+        let font = Font {
+            faces: Arc::from([(latin.to_vec(), 0), (japanese.to_vec(), 0)]),
+        };
+        let clone = font.clone();
+        assert!(Arc::ptr_eq(&font.faces, &clone.faces));
+        assert_ne!(clone.face_for('A').unwrap().1.to_u32(), 0);
+        assert_ne!(clone.face_for('あ').unwrap().1.to_u32(), 0);
+        assert_eq!(clone.face_for('☃').unwrap().1.to_u32(), 0);
+    }
 
     fn item(text: &str, flags: u32, supported: bool) -> MenuItem {
         MenuItem {
@@ -1972,6 +1988,153 @@ mod tests {
             ..bar
         };
         assert!(!item_enabled(&disabled, &item("Copy", 0, true)));
+    }
+
+    fn nested_menu(popup: bool) -> MenuBar {
+        let command = MenuCommand {
+            window: 1,
+            root: 10,
+            menu: 30,
+            position: 1,
+            id: 123,
+        };
+        let nested = MenuItem {
+            submenu: 30,
+            children: vec![
+                item("Disabled", 1, true),
+                MenuItem {
+                    command,
+                    ..item("Play", 0, true)
+                },
+            ],
+            ..item("Slot", 0, true)
+        };
+        MenuBar {
+            key: MenuKey {
+                window: 1,
+                menu: 10,
+                enabled: true,
+                ..Default::default()
+            },
+            items: vec![
+                item("Separator", MF_SEPARATOR, true),
+                MenuItem {
+                    submenu: 20,
+                    children: vec![item("Separator", MF_SEPARATOR, true), nested],
+                    ..item("File", 0, true)
+                },
+            ],
+            popup: popup.then(|| PopupPresentation {
+                window: 1,
+                x: 0,
+                y: 0,
+                flags: 0,
+                exclude: None,
+                active: Arc::new(true.into()),
+            }),
+        }
+    }
+
+    // spec: HOST-MENU-1
+    #[test]
+    fn bar_initializes_an_empty_submenu_then_routes_its_new_command() {
+        let mut bar = nested_menu(false);
+        let commands = std::mem::take(&mut bar.items[1].children[1].children);
+        let command = commands[1].command;
+        let events = std::cell::RefCell::new(Vec::new());
+        let push = |event| {
+            if let super::super::Event::Menu(event) = event {
+                events.borrow_mut().push(event)
+            }
+        };
+        let init = |menu, position| MenuEvent::Initialize {
+            window: 1,
+            root: 10,
+            menu,
+            position,
+        };
+        let mut path = MenuPath::default();
+        path.top(&bar, 1, &push);
+        path.press(&bar, 1, &push);
+        assert_eq!(
+            *events.borrow(),
+            [init(10, None), init(20, Some(1)), init(30, Some(1))]
+        );
+        assert_eq!(path.rows(&bar).next().unwrap().label(), "‹ Slot");
+        let mut populated = bar.clone();
+        populated.items.swap(0, 1); // open top moved, but is still the same submenu.
+        populated.items[0].children[1].children = commands;
+        path.update(&bar, &populated);
+        path.press(&populated, 1, &push); // disabled child
+        assert_eq!(events.borrow().len(), 3);
+        path.press(&populated, 2, &push);
+        assert_eq!(events.borrow().last(), Some(&MenuEvent::Command(command)));
+        assert!(path.rows(&populated).next().is_none());
+    }
+
+    // spec: HOST-MENU-1
+    #[test]
+    fn tracked_popup_navigates_back_and_forgets_disabled_or_replaced_ancestors() {
+        let bar = nested_menu(true);
+        let mut path = MenuPath::default();
+        let events = std::cell::RefCell::new(Vec::new());
+        let push = |event| {
+            if let super::super::Event::Menu(event) = event {
+                events.borrow_mut().push(event)
+            }
+        };
+        path.press(&bar, 1, &push);
+        path.press(&bar, 2, &push);
+        assert_eq!(path.rows(&bar).nth(2).unwrap().label(), "Play");
+        path.press(&bar, 0, &push);
+        assert_eq!(path.rows(&bar).next().unwrap().label(), "‹ File");
+        assert_eq!(events.borrow().len(), 2);
+        assert!(matches!(
+            events.borrow()[0],
+            MenuEvent::Initialize {
+                menu: 20,
+                position: Some(1),
+                ..
+            }
+        ));
+        path.press(&bar, 2, &push);
+        path.press(&bar, 2, &push);
+        assert_eq!(
+            events.borrow().last(),
+            Some(&MenuEvent::Command(
+                bar.items[1].children[1].children[1].command
+            ))
+        );
+        path.press(&bar, 1, &push);
+        path.press(&bar, 2, &push);
+        let mut disabled = bar.clone();
+        disabled.items[1].children[1].flags = 1;
+        path.update(&bar, &disabled);
+        assert_eq!(path.0, [20]);
+        path.press(&disabled, 2, &push);
+        assert_eq!(path.0, [20]);
+        path.update(&disabled, &nested_menu(true));
+        assert!(path.0.is_empty());
+    }
+
+    // spec: HOST-MENU-1
+    #[test]
+    fn popup_placement_is_reused_only_for_updates_to_the_same_session() {
+        let first = nested_menu(true);
+        let mut update = first.clone();
+        update.key.revision += 1;
+        update.items.reverse();
+        assert!(same_menu_session(&first, &update));
+
+        // The guest can open the same menu elsewhere without publishing an
+        // intervening empty snapshot. The native window must be reopened.
+        let mut replacement = nested_menu(true);
+        let popup = replacement.popup.as_mut().unwrap();
+        popup.x = 120;
+        popup.y = 80;
+        assert!(!same_menu_session(&first, &replacement));
+        update.key.window += 1;
+        assert!(!same_menu_session(&first, &update));
     }
 
     #[test]
@@ -2103,6 +2266,55 @@ mod tests {
         dialog.focus = 10;
         let focus = snapshot_focus(&dialog);
         assert_eq!(edit_buffer(&dialog, focus), "one");
+    }
+
+    // spec: HOST-MENU-2
+    #[test]
+    fn scrolling_survives_snapshots_until_the_guest_changes_selection() {
+        let mut list = control(
+            1,
+            20,
+            ControlKind::List,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 80,
+                bottom: 32,
+            },
+        );
+        list.items = (0..12).map(|i| i.to_string()).collect();
+        list.selection = 2;
+        let mut view = ListViewport::updated(None, &list);
+        assert_eq!(view.top, 1);
+        view.top = 7; // scrolled away from selected row
+        list.text = "unrelated label refresh".into();
+        let view = ListViewport::updated(Some(&view), &list);
+        assert_eq!(view.top, 7);
+        list.items.truncate(8);
+        let view = ListViewport::updated(Some(&view), &list);
+        assert_eq!(view.top, 6); // shrink: clamp only
+        list.selection = 0;
+        let mut view = ListViewport::updated(Some(&view), &list);
+        assert_eq!(view.top, 0);
+        view.top = 4;
+        list.target.created_us += 1; // same HWND, new control
+        assert_eq!(ListViewport::updated(Some(&view), &list).top, 0);
+    }
+
+    // spec: HOST-MENU-2
+    #[test]
+    fn a_combo_without_a_selection_shows_guest_text_not_item_zero() {
+        let mut combo = control(1, 20, ControlKind::Combo, Rect::default());
+        combo.items = vec!["First".into(), "Second".into()];
+        assert_eq!(combo_caption(&combo), "");
+        combo.text = "Choose…".into();
+        assert_eq!(combo_caption(&combo), "Choose…");
+        combo.selection = 0;
+        assert_eq!(combo_caption(&combo), "First");
+        combo.selection = 1;
+        assert_eq!(combo_caption(&combo), "Second");
+        combo.selection = 2;
+        assert_eq!(combo_caption(&combo), "Choose…");
     }
 
     #[test]
