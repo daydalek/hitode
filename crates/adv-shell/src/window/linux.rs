@@ -322,8 +322,8 @@ impl GameView {
         ui.event(id, event, &|event| hub.push(event));
     }
 
-    pub(crate) fn host_ui_open(&self) -> bool {
-        self.host_ui.borrow().open()
+    pub(crate) fn application_focused(&self) -> bool {
+        self.window.has_focus() || self.host_ui.borrow().focused()
     }
 
     pub(crate) fn blocks_game(&self) -> bool {
@@ -536,6 +536,7 @@ struct LinuxCliApp {
     result: Rc<RefCell<Option<Result<Finished, RunError>>>>,
     startup_error: Option<String>,
     exiting: Rc<Cell<bool>>,
+    focus_check: Cell<bool>,
 }
 
 impl LinuxCliApp {
@@ -557,6 +558,14 @@ impl LinuxCliApp {
         }
         if self.exiting.get() {
             event_loop.exit();
+        }
+    }
+
+    fn apply_focus(&self) {
+        if self.focus_check.replace(false)
+            && let (Some(view), Some(session)) = (self.view.as_ref(), self.session.as_ref())
+        {
+            session.set_active(view.application_focused());
         }
     }
 }
@@ -637,6 +646,7 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
             event_loop.exit();
             return;
         }
+        self.apply_focus();
         self.drive(event_loop);
     }
 
@@ -651,10 +661,8 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
         };
         if view.host_ui_owns(window_id) {
             view.host_ui_event(window_id, &event);
-            if matches!(event, WindowEvent::Focused(true))
-                && let Some(session) = self.session.as_ref()
-            {
-                session.set_active(true);
+            if matches!(event, WindowEvent::Focused(_)) {
+                self.focus_check.set(true);
             }
             self.drive(event_loop);
             return;
@@ -693,12 +701,8 @@ impl ApplicationHandler<UserEvent> for LinuxCliApp {
                 let size = view.window.inner_size();
                 view.on_resized(size.width, size.height);
             }
-            WindowEvent::Focused(focused) => {
-                if let Some(session) = self.session.as_ref()
-                    && (focused || !view.host_ui_open())
-                {
-                    session.set_active(focused);
-                }
+            WindowEvent::Focused(_) => {
+                self.focus_check.set(true);
                 view.sync_minimized();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -814,6 +818,7 @@ pub(crate) fn run_cli(options: Options) -> Result<u8, String> {
         result: Rc::clone(&result),
         startup_error: None,
         exiting: Rc::new(Cell::new(false)),
+        focus_check: Cell::new(false),
     };
     event_loop
         .run_app(&mut app)
