@@ -73,6 +73,35 @@ guest failure, not a passing probe. Keep the same PE hashes when comparing
 two runner builds, since compiler output can vary by toolchain.
 This optional check does not run in CI.
 
+To collect a native Windows reference for the authored `score_sum` probe,
+copy the `target/win64_score_sum.exe` produced above to a native x64 Windows
+machine, along with the SHA-256 printed by the build. In 64-bit PowerShell,
+compare the digest before running those exact bytes:
+
+```powershell
+$expectedHash = 'paste the build SHA-256 here'
+$exe = (Get-Item -LiteralPath .\win64_score_sum.exe).FullName
+if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $expectedHash) {
+    throw 'Fixture SHA-256 differs from the build'
+}
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+if ($cpu.Architecture -ne 9 -or -not [Environment]::Is64BitProcess) {
+    throw 'A native x64 Windows host and 64-bit PowerShell are required'
+}
+Get-CimInstance Win32_OperatingSystem | Select-Object Caption, BuildNumber
+$probe = Start-Process -FilePath $exe -PassThru
+if (-not $probe.WaitForExit(5000)) {
+    $probe.Kill()
+    throw 'score_sum did not exit within five seconds'
+}
+"score_sum process exit: $($probe.ExitCode)"
+if ($probe.ExitCode -ne 76) { throw 'Expected native process exit 76' }
+```
+
+Record the actual Windows build, digest and exit value. A Linux oracle result
+is not a Windows run. Even a matching native result verifies this calculation,
+not Wine startup or title compatibility.
+
 The freestanding AMD64 console report distinguishes `time_limit` and
 `instruction_limit`. Each reports the instructions already retired, with
 `guest_exit_code` set to `null` and a nonzero host process status.
