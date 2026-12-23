@@ -126,7 +126,11 @@ fn run_console(
         ));
     }
     if !options.headless || (options.jit && !options.win64_jit_requested) {
-        return Err("AMD64 freestanding console requires --headless --backend interpreter".into());
+        return Err(concat!(
+            "Windows x64 game launch is not supported. ",
+            "For a freestanding AMD64 console probe, use --headless --backend interpreter.",
+        )
+        .into());
     }
     let limit = options
         .seconds
