@@ -130,7 +130,8 @@ a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
 
 On supported AArch64 hosts, the import-free headless console accepts an
-explicit `--backend jit` for 8-bit through 64-bit register MOV and immediate MOV, scaled LEA,
+explicit `--backend jit` for 8-bit through 64-bit register MOV and immediate MOV,
+64-bit MOV between RBP and RSP, ADD RSP and SUB RSP with a sign-extended immediate, scaled LEA,
 register MOVZX, MOVSX and MOVSXD,
 canonical register or memory ADD, ADC, SUB, SBB, CMP, TEST, XOR, AND, OR, INC, DEC, NOT or NEG,
 including 8-bit and 16-bit forms, sign-extended immediate forms, shifts and rotates by 1, CL or imm8,

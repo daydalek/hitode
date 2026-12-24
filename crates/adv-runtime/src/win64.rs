@@ -2614,7 +2614,7 @@ mod tests {
             &mut file,
             callee,
             &[
-                0x83, 0xc0, 1, // add eax, 1
+                0x83, 0xc0, 1,    // add eax, 1
                 0xc3, // ret
             ],
         );
@@ -2686,6 +2686,167 @@ mod tests {
                 instructions: 5,
                 entry: BASE + 0x1000,
             }
+        );
+    }
+
+    fn frame_bytes(size: u32) -> Vec<u8> {
+        let mut code = Vec::new();
+        if size <= 127 {
+            code.extend_from_slice(&[0x48, 0x83, 0xec, size as u8]);
+        } else {
+            code.extend_from_slice(&[0x48, 0x81, 0xec]);
+            code.extend_from_slice(&size.to_le_bytes());
+        }
+        code.extend_from_slice(&[
+            0x48, 0xc7, 0x04, 0x24, 26, 0, 0, 0, // mov qword [rsp], 26
+            0x8b, 0x04, 0x24, // mov eax, [rsp]
+        ]);
+        if size <= 127 {
+            code.extend_from_slice(&[0x48, 0x83, 0xc4, size as u8]);
+        } else {
+            code.extend_from_slice(&[0x48, 0x81, 0xc4]);
+            code.extend_from_slice(&size.to_le_bytes());
+        }
+        code.push(0xc3);
+        code
+    }
+
+    // spec: EXEC-AMD64-18
+    #[test]
+    fn stack_frames_of_56_136_and_4096_bytes_store_a_local() {
+        for size in [56u32, 136, 4096] {
+            let mut file = console_image();
+            put(&mut file, 0x200, &frame_bytes(size));
+            let exe = Executable::read_candidate(Cursor::new(&file))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                exe.run_console(Duration::from_secs(1)).unwrap().stop,
+                ConsoleStop::GuestExit(26),
+                "frame {size}"
+            );
+        }
+    }
+
+    // spec: EXEC-AMD64-18
+    #[test]
+    fn failed_store_below_the_stack_does_not_commit_a_page() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0x48, 0x8d, 0x84, 0x24, 0x00, 0xf0, 0xff, 0xff, // lea rax, [rsp-4096]
+                0x48, 0xc7, 0x00, 1, 0, 0, 0, // mov qword [rax], 1
+                0xc3,
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert!(exe.run_console(Duration::from_secs(1)).is_err());
+
+        let mut file = console_image();
+        put(&mut file, 0x200, &frame_bytes(4096));
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_console(Duration::from_secs(1)).unwrap().stop,
+            ConsoleStop::GuestExit(26)
+        );
+    }
+
+    // spec: A64-ISA-9 A64-ISA-10 A64-ISA-27 EXEC-AMD64-18 EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_console_runs_56_136_and_4096_byte_frames() {
+        for size in [56u32, 136, 4096] {
+            let mut file = console_image();
+            put(&mut file, 0x200, &frame_bytes(size));
+            let exe = Executable::read_candidate(Cursor::new(&file))
+                .unwrap()
+                .unwrap();
+            let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+            assert_eq!(
+                result.outcome.stop,
+                ConsoleStop::GuestExit(26),
+                "frame {size}"
+            );
+            assert_eq!(result.outcome.instructions, 5);
+            assert_eq!(result.native_instructions, 2);
+            assert_eq!(result.checked_read_instructions, 1);
+            assert_eq!(result.checked_write_instructions, 1);
+        }
+
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0x55, // push rbp
+                0x48, 0x89, 0xe5, // mov rbp, rsp
+                0x48, 0x83, 0xec, 56, // sub rsp, 56
+                0x48, 0xc7, 0x04, 0x24, 26, 0, 0, 0, // mov qword [rsp], 26
+                0x8b, 0x04, 0x24, // mov eax, [rsp]
+                0x48, 0x89, 0xec, // mov rsp, rbp
+                0x5d, // pop rbp
+                0xc3,
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(26));
+    }
+
+    // spec: EXEC-AMD64-18 EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_failed_store_below_the_stack_does_not_commit_a_page() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0x48, 0x8d, 0x84, 0x24, 0x00, 0xf0, 0xff, 0xff, // lea rax, [rsp-4096]
+                0x48, 0xc7, 0x00, 1, 0, 0, 0, // mov qword [rax], 1
+                0xc3,
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert!(exe.run_jit_console(Duration::from_secs(1)).is_err());
+
+        let mut file = console_image();
+        put(&mut file, 0x200, &frame_bytes(4096));
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_jit_console(Duration::from_secs(1))
+                .unwrap()
+                .outcome
+                .stop,
+            ConsoleStop::GuestExit(26)
         );
     }
 
