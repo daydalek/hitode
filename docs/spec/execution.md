@@ -199,7 +199,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-26 Explicit import-free native console
 
-**Rule**: The AMD64 native console MUST share the interpreter loader and executor, require an explicit backend, and reject imports and TLS callbacks. It MUST execute only admitted instructions from executable guest bytes, except for a checked plain root return after native execution. It MUST separately count native register, vector, control, `CPUID` and `RDTSC` steps, plus checked guest reads and writes, excluding the root return.
+**Rule**: The AMD64 native console MUST share the interpreter loader and executor, require an explicit backend, reject imports, and run TLS callbacks. An admitted instruction MUST execute natively from executable guest bytes, while a declined instruction MUST run one interpreter step. It MUST separately count native register, vector, control, `CPUID` and `RDTSC` steps, plus checked guest reads and writes, excluding a checked plain root return.
 **Verification**: Test
 
 ### EXEC-AMD64-27 Win64 static TLS and DllMain initialization

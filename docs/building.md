@@ -132,10 +132,9 @@ a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
 
 The interpreter and the AArch64 JIT share one AMD64 console loader and
-executor: preferred-base image mapping, TEB/PEB, static TLS without callbacks,
-the entry frame, adjacent stack growth and stop reporting. The JIT still
-rejects import-bearing images and TLS callbacks with a load error. The
-interpreter still runs those callbacks.
+executor: preferred-base image mapping, TEB/PEB, static TLS, TLS callbacks,
+the entry frame, adjacent stack growth and stop reporting.
+The JIT still rejects import-bearing images with a load error.
 
 On supported AArch64 hosts, the import-free headless console accepts an
 explicit `--backend jit` for 8-bit through 64-bit register MOV and immediate MOV,
@@ -156,9 +155,9 @@ RET or RET imm16, and prefix-free `CPUID` and `RDTSC`.
 The shared loader binds `gs_base` to the TEB, so a GS dereference uses that
 base. LEA ignores the GS base. A GS dereference still declines while
 `gs_base` is clear.
-A checked root return finishes execution. Unsupported instructions fail rather
-than falling back. An image with TLS callbacks fails with a load error, because
-this path does not run those callbacks and must not report `guest_exit`.
+A checked root return finishes execution. A declined instruction runs one
+interpreter step on the same executor. An instruction that the interpreter
+also rejects still stops as `unsupported_instruction`.
 `instructions` counts all retired guest instructions;
 `native_instructions` counts native register, vector, control, `CPUID` and `RDTSC` steps. Memory transfers use native
 address calculation followed by a checked guest access. Completed reads and writes appear
@@ -192,8 +191,8 @@ builds authored RCX and RSP adjustment probes. Interpreter results are
 1. `adjust_rsp56` and `adjust_rsp136` return 56 and 136. An AArch64
 runner or its QEMU wrapper is required for the JIT column. The RCX and
 RSP adjustments, `weighted_score`, `clip_coordinates` and `stack_frame`
-match the interpreter. `score_sum` and `sse2_abi` stop with
-`unsupported_instruction`. A pass requires the host status to equal the
+match the interpreter, as do `score_sum` and `sse2_abi` through interpreter
+fallback. A pass requires the host status to equal the
 low eight bits of the guest exit. `--require-jit` needs `--adv-run`.
 The check writes `target/win64-compiler-probes/results.json` with
 `complete` set only after every selected case finishes. This optional

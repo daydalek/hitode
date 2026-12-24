@@ -36,7 +36,16 @@ class Judgment(unittest.TestCase):
             ),
             [],
         )
-        remaining = probe.CASE_BY_NAME["score_sum"]
+        score = probe.CASE_BY_NAME["score_sum"]
+        self.assertEqual(
+            probe.judge_row(
+                score, {"outcome": "pass", "exit": 76}, {"outcome": "pass", "exit": 76},
+            ),
+            [],
+        )
+        remaining = probe.Case(
+            "later_simd", score.source, "entry", 76, "c", jit_baseline="unsupported",
+        )
         self.assertEqual(
             probe.judge_row(
                 remaining, {"outcome": "pass", "exit": 76},
@@ -92,7 +101,7 @@ class Classification(unittest.TestCase):
         self.assertEqual(disagreed["outcome"], "host_mismatch")
         case = probe.CASE_BY_NAME["score_sum"]
         errors = probe.judge_row(
-            case, disagreed, {"outcome": "unsupported", "exit": None},
+            case, disagreed, {"outcome": "pass", "exit": 76},
         )
         self.assertTrue(any("interpreter" in error for error in errors))
 

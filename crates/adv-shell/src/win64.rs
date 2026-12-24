@@ -1058,7 +1058,7 @@ mod tests {
 
     // spec: EXEC-AMD64-26 EXEC-AMD64-27 EXEC-AMD64-55
     #[test]
-    fn tls_callback_probe_returns_77_on_interpreter_and_jit_refuses_the_image() {
+    fn tls_callback_probe_returns_77_on_interpreter_and_jit() {
         let dir = temp_dir("tls-callback-77");
         let exe_path = dir.join("tls_callback.exe");
         let report_path = dir.join("report.json");
@@ -1078,10 +1078,6 @@ mod tests {
         jit.jit = true;
         jit.win64_jit_requested = true;
         jit.report = Some(report_path.clone());
-        let error = run(&jit).unwrap_err();
-        let report = std::fs::read_to_string(&report_path).unwrap();
-        assert!(!report.contains("\"stop_reason\":\"guest_exit\""));
-        assert!(report.contains("\"guest_exit_code\":null"));
         #[cfg(all(
             target_arch = "aarch64",
             any(
@@ -1092,8 +1088,10 @@ mod tests {
             )
         ))]
         {
-            assert_eq!(error, "AMD64 JIT does not run TLS callbacks");
-            assert!(report.contains("\"stop_reason\":\"load_failure\""));
+            assert_eq!(run(&jit).unwrap(), Some(77));
+            let report = std::fs::read_to_string(&report_path).unwrap();
+            assert!(report.contains("\"stop_reason\":\"guest_exit\""));
+            assert!(report.contains("\"guest_exit_code\":77"));
         }
         #[cfg(not(all(
             target_arch = "aarch64",
@@ -1105,6 +1103,10 @@ mod tests {
             )
         )))]
         {
+            let error = run(&jit).unwrap_err();
+            let report = std::fs::read_to_string(&report_path).unwrap();
+            assert!(!report.contains("\"stop_reason\":\"guest_exit\""));
+            assert!(report.contains("\"guest_exit_code\":null"));
             assert!(error.contains("AArch64 host"), "{error}");
             assert!(report.contains("\"stop_reason\":\"load_failure\""));
         }
