@@ -172,7 +172,7 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`runtime`](crates/adv-cpu-a64/src/runtime.rs) | The execution thread's runtime context and generated-code ABI (A64-REG-1). Native entries return the reason, remaining countdown, shadow pointer and recall deferrals in registers. Plan events arrive in stub arguments or exit payloads (A64A-ROLE-8). |  |
 | [`cache`](crates/adv-cpu-a64/src/cache.rs) | Executable storage leased from the process code pool, never writable and executable through one mapping (A64-CTL-1, A64-CTL-2) | What code goes into it |
 | [`asm`](crates/adv-cpu-a64/src/asm.rs), [`encode`](crates/adv-cpu-a64/src/encode.rs) | An instruction buffer with labels; `const fn` AArch64 encoders checked against clang vectors | Instruction selection |
-| [`amd64_jit`](crates/adv-cpu-a64/src/amd64_jit.rs) | Explicit native AMD64 console steps, including immediate ADD and SUB of RSP and MOV between RBP and RSP | Guest memory or runtime dispatch |
+| [`amd64_jit`](crates/adv-cpu-a64/src/amd64_jit.rs) | Explicit native AMD64 console steps on the shared loader and executor, including immediate ADD and SUB of RSP and MOV between RBP and RSP | Guest memory or runtime dispatch |
 | [`jit_map`](crates/adv-cpu-a64/src/jit_map.rs) | Opt-in maps of placed units for samplers | Changing translation |
 
 ### adv-cpu-core
@@ -182,7 +182,7 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`backend`](crates/adv-cpu-core/src/backend/mod.rs) | The guest CPU interface the machine drives: `Backend::run`, `TrapHandler` and its body and service hooks | Scheduling; anything about Win32 |
 | [`quick`](crates/adv-cpu-core/src/quick.rs) | Common instruction decoding and the fetch window used by first visits and the AArch64 front end | Executing decoded instructions |
 | [`interpreter`](crates/adv-cpu-core/src/interpreter.rs) | Tier 0: predecoded integer execution with restartable faults, also the oracle for differential tests | x87 and SSE arithmetic |
-| [`amd64`](crates/adv-cpu-core/src/amd64.rs) | Separate AMD64 register state, sparse guest pages and checked scalar integer, SSE, `CPUID`, `RDTSC` and near transfer steps | Scheduling or executable loading |
+| [`amd64`](crates/adv-cpu-core/src/amd64.rs) | Separate AMD64 register state, sparse guest pages and checked scalar integer, SSE, `CPUID`, `RDTSC` and near transfer steps used by the shared console executor | Scheduling or executable loading |
 | [`spin`](crates/adv-cpu-core/src/spin.rs) | Proof of spin backedges shared by Tier 0 and a64 | Scheduling |
 | [`floating`](crates/adv-cpu-core/src/floating.rs), [`state`](crates/adv-cpu-core/src/state.rs) | Exact, transactional x87, SSE and packed-integer execution; executor-independent floating state |  |
 | [`integer`](crates/adv-cpu-core/src/integer.rs), [`strings`](crates/adv-cpu-core/src/strings.rs) | Integer operand and flag semantics shared by execution and preparation-time analysis; guarded REP copies, fills, comparisons and scans |  |

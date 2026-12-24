@@ -131,6 +131,12 @@ The standalone stack can commit one adjacent page of its PE reserve after
 a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
 
+The interpreter and the AArch64 JIT share one AMD64 console loader and
+executor: preferred-base image mapping, TEB/PEB, static TLS without callbacks,
+the entry frame, adjacent stack growth and stop reporting. The JIT still
+rejects import-bearing images and TLS callbacks with a load error. The
+interpreter still runs those callbacks.
+
 On supported AArch64 hosts, the import-free headless console accepts an
 explicit `--backend jit` for 8-bit through 64-bit register MOV and immediate MOV,
 64-bit MOV between RBP and RSP, ADD RSP and SUB RSP with a sign-extended immediate, scaled LEA,
@@ -147,7 +153,9 @@ one-operand MUL, IMUL, DIV and IDIV, three-operand IMUL with a memory source,
 MOVSB through MOVSQ, STOS, CMPS and SCAS, including one element of a REP or REPNE form,
 register PUSH or POP, immediate PUSH, LEAVE, direct, register or memory CALL,
 RET or RET imm16, and prefix-free `CPUID` and `RDTSC`.
-A GS dereference declines while `gs_base` is clear, and LEA ignores the GS base.
+The shared loader binds `gs_base` to the TEB, so a GS dereference uses that
+base. LEA ignores the GS base. A GS dereference still declines while
+`gs_base` is clear.
 A checked root return finishes execution. Unsupported instructions fail rather
 than falling back. An image with TLS callbacks fails with a load error, because
 this path does not run those callbacks and must not report `guest_exit`.
