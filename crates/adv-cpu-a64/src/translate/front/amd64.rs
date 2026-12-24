@@ -112,11 +112,6 @@ pub(crate) enum PackedLogic {
 }
 
 pub(crate) enum RegisterOperand {
-    ScaledAddress {
-        base: usize,
-        index: usize,
-        shift: usize,
-    },
     Lea {
         address: GuestAddress,
         wide: bool,
@@ -425,12 +420,6 @@ pub(crate) enum DecodedStep {
         operation: PackedLogic,
         dst: usize,
         source: usize,
-        next_rip: u64,
-    },
-    TransferQword {
-        transfer: QwordTransfer,
-        base: usize,
-        displacement: i8,
         next_rip: u64,
     },
     StackQword {

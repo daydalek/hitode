@@ -199,7 +199,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-26 Explicit import-free native console
 
-**Rule**: The AMD64 native console MUST require an explicit backend request and reject executable imports. It MUST execute only admitted instructions from executable guest bytes, except for a checked plain root return after native execution. It MUST separately count native register, vector, control, `CPUID` and `RDTSC` steps, plus checked guest reads and writes, excluding the root return.
+**Rule**: The AMD64 native console MUST require an explicit backend request and reject executable imports and TLS callbacks. It MUST execute only admitted instructions from executable guest bytes, except for a checked plain root return after native execution. It MUST separately count native register, vector, control, `CPUID` and `RDTSC` steps, plus checked guest reads and writes, excluding the root return.
 **Verification**: Test
 
 ### EXEC-AMD64-27 Win64 static TLS and DllMain initialization
@@ -340,6 +340,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-54 AMD64 CPUID and RDTSC
 
 **Rule**: AMD64 `CPUID` MUST write the virtual long-mode profile into `EAX`, `EBX`, `ECX` and `EDX` and MUST clear the upper 32 bits of those registers. The profile MUST report long mode, NX, SSE and SSE2 and MUST NOT report x87, AVX, `SYSCALL` or `RDTSCP`. AMD64 `RDTSC` MUST report monotonic 1 GHz elapsed real time in `EDX:EAX`, zero-extend those registers, and leave flags unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-55 Console failure diagnostics
+
+**Rule**: A console failure report MUST name `unsupported_instruction`, `memory_fault` or `load_failure` when that cause applies. A budget stop MUST keep `time_limit` or `instruction_limit`. A failed start MUST NOT use `guest_exit`.
 **Verification**: Test
 
 ## Host calls

@@ -1,6 +1,6 @@
 //! The CLI boundary for a freestanding AMD64 console image, before Wine setup.
 use super::Options;
-use adv_runtime::win64::{Amd64Source, ConsoleResult, ConsoleStop};
+use adv_runtime::win64::{Amd64Source, ConsoleResult, ConsoleStop, console_failure_reason};
 use std::{
     fs::{File, Metadata, OpenOptions},
     io::{self, Seek, Write},
@@ -62,12 +62,15 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
                 *checked_read,
                 *checked_write,
             )),
-            Err(_) => report.write(&report_without_exit(options.win64_jit_requested, "failed")),
+            Err(error) => report.write(&report_without_exit(
+                options.win64_jit_requested,
+                console_failure_reason(error),
+            )),
         }
         .map_err(|e| e.to_string())?;
     }
     // Keep the full guest status in the report; the CLI status is eight bits.
-    match result?.0.stop {
+    match result.map_err(|error| error.to_string())?.0.stop {
         ConsoleStop::GuestExit(code) => Ok(Some(code as u8)),
         ConsoleStop::TimeLimit => Err("AMD64 guest reached the time limit".into()),
         ConsoleStop::InstructionLimit => Err("AMD64 guest reached the instruction limit".into()),
@@ -119,28 +122,31 @@ fn run_console(
     options: &Options,
     source: Amd64Source,
     search_dir: Option<&Path>,
-) -> Result<(ConsoleResult, Option<u64>, u64, u64), String> {
+) -> io::Result<(ConsoleResult, Option<u64>, u64, u64)> {
     if let Some(option) = &options.win64_unsupported_option {
-        return Err(format!(
-            "AMD64 freestanding console does not support {option}"
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("AMD64 freestanding console does not support {option}"),
         ));
     }
     if !options.headless || (options.jit && !options.win64_jit_requested) {
-        return Err(concat!(
-            "Windows x64 game launch is not supported. ",
-            "For a freestanding AMD64 console probe, use --headless --backend interpreter.",
-        )
-        .into());
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            concat!(
+                "Windows x64 game launch is not supported. ",
+                "For a freestanding AMD64 console probe, use --headless --backend interpreter.",
+            ),
+        ));
     }
     let limit = options
         .seconds
         .map(Duration::try_from_secs_f64)
         .transpose()
-        .map_err(|e| e.to_string())?
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?
         .unwrap_or(Duration::from_secs(5));
-    let image = source.snapshot().map_err(|e| e.to_string())?;
+    let image = source.snapshot()?;
     if options.win64_jit_requested {
-        let result = image.run_jit_console(limit).map_err(|e| e.to_string())?;
+        let result = image.run_jit_console(limit)?;
         return Ok((
             result.outcome,
             Some(result.native_instructions),
@@ -148,9 +154,7 @@ fn run_console(
             result.checked_write_instructions,
         ));
     }
-    let outcome = image
-        .run_console_in(limit, search_dir)
-        .map_err(|e| e.to_string())?;
+    let outcome = image.run_console_in(limit, search_dir)?;
     Ok((outcome, None, 0, 0))
 }
 
@@ -972,6 +976,138 @@ mod tests {
         options.headless = true;
         options.jit = false;
         assert_eq!(run(&options).unwrap(), Some(42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tls_callback_probe() -> Vec<u8> {
+        let mut exe = vec![0; 0x800];
+        put(&mut exe, 0, b"MZ");
+        put(&mut exe, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut exe, 0x80, b"PE\0\0\x64\x86\x03\0");
+        put(&mut exe, 0x94, b"\xf0\0\x22\0");
+        put(&mut exe, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 24, &BASE.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, 0x4000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut exe, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut exe, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut exe, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 9 * 8, &0x2000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 9 * 8 + 4, &40u32.to_le_bytes());
+        write_section(
+            &mut exe,
+            0,
+            SectionSpec {
+                name: b".text\0\0\0",
+                vsize: 0x100,
+                rva: 0x1000,
+                raw_size: 0x200,
+                raw_off: 0x200,
+                chars: MEM_READ | MEM_EXECUTE,
+            },
+        );
+        write_section(
+            &mut exe,
+            1,
+            SectionSpec {
+                name: b".rdata\0\0",
+                vsize: 0x100,
+                rva: 0x2000,
+                raw_size: 0x200,
+                raw_off: 0x400,
+                chars: MEM_READ,
+            },
+        );
+        write_section(
+            &mut exe,
+            2,
+            SectionSpec {
+                name: b".data\0\0\0",
+                vsize: 0x100,
+                rva: 0x3000,
+                raw_size: 0x200,
+                raw_off: 0x600,
+                chars: MEM_READ | MEM_WRITE,
+            },
+        );
+        put(&mut exe, 0x400, &(BASE + 0x2040).to_le_bytes());
+        put(&mut exe, 0x408, &(BASE + 0x2044).to_le_bytes());
+        put(&mut exe, 0x410, &(BASE + 0x3004).to_le_bytes());
+        put(&mut exe, 0x418, &(BASE + 0x2060).to_le_bytes());
+        put(&mut exe, 0x440, &11u32.to_le_bytes());
+        put(&mut exe, 0x460, &(BASE + 0x1040).to_le_bytes());
+        put(&mut exe, 0x600, &11u32.to_le_bytes());
+        put(&mut exe, 0x200, &[0x8b, 0x05, 0xfa, 0x1f, 0x00, 0x00, 0xc3]);
+        put(
+            &mut exe,
+            0x240,
+            &[
+                0xc7, 0x05, 0xb6, 0x1f, 0x00, 0x00, 0x4d, 0x00, 0x00, 0x00, 0xc3,
+            ],
+        );
+        exe
+    }
+
+    // spec: EXEC-AMD64-26 EXEC-AMD64-27 EXEC-AMD64-55
+    #[test]
+    fn tls_callback_probe_returns_77_on_interpreter_and_jit_refuses_the_image() {
+        let dir = temp_dir("tls-callback-77");
+        let exe_path = dir.join("tls_callback.exe");
+        let report_path = dir.join("report.json");
+        std::fs::write(&exe_path, tls_callback_probe()).unwrap();
+
+        let mut options = Options::new(exe_path.clone(), dir.clone());
+        options.headless = true;
+        options.jit = false;
+        options.report = Some(report_path.clone());
+        assert_eq!(run(&options).unwrap(), Some(77));
+        let report = std::fs::read_to_string(&report_path).unwrap();
+        assert!(report.contains("\"stop_reason\":\"guest_exit\""));
+        assert!(report.contains("\"guest_exit_code\":77"));
+
+        let mut jit = Options::new(exe_path, dir.clone());
+        jit.headless = true;
+        jit.jit = true;
+        jit.win64_jit_requested = true;
+        jit.report = Some(report_path.clone());
+        let error = run(&jit).unwrap_err();
+        let report = std::fs::read_to_string(&report_path).unwrap();
+        assert!(!report.contains("\"stop_reason\":\"guest_exit\""));
+        assert!(report.contains("\"guest_exit_code\":null"));
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        ))]
+        {
+            assert_eq!(error, "AMD64 JIT does not run TLS callbacks");
+            assert!(report.contains("\"stop_reason\":\"load_failure\""));
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        )))]
+        {
+            assert!(error.contains("AArch64 host"), "{error}");
+            assert!(report.contains("\"stop_reason\":\"load_failure\""));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
