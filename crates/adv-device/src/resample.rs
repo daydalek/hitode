@@ -9,7 +9,7 @@
 //! converter.
 use rubato::sinc_interpolator::SincInterpolator;
 #[cfg(target_arch = "aarch64")]
-use rubato::sinc_interpolator::sinc_interpolator_neon::HostInterpolator;
+use rubato::sinc_interpolator::sinc_interpolator_neon::NeonInterpolator as HostInterpolator;
 #[cfg(target_arch = "x86_64")]
 use rubato::sinc_interpolator::sinc_interpolator_sse::SseInterpolator as HostInterpolator;
 use rubato::{Resampler, SincFixedOut, SincInterpolationType, WindowFunction};

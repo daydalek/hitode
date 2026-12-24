@@ -8,7 +8,7 @@ use adv_cpu::amd64::GuestAddressSpace;
 use adv_device::AudioControl;
 use adv_device::mixer::PcmBlock;
 use adv_device::surface::{PixelFormat, Snapshot, SurfaceStore};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const PAGE: u64 = 4096;
 
@@ -159,6 +159,8 @@ pub struct Fronts {
     windows: HashMap<u64, Window>,
     desktop: u64,
     dibs: HashMap<u64, u32>,
+    cursors: HashSet<u64>,
+    cursor_cache: HashMap<u64, u64>,
     keys: [u8; 256],
     audio: Vec<u8>,
     last_graph: u64,
@@ -208,6 +210,8 @@ impl Fronts {
             windows: HashMap::new(),
             desktop: 0,
             dibs: HashMap::new(),
+            cursors: HashSet::new(),
+            cursor_cache: HashMap::new(),
             keys: [0; 256],
             audio: Vec::new(),
             last_graph: 0,
@@ -241,23 +245,35 @@ impl Fronts {
     pub fn write_bitmap_object(
         &self,
         memory: &mut GuestAddressSpace,
+        handle: u64,
         count: u32,
         buffer: u64,
     ) -> Result<u64, String> {
         if buffer == 0 || count < 32 {
             return Ok(32);
         }
+        let (width, height, pitch, bits) = if let Some(&surface) = self.dibs.get(&handle) {
+            let entry = &self.store[surface];
+            (
+                entry.width as i32,
+                entry.height as i32,
+                entry.pitch as i32,
+                entry.pixels,
+            )
+        } else {
+            (64, 64, 256, 0)
+        };
         memory
             .write(buffer, &0i32.to_le_bytes())
             .map_err(|error| format!("{error:?}"))?;
         memory
-            .write(buffer + 4, &64i32.to_le_bytes())
+            .write(buffer + 4, &width.to_le_bytes())
             .map_err(|error| format!("{error:?}"))?;
         memory
-            .write(buffer + 8, &64i32.to_le_bytes())
+            .write(buffer + 8, &height.to_le_bytes())
             .map_err(|error| format!("{error:?}"))?;
         memory
-            .write(buffer + 12, &256i32.to_le_bytes())
+            .write(buffer + 12, &pitch.to_le_bytes())
             .map_err(|error| format!("{error:?}"))?;
         memory
             .write(buffer + 16, &1u16.to_le_bytes())
@@ -265,8 +281,40 @@ impl Fronts {
         memory
             .write(buffer + 18, &32u16.to_le_bytes())
             .map_err(|error| format!("{error:?}"))?;
-        write_u64(memory, buffer + 24, 0)?;
+        write_u64(memory, buffer + 24, bits)?;
         Ok(32)
+    }
+
+    pub fn create_cursor(&mut self) -> u64 {
+        let handle = self.handle();
+        self.cursors.insert(handle);
+        handle
+    }
+
+    pub fn find_cursor(&self, key: u64) -> u64 {
+        self.cursor_cache.get(&key).copied().unwrap_or(0)
+    }
+
+    pub fn set_cursor_data(
+        &mut self,
+        memory: &GuestAddressSpace,
+        handle: u64,
+        desc: u64,
+    ) -> Result<u64, String> {
+        if !self.cursors.contains(&handle) {
+            return Ok(0);
+        }
+        if desc != 0 {
+            let rsrc = read_u64(memory, desc + 40)?;
+            if rsrc != 0 {
+                self.cursor_cache.insert(rsrc, handle);
+            }
+        }
+        Ok(1)
+    }
+
+    pub fn destroy_cursor(&mut self, handle: u64) -> u64 {
+        u64::from(self.cursors.remove(&handle))
     }
 
     pub fn desktop_window(&mut self, memory: &mut GuestAddressSpace) -> Result<u64, String> {
@@ -453,7 +501,8 @@ impl Fronts {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u64, String> {
-        let info = args[1];
+        let export_bmi = bitmap_info(memory, args[1]);
+        let info = if export_bmi { args[1] } else { args[3] };
         let width = read_i32(memory, info + 4)?.unsigned_abs().max(1);
         let height = read_i32(memory, info + 8)?.unsigned_abs().max(1);
         let surface = self.store.create(
@@ -464,8 +513,10 @@ impl Fronts {
             &mut guest_memory(memory),
         )?;
         let pixels = self.store[surface].pixels;
-        if args[4] != 0 {
-            write_u64(memory, args[4], pixels)?;
+        // CreateDIBSection keeps ppvBits in r9. The syscall form needs a ninth argument.
+        let bits_out = if export_bmi { args[3] } else { 0 };
+        if bits_out != 0 {
+            write_u64(memory, bits_out, pixels)?;
         }
         let handle = self.handle();
         self.dibs.insert(handle, surface);
@@ -919,6 +970,13 @@ fn read_u64(memory: &GuestAddressSpace, address: u64) -> Result<u64, String> {
         .read(address, &mut bytes)
         .map_err(|error| format!("{error:?}"))?;
     Ok(u64::from_le_bytes(bytes))
+}
+
+fn bitmap_info(memory: &GuestAddressSpace, address: u64) -> bool {
+    if address == 0 {
+        return false;
+    }
+    matches!(read_i32(memory, address), Ok(12 | 40 | 52 | 56 | 108 | 124))
 }
 
 fn read_i32(memory: &GuestAddressSpace, address: u64) -> Result<i32, String> {

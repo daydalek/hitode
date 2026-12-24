@@ -617,7 +617,14 @@ impl Session {
             "NtUserCallOneParam" => {
                 return win32k_call_one_param(fronts, &mut self.memory, args[0], args[1] as u32);
             }
-            "NtUserFindExistingCursorIcon" => return Ok(0),
+            "NtUserFindExistingCursorIcon" => return Ok(fronts.find_cursor(args[2])),
+            "NtUserSetCursorIconData" => {
+                return fronts.set_cursor_data(&self.memory, args[0], args[3]);
+            }
+            "NtUserDestroyCursor" => return Ok(fronts.destroy_cursor(args[0])),
+            "NtUserGetIconSize" => {
+                return write_icon_size(&mut self.memory, args[2], args[3]);
+            }
             "NtGdiCreateBitmap" => {
                 return fronts.create_bitmap(&mut self.memory, args[0] as u32, args[1] as u32);
             }
@@ -628,7 +635,12 @@ impl Session {
                 return fronts.create_bitmap(&mut self.memory, 64, 64);
             }
             "NtGdiExtGetObjectW" => {
-                return fronts.write_bitmap_object(&mut self.memory, args[1] as u32, args[2]);
+                return fronts.write_bitmap_object(
+                    &mut self.memory,
+                    args[0],
+                    args[1] as u32,
+                    args[2],
+                );
             }
             "NtGdiGetDeviceCaps" => return Ok(device_cap(args[1] as i32)),
             "NtGdiCreateDIBSection" => FrontCall::GdiCreateDibSection,
@@ -730,12 +742,6 @@ impl Session {
             if let Some(base) = self.find_mapped_module(&image) {
                 self.add_module(name, base, &image)?;
                 self.hook_front_exports(name, base, &image)?;
-                if matches!(
-                    name,
-                    "ddraw.dll" | "d3d9.dll" | "wined3d.dll" | "opengl32.dll"
-                ) {
-                    stub_dllmain(&mut self.memory, base, &image)?;
-                }
             }
         }
         Ok(())
@@ -868,32 +874,6 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         }
         _ => return None,
     })
-}
-
-fn stub_dllmain(
-    memory: &mut GuestAddressSpace,
-    base: u64,
-    image: &Pe64Image<'_>,
-) -> io::Result<()> {
-    let entry = base + u64::from(image.headers().entry_rva);
-    let page = entry & !(PAGE - 1);
-    if let Some(perms) = memory.page_permissions(page) {
-        memory
-            .protect(
-                page,
-                PAGE,
-                Permissions {
-                    read: true,
-                    write: true,
-                    execute: perms.execute,
-                },
-            )
-            .map_err(map_error)?;
-    }
-    memory
-        .write(entry, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3])
-        .map_err(map_error)?;
-    Ok(())
 }
 
 fn hook_export(memory: &mut GuestAddressSpace, target: u64, thunk: u64) -> io::Result<()> {
@@ -1059,12 +1039,23 @@ fn win32k_call_one_param(
     code: u32,
 ) -> Result<u64, String> {
     match code {
+        0 => Ok(fronts.create_cursor()),
         1 | 2 | 11 | 12 => Ok(1),
+        3 | 4 => Ok(0),
         5 | 10 => fronts.write_screen_rect(memory, arg),
         6 => Ok(0x00c0_c0c0),
         7 | 8 => Ok(0x200),
         9 => Ok(system_metric(arg as u32)),
+        13 => write_d3dkmt_adapter(memory, arg),
         14 => {
+            if arg != 0 {
+                memory
+                    .write(arg, &[0u8; 256])
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+            Ok(1)
+        }
+        15 => {
             if arg != 0 {
                 memory
                     .write(arg, &[0u8; 256])
@@ -1074,6 +1065,43 @@ fn win32k_call_one_param(
         }
         _ => Ok(0),
     }
+}
+
+fn write_icon_size(
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    width: u64,
+    height: u64,
+) -> Result<u64, String> {
+    if width != 0 {
+        memory
+            .write(width, &32i32.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    if height != 0 {
+        memory
+            .write(height, &32i32.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    Ok(1)
+}
+
+fn write_d3dkmt_adapter(
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    desc: u64,
+) -> Result<u64, String> {
+    if desc == 0 {
+        return Ok(0xc000_000d);
+    }
+    memory
+        .write(desc + 64, &1u32.to_le_bytes())
+        .map_err(|error| format!("{error:?}"))?;
+    memory
+        .write(desc + 72, &1u32.to_le_bytes())
+        .map_err(|error| format!("{error:?}"))?;
+    memory
+        .write(desc + 80, &1u32.to_le_bytes())
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(0)
 }
 
 fn device_cap(index: i32) -> u64 {
@@ -1222,12 +1250,8 @@ mod tests {
         // The Linux session result is not a frozen Windows exit.
         assert_eq!(outcome.exit, 0);
         assert!(
-            !outcome
-                .missing
-                .iter()
-                .any(|name| name == "NtUserInitializeClientPfnArrays"
-                    || name == "NtUserGetSystemDpiForProcess"),
-            "win32k startup syscalls missing: {:?}",
+            outcome.missing.is_empty(),
+            "win32k or NT calls missing: {:?}",
             outcome.missing
         );
     }
