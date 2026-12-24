@@ -7,7 +7,7 @@ use super::surface::guest_memory;
 use adv_cpu::amd64::GuestAddressSpace;
 use adv_device::AudioControl;
 use adv_device::mixer::PcmBlock;
-use adv_device::surface::{PixelFormat, Snapshot, SurfaceStore};
+use adv_device::surface::{PixelFormat, Rect, Snapshot, SurfaceStore};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -62,6 +62,9 @@ pub enum FrontCall {
     DevAddRef,
     DevRelease,
     DevClear,
+    DevSetViewport,
+    DevGetViewport,
+    NotImplemented,
     DevPresent,
     DsCreate,
     DsQuery,
@@ -131,6 +134,9 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DevAddRef,
     FrontCall::DevRelease,
     FrontCall::DevClear,
+    FrontCall::DevSetViewport,
+    FrontCall::DevGetViewport,
+    FrontCall::NotImplemented,
     FrontCall::DevPresent,
     FrontCall::DsCreate,
     FrontCall::DsQuery,
@@ -214,6 +220,8 @@ struct Window {
 /// One software color buffer per device, retained from Clear through Present.
 struct D3dDevice {
     backbuffer: u32,
+    viewport: Rect,
+    depth_range: [u32; 2],
     hwnd: u64,
     refs: u32,
 }
@@ -575,6 +583,10 @@ impl Fronts {
                 Ok(u64::from(refs))
             }
             FrontCall::DevClear => self.dev_clear(memory, args),
+            FrontCall::DevSetViewport | FrontCall::DevGetViewport => {
+                self.dev_viewport(memory, args, call)
+            }
+            FrontCall::NotImplemented => Ok(0x8000_4001),
             FrontCall::DevPresent => self.dev_present(memory, args),
             FrontCall::DsCreateBuffer => {
                 let buffer = self.create_object(memory, 0xd5b0, DSBUF_VTBL)?;
@@ -881,10 +893,66 @@ impl Fronts {
             object,
             D3dDevice {
                 backbuffer,
+                viewport: self.store[backbuffer].rect(),
+                depth_range: [0.0f32.to_bits(), 1.0f32.to_bits()],
                 hwnd,
                 refs: 1,
             },
         );
+        Ok(0)
+    }
+
+    fn dev_viewport(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        call: FrontCall,
+    ) -> Result<u64, String> {
+        let Some(device) = self.d3d_devices.get_mut(&args[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if args[1] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        if call == FrontCall::DevGetViewport {
+            let r = device.viewport;
+            let words = [
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                device.depth_range[0],
+                device.depth_range[1],
+            ];
+            let mut raw = [0; 24];
+            for (bytes, word) in raw.chunks_exact_mut(4).zip(words) {
+                bytes.copy_from_slice(&word.to_le_bytes());
+            }
+            memory.write(args[1], &raw).map_err(|e| format!("{e:?}"))?;
+        } else {
+            let mut raw = [0; 24];
+            memory
+                .read(args[1], &mut raw)
+                .map_err(|e| format!("{e:?}"))?;
+            let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+            let r = Rect {
+                x: word(0),
+                y: word(1),
+                w: word(2),
+                h: word(3),
+            };
+            let min = f32::from_bits(word(4));
+            let max = f32::from_bits(word(5));
+            if r.empty()
+                || r.clipped(self.store[device.backbuffer].rect()) != r
+                || !(0.0..=1.0).contains(&min)
+                || !(min..=1.0).contains(&max)
+            {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            device.viewport = r;
+            device.depth_range = [word(4), word(5)];
+        }
         Ok(0)
     }
 
@@ -896,14 +964,36 @@ impl Fronts {
         let Some(device) = self.d3d_devices.get(&args[0]) else {
             return Ok(D3DERR_INVALIDCALL);
         };
-        // Software color target only. Do not report success for an unsupported clear.
-        if args[1] != 0 || args[2] != 0 || args[3] as u32 != 1 {
+        let surface = device.backbuffer;
+        let viewport = device.viewport;
+        let count = args[1] as u32;
+        let color = args[4] as u32;
+        if (count == 0) != (args[2] == 0) || args[3] as u32 != 1 {
             return Ok(D3DERR_INVALIDCALL);
         }
-        let surface = device.backbuffer;
-        let rect = self.store[surface].rect();
-        self.store
-            .fill_raw(surface, rect, args[4] as u32, &mut guest_memory(memory))?;
+        if count == 0 {
+            self.store
+                .fill_raw(surface, viewport, color, &mut guest_memory(memory))?;
+        } else {
+            for i in 0..count {
+                let address = args[2]
+                    .checked_add(u64::from(i) * 16)
+                    .ok_or("D3DRECT array overflow")?;
+                let [left, top, right, bottom] = rect_words(memory, address)?;
+                let (x, y) = (left.max(0) as u32, top.max(0) as u32);
+                let rect = Rect {
+                    x,
+                    y,
+                    w: (right.max(0) as u32).saturating_sub(x),
+                    h: (bottom.max(0) as u32).saturating_sub(y),
+                }
+                .clipped(viewport);
+                if !rect.empty() {
+                    self.store
+                        .fill_raw(surface, rect, color, &mut guest_memory(memory))?;
+                }
+            }
+        }
         Ok(0)
     }
 
@@ -1095,7 +1185,12 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
-    FrontCall::DevClear,
+    FrontCall::DevClear,       // 43
+    FrontCall::NotImplemented, // SetTransform
+    FrontCall::NotImplemented, // GetTransform
+    FrontCall::NotImplemented, // MultiplyTransform
+    FrontCall::DevSetViewport,
+    FrontCall::DevGetViewport,
 ];
 const DS_VTBL: &[FrontCall] = &[
     FrontCall::DsQuery,
@@ -1183,6 +1278,16 @@ fn bitmap_info(memory: &GuestAddressSpace, address: u64) -> bool {
         return false;
     }
     matches!(read_i32(memory, address), Ok(12 | 40 | 52 | 56 | 108 | 124))
+}
+
+fn rect_words(memory: &GuestAddressSpace, address: u64) -> Result<[i32; 4], String> {
+    let mut raw = [0; 16];
+    memory
+        .read(address, &mut raw)
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(std::array::from_fn(|i| {
+        i32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap())
+    }))
 }
 
 fn read_i32(memory: &GuestAddressSpace, address: u64) -> Result<i32, String> {
@@ -1393,6 +1498,77 @@ mod tests {
                 assert_eq!((snap.width, snap.height), (701, 47));
                 assert_eq!(&snap.bgra[(701 * 47 - 1) * 4..], &color.to_le_bytes());
             }
+        }
+        assert_eq!(DEV_VTBL[47], FrontCall::DevSetViewport);
+        assert_eq!(DEV_VTBL[48], FrontCall::DevGetViewport);
+        let vp = 0x2300;
+        let rectangles = 0x2340;
+        let write_words = |m: &mut GuestAddressSpace, at: u64, words: &[u32]| {
+            for (i, w) in words.iter().enumerate() {
+                m.write(at + i as u64 * 4, &w.to_le_bytes()).unwrap();
+            }
+        };
+        let want = [2, 3, 8, 7, 0.25f32.to_bits(), 0.75f32.to_bits()];
+        write_words(&mut memory, vp, &want);
+        let set = |fronts: &mut Fronts, m: &mut GuestAddressSpace, call, p| {
+            fronts.dispatch(call, m, &args(&[device, p])).unwrap()
+        };
+        assert_eq!(set(&mut fronts, &mut memory, DEV_VTBL[47], vp), 0);
+        // Rejected out-of-bounds viewports do not disturb the active viewport.
+        write_words(&mut memory, vp, &[700, 40, 8, 8, 0, 1.0f32.to_bits()]);
+        assert_eq!(
+            set(&mut fronts, &mut memory, DEV_VTBL[47], vp),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(set(&mut fronts, &mut memory, DEV_VTBL[48], vp), 0);
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(read_i32(&memory, vp + i as u64 * 4).unwrap() as u32, *w);
+        }
+        let viewport_color = 0xffaabbccu32;
+        let patch_color = 0xff112233u32;
+        assert_eq!(
+            fronts
+                .dispatch(
+                    FrontCall::DevClear,
+                    &mut memory,
+                    &args(&[device, 0, 0, 1, viewport_color.into()])
+                )
+                .unwrap(),
+            0
+        );
+        write_words(
+            &mut memory,
+            rectangles,
+            &[(-3i32) as u32, 0, 5, 6, 7, 8, 100, 100],
+        );
+        assert_eq!(
+            fronts
+                .dispatch(
+                    FrontCall::DevClear,
+                    &mut memory,
+                    &args(&[device, 2, rectangles, 1, patch_color.into()])
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            fronts
+                .dispatch(FrontCall::DevPresent, &mut memory, &args(&[device]))
+                .unwrap(),
+            0
+        );
+        let pixels = fronts.store[surface].pixels;
+        let pitch = u64::from(fronts.store[surface].pitch);
+        for (x, y, color) in [
+            (1, 3, 0xffabcdef),
+            (2, 3, patch_color),
+            (5, 6, viewport_color),
+            (9, 9, patch_color),
+            (10, 9, 0xffabcdef),
+        ] {
+            let mut pixel = [0; 4];
+            memory.read(pixels + y * pitch + x * 4, &mut pixel).unwrap();
+            assert_eq!(u32::from_le_bytes(pixel), color, "at ({x},{y})");
         }
         assert_eq!(
             fronts
