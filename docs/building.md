@@ -204,6 +204,12 @@ exact bytes have one native Windows x64 sample. This host does not run
 Hitode on Windows. These experimental probes do not establish complete
 guest initialization or game compatibility.
 
+The single UI queue retrieves messages posted to its windows or to the
+current thread. An empty PeekMessage leaves the output untouched. A
+GetMessage with no matching message needs a blocking host event pump,
+which this front does not yet implement. Physical input delivery and
+window-procedure dispatch are not validated by this queue test.
+
 For independent public-API startup checks without game files, build the six
 authored x64 probes with MinGW-w64 and run them with an existing Wine64
 distribution and a built Hitode CLI:

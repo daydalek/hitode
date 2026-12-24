@@ -8,7 +8,8 @@ use adv_cpu::amd64::GuestAddressSpace;
 use adv_device::AudioControl;
 use adv_device::mixer::PcmBlock;
 use adv_device::surface::{PixelFormat, Snapshot, SurfaceStore};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Instant;
 
 const PAGE: u64 = 4096;
 const D3DERR_INVALIDCALL: u64 = 0x8876_086c;
@@ -164,10 +165,42 @@ pub struct Fronts {
     cursors: HashSet<u64>,
     cursor_cache: HashMap<u64, u64>,
     keys: [u8; 256],
+    posted: VecDeque<PostedMessage>,
+    message_clock: Instant,
     audio: Vec<u8>,
     last_graph: u64,
     presented: u64,
     thunks: HashMap<FrontCall, u64>,
+}
+
+const WM_QUIT: u32 = 0x0012;
+const POSTED_MESSAGE_LIMIT: usize = 10_000;
+
+#[derive(Clone, Copy)]
+struct PostedMessage {
+    hwnd: u64,
+    id: u32,
+    wparam: u64,
+    lparam: u64,
+    time: u32,
+}
+
+impl PostedMessage {
+    fn matches(self, hwnd: u64, min: u32, max: u32) -> bool {
+        (hwnd == 0 || hwnd == self.hwnd || (hwnd == u64::MAX && self.hwnd == 0))
+            && (self.id == WM_QUIT || (min == 0 && max == 0) || (min..=max).contains(&self.id))
+    }
+
+    fn write(self, memory: &mut GuestAddressSpace, out: u64) -> Result<(), String> {
+        // MSG on Win64: HWND, message, padding, WPARAM, LPARAM, time, POINT, padding.
+        let mut msg = [0u8; 48];
+        msg[0..8].copy_from_slice(&self.hwnd.to_le_bytes());
+        msg[8..12].copy_from_slice(&self.id.to_le_bytes());
+        msg[16..24].copy_from_slice(&self.wparam.to_le_bytes());
+        msg[24..32].copy_from_slice(&self.lparam.to_le_bytes());
+        msg[32..36].copy_from_slice(&self.time.to_le_bytes());
+        memory.write(out, &msg).map_err(|e| format!("{e:?}"))
+    }
 }
 
 struct Dc {
@@ -223,6 +256,8 @@ impl Fronts {
             cursors: HashSet::new(),
             cursor_cache: HashMap::new(),
             keys: [0; 256],
+            posted: VecDeque::new(),
+            message_clock: Instant::now(),
             audio: Vec::new(),
             last_graph: 0,
             presented: 0,
@@ -411,15 +446,49 @@ impl Fronts {
             FrontCall::UserReleaseDc | FrontCall::UserEndPaint => Ok(1),
             FrontCall::UserDefWindowProc | FrontCall::UserDispatchMessage => Ok(0),
             FrontCall::UserGetMessage | FrontCall::UserPeekMessage => {
-                // No queued input: report an empty queue instead of WM_QUIT.
-                if args[0] != 0 {
-                    let _ = write_msg(memory, args[0], 0, 0);
+                let get = call == FrontCall::UserGetMessage;
+                let Some(index) = self
+                    .posted
+                    .iter()
+                    .position(|m| m.matches(args[1], args[2] as u32, args[3] as u32))
+                else {
+                    if get {
+                        // No host wake source is attached to this front yet: don't invent WM_QUIT.
+                        return Err(
+                            "Win64 GetMessage: blocking on the host event pump is not supported"
+                                .into(),
+                        );
+                    }
+                    return Ok(0);
+                };
+                let message = self.posted[index];
+                message.write(memory, args[0])?;
+                if get || args[4] & 1 != 0 {
+                    self.posted.remove(index);
                 }
-                Ok(0)
+                Ok(u64::from(!get || message.id != WM_QUIT))
             }
-            FrontCall::UserPostMessage | FrontCall::UserSendMessage => Ok(0),
+            FrontCall::UserPostMessage => {
+                if self.posted.len() >= POSTED_MESSAGE_LIMIT
+                    || (args[0] != 0 && !self.windows.contains_key(&args[0]))
+                {
+                    return Ok(0);
+                }
+                self.posted.push_back(PostedMessage {
+                    hwnd: args[0],
+                    id: args[1] as u32,
+                    wparam: args[2],
+                    lparam: args[3],
+                    time: self.message_clock.elapsed().as_millis() as u32,
+                });
+                Ok(1)
+            }
+            FrontCall::UserSendMessage => Ok(0),
             FrontCall::UserDestroyWindow => {
                 self.windows.remove(&args[0]);
+                if args[0] != 0 {
+                    self.posted.retain(|msg| msg.hwnd != args[0]);
+                }
                 Ok(1)
             }
             FrontCall::UserGetAsyncKeyState => {
@@ -1130,19 +1199,6 @@ fn write_u64(memory: &mut GuestAddressSpace, address: u64, value: u64) -> Result
         .map_err(|error| format!("{error:?}"))
 }
 
-fn write_msg(
-    memory: &mut GuestAddressSpace,
-    address: u64,
-    hwnd: u64,
-    message: u32,
-) -> Result<(), String> {
-    write_u64(memory, address, hwnd)?;
-    memory
-        .write(address + 8, &message.to_le_bytes())
-        .map_err(|error| format!("{error:?}"))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1163,6 +1219,103 @@ mod tests {
         let mut args = [0u64; 8];
         args[..values.len()].copy_from_slice(values);
         args
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn posted_window_messages_are_filtered_and_only_removed_on_request() {
+        let (mut memory, mut f) = fronts();
+        memory
+            .map_zeroed(
+                0x2000,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        let h = f
+            .create_window(&mut memory, &args(&[0, 0, 0, 0, 0, 0, 3, 2]))
+            .unwrap();
+        let out = 0x2020;
+        for (hwnd, msg) in [(h, 0x401), (0, 0x402), (h, 0x403), (0, WM_QUIT)] {
+            assert_eq!(
+                f.dispatch(
+                    FrontCall::UserPostMessage,
+                    &mut memory,
+                    &args(&[hwnd, msg.into(), 0x1234_5678_9abc, 0xfedc_ba98_7654])
+                )
+                .unwrap(),
+                1
+            );
+        }
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserPeekMessage,
+                &mut memory,
+                &args(&[out, h, 0x403, 0x403, 0])
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(read_i32(&memory, out + 8).unwrap(), 0x403);
+        assert_eq!(f.posted.len(), 4);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserGetMessage,
+                &mut memory,
+                &args(&[out, h, 0, 0])
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(read_i32(&memory, out + 8).unwrap(), 0x401);
+        assert_eq!(read_u64(&memory, out).unwrap(), h);
+        assert_eq!(read_u64(&memory, out + 16).unwrap(), 0x1234_5678_9abc);
+        assert_eq!(read_u64(&memory, out + 24).unwrap(), 0xfedc_ba98_7654);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserPeekMessage,
+                &mut memory,
+                &args(&[out, u64::MAX, 0, 0, 1])
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(read_i32(&memory, out + 8).unwrap(), 0x402);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserGetMessage,
+                &mut memory,
+                &args(&[out, u64::MAX, 0x800, 0x800])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(read_i32(&memory, out + 8).unwrap(), WM_QUIT as i32);
+        // The unrelated window message is retained; an empty peek does not write MSG.
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserPeekMessage,
+                &mut memory,
+                &args(&[out, u64::MAX, 0, 0, 1])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(read_i32(&memory, out + 8).unwrap(), WM_QUIT as i32);
+        assert_eq!(f.posted.len(), 1);
+        assert!(
+            f.dispatch(
+                FrontCall::UserGetMessage,
+                &mut memory,
+                &args(&[out, u64::MAX, 0, 0])
+            )
+            .is_err()
+        );
+        assert_eq!(f.posted.len(), 1);
     }
 
     // spec: DEV-FRAME-15 EXEC-AMD64-61
