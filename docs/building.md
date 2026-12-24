@@ -171,8 +171,10 @@ a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
 
 The interpreter and the AArch64 JIT share one AMD64 console loader and
-executor: preferred-base image mapping, TEB/PEB, static TLS, TLS callbacks,
-the entry frame, adjacent stack growth and stop reporting.
+executor: image mapping at the preferred base or a DIR64-relocated base,
+TEB/PEB, static TLS, TLS callbacks, the entry frame, adjacent stack growth
+and stop reporting. A relocatable EXE uses another free base when its
+preferred range cannot be mapped.
 The same executor runs cooperative guest threads for `CreateThread`, waits,
 TLS and process exit. Each thread has its own TEB, stack and static TLS copy.
 The JIT still rejects import-bearing images with a load error.

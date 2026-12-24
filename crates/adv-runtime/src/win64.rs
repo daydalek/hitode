@@ -1,5 +1,7 @@
-//! Preferred-address image, app-local DLL binding, minimal builtin
+//! Console image mapping, app-local DLL binding, minimal builtin
 //! `kernel32.dll` thunks and initial stack geometry for an AMD64 guest.
+//! A relocatable EXE uses its preferred base when that range is free;
+//! otherwise the loader applies DIR64 relocations at another base.
 //! The interpreter and the AArch64 JIT share this loader and executor.
 //! Cooperative threads reuse that executor: each thread has its own TEB,
 //! stack and static TLS, and waits schedule other ready threads.
@@ -19,7 +21,7 @@ use adv_cpu::amd64::{
     GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions, ScalarState, ScalarStep,
     ScalarStepError,
 };
-use adv_pe::{Export, ExportTarget, ImportName, Pe64Headers, Pe64Image, dir, scn};
+use adv_pe::{Export, ExportTarget, ImportName, Pe64Headers, Pe64Image, dir, file_flags, scn};
 use kernel32::{Kernel32Host, LoadedModule, Thunk, ThunkOutcome, ThunkTable};
 use std::{
     collections::HashMap,
@@ -258,8 +260,9 @@ impl Executable {
         Ok(Self(bytes.into_boxed_slice()))
     }
 
-    /// Run a console image at its preferred address with a bounded private
-    /// guest stack and no external DLL search directory.
+    /// Run a console image with a bounded private guest stack and no
+    /// external DLL search directory. A relocatable image may load away
+    /// from its preferred address when that range cannot be used.
     pub fn run_console(&self, limit: Duration) -> io::Result<ConsoleResult> {
         self.run_console_in(limit, None)
     }
@@ -332,9 +335,15 @@ impl Executable {
         let teb_base = peb_base - PAGE;
         let thunk_base = teb_base - PAGE;
         let module_limit = thunk_base - PAGE;
-        let exe_base = headers.image_base;
         let exe_size = u64::from(layout.image.mapped_size());
         let mut occupied = Vec::new();
+        // Keep stack, TEB, PEB and thunk pages out of image allocation.
+        occupied.push(thunk_base..STACK_TOP);
+        let exe_base = allocate_module_base(headers.image_base, exe_size, module_limit, &occupied)?;
+        if exe_base != headers.image_base {
+            let _ = layout.image.relocations_for(exe_base).map_err(invalid_pe)?;
+        }
+        let exe_entry = exe_base + u64::from(headers.entry_rva);
         occupied.push(exe_base..exe_base + exe_size);
         let mut total_image_bytes = exe_size;
 
@@ -434,15 +443,10 @@ impl Executable {
         // Map all modules writable first, apply DIR64 relocations, patch all
         // IAT slots, and then apply final section permissions.
         map_image_writable(&mut memory, &layout.image, exe_base, map_write)?;
+        apply_image_relocations(&mut memory, &layout.image, exe_base)?;
         for (image, &base) in dll_images.iter().zip(&dll_bases) {
             map_image_writable(&mut memory, image, base, map_write)?;
-            if base != image.headers().image_base {
-                for fixup in image.relocations_for(base).map_err(invalid_pe)? {
-                    memory
-                        .write(base + u64::from(fixup.rva), &fixup.value.to_le_bytes())
-                        .map_err(runtime_error)?;
-                }
-            }
+            apply_image_relocations(&mut memory, image, base)?;
         }
 
         let mut thunks = ThunkTable::new(thunk_base);
@@ -579,7 +583,7 @@ impl Executable {
                 result: ConsoleResult {
                     stop,
                     instructions: exec.retired,
-                    entry: layout.entry,
+                    entry: exe_entry,
                 },
                 native_instructions: exec.native_instructions,
                 checked_read_instructions: exec.checked_read_instructions,
@@ -672,7 +676,7 @@ impl Executable {
                 return finish(&exec, stop);
             }
         }
-        match exec.call(layout.entry, [0, 0, 0])? {
+        match exec.call(exe_entry, [0, 0, 0])? {
             CallOutcome::Returned(val) => finish(&exec, ConsoleStop::GuestExit(val as u32)),
             CallOutcome::Stopped(stop) => finish(&exec, stop),
             CallOutcome::ThreadExit(code) => {
@@ -712,11 +716,10 @@ impl Executable {
         let module_limit = stack_reserve_low - 5 * PAGE;
         let base = h.image_base;
         let size = u64::from(image.mapped_size());
-        if base < PAGE
-            || !base.is_multiple_of(PAGE)
-            || size > IMAGE_LIMIT
-            || base.checked_add(size).is_none_or(|end| end > module_limit)
-        {
+        if base < PAGE || !base.is_multiple_of(PAGE) || size > IMAGE_LIMIT {
+            return Err(unsupported("AMD64 preferred image range cannot be mapped"));
+        }
+        if !preferred_range_fits(base, size, module_limit) && !image_has_relocations(&image) {
             return Err(unsupported("AMD64 preferred image range cannot be mapped"));
         }
 
@@ -1616,13 +1619,7 @@ impl GuestExec<'_> {
         };
         for (image, &base) in new_images.iter().zip(&new_bases) {
             map_image_writable(self.memory, image, base, map_write)?;
-            if base != image.headers().image_base {
-                for fixup in image.relocations_for(base).map_err(invalid_pe)? {
-                    self.memory
-                        .write(base + u64::from(fixup.rva), &fixup.value.to_le_bytes())
-                        .map_err(runtime_error)?;
-                }
-            }
+            apply_image_relocations(self.memory, image, base)?;
         }
         for (image, &base) in new_images.iter().zip(&new_bases) {
             bind_imports(
@@ -2681,6 +2678,33 @@ fn allocate_module_base(
         }
     }
     Err(unsupported("AMD64 module address space exhausted"))
+}
+
+fn preferred_range_fits(base: u64, size: u64, module_limit: u64) -> bool {
+    base.checked_add(size)
+        .is_some_and(|end| end <= module_limit)
+}
+
+fn image_has_relocations(image: &Pe64Image<'_>) -> bool {
+    let headers = image.headers();
+    headers.dirs[dir::BASERELOC].is_present()
+        && headers.characteristics & file_flags::RELOCS_STRIPPED == 0
+}
+
+fn apply_image_relocations(
+    memory: &mut GuestAddressSpace,
+    image: &Pe64Image<'_>,
+    base: u64,
+) -> io::Result<()> {
+    if base == image.headers().image_base {
+        return Ok(());
+    }
+    for fixup in image.relocations_for(base).map_err(invalid_pe)? {
+        memory
+            .write(base + u64::from(fixup.rva), &fixup.value.to_le_bytes())
+            .map_err(runtime_error)?;
+    }
+    Ok(())
 }
 
 fn map_image_writable(
@@ -4143,5 +4167,372 @@ mod tests {
                 .to_string(),
             "AMD64 guest did not return from its root entry",
         );
+    }
+
+    const COLLIDE: u64 = STACK_TOP - PAGE;
+
+    fn reloc_blocks(fixups: &[u32]) -> Vec<u8> {
+        let mut pages: Vec<(u32, Vec<u32>)> = Vec::new();
+        for &rva in fixups {
+            let page = rva & !0xfff;
+            if let Some((_, entries)) = pages.iter_mut().find(|(at, _)| *at == page) {
+                entries.push(rva);
+            } else {
+                pages.push((page, vec![rva]));
+            }
+        }
+        let mut bytes = Vec::new();
+        for (page, entries) in pages {
+            let mut block = Vec::new();
+            block.extend_from_slice(&page.to_le_bytes());
+            let size = 8 + entries.len() * 2 + usize::from(entries.len() % 2 == 1) * 2;
+            block.extend_from_slice(&(size as u32).to_le_bytes());
+            for &rva in &entries {
+                let entry = (10u16 << 12) | (rva as u16 & 0xfff);
+                block.extend_from_slice(&entry.to_le_bytes());
+            }
+            if entries.len() % 2 == 1 {
+                block.extend_from_slice(&0u16.to_le_bytes());
+            }
+            bytes.extend_from_slice(&block);
+        }
+        bytes
+    }
+
+    fn pointer_image(preferred: u64, reloc: bool) -> Vec<u8> {
+        let sections = if reloc { 3u16 } else { 2 };
+        let mut v = vec![0; if reloc { 0xc00 } else { 0x800 }];
+        put(&mut v, 0, b"MZ");
+        put(&mut v, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut v, 0x80, b"PE\0\0\x64\x86");
+        put(&mut v, 0x86, &sections.to_le_bytes());
+        put(&mut v, 0x94, b"\xf0\0\x22\0");
+        put(&mut v, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut v, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 24, &preferred.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, if reloc { 0x5000 } else { 0x4000 }),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut v, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut v, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut v, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        write_section(
+            &mut v,
+            0,
+            b".text\0\0\0",
+            0x20,
+            0x1000,
+            0x200,
+            0x200,
+            scn::MEM_READ | scn::MEM_EXECUTE,
+        );
+        write_section(
+            &mut v,
+            1,
+            b".data\0\0\0",
+            0x20,
+            0x3000,
+            0x200,
+            0x400,
+            scn::MEM_READ | scn::MEM_WRITE,
+        );
+        put(&mut v, 0x400, &(preferred + 0x3008).to_le_bytes());
+        put(&mut v, 0x408, &61u32.to_le_bytes());
+        put(
+            &mut v,
+            0x200,
+            &[
+                0x48, 0x8b, 0x05, 0xf9, 0x1f, 0, 0, // mov rax, [rip+0x1ff9] -> 0x3000
+                0x8b, 0x00, // mov eax, [rax]
+                0xc3,
+            ],
+        );
+        if reloc {
+            let relocs = reloc_blocks(&[0x3000]);
+            write_section(
+                &mut v,
+                2,
+                b".reloc\0\0",
+                relocs.len() as u32,
+                0x4000,
+                0x200,
+                0x600,
+                scn::MEM_READ,
+            );
+            put(
+                &mut v,
+                OPTIONAL + 112 + dir::BASERELOC * 8,
+                &0x4000u32.to_le_bytes(),
+            );
+            put(
+                &mut v,
+                OPTIONAL + 112 + dir::BASERELOC * 8 + 4,
+                &(relocs.len() as u32).to_le_bytes(),
+            );
+            put(&mut v, 0x600, &relocs);
+        }
+        v
+    }
+
+    fn tls_image_at(preferred: u64, reloc: bool) -> Vec<u8> {
+        let mut exe = tls_callback_image();
+        if preferred != BASE {
+            put(&mut exe, OPTIONAL + 24, &preferred.to_le_bytes());
+            for (offset, rva) in [
+                (0x400, 0x2040u64),
+                (0x408, 0x2044),
+                (0x410, 0x3004),
+                (0x418, 0x2060),
+                (0x460, 0x1040),
+            ] {
+                put(&mut exe, offset, &(preferred + rva).to_le_bytes());
+            }
+        }
+        if !reloc {
+            return exe;
+        }
+        // Four section headers need SizeOfHeaders 0x400, so move the raw pages.
+        let text = exe[0x200..0x400].to_vec();
+        let rdata = exe[0x400..0x600].to_vec();
+        let data = exe[0x600..0x800].to_vec();
+        exe.resize(0xc00, 0);
+        exe[0x200..0x400].fill(0);
+        exe[0x400..0x600].copy_from_slice(&text);
+        exe[0x600..0x800].copy_from_slice(&rdata);
+        exe[0x800..0xa00].copy_from_slice(&data);
+        put(&mut exe, 0x86, &4u16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 56, &0x5000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 60, &0x400u32.to_le_bytes());
+        put(&mut exe, SECTION + 20, &0x400u32.to_le_bytes());
+        put(&mut exe, SECTION + 40 + 20, &0x600u32.to_le_bytes());
+        put(&mut exe, SECTION + 80 + 20, &0x800u32.to_le_bytes());
+        let relocs = reloc_blocks(&[0x2000, 0x2008, 0x2010, 0x2018, 0x2060]);
+        write_section(
+            &mut exe,
+            3,
+            b".reloc\0\0",
+            relocs.len() as u32,
+            0x4000,
+            0x200,
+            0xa00,
+            scn::MEM_READ,
+        );
+        put(
+            &mut exe,
+            OPTIONAL + 112 + dir::BASERELOC * 8,
+            &0x4000u32.to_le_bytes(),
+        );
+        put(
+            &mut exe,
+            OPTIONAL + 112 + dir::BASERELOC * 8 + 4,
+            &(relocs.len() as u32).to_le_bytes(),
+        );
+        put(&mut exe, 0xa00, &relocs);
+        exe
+    }
+
+    fn kernel32_image(preferred: u64, reloc: bool, symbols: &[&str], code: &[u8]) -> Vec<u8> {
+        let mut v = vec![0; if reloc { 0xe00 } else { 0xc00 }];
+        put(&mut v, 0, b"MZ");
+        put(&mut v, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut v, 0x80, b"PE\0\0\x64\x86");
+        put(&mut v, 0x86, &(if reloc { 3u16 } else { 2 }).to_le_bytes());
+        put(&mut v, 0x94, b"\xf0\0\x22\0");
+        put(&mut v, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut v, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 24, &preferred.to_le_bytes());
+        let iat_size = ((symbols.len() + 1) * 8) as u32;
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, if reloc { 0x5000 } else { 0x4000 }),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut v, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut v, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut v, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 8, &0x2000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12, &40u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8, &0x2100u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8 + 4, &iat_size.to_le_bytes());
+        write_section(
+            &mut v,
+            0,
+            b".text\0\0\0",
+            0x200,
+            0x1000,
+            0x200,
+            0x200,
+            scn::MEM_READ | scn::MEM_EXECUTE,
+        );
+        write_section(
+            &mut v,
+            1,
+            b".rdata\0\0",
+            0x400,
+            0x2000,
+            0x400,
+            0x400,
+            scn::MEM_READ,
+        );
+        put(&mut v, 0x200, code);
+        put(&mut v, 0x400, &0x2080u32.to_le_bytes());
+        put(&mut v, 0x400 + 12, &0x2040u32.to_le_bytes());
+        put(&mut v, 0x400 + 16, &0x2100u32.to_le_bytes());
+        put(&mut v, 0x440, b"KERNEL32.dll\0");
+        let mut name_rva = 0x2180u32;
+        for (i, sym) in symbols.iter().enumerate() {
+            let slot_off = i * 8;
+            put(&mut v, 0x480 + slot_off, &u64::from(name_rva).to_le_bytes());
+            put(&mut v, 0x500 + slot_off, &u64::from(name_rva).to_le_bytes());
+            let raw = 0x400 + (name_rva - 0x2000) as usize;
+            put(&mut v, raw + 2, sym.as_bytes());
+            v[raw + 2 + sym.len()] = 0;
+            name_rva = (name_rva + 2 + sym.len() as u32 + 1 + 1) & !1;
+        }
+        if reloc {
+            write_section(
+                &mut v,
+                2,
+                b".reloc\0\0",
+                8,
+                0x4000,
+                0x200,
+                0x800,
+                scn::MEM_READ,
+            );
+            // An empty relocation directory is enough to mark the image relocatable.
+            put(
+                &mut v,
+                OPTIONAL + 112 + dir::BASERELOC * 8,
+                &0x4000u32.to_le_bytes(),
+            );
+            put(
+                &mut v,
+                OPTIONAL + 112 + dir::BASERELOC * 8 + 4,
+                &8u32.to_le_bytes(),
+            );
+            put(&mut v, 0x800, &0x1000u32.to_le_bytes());
+            put(&mut v, 0x804, &8u32.to_le_bytes());
+        }
+        v
+    }
+
+    fn emit_call_iat(code: &mut Vec<u8>, index: usize) {
+        let iat_rva = 0x2100i32 + (index as i32) * 8;
+        let next_rip = 0x1000i32 + (code.len() as i32) + 6;
+        let disp = iat_rva - next_rip;
+        code.extend_from_slice(&[0xff, 0x15]);
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    fn run_bytes(bytes: Vec<u8>) -> io::Result<ConsoleResult> {
+        Executable::read_candidate(Cursor::new(&bytes))
+            .unwrap()
+            .unwrap()
+            .run_console(Duration::from_secs(1))
+    }
+
+    // spec: EXEC-AMD64-58
+    #[test]
+    fn preferred_console_image_still_loads_above_four_gibibytes() {
+        let result = run_bytes(pointer_image(BASE, false)).unwrap();
+        assert_eq!(result.stop, ConsoleStop::GuestExit(61));
+        assert_eq!(result.entry, BASE + 0x1000);
+    }
+
+    // spec: EXEC-AMD64-58
+    #[test]
+    fn relocatable_exe_loads_at_a_different_base_and_uses_the_relocated_pointer() {
+        let result = run_bytes(pointer_image(COLLIDE, true)).unwrap();
+        assert_eq!(result.stop, ConsoleStop::GuestExit(61));
+        assert_eq!(result.entry, ALLOC_GRANULARITY + 0x1000);
+    }
+
+    // spec: EXEC-AMD64-58
+    #[test]
+    fn unrebased_exe_fails_when_preferred_range_cannot_be_mapped() {
+        let error = run_bytes(pointer_image(COLLIDE, false)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    // spec: EXEC-AMD64-58 EXEC-AMD64-27
+    #[test]
+    fn relocated_exe_resolves_static_tls_at_the_loaded_base() {
+        let result = run_bytes(tls_image_at(COLLIDE, true)).unwrap();
+        assert_eq!(result.stop, ConsoleStop::GuestExit(77));
+        assert_eq!(result.entry, ALLOC_GRANULARITY + 0x1000);
+    }
+
+    // spec: EXEC-AMD64-58 EXEC-AMD64-25
+    #[test]
+    fn relocated_exe_binds_imports_and_publishes_the_loaded_image_base() {
+        let mut code = vec![0x48, 0x83, 0xec, 0x28];
+        code.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[
+            0x48, 0x89, 0xc3, // mov rbx, rax
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0x60, 0, 0, 0, // mov rax, gs:[0x60]
+            0x48, 0x3b, 0x58, 0x10, // cmp rbx, [rax+0x10]
+            0x0f, 0x94, 0xc0, // sete al
+            0x0f, 0xb6, 0xc0, // movzx eax, al
+            0x83, 0xf0, 0x01, // xor eax, 1  -> 0 on match
+            0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ]);
+        let result =
+            run_bytes(kernel32_image(COLLIDE, true, &["GetModuleHandleA"], &code)).unwrap();
+        assert_eq!(result.stop, ConsoleStop::GuestExit(0));
+        assert_eq!(result.entry, ALLOC_GRANULARITY + 0x1000);
+    }
+
+    // spec: EXEC-AMD64-58
+    #[test]
+    fn console_keeps_equal_low_words_as_distinct_guest_addresses() {
+        let mut code = vec![0x48, 0x83, 0xec, 0x28];
+        code.extend_from_slice(&[
+            0x31, 0xc9, // xor ecx, ecx  first allocation anywhere
+            0xba, 0x00, 0x10, 0, 0, // mov edx, 0x1000
+            0x41, 0xb8, 0x00, 0x30, 0, 0, // mov r8d, MEM_COMMIT|MEM_RESERVE
+            0x41, 0xb9, 0x04, 0, 0, 0, // mov r9d, PAGE_READWRITE
+        ]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[
+            0x48, 0x89, 0xc3, // mov rbx, rax  low mapping
+            0xc7, 0x03, 0x51, 0, 0, 0, // mov dword [rbx], 0x51
+            0x48, 0x89, 0xd9, // mov rcx, rbx
+            0x48, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, // movabs rax, 4GiB
+            0x48, 0x01, 0xc1, // add rcx, rax  same low 32 bits
+            0xba, 0x00, 0x10, 0, 0, 0x41, 0xb8, 0x00, 0x30, 0, 0, 0x41, 0xb9, 0x04, 0, 0, 0,
+        ]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[
+            0x48, 0x85, 0xc0, // test rax, rax
+            0x74, 0x35, // jz fail
+            0x48, 0x89, 0xc1, // mov rcx, rax
+            0x48, 0x89, 0xc8, // mov rax, rcx
+            0x48, 0x29, 0xd8, // sub rax, rbx
+            0x48, 0xba, 0x00, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, // movabs rdx, 4GiB
+            0x48, 0x39, 0xd0, // cmp rax, rdx
+            0x75, 0x1d, // jne fail
+            0xc7, 0x01, 0x62, 0, 0, 0, // mov dword [rcx], 0x62
+            0x81, 0x3b, 0x51, 0, 0, 0, // cmp dword [rbx], 0x51
+            0x75, 0x0f, // jne fail
+            0x81, 0x39, 0x62, 0, 0, 0, // cmp dword [rcx], 0x62
+            0x75, 0x07, // jne fail
+            0x31, 0xc0, // xor eax, eax
+            0x48, 0x83, 0xc4, 0x28, 0xc3, 0xb8, 0x01, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ]);
+        let result = run_bytes(kernel32_image(BASE, false, &["VirtualAlloc"], &code)).unwrap();
+        assert_eq!(result.stop, ConsoleStop::GuestExit(0));
+        assert_eq!(result.entry, BASE + 0x1000);
     }
 }
