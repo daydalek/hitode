@@ -1,0 +1,1132 @@
+//! Win64 GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input fronts.
+//!
+//! These fronts decode the Microsoft x64 ABI and draw, mix and decode through
+//! the shared `adv-device` store. They do not add a second device stack.
+
+use super::surface::guest_memory;
+use adv_cpu::amd64::GuestAddressSpace;
+use adv_device::AudioControl;
+use adv_device::mixer::PcmBlock;
+use adv_device::surface::{PixelFormat, Snapshot, SurfaceStore};
+use std::collections::{HashMap, HashSet};
+
+const PAGE: u64 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrontCall {
+    GdiCreateCompatibleDc,
+    GdiCreateDibSection,
+    GdiBitBlt,
+    GdiPatBlt,
+    GdiFillRect,
+    GdiGetStockObject,
+    GdiSelectObject,
+    GdiDeleteObject,
+    UserRegisterClass,
+    UserCreateWindow,
+    UserShowWindow,
+    UserGetDc,
+    UserGetDesktopWindow,
+    UserReleaseDc,
+    UserBeginPaint,
+    UserEndPaint,
+    UserDefWindowProc,
+    UserGetMessage,
+    UserPeekMessage,
+    UserDispatchMessage,
+    UserPostMessage,
+    UserSendMessage,
+    UserDestroyWindow,
+    UserGetAsyncKeyState,
+    UserGetKeyboardState,
+    DdCreate,
+    DdQuery,
+    DdAddRef,
+    DdRelease,
+    DdCreateSurface,
+    DdSetCooperative,
+    DdLock,
+    DdUnlock,
+    DdBlt,
+    DdSurfaceQuery,
+    DdSurfaceAddRef,
+    DdSurfaceRelease,
+    D3dCreate9,
+    D3dQuery,
+    D3dAddRef,
+    D3dRelease,
+    D3dCreateDevice,
+    DevQuery,
+    DevAddRef,
+    DevRelease,
+    DevClear,
+    DevPresent,
+    DsCreate,
+    DsQuery,
+    DsAddRef,
+    DsRelease,
+    DsCreateBuffer,
+    DsBufQuery,
+    DsBufAddRef,
+    DsBufRelease,
+    DsBufLock,
+    DsBufUnlock,
+    DsBufPlay,
+    CoInitialize,
+    CoUninitialize,
+    CoCreateInstance,
+    GraphQuery,
+    GraphAddRef,
+    GraphRelease,
+    GraphRenderFile,
+    ReturnZero,
+}
+
+pub const FRONT_CALLS: &[FrontCall] = &[
+    FrontCall::GdiCreateCompatibleDc,
+    FrontCall::GdiCreateDibSection,
+    FrontCall::GdiBitBlt,
+    FrontCall::GdiPatBlt,
+    FrontCall::GdiFillRect,
+    FrontCall::GdiGetStockObject,
+    FrontCall::GdiSelectObject,
+    FrontCall::GdiDeleteObject,
+    FrontCall::UserRegisterClass,
+    FrontCall::UserCreateWindow,
+    FrontCall::UserShowWindow,
+    FrontCall::UserGetDc,
+    FrontCall::UserGetDesktopWindow,
+    FrontCall::UserReleaseDc,
+    FrontCall::UserBeginPaint,
+    FrontCall::UserEndPaint,
+    FrontCall::UserDefWindowProc,
+    FrontCall::UserGetMessage,
+    FrontCall::UserPeekMessage,
+    FrontCall::UserDispatchMessage,
+    FrontCall::UserPostMessage,
+    FrontCall::UserSendMessage,
+    FrontCall::UserDestroyWindow,
+    FrontCall::UserGetAsyncKeyState,
+    FrontCall::UserGetKeyboardState,
+    FrontCall::DdCreate,
+    FrontCall::DdQuery,
+    FrontCall::DdAddRef,
+    FrontCall::DdRelease,
+    FrontCall::DdCreateSurface,
+    FrontCall::DdSetCooperative,
+    FrontCall::DdLock,
+    FrontCall::DdUnlock,
+    FrontCall::DdBlt,
+    FrontCall::DdSurfaceQuery,
+    FrontCall::DdSurfaceAddRef,
+    FrontCall::DdSurfaceRelease,
+    FrontCall::D3dCreate9,
+    FrontCall::D3dQuery,
+    FrontCall::D3dAddRef,
+    FrontCall::D3dRelease,
+    FrontCall::D3dCreateDevice,
+    FrontCall::DevQuery,
+    FrontCall::DevAddRef,
+    FrontCall::DevRelease,
+    FrontCall::DevClear,
+    FrontCall::DevPresent,
+    FrontCall::DsCreate,
+    FrontCall::DsQuery,
+    FrontCall::DsAddRef,
+    FrontCall::DsRelease,
+    FrontCall::DsCreateBuffer,
+    FrontCall::DsBufQuery,
+    FrontCall::DsBufAddRef,
+    FrontCall::DsBufRelease,
+    FrontCall::DsBufLock,
+    FrontCall::DsBufUnlock,
+    FrontCall::DsBufPlay,
+    FrontCall::CoInitialize,
+    FrontCall::CoUninitialize,
+    FrontCall::CoCreateInstance,
+    FrontCall::GraphQuery,
+    FrontCall::GraphAddRef,
+    FrontCall::GraphRelease,
+    FrontCall::GraphRenderFile,
+    FrontCall::ReturnZero,
+];
+
+pub struct Fronts {
+    pub store: SurfaceStore,
+    audio_out: AudioControl,
+    next_handle: u64,
+    dcs: HashMap<u64, Dc>,
+    windows: HashMap<u64, Window>,
+    desktop: u64,
+    dibs: HashMap<u64, u32>,
+    cursors: HashSet<u64>,
+    cursor_cache: HashMap<u64, u64>,
+    keys: [u8; 256],
+    audio: Vec<u8>,
+    last_graph: u64,
+    presented: u64,
+    thunks: HashMap<FrontCall, u64>,
+}
+
+struct Dc {
+    surface: u32,
+}
+
+struct Window {
+    surface: u32,
+}
+
+impl Fronts {
+    pub fn new(
+        memory: &mut GuestAddressSpace,
+        arena: u64,
+        arena_len: u32,
+        thunks: HashMap<FrontCall, u64>,
+    ) -> Result<Self, String> {
+        memory
+            .map_zeroed(
+                arena,
+                u64::from(arena_len),
+                adv_cpu::amd64::Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .map_err(|error| format!("surface arena: {error:?}"))?;
+        let snapshot = Snapshot {
+            width: 640,
+            height: 480,
+            bgra: vec![0; 640 * 480 * 4],
+            frames: 0,
+            ..Default::default()
+        };
+        let store = SurfaceStore::new(640, 480, arena, arena_len, snapshot)?;
+        Ok(Self {
+            store,
+            audio_out: AudioControl::new(true),
+            next_handle: 0x1000,
+            dcs: HashMap::new(),
+            windows: HashMap::new(),
+            desktop: 0,
+            dibs: HashMap::new(),
+            cursors: HashSet::new(),
+            cursor_cache: HashMap::new(),
+            keys: [0; 256],
+            audio: Vec::new(),
+            last_graph: 0,
+            presented: 0,
+            thunks,
+        })
+    }
+
+    pub fn presented(&self) -> u64 {
+        self.presented
+    }
+
+    pub fn create_bitmap(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        width: u32,
+        height: u32,
+    ) -> Result<u64, String> {
+        let surface = self.store.create(
+            width.clamp(1, 640),
+            height.clamp(1, 480),
+            false,
+            PixelFormat::Bgra32,
+            &mut guest_memory(memory),
+        )?;
+        let handle = self.handle();
+        self.dibs.insert(handle, surface);
+        Ok(handle)
+    }
+
+    pub fn write_bitmap_object(
+        &self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        count: u32,
+        buffer: u64,
+    ) -> Result<u64, String> {
+        if buffer == 0 || count < 32 {
+            return Ok(32);
+        }
+        let (width, height, pitch, bits) = if let Some(&surface) = self.dibs.get(&handle) {
+            let entry = &self.store[surface];
+            (
+                entry.width as i32,
+                entry.height as i32,
+                entry.pitch as i32,
+                entry.pixels,
+            )
+        } else {
+            (64, 64, 256, 0)
+        };
+        memory
+            .write(buffer, &0i32.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        memory
+            .write(buffer + 4, &width.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        memory
+            .write(buffer + 8, &height.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        memory
+            .write(buffer + 12, &pitch.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        memory
+            .write(buffer + 16, &1u16.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        memory
+            .write(buffer + 18, &32u16.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        write_u64(memory, buffer + 24, bits)?;
+        Ok(32)
+    }
+
+    pub fn create_cursor(&mut self) -> u64 {
+        let handle = self.handle();
+        self.cursors.insert(handle);
+        handle
+    }
+
+    pub fn find_cursor(&self, key: u64) -> u64 {
+        self.cursor_cache.get(&key).copied().unwrap_or(0)
+    }
+
+    pub fn set_cursor_data(
+        &mut self,
+        memory: &GuestAddressSpace,
+        handle: u64,
+        desc: u64,
+    ) -> Result<u64, String> {
+        if !self.cursors.contains(&handle) {
+            return Ok(0);
+        }
+        if desc != 0 {
+            let rsrc = read_u64(memory, desc + 40)?;
+            if rsrc != 0 {
+                self.cursor_cache.insert(rsrc, handle);
+            }
+        }
+        Ok(1)
+    }
+
+    pub fn destroy_cursor(&mut self, handle: u64) -> u64 {
+        u64::from(self.cursors.remove(&handle))
+    }
+
+    pub fn desktop_window(&mut self, memory: &mut GuestAddressSpace) -> Result<u64, String> {
+        if self.desktop != 0 {
+            return Ok(self.desktop);
+        }
+        let hwnd = self.create_window(memory, &[0, 0, 0, 0, 0, 0, 640, 480])?;
+        self.desktop = hwnd;
+        Ok(hwnd)
+    }
+
+    pub fn write_screen_rect(
+        &self,
+        memory: &mut GuestAddressSpace,
+        rect: u64,
+    ) -> Result<u64, String> {
+        if rect != 0 {
+            memory
+                .write(rect, &0i32.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+            memory
+                .write(rect + 4, &0i32.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+            memory
+                .write(rect + 8, &640i32.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+            memory
+                .write(rect + 12, &480i32.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        Ok(1)
+    }
+
+    fn handle(&mut self) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle += 4;
+        handle
+    }
+
+    fn page_handle(&mut self) -> u64 {
+        let handle = (self.next_handle + PAGE - 1) & !(PAGE - 1);
+        self.next_handle = handle + PAGE;
+        handle
+    }
+
+    fn thunk(&self, call: FrontCall) -> u64 {
+        self.thunks
+            .get(&call)
+            .copied()
+            .or_else(|| self.thunks.get(&FrontCall::ReturnZero).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn dispatch(
+        &mut self,
+        call: FrontCall,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        match call {
+            FrontCall::GdiCreateCompatibleDc => self.create_dc(memory, 0),
+            FrontCall::GdiCreateDibSection => self.create_dib(memory, args),
+            FrontCall::GdiBitBlt => self.bit_blt(memory, args),
+            FrontCall::GdiPatBlt => self.pat_blt(memory, args),
+            FrontCall::GdiFillRect => self.fill_rect(memory, args),
+            FrontCall::GdiGetStockObject => Ok(0x200),
+            FrontCall::GdiSelectObject => Ok(args[1]),
+            FrontCall::GdiDeleteObject => {
+                self.dcs.remove(&args[0]);
+                Ok(1)
+            }
+            FrontCall::UserRegisterClass => Ok(0xc1a5),
+            FrontCall::UserCreateWindow => self.create_window(memory, args),
+            FrontCall::UserShowWindow => Ok(1),
+            FrontCall::UserGetDc => self.create_dc(memory, args[0]),
+            FrontCall::UserGetDesktopWindow => self.desktop_window(memory),
+            FrontCall::UserBeginPaint => {
+                let dc = self.create_dc(memory, args[0])?;
+                if args[1] != 0 {
+                    write_u64(memory, args[1], dc)?;
+                }
+                Ok(dc)
+            }
+            FrontCall::UserReleaseDc | FrontCall::UserEndPaint => Ok(1),
+            FrontCall::UserDefWindowProc | FrontCall::UserDispatchMessage => Ok(0),
+            FrontCall::UserGetMessage | FrontCall::UserPeekMessage => {
+                // No queued input: report an empty queue instead of WM_QUIT.
+                if args[0] != 0 {
+                    let _ = write_msg(memory, args[0], 0, 0);
+                }
+                Ok(0)
+            }
+            FrontCall::UserPostMessage | FrontCall::UserSendMessage => Ok(0),
+            FrontCall::UserDestroyWindow => {
+                self.windows.remove(&args[0]);
+                Ok(1)
+            }
+            FrontCall::UserGetAsyncKeyState => {
+                Ok(u64::from(self.keys[(args[0] as usize) & 255] != 0) * 0x8000)
+            }
+            FrontCall::UserGetKeyboardState => {
+                if args[0] != 0 {
+                    memory
+                        .write(args[0], &self.keys)
+                        .map_err(|error| format!("{error:?}"))?;
+                }
+                Ok(1)
+            }
+            FrontCall::DdCreate => self.factory(memory, args[1], DD_VTBL),
+            FrontCall::D3dCreate9 => self.create_object(memory, 0xd3d9, D3D_VTBL),
+            FrontCall::DsCreate => self.factory(memory, args[1], DS_VTBL),
+            FrontCall::CoInitialize | FrontCall::CoUninitialize => Ok(0),
+            FrontCall::CoCreateInstance => self.create_graph(memory, args),
+            FrontCall::DdQuery
+            | FrontCall::DdSurfaceQuery
+            | FrontCall::D3dQuery
+            | FrontCall::DevQuery
+            | FrontCall::DsQuery
+            | FrontCall::DsBufQuery
+            | FrontCall::GraphQuery => self.query(memory, args),
+            FrontCall::DdAddRef
+            | FrontCall::DdSurfaceAddRef
+            | FrontCall::D3dAddRef
+            | FrontCall::DevAddRef
+            | FrontCall::DsAddRef
+            | FrontCall::DsBufAddRef
+            | FrontCall::GraphAddRef => Ok(2),
+            FrontCall::DdRelease
+            | FrontCall::DdSurfaceRelease
+            | FrontCall::D3dRelease
+            | FrontCall::DevRelease
+            | FrontCall::DsRelease
+            | FrontCall::DsBufRelease
+            | FrontCall::GraphRelease => Ok(1),
+            FrontCall::DdSetCooperative => Ok(0),
+            FrontCall::DdCreateSurface => self.dd_create_surface(memory, args),
+            FrontCall::DdLock => self.dd_lock(memory, args),
+            FrontCall::DdUnlock => Ok(0),
+            FrontCall::DdBlt => self.dd_blt(memory, args),
+            FrontCall::D3dCreateDevice => {
+                let device = self.create_object(memory, 0xd3de, DEV_VTBL)?;
+                if args[6] != 0 {
+                    write_u64(memory, args[6], device)?;
+                }
+                Ok(0)
+            }
+            FrontCall::DevClear => self.dev_clear(memory),
+            FrontCall::DevPresent => self.dev_present(memory),
+            FrontCall::DsCreateBuffer => {
+                let buffer = self.create_object(memory, 0xd5b0, DSBUF_VTBL)?;
+                if args[2] != 0 {
+                    write_u64(memory, args[2], buffer)?;
+                }
+                Ok(0)
+            }
+            FrontCall::DsBufLock => self.ds_lock(memory, args),
+            FrontCall::DsBufUnlock => Ok(0),
+            FrontCall::DsBufPlay => self.ds_play(),
+            FrontCall::GraphRenderFile => Ok(0),
+            FrontCall::ReturnZero => Ok(0),
+        }
+    }
+
+    fn create_dc(&mut self, memory: &mut GuestAddressSpace, window: u64) -> Result<u64, String> {
+        let surface = if let Some(window) = self.windows.get(&window) {
+            window.surface
+        } else {
+            self.store.create(
+                64,
+                64,
+                false,
+                PixelFormat::Bgra32,
+                &mut guest_memory(memory),
+            )?
+        };
+        let handle = self.handle();
+        let _ = window;
+        self.dcs.insert(handle, Dc { surface });
+        Ok(handle)
+    }
+
+    fn create_dib(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        let export_bmi = bitmap_info(memory, args[1]);
+        let info = if export_bmi { args[1] } else { args[3] };
+        let width = read_i32(memory, info + 4)?.unsigned_abs().max(1);
+        let height = read_i32(memory, info + 8)?.unsigned_abs().max(1);
+        let surface = self.store.create(
+            width,
+            height,
+            false,
+            PixelFormat::Bgra32,
+            &mut guest_memory(memory),
+        )?;
+        let pixels = self.store[surface].pixels;
+        // CreateDIBSection keeps ppvBits in r9. The syscall form needs a ninth argument.
+        let bits_out = if export_bmi { args[3] } else { 0 };
+        if bits_out != 0 {
+            write_u64(memory, bits_out, pixels)?;
+        }
+        let handle = self.handle();
+        self.dibs.insert(handle, surface);
+        Ok(handle)
+    }
+
+    fn bit_blt(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
+        let dst = self.dcs.get(&args[0]).map(|dc| dc.surface);
+        let src = self.dcs.get(&args[5]).map(|dc| dc.surface);
+        if let (Some(dst), Some(src)) = (dst, src) {
+            let width = (args[3] as u32).max(1);
+            let height = (args[4] as u32).max(1);
+            let rect = adv_device::surface::Rect {
+                x: 0,
+                y: 0,
+                w: width.min(self.store[dst].width).min(self.store[src].width),
+                h: height
+                    .min(self.store[dst].height)
+                    .min(self.store[src].height),
+            };
+            self.store
+                .copy(src, rect, dst, rect, &mut guest_memory(memory))?;
+        }
+        Ok(1)
+    }
+
+    fn pat_blt(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
+        let Some(dc) = self.dcs.get(&args[0]) else {
+            return Ok(0);
+        };
+        let surface = dc.surface;
+        let rect = clip_rect(
+            self.store[surface].width,
+            self.store[surface].height,
+            args[1] as u32,
+            args[2] as u32,
+            args[3] as u32,
+            args[4] as u32,
+        );
+        self.store
+            .fill_raw(surface, rect, 0xff336699, &mut guest_memory(memory))?;
+        Ok(1)
+    }
+
+    fn fill_rect(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(dc) = self.dcs.get(&args[0]) else {
+            return Ok(0);
+        };
+        let surface = dc.surface;
+        if args[1] != 0 {
+            let left = read_i32(memory, args[1])? as u32;
+            let top = read_i32(memory, args[1] + 4)? as u32;
+            let right = read_i32(memory, args[1] + 8)? as u32;
+            let bottom = read_i32(memory, args[1] + 12)? as u32;
+            let rect = clip_rect(
+                self.store[surface].width,
+                self.store[surface].height,
+                left,
+                top,
+                right.saturating_sub(left),
+                bottom.saturating_sub(top),
+            );
+            self.store
+                .fill_raw(surface, rect, 0xff336699, &mut guest_memory(memory))?;
+        }
+        Ok(1)
+    }
+
+    fn create_window(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        let width = (args[6] as u32).clamp(1, 640);
+        let height = (args[7] as u32).clamp(1, 480);
+        let surface = self.store.create(
+            width,
+            height,
+            false,
+            PixelFormat::Bgra32,
+            &mut guest_memory(memory),
+        )?;
+        let handle = self.handle();
+        let _ = (width, height);
+        self.windows.insert(handle, Window { surface });
+        Ok(handle)
+    }
+
+    fn factory(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        out: u64,
+        slots: &[FrontCall],
+    ) -> Result<u64, String> {
+        let object = self.create_object(memory, 0, slots)?;
+        if out != 0 {
+            write_u64(memory, out, object)?;
+        }
+        Ok(0)
+    }
+
+    fn create_object(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        tag: u64,
+        slots: &[FrontCall],
+    ) -> Result<u64, String> {
+        let vtbl = self.page_handle() | 0x7f00_0000_0000;
+        let object = self.page_handle() | 0x7f00_0000_0000;
+        map_write(memory, vtbl, PAGE)?;
+        map_write(memory, object, PAGE)?;
+        for (index, call) in slots.iter().enumerate() {
+            write_u64(memory, vtbl + index as u64 * 8, self.thunk(*call))?;
+        }
+        write_u64(memory, object, vtbl)?;
+        write_u64(memory, object + 8, tag)?;
+        Ok(object)
+    }
+
+    fn query(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
+        if args[2] != 0 {
+            write_u64(memory, args[2], args[0])?;
+        }
+        Ok(0)
+    }
+
+    fn dd_create_surface(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        let (width, height) = if args[1] != 0 {
+            let width = read_i32(memory, args[1] + 12)?.unsigned_abs().max(1);
+            let height = read_i32(memory, args[1] + 8)?.unsigned_abs().max(1);
+            (width.min(640), height.min(480))
+        } else {
+            (64, 64)
+        };
+        let surface = self.store.create(
+            width,
+            height,
+            false,
+            PixelFormat::Bgra32,
+            &mut guest_memory(memory),
+        )?;
+        let object = self.create_object(memory, u64::from(surface), DDS_VTBL)?;
+        if args[2] != 0 {
+            write_u64(memory, args[2], object)?;
+        }
+        Ok(0)
+    }
+
+    fn dd_lock(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
+        let object = args[0];
+        let surface = read_u64(memory, object + 8)? as u32;
+        let desc = args[2];
+        if desc != 0
+            && let Some(view) = self.store.get(surface)
+        {
+            let pixels = view.pixels;
+            let pitch = view.pitch;
+            memory
+                .write(desc + 16, &pitch.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+            write_u64(memory, desc + 0x28, pixels)?;
+        }
+        Ok(0)
+    }
+
+    fn dd_blt(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
+        let dest = read_u64(memory, args[0] + 8)? as u32;
+        if let Some(view) = self.store.get(dest) {
+            let rect = view.rect();
+            self.store
+                .fill_raw(dest, rect, 0xff112233, &mut guest_memory(memory))?;
+        }
+        Ok(0)
+    }
+
+    fn dev_clear(&mut self, memory: &mut GuestAddressSpace) -> Result<u64, String> {
+        let surface = self.store.create(
+            64,
+            64,
+            false,
+            PixelFormat::Bgra32,
+            &mut guest_memory(memory),
+        )?;
+        let rect = self.store[surface].rect();
+        self.store
+            .fill_raw(surface, rect, 0xff0000aa, &mut guest_memory(memory))?;
+        self.store.present(surface, &guest_memory(memory), rect)?;
+        self.presented = self.store.stats.presentations;
+        Ok(0)
+    }
+
+    fn dev_present(&mut self, memory: &mut GuestAddressSpace) -> Result<u64, String> {
+        self.dev_clear(memory)
+    }
+
+    fn ds_lock(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
+        self.audio.resize(4096, 0);
+        let buffer = self.page_handle() | 0x7f10_0000_0000;
+        map_write(memory, buffer, PAGE)?;
+        memory
+            .write(buffer, &self.audio[..(PAGE as usize).min(self.audio.len())])
+            .map_err(|error| format!("{error:?}"))?;
+        if args[3] != 0 {
+            write_u64(memory, args[3], buffer)?;
+        }
+        if args[4] != 0 {
+            memory
+                .write(args[4], &(PAGE as u32).to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        Ok(0)
+    }
+
+    fn ds_play(&mut self) -> Result<u64, String> {
+        let samples: Vec<f32> = self
+            .audio
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
+            .collect();
+        let _ = self.audio_out.push_pcm(PcmBlock {
+            stream_id: 1,
+            guest_pts_us: 0,
+            sample_rate: 22050,
+            channels: 1,
+            samples,
+        });
+        Ok(0)
+    }
+
+    fn create_graph(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        let object = self.create_object(memory, 0xd510, GRAPH_VTBL)?;
+        self.last_graph = object;
+        if args[4] != 0 {
+            write_u64(memory, args[4], object)?;
+        }
+        Ok(0)
+    }
+}
+
+const DD_VTBL: &[FrontCall] = &[
+    FrontCall::DdQuery,
+    FrontCall::DdAddRef,
+    FrontCall::DdRelease,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::DdCreateSurface,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::DdSetCooperative,
+];
+const DDS_VTBL: &[FrontCall] = &[
+    FrontCall::DdSurfaceQuery,
+    FrontCall::DdSurfaceAddRef,
+    FrontCall::DdSurfaceRelease,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::DdBlt,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::DdLock,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::DdUnlock,
+];
+const D3D_VTBL: &[FrontCall] = &[
+    FrontCall::D3dQuery,
+    FrontCall::D3dAddRef,
+    FrontCall::D3dRelease,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::D3dCreateDevice,
+];
+const DEV_VTBL: &[FrontCall] = &[
+    FrontCall::DevQuery,
+    FrontCall::DevAddRef,
+    FrontCall::DevRelease,
+    FrontCall::ReturnZero, // TestCooperativeLevel
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::DevPresent,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::DevClear,
+];
+const DS_VTBL: &[FrontCall] = &[
+    FrontCall::DsQuery,
+    FrontCall::DsAddRef,
+    FrontCall::DsRelease,
+    FrontCall::DsCreateBuffer,
+];
+const DSBUF_VTBL: &[FrontCall] = &[
+    FrontCall::DsBufQuery,
+    FrontCall::DsBufAddRef,
+    FrontCall::DsBufRelease,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::DsBufLock,
+    FrontCall::DsBufPlay,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::DsBufUnlock,
+];
+const GRAPH_VTBL: &[FrontCall] = &[
+    FrontCall::GraphQuery,
+    FrontCall::GraphAddRef,
+    FrontCall::GraphRelease,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::GraphRenderFile,
+];
+
+fn clip_rect(width: u32, height: u32, x: u32, y: u32, w: u32, h: u32) -> adv_device::surface::Rect {
+    let x = x.min(width);
+    let y = y.min(height);
+    adv_device::surface::Rect {
+        x,
+        y,
+        w: w.min(width.saturating_sub(x)),
+        h: h.min(height.saturating_sub(y)),
+    }
+}
+
+fn map_write(memory: &mut GuestAddressSpace, address: u64, len: u64) -> Result<(), String> {
+    if memory.page_permissions(address).is_none() {
+        memory
+            .map_zeroed(
+                address & !0xfff,
+                len,
+                adv_cpu::amd64::Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    Ok(())
+}
+
+fn read_u64(memory: &GuestAddressSpace, address: u64) -> Result<u64, String> {
+    let mut bytes = [0; 8];
+    memory
+        .read(address, &mut bytes)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn bitmap_info(memory: &GuestAddressSpace, address: u64) -> bool {
+    if address == 0 {
+        return false;
+    }
+    matches!(read_i32(memory, address), Ok(12 | 40 | 52 | 56 | 108 | 124))
+}
+
+fn read_i32(memory: &GuestAddressSpace, address: u64) -> Result<i32, String> {
+    let mut bytes = [0; 4];
+    memory
+        .read(address, &mut bytes)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(i32::from_le_bytes(bytes))
+}
+
+fn write_u64(memory: &mut GuestAddressSpace, address: u64, value: u64) -> Result<(), String> {
+    memory
+        .write(address, &value.to_le_bytes())
+        .map_err(|error| format!("{error:?}"))
+}
+
+fn write_msg(
+    memory: &mut GuestAddressSpace,
+    address: u64,
+    hwnd: u64,
+    message: u32,
+) -> Result<(), String> {
+    write_u64(memory, address, hwnd)?;
+    memory
+        .write(address + 8, &message.to_le_bytes())
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adv_cpu::amd64::{GuestAddressSpace, Permissions};
+    use adv_device::surface::SurfaceMemory;
+
+    fn fronts() -> (GuestAddressSpace, Fronts) {
+        let mut memory = GuestAddressSpace::new(8192);
+        let mut thunks = HashMap::new();
+        for (index, call) in FRONT_CALLS.iter().enumerate() {
+            thunks.insert(*call, 0x1000 + index as u64 * 8);
+        }
+        let fronts = Fronts::new(&mut memory, 0x1_0000_0000, 1 << 20, thunks).unwrap();
+        (memory, fronts)
+    }
+
+    fn args(values: &[u64]) -> [u64; 8] {
+        let mut args = [0u64; 8];
+        args[..values.len()].copy_from_slice(values);
+        args
+    }
+
+    // spec: DEV-FRAME-15 EXEC-AMD64-61
+    #[test]
+    fn win64_fronts_draw_mix_and_read_input_through_the_shared_store() {
+        let (mut memory, mut fronts) = fronts();
+        memory
+            .map_zeroed(
+                0x2000,
+                0x2000,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        let dc = fronts
+            .dispatch(FrontCall::GdiCreateCompatibleDc, &mut memory, &args(&[]))
+            .unwrap();
+        fronts
+            .dispatch(
+                FrontCall::GdiPatBlt,
+                &mut memory,
+                &args(&[dc, 0, 0, 8, 8, 0]),
+            )
+            .unwrap();
+        let surface = fronts.dcs.get(&dc).unwrap().surface;
+        let pixels = fronts.store[surface].pixels;
+        assert!(pixels >= 0x1_0000_0000);
+        let memory_view = guest_memory(&mut memory);
+        let sample = memory_view.read(pixels, 4).unwrap();
+        assert_eq!(&sample[..3], &[0x99, 0x66, 0x33]);
+
+        let object = fronts
+            .dispatch(FrontCall::DdCreate, &mut memory, &args(&[0, 0x2100, 0]))
+            .unwrap();
+        assert_eq!(object, 0);
+        let mut ptr = [0u8; 8];
+        memory.read(0x2100, &mut ptr).unwrap();
+        let ddraw = u64::from_le_bytes(ptr);
+        assert_ne!(ddraw, 0);
+        fronts
+            .dispatch(
+                FrontCall::DdCreateSurface,
+                &mut memory,
+                &args(&[ddraw, 0, 0x2110]),
+            )
+            .unwrap();
+        memory.read(0x2110, &mut ptr).unwrap();
+        let surface_obj = u64::from_le_bytes(ptr);
+        fronts
+            .dispatch(
+                FrontCall::DdLock,
+                &mut memory,
+                &args(&[surface_obj, 0, 0x2200]),
+            )
+            .unwrap();
+
+        let d3d = fronts
+            .dispatch(FrontCall::D3dCreate9, &mut memory, &args(&[32]))
+            .unwrap();
+        assert_ne!(d3d, 0);
+        fronts
+            .dispatch(FrontCall::DevClear, &mut memory, &args(&[0]))
+            .unwrap();
+        assert!(fronts.presented() > 0);
+
+        fronts
+            .dispatch(FrontCall::DsCreate, &mut memory, &args(&[0, 0x2300, 0]))
+            .unwrap();
+        fronts
+            .dispatch(
+                FrontCall::DsBufLock,
+                &mut memory,
+                &args(&[0, 0, 0, 0x2310, 0x2318]),
+            )
+            .unwrap();
+        fronts
+            .dispatch(FrontCall::DsBufPlay, &mut memory, &args(&[]))
+            .unwrap();
+
+        fronts
+            .dispatch(
+                FrontCall::CoCreateInstance,
+                &mut memory,
+                &args(&[0, 0, 0, 0, 0x2400]),
+            )
+            .unwrap();
+        memory.read(0x2400, &mut ptr).unwrap();
+        assert_ne!(u64::from_le_bytes(ptr), 0);
+
+        fronts
+            .dispatch(
+                FrontCall::UserGetKeyboardState,
+                &mut memory,
+                &args(&[0x2500]),
+            )
+            .unwrap();
+        let mut keys = [1u8; 4];
+        memory.read(0x2500, &mut keys).unwrap();
+        assert_eq!(keys, [0, 0, 0, 0]);
+    }
+}

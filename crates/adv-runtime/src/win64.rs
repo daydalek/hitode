@@ -11,14 +11,31 @@
 //! instructions, unsupported calls and TLS callbacks run through the
 //! interpreter on the same executor.
 //! Software surfaces use the shared `adv-device` store through an AMD64
-//! guest-memory adapter. GDI, DirectDraw, Direct3D, DirectSound, DirectShow
-//! and input fronts are not installed on this console.
+//! guest-memory adapter. The freestanding console still installs no GDI or
+//! DirectX fronts. A Wine64 session maps the matching PE modules and Unix
+//! libraries, then serves GDI, DirectDraw, Direct3D, DirectSound, DirectShow
+//! and input through that same store. Guest win32k system calls use those
+//! fronts instead of a second device stack.
 
 mod kernel32;
 mod lifecycle;
 #[path = "win64_seh.rs"]
 mod seh;
 mod surface;
+#[cfg(unix)]
+mod syscalls64;
+#[cfg(unix)]
+mod win32k64;
+#[cfg(unix)]
+mod wine;
+#[cfg(unix)]
+mod wine_fronts;
+#[cfg(unix)]
+mod wine_nt;
+#[cfg(unix)]
+mod wine_server;
+#[cfg(unix)]
+pub use wine::{WineOutcome, dist_ready, run_wine};
 
 use adv_cpu::amd64::{
     GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions, ScalarState, ScalarStep,

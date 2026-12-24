@@ -661,6 +661,9 @@ impl Options {
                         | "--backend"
                         | "--seconds"
                         | "--report"
+                        | "--wine"
+                        | "--wine-prefix"
+                        | "--data-dir"
                 )
                 && options.win64_unsupported_option.is_none()
             {

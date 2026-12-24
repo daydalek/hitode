@@ -8,7 +8,7 @@ Hitode runs the original x86-32 Windows executables and DLLs of classic ADV (vis
 
 The approach is borrowed from console emulators. The game's own code runs unchanged as the *guest*. Hitode provides what that code expects from its "hardware": Wine's Windows userland over an NT platform of its own, graphics, audio and video devices, time and threads. Where a library call or a hot leaf function has a proven-equivalent native implementation, Hitode may run that instead, as long as the guest cannot tell the difference.
 
-The main targets are games that use GDI, DirectDraw, Direct3D 8–11, DirectSound and the classic video paths. x64 guests and OpenGL are out of scope.
+The main targets are games that use GDI, DirectDraw, Direct3D 8–11, DirectSound and the classic video paths. OpenGL is out of scope. AMD64 guests have an experimental console and a Wine64 session that uses the shared surface store; that path is not product game support.
 
 ## Principles
 
@@ -182,7 +182,7 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`backend`](crates/adv-cpu-core/src/backend/mod.rs) | The guest CPU interface the machine drives: `Backend::run`, `TrapHandler` and its body and service hooks | Scheduling; anything about Win32 |
 | [`quick`](crates/adv-cpu-core/src/quick.rs) | Common instruction decoding and the fetch window used by first visits and the AArch64 front end | Executing decoded instructions |
 | [`interpreter`](crates/adv-cpu-core/src/interpreter.rs) | Tier 0: predecoded integer execution with restartable faults, also the oracle for differential tests | x87 and SSE arithmetic |
-| [`amd64`](crates/adv-cpu-core/src/amd64.rs) | Separate AMD64 register state, sparse guest pages and checked scalar integer, SSE, `CPUID`, `RDTSC` and near transfer steps used by the shared console executor | Scheduling or executable loading |
+| [`amd64`](crates/adv-cpu-core/src/amd64.rs) | Separate AMD64 register state, sparse guest pages and checked scalar integer, SSE, x87 control, `FXSAVE`, segment selectors, `CPUID`, `RDTSC` and near transfer steps used by the shared console executor and the Wine64 session | Scheduling or executable loading |
 | [`spin`](crates/adv-cpu-core/src/spin.rs) | Proof of spin backedges shared by Tier 0 and a64 | Scheduling |
 | [`floating`](crates/adv-cpu-core/src/floating.rs), [`state`](crates/adv-cpu-core/src/state.rs) | Exact, transactional x87, SSE and packed-integer execution; executor-independent floating state |  |
 | [`integer`](crates/adv-cpu-core/src/integer.rs), [`strings`](crates/adv-cpu-core/src/strings.rs) | Integer operand and flag semantics shared by execution and preparation-time analysis; guarded REP copies, fills, comparisons and scans |  |

@@ -43,6 +43,11 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 **Rule**: The shared surface store MUST name software pixels with guest addresses wider than 32 bits. A 32-bit guest personality MUST reject a store address that does not fit a 4 GiB window.
 **Verification**: Test
 
+### DEV-FRAME-15 Win64 fronts use the shared store
+
+**Rule**: A Win64 personality MUST adapt GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input onto the shared surface store. Software pixels those fronts publish MUST keep 64-bit guest addresses.
+**Verification**: Test
+
 ### DEV-FRAME-6 Full-frame transitions
 
 **Rule**: Writable DirectDraw Unlock MUST damage its locked rectangle, while read-only Unlock MUST NOT publish. Unrestricted locks, palette changes, storage flips, and size/format changes MUST damage the whole surface. Video composition and removal MUST rebuild the full base before unchanged composition.
