@@ -616,16 +616,21 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             next_rip: insn.next_ip(),
         });
     }
-    if matches!(
-        insn.mnemonic(),
-        Mnemonic::Lahf
-            | Mnemonic::Sahf
-            | Mnemonic::Rcl
-            | Mnemonic::Rcr
-            | Mnemonic::Shld
-            | Mnemonic::Shrd
-    ) && insn.op0_kind() == OpKind::Register
-        && (insn.op_count() < 2 || insn.op1_kind() != OpKind::Memory)
+    if matches!(insn.code(), Code::Lahf | Code::Sahf) && insn.op_count() == 0 {
+        return Some(DecodedStep::Scalar);
+    }
+    if matches!(insn.mnemonic(), Mnemonic::Rcl | Mnemonic::Rcr)
+        && insn.op_count() == 2
+        && insn.op0_kind() == OpKind::Register
+        && matches!(insn.op1_kind(), OpKind::Immediate8 | OpKind::Register)
+    {
+        return Some(DecodedStep::Scalar);
+    }
+    if matches!(insn.mnemonic(), Mnemonic::Shld | Mnemonic::Shrd)
+        && insn.op_count() == 3
+        && insn.op0_kind() == OpKind::Register
+        && insn.op1_kind() == OpKind::Register
+        && matches!(insn.op2_kind(), OpKind::Immediate8 | OpKind::Register)
     {
         return Some(DecodedStep::Scalar);
     }

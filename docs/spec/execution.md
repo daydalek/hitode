@@ -174,7 +174,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-21 Extended AMD64 SSE moves, arithmetic, comparisons and conversions
 
-**Rule**: AMD64 `MOVUPS`, `MOVUPD`, `MOVDQU`, `MOVAPD`, `MOVDQA`, `MOVD`, `MOVSS`, `MOVSD` and 128-bit bitwise SSE ops MUST obey alignment and zeroing rules. Scalar and packed `CVT` forms MUST honor MXCSR rounding and preserve upper lanes. `LDMXCSR` MUST reject reserved bits above 15, and `STMXCSR` MUST store the current MXCSR.
+**Rule**: AMD64 `MOVUPS`, `MOVUPD`, `MOVDQU`, `MOVAPD`, `MOVDQA`, `MOVD`, `MOVSS`, `MOVSD` and 128-bit bitwise SSE ops MUST obey alignment and zeroing rules. Scalar `CVT` MUST honor MXCSR rounding and preserve upper lanes. Narrowing packed `CVT` MUST clear the high 64 bits, `LDMXCSR` MUST reject reserved bits above 15, and `STMXCSR` MUST store MXCSR.
 **Verification**: Test
 
 ### EXEC-AMD64-22 GS segment base and minimal Win64 TEB/PEB
@@ -184,7 +184,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-23 Stack immediates, divide/multiply, bit ops and string ops
 
-**Rule**: AMD64 immediate/memory `PUSH`, memory `POP`, `RET imm16`, single-operand `MUL`/`IMUL`/`DIV`/`IDIV`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`, flag control and `MOVS`/`STOS`/`CMPS`/`SCAS` MUST match architectural width and flag rules. `DIV` and `IDIV` MUST report divide errors without committing state, and repeated string ops MUST advance one element per step. `PUSHFQ`, `POPFQ`, `LAHF`, `SAHF` and `LODS` MUST match architectural stack, flag and string rules.
+**Rule**: AMD64 immediate/memory `PUSH`, memory `POP`, `RET imm16`, single-operand `MUL`/`IMUL`/`DIV`/`IDIV`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`, flag control and `MOVS`/`STOS`/`CMPS`/`SCAS` MUST match architectural width and flag rules. `DIV` and `IDIV` MUST report divide errors without committing state, and repeated string ops MUST advance one element per step. `PUSHFQ`, `POPFQ`, `LAHF`, `SAHF` and `LODS` MUST match architectural rules, with user-mode `POPFQ` leaving `IF` unchanged and writing `AC` and `ID`.
 **Verification**: Test
 
 ### EXEC-AMD64-24 Packed SSE2 integer, shuffle, mask, shift and float ops

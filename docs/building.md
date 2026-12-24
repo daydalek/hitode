@@ -155,7 +155,9 @@ refuses them as import-bearing images. The Clang compiler probes of the
 same calculations remain import-free Hitode comparisons. The import-free
 ISA flags probe covers `ENDBR64`, flag, shift, string, MXCSR and packed
 converts; the interpreter and JIT must both match the frozen Windows
-exit 8106. The import EXE ends with `ExitProcess`; keep `hitodelink.dll`
+exit 8106. The sampled PE remains that frozen image until a native
+Windows sample of a later `win64_isa_flags.S` rebuild exists. The import
+EXE ends with `ExitProcess`; keep `hitodelink.dll`
 beside it. The JIT still rejects that import-bearing image. This optional
 check does not run in CI.
 A Windows `adv-run.exe` is still unavailable, so Hitode execution on

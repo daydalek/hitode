@@ -1,6 +1,6 @@
 //! Bounded native steps for the separate AMD64 scalar state.
 use adv_cpu_core::{
-    amd64::{ScalarState, ScalarStepError, check_target},
+    amd64::{ScalarState, ScalarStepError, apply_popf, check_target},
     virtual_memory::host_page_size,
 };
 
@@ -550,7 +550,7 @@ impl PendingRead {
                 resume.commit(state);
             }
             QwordReadResume::PopFlags { next_rip, next_sp } => {
-                state.rflags = popfq_flags(state.rflags, value);
+                state.rflags = apply_popf(state.rflags, value, 8);
                 state.regs[RSP] = next_sp;
                 state.rip = next_rip;
             }
@@ -2313,20 +2313,6 @@ fn compare_flags(width: usize, previous: u64, left: u64, right: u64) -> u64 {
             result,
         )
     }
-}
-
-fn popfq_flags(previous: u64, loaded: u64) -> u64 {
-    const USER: u64 = 1
-        | (1 << 2)
-        | (1 << 4)
-        | (1 << 6)
-        | (1 << 7)
-        | (1 << 8)
-        | (1 << 9)
-        | (1 << 10)
-        | (1 << 11)
-        | (1 << 14);
-    ((previous & !USER) | (loaded & USER)) | 2
 }
 
 fn string_resume(
@@ -5350,16 +5336,18 @@ mod tests {
         state.regs[0] = 0x1234_5678_9abc_def0;
         let before = state.clone();
         for bytes in [
-            &[0x83, 0xc4, 1][..],    // add esp, 1
-            &[0x48, 0x83, 0xc0][..], // truncated add rax, imm8
-            &[0x00, 0xe0],           // add al, ah
-            &[0x40, 0xf7, 0xe1],     // redundant REX on mul rcx
-            &[0x0f, 0xaf, 0x01],     // imul eax, [rcx]
-            &[0x0f, 0xbe, 0xc4],     // movsx eax, ah
-            &[0x40, 0xff, 0xc0],     // redundant REX on inc eax
-            &[0x44, 0xd1, 0xe0],     // redundant REX.R on shl eax, 1
-            &[0x4c, 0xd1, 0xe0],     // redundant REX.WR on shl rax, 1
-            &[0xd1, 0xf0],           // sal eax, 1 alias of shl
+            &[0x83, 0xc4, 1][..],      // add esp, 1
+            &[0x48, 0x83, 0xc0][..],   // truncated add rax, imm8
+            &[0x00, 0xe0],             // add al, ah
+            &[0x40, 0xf7, 0xe1],       // redundant REX on mul rcx
+            &[0x0f, 0xaf, 0x01],       // imul eax, [rcx]
+            &[0x0f, 0xbe, 0xc4],       // movsx eax, ah
+            &[0x40, 0xff, 0xc0],       // redundant REX on inc eax
+            &[0x44, 0xd1, 0xe0],       // redundant REX.R on shl eax, 1
+            &[0x4c, 0xd1, 0xe0],       // redundant REX.WR on shl rax, 1
+            &[0xd1, 0xf0],             // sal eax, 1 alias of shl
+            &[0xd1, 0x10],             // rcl dword [rax], 1
+            &[0x0f, 0xa4, 0x01, 0x04], // shld [rcx], eax, 4
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap(), "{bytes:02x?}");
             assert_eq!(state, before);
@@ -5491,6 +5479,39 @@ mod tests {
             }
             _ => panic!("pushfq must prepare a checked stack write"),
         }
+
+        const IF: u64 = 1 << 9;
+        const AC: u64 = 1 << 18;
+        const ID: u64 = 1 << 21;
+        state.rflags = 0x202;
+        state.regs[4] = 0x2_0000_0000;
+        let outcome = jit.step_or_prepare_memory(&mut state, &[0x9d]).unwrap();
+        match outcome {
+            StepOutcome::CheckedRead(mut read) => {
+                assert_eq!(read.address(), 0x2_0000_0000);
+                assert!(matches!(
+                    read.finish(&mut state, 0).unwrap(),
+                    ReadFollow::Done
+                ));
+            }
+            _ => panic!("popfq must prepare a checked stack read"),
+        }
+        assert_eq!(state.rflags & IF, IF);
+        assert_eq!(state.regs[4], 0x2_0000_0008);
+
+        state.rflags = 0x202;
+        state.regs[4] = 0x2_0000_0000;
+        let outcome = jit.step_or_prepare_memory(&mut state, &[0x9d]).unwrap();
+        match outcome {
+            StepOutcome::CheckedRead(mut read) => {
+                assert!(matches!(
+                    read.finish(&mut state, AC | ID).unwrap(),
+                    ReadFollow::Done
+                ));
+            }
+            _ => panic!("popfq must prepare a checked stack read"),
+        }
+        assert_eq!(state.rflags & (AC | ID | IF), AC | ID | IF);
     }
 
     fn retire_memory(

@@ -14,13 +14,17 @@ entry:
     shrdl $4, %ecx, %eax
     stc
     rcll $1, %eax
+    movl %eax, 8(%rsp)
     lahf
     sahf
     pushfq
-    popfq
+    popq %rdx
+    andl $0xff, %edx
+    addl %edx, 8(%rsp)
     leaq 16(%rsp), %rsi
     movl $0x0000002a, 16(%rsp)
     lodsl
+    addl 8(%rsp), %eax
     movd %eax, %xmm1
     cvtdq2ps %xmm1, %xmm0
     cvtps2dq %xmm0, %xmm2

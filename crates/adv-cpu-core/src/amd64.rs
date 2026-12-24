@@ -1480,8 +1480,13 @@ fn arithmetic(op: Mnemonic, left: u64, right: u64, width: usize, flags: u64) -> 
     (value, flags_with(flags, defined | PF | ZF | SF, result))
 }
 
-fn apply_popf(previous: u64, loaded: u64, width: usize) -> u64 {
-    const USER: u64 = CF | PF | AF | ZF | SF | DF | OF | (1 << 8) | (1 << 9) | (1 << 14);
+/// Apply a user-mode `POPF`/`POPFQ`/`POPFW` image to the current flags.
+///
+/// `IF` stays unchanged at CPL 3 with IOPL 0. `POPFQ` may write `AC` and `ID`.
+/// `POPFW` uses only the low 16 bits of that mask.
+pub fn apply_popf(previous: u64, loaded: u64, width: usize) -> u64 {
+    const USER: u64 =
+        CF | PF | AF | ZF | SF | DF | OF | (1 << 8) | (1 << 14) | (1 << 18) | (1 << 21);
     let mask = if width == 2 { USER & 0xffff } else { USER };
     ((previous & !mask) | (loaded & mask)) | 2
 }
@@ -2289,6 +2294,62 @@ mod tests {
         t.step(&mut mem).unwrap();
         assert_eq!(t.regs[0] & 0xff, 0x5a);
         assert_eq!(t.regs[RSI], data + 1);
+    }
+
+    // spec: EXEC-AMD64-23
+    #[test]
+    fn user_popf_keeps_interrupt_flag_and_popfq_can_write_ac_and_id() {
+        const IF: u64 = 1 << 9;
+        const AC: u64 = 1 << 18;
+        const ID: u64 = 1 << 21;
+        let previous = 0x202;
+        assert_eq!(previous & IF, IF);
+        assert_eq!(apply_popf(previous, 0, 8) & IF, IF);
+        assert_eq!(apply_popf(previous, !0, 8) & IF, IF);
+        assert_eq!(apply_popf(previous, AC | ID, 8) & (AC | ID), AC | ID);
+        assert_eq!(apply_popf(previous, AC | ID, 2) & (AC | ID), 0);
+
+        let code = 0x1_1234_0000;
+        let stack = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(stack, page, rw).unwrap();
+        mem.write(code, &[0x9d, 0x66, 0x9d]).unwrap(); // popfq; popfw
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+        mem.write(stack + 64, &0u64.to_le_bytes()).unwrap();
+        let mut state = ScalarState::new(code);
+        state.regs[4] = stack + 64;
+        state.rflags = previous;
+        state.step(&mut mem).unwrap();
+        assert_eq!(state.rflags & IF, IF);
+        mem.write(stack + 72, &(AC | ID).to_le_bytes()).unwrap();
+        state.regs[4] = stack + 72;
+        state.rip = code;
+        state.rflags = previous;
+        state.step(&mut mem).unwrap();
+        assert_eq!(state.rflags & (AC | ID | IF), AC | ID | IF);
+        mem.write(stack + 80, &((AC | ID) as u16).to_le_bytes())
+            .unwrap();
+        state.regs[4] = stack + 80;
+        state.rflags = previous | AC | ID;
+        state.step(&mut mem).unwrap();
+        assert_eq!(state.rflags & (AC | ID), AC | ID);
+        assert_eq!(state.rflags & IF, IF);
     }
 
     // spec: EXEC-AMD64-54
