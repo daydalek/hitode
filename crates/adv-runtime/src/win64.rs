@@ -1,7 +1,8 @@
 //! Preferred-address image, app-local DLL binding, minimal builtin
 //! `kernel32.dll` thunks and initial stack geometry for an AMD64 guest.
 //! The interpreter and the AArch64 JIT share this loader and executor.
-//! The JIT still refuses imports and TLS callbacks.
+//! The JIT still refuses imports. Declined instructions and TLS callbacks
+//! run through the interpreter on the same executor.
 
 mod kernel32;
 #[path = "win64_seh.rs"]
@@ -181,7 +182,7 @@ pub struct JitConsoleResult {
 }
 
 impl Executable {
-    /// The narrow native console has no import or Windows loader path.
+    /// The native console still refuses import-bearing images.
     #[cfg(all(
         target_arch = "aarch64",
         any(
@@ -764,7 +765,12 @@ impl GuestExec<'_> {
                 self.native_instructions = counts.native_instructions;
                 self.checked_read_instructions = counts.checked_read_instructions;
                 self.checked_write_instructions = counts.checked_write_instructions;
-                Ok(step)
+                match step {
+                    jit_console::NativeStep::Retired(step) => Ok(step),
+                    jit_console::NativeStep::Fallback => {
+                        state.step(self.memory).map_err(StepError::Guest)
+                    }
+                }
             }
         }
     }
@@ -3263,17 +3269,87 @@ mod tests {
         )
     ))]
     #[test]
-    fn jit_rejects_tls_callbacks_instead_of_reporting_guest_exit() {
+    fn jit_runs_tls_callback_before_returning_the_updated_value() {
         let exe = Executable::read_candidate(Cursor::new(tls_callback_image()))
             .unwrap()
             .unwrap();
-        let error = match exe.run_jit_console(Duration::from_secs(1)) {
+        assert_eq!(
+            exe.run_jit_console(Duration::from_secs(1))
+                .unwrap()
+                .outcome
+                .stop,
+            ConsoleStop::GuestExit(77)
+        );
+    }
+
+    // spec: EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_rejects_import_bearing_images() {
+        let mut file = console_image();
+        put(&mut file, OPTIONAL + 108, &16u32.to_le_bytes());
+        let at = OPTIONAL + 112 + dir::IMPORT * 8;
+        put(&mut file, at, &0x1100u32.to_le_bytes());
+        put(&mut file, at + 4, &20u32.to_le_bytes());
+        let error = match Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap()
+            .run_jit_console(Duration::from_secs(1))
+        {
             Err(error) => error,
-            Ok(_) => panic!("JIT accepted an image with TLS callbacks"),
+            Ok(_) => panic!("JIT accepted an import-bearing image"),
         };
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(error.to_string(), "AMD64 JIT does not run TLS callbacks");
+        assert_eq!(
+            error.to_string(),
+            "AMD64 JIT requires an import-free freestanding console image"
+        );
         assert_eq!(console_failure_reason(&error), "load_failure");
+    }
+
+    // spec: EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_console_falls_back_to_the_interpreter_for_a_declined_movd() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax, 42
+                0x66, 0x0f, 0x6e, 0xc0, // movd xmm0, eax
+                0x31, 0xc0, // xor eax, eax
+                0x66, 0x0f, 0x7e, 0xc0, // movd eax, xmm0
+                0xc3, // ret
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_console(Duration::from_secs(1)).unwrap().stop,
+            ConsoleStop::GuestExit(42)
+        );
+        let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(42));
+        assert_eq!(result.outcome.instructions, 5);
+        assert_eq!(result.native_instructions, 2);
     }
 
     // spec: EXEC-AMD64-55

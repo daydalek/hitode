@@ -43,7 +43,10 @@ class Case:
 
 
 CASES = (
-    Case("score_sum", TOOL_DIR / "win64_score_sum.c", "entry", 76, "c", CALC_FLAGS),
+    Case(
+        "score_sum", TOOL_DIR / "win64_score_sum.c", "entry", 76, "c", CALC_FLAGS,
+        jit_baseline="pass",
+    ),
     Case(
         "weighted_score", TOOL_DIR / "win64_weighted_score.c", "entry", 18, "c", CALC_FLAGS,
         jit_baseline="pass",
@@ -58,7 +61,7 @@ CASES = (
     ),
     Case(
         "sse2_abi", TOOL_DIR / "win64_sse2_abi.c", "hitode_win64_sse2",
-        0, "c", FRAME_FLAGS, "sse2",
+        0, "c", FRAME_FLAGS, "sse2", jit_baseline="pass",
     ),
     Case("adjust_rcx", TOOL_DIR / "win64_adjust_rcx.S", "entry", 1, "asm", jit_baseline="pass"),
     Case("adjust_rsp56", TOOL_DIR / "win64_adjust_rsp56.S", "entry", 56, "asm", jit_baseline="pass"),
