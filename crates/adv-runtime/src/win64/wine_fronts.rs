@@ -11,6 +11,7 @@ use adv_device::surface::{PixelFormat, Snapshot, SurfaceStore};
 use std::collections::{HashMap, HashSet};
 
 const PAGE: u64 = 4096;
+const D3DERR_INVALIDCALL: u64 = 0x8876_086c;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrontCall {
@@ -157,6 +158,7 @@ pub struct Fronts {
     next_handle: u64,
     dcs: HashMap<u64, Dc>,
     windows: HashMap<u64, Window>,
+    d3d_devices: HashMap<u64, D3dDevice>,
     desktop: u64,
     dibs: HashMap<u64, u32>,
     cursors: HashSet<u64>,
@@ -174,6 +176,13 @@ struct Dc {
 
 struct Window {
     surface: u32,
+}
+
+/// One software color buffer per device, retained from Clear through Present.
+struct D3dDevice {
+    backbuffer: u32,
+    hwnd: u64,
+    refs: u32,
 }
 
 impl Fronts {
@@ -208,6 +217,7 @@ impl Fronts {
             next_handle: 0x1000,
             dcs: HashMap::new(),
             windows: HashMap::new(),
+            d3d_devices: HashMap::new(),
             desktop: 0,
             dibs: HashMap::new(),
             cursors: HashSet::new(),
@@ -431,21 +441,18 @@ impl Fronts {
             FrontCall::DdQuery
             | FrontCall::DdSurfaceQuery
             | FrontCall::D3dQuery
-            | FrontCall::DevQuery
             | FrontCall::DsQuery
             | FrontCall::DsBufQuery
             | FrontCall::GraphQuery => self.query(memory, args),
             FrontCall::DdAddRef
             | FrontCall::DdSurfaceAddRef
             | FrontCall::D3dAddRef
-            | FrontCall::DevAddRef
             | FrontCall::DsAddRef
             | FrontCall::DsBufAddRef
             | FrontCall::GraphAddRef => Ok(2),
             FrontCall::DdRelease
             | FrontCall::DdSurfaceRelease
             | FrontCall::D3dRelease
-            | FrontCall::DevRelease
             | FrontCall::DsRelease
             | FrontCall::DsBufRelease
             | FrontCall::GraphRelease => Ok(1),
@@ -454,15 +461,52 @@ impl Fronts {
             FrontCall::DdLock => self.dd_lock(memory, args),
             FrontCall::DdUnlock => Ok(0),
             FrontCall::DdBlt => self.dd_blt(memory, args),
-            FrontCall::D3dCreateDevice => {
-                let device = self.create_object(memory, 0xd3de, DEV_VTBL)?;
-                if args[6] != 0 {
-                    write_u64(memory, args[6], device)?;
+            FrontCall::D3dCreateDevice => self.create_d3d_device(memory, args),
+            FrontCall::DevQuery => {
+                let Some(device) = self.d3d_devices.get_mut(&args[0]) else {
+                    return Ok(D3DERR_INVALIDCALL);
+                };
+                if args[1] == 0 || args[2] == 0 {
+                    return Ok(0x8000_4003); // E_POINTER
                 }
+                let mut iid = [0u8; 16];
+                memory
+                    .read(args[1], &mut iid)
+                    .map_err(|e| format!("{e:?}"))?;
+                // IID_IUnknown and IID_IDirect3DDevice9, in Windows GUID byte order.
+                if iid != [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]
+                    && iid
+                        != [
+                            0x96, 0x3b, 0x22, 0xd0, 0x7a, 0xbf, 0xfd, 0x43, 0x92, 0xbd, 0xa4, 0x3b,
+                            0x0d, 0x82, 0xb9, 0xeb,
+                        ]
+                {
+                    write_u64(memory, args[2], 0)?;
+                    return Ok(0x8000_4002); // E_NOINTERFACE
+                }
+                write_u64(memory, args[2], args[0])?;
+                device.refs = device.refs.saturating_add(1);
                 Ok(0)
             }
-            FrontCall::DevClear => self.dev_clear(memory),
-            FrontCall::DevPresent => self.dev_present(memory),
+            FrontCall::DevAddRef => Ok(self.d3d_devices.get_mut(&args[0]).map_or(0, |d| {
+                d.refs = d.refs.saturating_add(1);
+                u64::from(d.refs)
+            })),
+            FrontCall::DevRelease => {
+                let Some(device) = self.d3d_devices.get_mut(&args[0]) else {
+                    return Ok(0);
+                };
+                device.refs -= 1;
+                let refs = device.refs;
+                if refs == 0 {
+                    let surface = device.backbuffer;
+                    self.d3d_devices.remove(&args[0]);
+                    self.store.delete(surface);
+                }
+                Ok(u64::from(refs))
+            }
+            FrontCall::DevClear => self.dev_clear(memory, args),
+            FrontCall::DevPresent => self.dev_present(memory, args),
             FrontCall::DsCreateBuffer => {
                 let buffer = self.create_object(memory, 0xd5b0, DSBUF_VTBL)?;
                 if args[2] != 0 {
@@ -594,8 +638,12 @@ impl Fronts {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u64, String> {
-        let width = (args[6] as u32).clamp(1, 640);
-        let height = (args[7] as u32).clamp(1, 480);
+        let dimension = |raw: u64, default: u32| match raw as i32 {
+            i32::MIN => default, // CW_USEDEFAULT
+            n => n.max(1) as u32,
+        };
+        let width = dimension(args[6], self.store.width);
+        let height = dimension(args[7], self.store.height);
         let surface = self.store.create(
             width,
             height,
@@ -604,7 +652,6 @@ impl Fronts {
             &mut guest_memory(memory),
         )?;
         let handle = self.handle();
-        let _ = (width, height);
         self.windows.insert(handle, Window { surface });
         Ok(handle)
     }
@@ -700,24 +747,114 @@ impl Fronts {
         Ok(0)
     }
 
-    fn dev_clear(&mut self, memory: &mut GuestAddressSpace) -> Result<u64, String> {
-        let surface = self.store.create(
-            64,
-            64,
+    fn create_d3d_device(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        if args[6] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        write_u64(memory, args[6], 0)?;
+        if args[5] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        // D3DPRESENT_PARAMETERS (Win64): width, height, later the HWND and Windowed.
+        let mut pp = [0u8; 44];
+        memory
+            .read(args[5], &mut pp)
+            .map_err(|e| format!("{e:?}"))?;
+        let mut width = u32::from_le_bytes(pp[0..4].try_into().unwrap());
+        let mut height = u32::from_le_bytes(pp[4..8].try_into().unwrap());
+        let device_hwnd = u64::from_le_bytes(pp[32..40].try_into().unwrap());
+        let hwnd = if device_hwnd == 0 {
+            args[3]
+        } else {
+            device_hwnd
+        };
+        if width == 0 || height == 0 {
+            let Some(window) = self.windows.get(&hwnd) else {
+                return Ok(D3DERR_INVALIDCALL);
+            };
+            if pp[40..44] == [0; 4] {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            let client = &self.store[window.surface];
+            if width == 0 {
+                width = client.width;
+            }
+            if height == 0 {
+                height = client.height;
+            }
+        }
+        if adv_device::surface::size(width, height).is_err() {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let backbuffer = self.store.create(
+            width,
+            height,
             false,
             PixelFormat::Bgra32,
             &mut guest_memory(memory),
         )?;
-        let rect = self.store[surface].rect();
-        self.store
-            .fill_raw(surface, rect, 0xff0000aa, &mut guest_memory(memory))?;
-        self.store.present(surface, &guest_memory(memory), rect)?;
-        self.presented = self.store.stats.presentations;
+        let object = match self.create_object(memory, 0xd3de, DEV_VTBL) {
+            Ok(obj) => obj,
+            Err(error) => {
+                self.store.delete(backbuffer);
+                return Err(error);
+            }
+        };
+        if let Err(error) = write_u64(memory, args[6], object) {
+            self.store.delete(backbuffer);
+            return Err(error);
+        }
+        self.d3d_devices.insert(
+            object,
+            D3dDevice {
+                backbuffer,
+                hwnd,
+                refs: 1,
+            },
+        );
         Ok(0)
     }
 
-    fn dev_present(&mut self, memory: &mut GuestAddressSpace) -> Result<u64, String> {
-        self.dev_clear(memory)
+    fn dev_clear(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(device) = self.d3d_devices.get(&args[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        // Software color target only. Do not report success for an unsupported clear.
+        if args[1] != 0 || args[2] != 0 || args[3] as u32 != 1 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let surface = device.backbuffer;
+        let rect = self.store[surface].rect();
+        self.store
+            .fill_raw(surface, rect, args[4] as u32, &mut guest_memory(memory))?;
+        Ok(0)
+    }
+
+    fn dev_present(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(device) = self.d3d_devices.get(&args[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if args[1] != 0 || args[2] != 0 || (args[3] != 0 && args[3] != device.hwnd) || args[4] != 0
+        {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let surface = device.backbuffer;
+        let rect = self.store[surface].rect();
+        self.store.present(surface, &guest_memory(memory), rect)?;
+        self.presented = self.store.stats.presentations;
+        Ok(0)
     }
 
     fn ds_lock(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
@@ -1030,6 +1167,91 @@ mod tests {
 
     // spec: DEV-FRAME-15 EXEC-AMD64-61
     #[test]
+    fn win64_d3d9_clear_and_present_preserve_device_extent_and_pixels() {
+        let (mut memory, mut fronts) = fronts();
+        memory
+            .map_zeroed(
+                0x2000,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        let hwnd = fronts
+            .create_window(&mut memory, &args(&[0, 0, 0, 0, 0, 0, 701, 73]))
+            .unwrap();
+        let pp = 0x2100;
+        // Width from the client area, height from the presentation parameters.
+        memory.write(pp + 4, &47u32.to_le_bytes()).unwrap();
+        write_u64(&mut memory, pp + 32, hwnd).unwrap();
+        memory.write(pp + 40, &1u32.to_le_bytes()).unwrap();
+        let out = 0x2200;
+        let d3d = fronts
+            .dispatch(FrontCall::D3dCreate9, &mut memory, &args(&[32]))
+            .unwrap();
+        let code = fronts
+            .dispatch(
+                FrontCall::D3dCreateDevice,
+                &mut memory,
+                &args(&[d3d, 0, 1, hwnd, 0, pp, out]),
+            )
+            .unwrap();
+        assert_eq!(code, 0);
+        let device = read_u64(&memory, out).unwrap();
+        assert_ne!(device, 0);
+        let surface = fronts.d3d_devices[&device].backbuffer;
+        assert_eq!(
+            (fronts.store[surface].width, fronts.store[surface].height),
+            (701, 47)
+        );
+        for color in [0xff123456u32, 0xffabcdef] {
+            let old = fronts.presented();
+            assert_eq!(
+                fronts
+                    .dispatch(
+                        FrontCall::DevClear,
+                        &mut memory,
+                        &args(&[device, 0, 0, 1, color.into()])
+                    )
+                    .unwrap(),
+                0
+            );
+            assert_eq!(fronts.presented(), old);
+            assert_eq!(
+                fronts
+                    .dispatch(FrontCall::DevPresent, &mut memory, &args(&[device]))
+                    .unwrap(),
+                0
+            );
+            assert!(fronts.presented() > old);
+            assert_eq!(fronts.store.base_source(), Some(surface));
+            let last = fronts.store[surface].pixels
+                + 46 * u64::from(fronts.store[surface].pitch)
+                + 700 * 4;
+            let mut pixel = [0u8; 4];
+            memory.read(last, &mut pixel).unwrap();
+            assert_eq!(pixel, color.to_le_bytes());
+            #[cfg(not(feature = "gpu"))]
+            {
+                let snap = &fronts.store.presenter;
+                assert_eq!((snap.width, snap.height), (701, 47));
+                assert_eq!(&snap.bgra[(701 * 47 - 1) * 4..], &color.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            fronts
+                .dispatch(FrontCall::DevRelease, &mut memory, &args(&[device]))
+                .unwrap(),
+            0
+        );
+        assert!(fronts.store.get(surface).is_none());
+    }
+
+    // spec: DEV-FRAME-15 EXEC-AMD64-61
+    #[test]
     fn win64_fronts_draw_mix_and_read_input_through_the_shared_store() {
         let (mut memory, mut fronts) = fronts();
         memory
@@ -1089,10 +1311,12 @@ mod tests {
             .dispatch(FrontCall::D3dCreate9, &mut memory, &args(&[32]))
             .unwrap();
         assert_ne!(d3d, 0);
-        fronts
-            .dispatch(FrontCall::DevClear, &mut memory, &args(&[0]))
-            .unwrap();
-        assert!(fronts.presented() > 0);
+        assert_eq!(
+            fronts
+                .dispatch(FrontCall::DevClear, &mut memory, &args(&[0]))
+                .unwrap(),
+            D3DERR_INVALIDCALL
+        );
 
         fronts
             .dispatch(FrontCall::DsCreate, &mut memory, &args(&[0, 0x2300, 0]))
