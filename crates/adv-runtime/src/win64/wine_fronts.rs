@@ -3,6 +3,8 @@
 //! These fronts decode the Microsoft x64 ABI and draw, mix and decode through
 //! the shared `adv-device` store. They do not add a second device stack.
 
+mod d3d9_surface;
+
 use super::surface::guest_memory;
 use adv_cpu::amd64::GuestAddressSpace;
 use adv_device::AudioControl;
@@ -67,6 +69,18 @@ pub enum FrontCall {
     DevQuery,
     DevAddRef,
     DevRelease,
+    DevGetBackBuffer,
+    DevCreateOffscreen,
+    DevUpdateSurface,
+    DevReadback,
+    SurfQuery,
+    SurfAddRef,
+    SurfRelease,
+    SurfGetDevice,
+    SurfGetType,
+    SurfGetDesc,
+    SurfLockRect,
+    SurfUnlockRect,
     DevClear,
     DevTestCooperativeLevel,
     DevReset,
@@ -142,6 +156,18 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DevQuery,
     FrontCall::DevAddRef,
     FrontCall::DevRelease,
+    FrontCall::DevGetBackBuffer,
+    FrontCall::DevCreateOffscreen,
+    FrontCall::DevUpdateSurface,
+    FrontCall::DevReadback,
+    FrontCall::SurfQuery,
+    FrontCall::SurfAddRef,
+    FrontCall::SurfRelease,
+    FrontCall::SurfGetDevice,
+    FrontCall::SurfGetType,
+    FrontCall::SurfGetDesc,
+    FrontCall::SurfLockRect,
+    FrontCall::SurfUnlockRect,
     FrontCall::DevClear,
     FrontCall::DevTestCooperativeLevel,
     FrontCall::DevReset,
@@ -177,6 +203,7 @@ pub struct Fronts {
     dcs: HashMap<u64, Dc>,
     windows: HashMap<u64, Window>,
     d3d_devices: HashMap<u64, D3dDevice>,
+    d3d_surfaces: HashMap<u64, d3d9_surface::Resource>,
     desktop: u64,
     dibs: HashMap<u64, u32>,
     cursors: HashSet<u64>,
@@ -232,6 +259,8 @@ struct Window {
 /// One software color buffer per device, retained from Clear through Present.
 struct D3dDevice {
     focus: u64,
+    color_format: u32,
+    backbuffer_object: Option<u64>,
     backbuffer: Option<u32>,
     viewport: Rect,
     depth_range: [u32; 2],
@@ -272,6 +301,7 @@ impl Fronts {
             dcs: HashMap::new(),
             windows: HashMap::new(),
             d3d_devices: HashMap::new(),
+            d3d_surfaces: HashMap::new(),
             desktop: 0,
             dibs: HashMap::new(),
             cursors: HashSet::new(),
@@ -618,21 +648,19 @@ impl Fronts {
                 d.refs = d.refs.saturating_add(1);
                 u64::from(d.refs)
             })),
-            FrontCall::DevRelease => {
-                let Some(device) = self.d3d_devices.get_mut(&args[0]) else {
-                    return Ok(0);
-                };
-                device.refs -= 1;
-                let refs = device.refs;
-                if refs == 0 {
-                    let surface = device.backbuffer;
-                    self.d3d_devices.remove(&args[0]);
-                    if let Some(surface) = surface {
-                        self.store.delete(surface);
-                    }
-                }
-                Ok(u64::from(refs))
-            }
+            FrontCall::DevRelease => Ok(self.release_device(args[0])),
+            FrontCall::DevGetBackBuffer
+            | FrontCall::DevCreateOffscreen
+            | FrontCall::DevUpdateSurface
+            | FrontCall::DevReadback
+            | FrontCall::SurfQuery
+            | FrontCall::SurfAddRef
+            | FrontCall::SurfRelease
+            | FrontCall::SurfGetDevice
+            | FrontCall::SurfGetType
+            | FrontCall::SurfGetDesc
+            | FrontCall::SurfLockRect
+            | FrontCall::SurfUnlockRect => self.d3d_surface_call(call, memory, args),
             FrontCall::DevTestCooperativeLevel => Ok(match self.d3d_devices.get(&args[0]) {
                 None => D3DERR_INVALIDCALL,
                 Some(d) if d.backbuffer.is_none() => D3DERR_DEVICENOTRESET,
@@ -866,7 +894,7 @@ impl Fronts {
         self.store.get(id).map(|_| id)
     }
 
-    fn dd_region(&self, memory: &GuestAddressSpace, id: u32, at: u64) -> Option<Rect> {
+    fn surface_region(&self, memory: &GuestAddressSpace, id: u32, at: u64) -> Option<Rect> {
         let bounds = self.store.get(id)?.rect();
         if at == 0 {
             return Some(bounds);
@@ -946,7 +974,7 @@ impl Fronts {
         if self.store[id].locked.is_some() {
             return Ok(0x8876_01ae);
         }
-        let Some(rect) = self.dd_region(memory, id, args[1]) else {
+        let Some(rect) = self.surface_region(memory, id, args[1]) else {
             return Ok(0x8007_0057);
         };
         let readonly = flags & 0x10 != 0;
@@ -980,7 +1008,7 @@ impl Fronts {
         };
         if args[1] != 0
             && args[1] != self.store[id].row(rect.x, rect.y)
-            && self.dd_region(memory, id, args[1]) != Some(rect)
+            && self.surface_region(memory, id, args[1]) != Some(rect)
         {
             return Ok(0x8007_0057);
         }
@@ -1023,7 +1051,7 @@ impl Fronts {
             let Some(id) = self.dd_surface_id(memory, obj) else {
                 return Ok(INVALID);
             };
-            let Some(r) = self.dd_region(memory, id, rect) else {
+            let Some(r) = self.surface_region(memory, id, rect) else {
                 return Ok(INVALID_RECT);
             };
             *t = BltSurface {
@@ -1056,6 +1084,22 @@ impl Fronts {
         }
     }
 
+    fn release_device(&mut self, object: u64) -> u64 {
+        let Some(d) = self.d3d_devices.get_mut(&object) else {
+            return 0;
+        };
+        d.refs -= 1;
+        let refs = d.refs;
+        if refs == 0 {
+            let surface = d.backbuffer;
+            self.d3d_devices.remove(&object);
+            if let Some(id) = surface {
+                self.store.delete(id);
+            }
+        }
+        u64::from(refs)
+    }
+
     fn create_d3d_device(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -1073,6 +1117,11 @@ impl Fronts {
         memory
             .read(args[5], &mut pp)
             .map_err(|e| format!("{e:?}"))?;
+        let color_format = match u32::from_le_bytes(pp[8..12].try_into().unwrap()) {
+            0 | 22 => 22,
+            21 => 21,
+            _ => return Ok(D3DERR_INVALIDCALL),
+        };
         let Some((hwnd, width, height)) = self.presentation_extent(&pp, args[3]) else {
             return Ok(D3DERR_INVALIDCALL);
         };
@@ -1098,6 +1147,8 @@ impl Fronts {
             object,
             D3dDevice {
                 focus: args[3],
+                color_format,
+                backbuffer_object: None,
                 backbuffer: Some(backbuffer),
                 viewport: self.store[backbuffer].rect(),
                 depth_range: [0.0f32.to_bits(), 1.0f32.to_bits()],
@@ -1140,6 +1191,9 @@ impl Fronts {
         let Some(d) = self.d3d_devices.get_mut(&args[0]) else {
             return Ok(D3DERR_INVALIDCALL);
         };
+        if d.backbuffer_object.is_some() {
+            return Ok(D3DERR_INVALIDCALL);
+        }
         let focus = d.focus;
         // Drop the previous implicit chain first: resizing may need the same surface arena.
         if let Some(old) = d.backbuffer.take() {
@@ -1186,6 +1240,7 @@ impl Fronts {
             return Err(format!("{error:?}"));
         }
         let d = self.d3d_devices.get_mut(&args[0]).unwrap();
+        d.color_format = if word(8) == 21 { 21 } else { 22 };
         d.backbuffer = Some(buffer);
         d.viewport = self.store[buffer].rect();
         d.depth_range = [0f32.to_bits(), 1f32.to_bits()];
@@ -1458,6 +1513,7 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::DevReset,
     FrontCall::DevPresent,
+    FrontCall::DevGetBackBuffer,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
@@ -1469,14 +1525,13 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
+    FrontCall::DevUpdateSurface,
+    FrontCall::ReturnZero,
+    FrontCall::DevReadback,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::DevCreateOffscreen,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
@@ -2103,6 +2158,175 @@ mod tests {
             0
         );
         assert_eq!(f.store[id].version, before + 1);
+    }
+
+    // spec: DEV-FRAME-17
+    #[test]
+    fn win64_d3d9_uploads_a_source_region_to_the_presented_frame() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let pp = 0x2100;
+        let out = 0x2200;
+        let locked = 0x2300;
+        let src_rect = 0x2320;
+        let dst_pt = 0x2330;
+        let words = |m: &mut GuestAddressSpace, at: u64, ns: &[u32]| {
+            for (i, n) in ns.iter().enumerate() {
+                m.write(at + i as u64 * 4, &n.to_le_bytes()).unwrap();
+            }
+        };
+        words(&mut m, pp, &[8, 5, 22, 1, 0, 0, 1]);
+        words(&mut m, pp + 40, &[1]);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::D3dCreateDevice,
+                &mut m,
+                &args(&[0, 0, 1, 0, 0, pp, out])
+            )
+            .unwrap(),
+            0
+        );
+        let device = read_u64(&m, out).unwrap();
+        assert_eq!(
+            f.dispatch(DEV_VTBL[18], &mut m, &args(&[device, 0, 0, 0, out]))
+                .unwrap(),
+            0
+        );
+        let back = read_u64(&m, out).unwrap();
+        // External backbuffer references are not invalidated out from under their owners.
+        assert_eq!(
+            f.dispatch(DEV_VTBL[16], &mut m, &args(&[device, pp]))
+                .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[18], &mut m, &args(&[device, 0, 0, 0, out]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(read_u64(&m, out).unwrap(), back);
+        let vt = d3d9_surface::VTABLE;
+        assert_eq!(f.dispatch(vt[2], &mut m, &args(&[back])).unwrap(), 1);
+        assert_eq!(f.dispatch(vt[12], &mut m, &args(&[back, out])).unwrap(), 0);
+        assert_eq!(read_i32(&m, out).unwrap(), 22);
+        assert_eq!(read_i32(&m, out + 8).unwrap(), 1);
+        assert_eq!(read_i32(&m, out + 24).unwrap(), 8);
+        let mut make = |w, h| {
+            assert_eq!(
+                f.dispatch(DEV_VTBL[36], &mut m, &args(&[device, w, h, 22, 2, out, 0]))
+                    .unwrap(),
+                0
+            );
+            read_u64(&m, out).unwrap()
+        };
+        let src = make(3, 2);
+        let readback = make(8, 5);
+        assert_eq!(
+            f.dispatch(vt[13], &mut m, &args(&[src, locked, 0, 0]))
+                .unwrap(),
+            0
+        );
+        let pitch = read_i32(&m, locked).unwrap() as u64;
+        let pixels = read_u64(&m, locked + 8).unwrap();
+        words(&mut m, pixels, &[0xff001122, 0xff003344, 0xff005566]);
+        words(
+            &mut m,
+            pixels + pitch,
+            &[0xff007788, 0xff0099aa, 0xff00bbcc],
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[30], &mut m, &args(&[device, src, 0, back, 0]))
+                .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(f.dispatch(vt[14], &mut m, &args(&[src])).unwrap(), 0);
+        assert_eq!(
+            f.dispatch(DEV_VTBL[43], &mut m, &args(&[device, 0, 0, 1, 0xff010203]))
+                .unwrap(),
+            0
+        );
+        words(&mut m, src_rect, &[1, 0, 3, 2]);
+        words(&mut m, dst_pt, &[4, 2]);
+        assert_eq!(
+            f.dispatch(
+                DEV_VTBL[30],
+                &mut m,
+                &args(&[device, src, src_rect, back, dst_pt])
+            )
+            .unwrap(),
+            0
+        );
+        words(&mut m, dst_pt, &[7, 4]);
+        assert_eq!(
+            f.dispatch(
+                DEV_VTBL[30],
+                &mut m,
+                &args(&[device, src, src_rect, back, dst_pt])
+            )
+            .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[32], &mut m, &args(&[device, back, readback]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(vt[13], &mut m, &args(&[readback, locked, 0, 0x10]))
+                .unwrap(),
+            0
+        );
+        let ptr = read_u64(&m, locked + 8).unwrap();
+        let stride = read_i32(&m, locked).unwrap() as u64;
+        assert_eq!(
+            f.dispatch(DEV_VTBL[17], &mut m, &args(&[device])).unwrap(),
+            0
+        );
+        for y in 0..5 {
+            for x in 0..8 {
+                let expected = match (x, y) {
+                    (4, 2) => 0xff003344,
+                    (5, 2) => 0xff005566,
+                    (4, 3) => 0xff0099aa,
+                    (5, 3) => 0xff00bbcc,
+                    _ => 0xff010203u32,
+                };
+                assert_eq!(
+                    read_i32(&m, ptr + y * stride + x * 4).unwrap() as u32,
+                    expected
+                );
+                #[cfg(not(feature = "gpu"))]
+                assert_eq!(
+                    &f.store.presenter.bgra
+                        [((y * 8 + x) * 4) as usize..((y * 8 + x) * 4 + 4) as usize],
+                    &expected.to_le_bytes()
+                );
+            }
+        }
+        assert_eq!(f.dispatch(vt[14], &mut m, &args(&[readback])).unwrap(), 0);
+        assert_eq!(f.dispatch(vt[2], &mut m, &args(&[back])).unwrap(), 0);
+        assert_eq!(
+            f.dispatch(DEV_VTBL[16], &mut m, &args(&[device, pp]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[2], &mut m, &args(&[device])).unwrap(),
+            2
+        );
+        for obj in [readback, src] {
+            assert_eq!(f.dispatch(vt[2], &mut m, &args(&[obj])).unwrap(), 0);
+        }
+        assert!(f.d3d_surfaces.is_empty() && f.d3d_devices.is_empty());
     }
 
     // spec: DEV-FRAME-15 DEV-FRAME-16

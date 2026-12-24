@@ -1,0 +1,307 @@
+//! Ordinary D3D9 system-memory uploads and color-buffer readback. Pixel storage
+//! and copies belong to the shared device store, not to the COM wrapper.
+use super::*;
+
+pub(super) struct Resource {
+    device: u64,
+    id: u32,
+    format: u32,
+    implicit: bool,
+    refs: u32,
+}
+
+pub(super) const VTABLE: &[FrontCall] = &[
+    FrontCall::SurfQuery,
+    FrontCall::SurfAddRef,
+    FrontCall::SurfRelease,
+    FrontCall::SurfGetDevice,
+    FrontCall::NotImplemented,
+    FrontCall::NotImplemented,
+    FrontCall::NotImplemented,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::SurfGetType,
+    FrontCall::NotImplemented,
+    FrontCall::SurfGetDesc,
+    FrontCall::SurfLockRect,
+    FrontCall::SurfUnlockRect,
+    FrontCall::NotImplemented,
+    FrontCall::NotImplemented,
+];
+
+impl Fronts {
+    pub(super) fn d3d_surface_call(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        use FrontCall::*;
+        match call {
+            DevGetBackBuffer | DevCreateOffscreen => self.surface_object(call, m, a),
+            DevUpdateSurface | DevReadback => self.copy_d3d_surface(call, m, a),
+            _ => {
+                let Some(resource) = self.d3d_surfaces.get_mut(&a[0]) else {
+                    return Ok(D3DERR_INVALIDCALL);
+                };
+                let id = resource.id;
+                let dev = resource.device;
+                match call {
+                    SurfQuery => {
+                        if a[1] == 0 || a[2] == 0 {
+                            return Ok(0x8000_4003);
+                        }
+                        let mut guid = [0; 16];
+                        m.read(a[1], &mut guid).map_err(|e| format!("{e:?}"))?;
+                        let known = matches!(
+                            guid,
+                            [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]
+                                | [
+                                    0x3a, 0xaf, 0xfb, 0x0c, 0xf6, 0x9f, 0x9a, 0x42, 0x99, 0xb3,
+                                    0xa2, 0x79, 0x6a, 0xf8, 0xb8, 0x9b
+                                ]
+                                | [
+                                    0x5d, 0xc0, 0xee, 0x05, 0x7d, 0x8f, 0x62, 0x43, 0xb9, 0x99,
+                                    0xd1, 0xba, 0xf3, 0x57, 0xc7, 0x04
+                                ]
+                        );
+                        write_u64(m, a[2], if known { a[0] } else { 0 })?;
+                        if !known {
+                            return Ok(0x8000_4002);
+                        }
+                        resource.refs = resource.refs.saturating_add(1);
+                        Ok(0)
+                    }
+                    SurfAddRef => {
+                        resource.refs = resource.refs.saturating_add(1);
+                        Ok(u64::from(resource.refs))
+                    }
+                    SurfRelease => {
+                        resource.refs -= 1;
+                        let refs = resource.refs;
+                        if refs == 0 {
+                            if resource.implicit {
+                                self.d3d_devices.get_mut(&dev).unwrap().backbuffer_object = None;
+                            } else {
+                                self.store.delete(id);
+                            }
+                            self.d3d_surfaces.remove(&a[0]);
+                            self.release_device(dev);
+                        }
+                        Ok(u64::from(refs))
+                    }
+                    SurfGetDevice => {
+                        if a[1] == 0 {
+                            return Ok(D3DERR_INVALIDCALL);
+                        }
+                        write_u64(m, a[1], dev)?;
+                        let d = self.d3d_devices.get_mut(&dev).unwrap();
+                        d.refs = d.refs.saturating_add(1);
+                        Ok(0)
+                    }
+                    SurfGetType => Ok(1), // D3DRTYPE_SURFACE
+                    SurfGetDesc => {
+                        if a[1] == 0 {
+                            return Ok(D3DERR_INVALIDCALL);
+                        }
+                        let s = &self.store[id];
+                        let fields = [
+                            resource.format,
+                            1,
+                            u32::from(resource.implicit),
+                            if resource.implicit { 0 } else { 2 },
+                            0,
+                            0,
+                            s.width,
+                            s.height,
+                        ];
+                        let mut out = [0; 32];
+                        for (slot, v) in out.chunks_exact_mut(4).zip(fields) {
+                            slot.copy_from_slice(&v.to_le_bytes());
+                        }
+                        m.write(a[1], &out).map_err(|e| format!("{e:?}"))?;
+                        Ok(0)
+                    }
+                    SurfLockRect => {
+                        // Implicit backbuffers in this subset are not lockable.
+                        if resource.implicit
+                            || a[1] == 0
+                            || a[3] & !(0x10 | 0x800 | 0x4000) != 0
+                            || self.store[id].locked.is_some()
+                        {
+                            return Ok(D3DERR_INVALIDCALL);
+                        }
+                        let Some(rect) = self.surface_region(m, id, a[2]) else {
+                            return Ok(D3DERR_INVALIDCALL);
+                        };
+                        let read = a[3] & 0x10 != 0;
+                        let access = if read { Access::Read } else { Access::Write };
+                        let surface =
+                            self.store
+                                .cpu_access(id, rect, access, &mut guest_memory(m))?;
+                        let mut out = [0; 16];
+                        out[0..4].copy_from_slice(&surface.pitch.to_le_bytes());
+                        out[8..16].copy_from_slice(&surface.row(rect.x, rect.y).to_le_bytes());
+                        m.write(a[1], &out).map_err(|e| format!("{e:?}"))?;
+                        self.store.get_mut(id).unwrap().locked = Some((rect, read));
+                        Ok(0)
+                    }
+                    SurfUnlockRect => {
+                        let s = self.store.get_mut(id).unwrap();
+                        let Some((_, readonly)) = s.locked.take() else {
+                            return Ok(D3DERR_INVALIDCALL);
+                        };
+                        if !readonly {
+                            s.version += 1;
+                        }
+                        Ok(0)
+                    }
+                    _ => Ok(0x8000_4001),
+                }
+            }
+        }
+    }
+
+    fn surface_object(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let implicit = call == FrontCall::DevGetBackBuffer;
+        let out = if implicit { a[4] } else { a[5] };
+        if out == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        write_u64(m, out, 0)?;
+        let (id, format) = if implicit {
+            if a[1..4] != [0, 0, 0] {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            let Some(id) = d.backbuffer else {
+                return Ok(D3DERR_DEVICELOST);
+            };
+            if let Some(obj) = d.backbuffer_object {
+                write_u64(m, out, obj)?;
+                let r = self.d3d_surfaces.get_mut(&obj).unwrap();
+                r.refs = r.refs.saturating_add(1);
+                return Ok(0);
+            }
+            (id, d.color_format)
+        } else {
+            let (w, h, format) = (a[1] as u32, a[2] as u32, a[3] as u32);
+            if !matches!(format, 21 | 22)
+                || a[4] as u32 != 2
+                || a[6] != 0
+                || adv_device::surface::size(w, h).is_err()
+            {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            let id = match self
+                .store
+                .create(w, h, false, PixelFormat::Bgra32, &mut guest_memory(m))
+            {
+                Ok(id) => id,
+                Err(e) if e == "surface arena exhausted" => return Ok(0x8876_017c),
+                Err(e) => return Err(e),
+            };
+            (id, format)
+        };
+        let result = self.create_object(m, 0xd350, VTABLE).and_then(|obj| {
+            write_u64(m, out, obj)?;
+            Ok(obj)
+        });
+        let obj = match result {
+            Ok(obj) => obj,
+            Err(e) => {
+                if !implicit {
+                    self.store.delete(id);
+                }
+                return Err(e);
+            }
+        };
+        self.d3d_surfaces.insert(
+            obj,
+            Resource {
+                device: a[0],
+                id,
+                format,
+                implicit,
+                refs: 1,
+            },
+        );
+        let d = self.d3d_devices.get_mut(&a[0]).unwrap();
+        if implicit {
+            d.backbuffer_object = Some(obj);
+        }
+        d.refs = d.refs.saturating_add(1);
+        Ok(0)
+    }
+
+    fn copy_d3d_surface(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let readback = call == FrontCall::DevReadback;
+        let dest = if readback { a[2] } else { a[3] };
+        let (Some(src), Some(dst)) = (self.d3d_surfaces.get(&a[1]), self.d3d_surfaces.get(&dest))
+        else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if src.device != a[0]
+            || dst.device != a[0]
+            || src.implicit != readback
+            || dst.implicit == readback
+            || src.format != dst.format
+            || self.store[src.id].locked.is_some()
+            || self.store[dst.id].locked.is_some()
+        {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let bounds = self.store[dst.id].rect();
+        let (sr, dr) = if readback {
+            let r = self.store[src.id].rect();
+            if r != bounds {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            (r, r)
+        } else {
+            let Some(r) = self.surface_region(m, src.id, a[2]) else {
+                return Ok(D3DERR_INVALIDCALL);
+            };
+            let (x, y) = if a[4] == 0 {
+                (0, 0)
+            } else {
+                let mut pt = [0; 8];
+                m.read(a[4], &mut pt).map_err(|e| format!("{e:?}"))?;
+                (
+                    u32::from_le_bytes(pt[..4].try_into().unwrap()),
+                    u32::from_le_bytes(pt[4..].try_into().unwrap()),
+                )
+            };
+            if x.checked_add(r.w).is_none_or(|n| n > bounds.w)
+                || y.checked_add(r.h).is_none_or(|n| n > bounds.h)
+            {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            (
+                r,
+                Rect {
+                    x,
+                    y,
+                    w: r.w,
+                    h: r.h,
+                },
+            )
+        };
+        self.store
+            .copy(src.id, sr, dst.id, dr, &mut guest_memory(m))?;
+        Ok(0)
+    }
+}

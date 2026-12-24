@@ -53,6 +53,11 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 **Rule**: A Win64 DirectDraw software Blt MUST copy the requested source region or fill the destination region with the supplied color. Unsupported effects MUST NOT replace the operation with a fixed color or report a successful copy. A subrectangle lock MUST expose its first pixel and row pitch, excluding Blt until Unlock.
 **Verification**: Test
 
+### DEV-FRAME-17 Win64 D3D9 software surface transfers
+
+**Rule**: A software device MUST copy matching 32-bit RGB system-surface pixels into its default backbuffer at the requested destination point. Readback MUST preserve the complete target without scaling or format conversion. Locked or incompatible surfaces MUST NOT produce a successful transfer.
+**Verification**: Test
+
 ### DEV-FRAME-6 Full-frame transitions
 
 **Rule**: Writable DirectDraw Unlock MUST damage its locked rectangle, while read-only Unlock MUST NOT publish. Unrestricted locks, palette changes, storage flips, and size/format changes MUST damage the whole surface. Video composition and removal MUST rebuild the full base before unchanged composition.
