@@ -251,6 +251,11 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 **Verification**: Test
 **Basis**: Wine dsound `dsound`, `ds3d` and `ds3d8` tests, which pass on Windows.
 
+### DEV-AUDIO-13 Win64 secondary PCM buffers
+
+**Rule**: A Win64 software PCM buffer MUST commit unlocked sample bytes to its own shared mixer ring and retain its rate and channel layout. Looping, stopping and seeking MUST operate on that same voice.
+**Verification**: Test
+
 ### DEV-AUDIO-5 Owned PCM timing
 
 **Rule**: Owned PCM clock conversion MUST use guest and device readings from the same synchronization point. Decode duration MUST NOT shift a continuous audio stream's presentation timestamps. Queue-depth metrics MUST measure total queued duration per stream.

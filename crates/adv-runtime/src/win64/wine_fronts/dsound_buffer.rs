@@ -1,0 +1,479 @@
+//! Window-session DirectSound secondary PCM buffers feed the shared device
+//! ring. Only committed sample bytes reach the mixer; no guest reference is
+//! retained by the audio callback.
+use super::*;
+use adv_device::{RingState, ring::RingConfig};
+use adv_sync::shared::SharedReadView;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+
+const INVALID: u64 = 0x8007_0057;
+const UNSUPPORTED: u64 = 0x8000_4001;
+const CONTROL_UNAVAILABLE: u64 = 0x8878_001e;
+const NOMEM: u64 = 0x8007_000e;
+
+struct Samples(Box<[AtomicU8]>);
+impl SharedReadView for Samples {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn load_u8(&self, i: usize) -> u8 {
+        self.0.get(i).map_or(0, |n| n.load(Ordering::Relaxed))
+    }
+}
+
+pub(super) struct Buffer {
+    refs: u32,
+    flags: u32,
+    len: u32,
+    channels: u16,
+    bits: u16,
+    rate: u32,
+    frequency: u32,
+    volume: i32,
+    pan: i32,
+    storage: u64,
+    samples: Arc<Samples>,
+    voice: Arc<RingState>,
+    generation: u64,
+    base: u32,
+    playing: bool,
+    looping: bool,
+    locks: Vec<(u32, u32)>,
+}
+impl Buffer {
+    fn align(&self) -> u32 {
+        u32::from(self.channels) * u32::from(self.bits) / 8
+    }
+    fn cursors(&self, now: u64) -> (u32, u32) {
+        if !self.playing {
+            (self.base, self.base)
+        } else if self.voice.ended(now, self.generation) == Some(true) {
+            (0, 0)
+        } else {
+            self.voice
+                .cursors(now, self.generation)
+                .unwrap_or((self.base, self.base))
+        }
+    }
+}
+
+fn put32(m: &mut GuestAddressSpace, p: u64, x: u32) -> Result<(), String> {
+    m.write(p, &x.to_le_bytes()).map_err(|e| format!("{e:?}"))
+}
+fn gain(value: i32) -> f32 {
+    if value <= -10000 {
+        0.
+    } else {
+        10f32.powf(value as f32 / 2000.)
+    }
+}
+
+impl Fronts {
+    pub(super) fn create_sound_buffer(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        if a[2] == 0 {
+            return Ok(INVALID);
+        }
+        write_u64(m, a[2], 0)?;
+        if a[1] == 0 || a[3] != 0 {
+            return Ok(INVALID);
+        }
+        let mut d = [0; 24];
+        m.read(a[1], &mut d).map_err(|e| format!("{e:?}"))?;
+        let dw = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let flags = dw(4);
+        let len = dw(8);
+        if !matches!(dw(0), 24 | 40) || dw(12) != 0 || !(1..=0x0fff_ffff).contains(&len) {
+            return Ok(INVALID);
+        }
+        if flags & !(2 | 8 | 0xe0 | 0x10000) != 0 {
+            return Ok(UNSUPPORTED);
+        }
+        let fmt = u64::from_le_bytes(d[16..24].try_into().unwrap());
+        if fmt == 0 {
+            return Ok(INVALID);
+        }
+        let mut f = [0; 16];
+        m.read(fmt, &mut f).map_err(|e| format!("{e:?}"))?;
+        let word = |i: usize| u16::from_le_bytes(f[i..i + 2].try_into().unwrap());
+        let rate = u32::from_le_bytes(f[4..8].try_into().unwrap());
+        let channels = word(2);
+        let bits = word(14);
+        if word(0) != 1 || !matches!(bits, 8 | 16) || !matches!(channels, 1 | 2) {
+            return Ok(UNSUPPORTED);
+        }
+        let align = channels * (bits / 8);
+        let avg = u32::from_le_bytes(f[8..12].try_into().unwrap());
+        if !(100..=200000).contains(&rate) || word(12) != align || avg != rate * u32::from(align) {
+            return Ok(INVALID);
+        }
+        let len = len.next_multiple_of(u32::from(align));
+        let storage = match self.store.alloc(len, &mut guest_memory(m)) {
+            Ok(p) => p,
+            Err(e) if e == "surface arena exhausted" => return Ok(NOMEM),
+            Err(e) => return Err(e),
+        };
+        let silence = if bits == 8 { 128 } else { 0 };
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(len as usize).is_err() {
+            self.store.release(storage, len);
+            return Ok(NOMEM);
+        }
+        bytes.resize_with(len as usize, || AtomicU8::new(silence));
+        let samples = Arc::new(Samples(bytes.into_boxed_slice()));
+        let prepare = (|| -> Result<(u64, Arc<RingState>), String> {
+            let blank = [silence; 4096];
+            let mut off = 0;
+            while off < len {
+                let n = (len - off).min(blank.len() as u32);
+                m.write(storage + u64::from(off), &blank[..n as usize])
+                    .map_err(|e| format!("{e:?}"))?;
+                off += n;
+            }
+            let obj = self.create_object(m, 0xd5b0, DSBUF_VTBL)?;
+            let voice = self.audio_out.add_ring(
+                obj,
+                RingConfig {
+                    view: samples.clone(),
+                    bytes: len,
+                    channels,
+                    bits,
+                    float: false,
+                    frequency: rate,
+                    output_rate: self.audio_out.output_rate(),
+                    notifications: Vec::new(),
+                },
+            )?;
+            Ok((obj, voice))
+        })();
+        let (obj, voice) = match prepare {
+            Ok(v) => v,
+            Err(e) => {
+                self.store.release(storage, len);
+                return Err(e);
+            }
+        };
+        if let Err(e) = write_u64(m, a[2], obj) {
+            self.audio_out.remove_pcm(obj);
+            self.store.release(storage, len);
+            return Err(e);
+        }
+        self.sound_buffers.insert(
+            obj,
+            Buffer {
+                refs: 1,
+                flags,
+                len,
+                channels,
+                bits,
+                rate,
+                frequency: rate,
+                volume: 0,
+                pan: 0,
+                storage,
+                samples,
+                voice,
+                generation: 0,
+                base: 0,
+                playing: false,
+                looping: false,
+                locks: vec![],
+            },
+        );
+        Ok(0)
+    }
+
+    pub(super) fn sound_buffer_call(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        use FrontCall::*;
+        let id = a[0];
+        let Some(b) = self.sound_buffers.get_mut(&id) else {
+            return Ok(INVALID);
+        };
+        let now = self
+            .audio_out
+            .playback_clock()
+            .now_us(self.audio_out.device_time_us());
+        if b.playing && !b.looping && b.voice.ended(now, b.generation) == Some(true) {
+            b.playing = false;
+            b.base = 0;
+        }
+        match call {
+            DsBufQuery => {
+                if a[1] == 0 || a[2] == 0 {
+                    return Ok(0x8000_4003);
+                }
+                let mut iid = [0; 16];
+                m.read(a[1], &mut iid).map_err(|e| format!("{e:?}"))?;
+                let ok = matches!(
+                    iid,
+                    [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]
+                        | [
+                            0x85, 0xfa, 0x9a, 0x27, 0x81, 0x49, 0xce, 0x11, 0xa5, 0x21, 0, 0x20,
+                            0xaf, 0x0b, 0xe5, 0x60
+                        ]
+                );
+                write_u64(m, a[2], if ok { id } else { 0 })?;
+                if !ok {
+                    return Ok(0x8000_4002);
+                }
+                b.refs = b.refs.saturating_add(1);
+                Ok(0)
+            }
+            DsBufAddRef => {
+                b.refs = b.refs.saturating_add(1);
+                Ok(u64::from(b.refs))
+            }
+            DsBufRelease => {
+                b.refs -= 1;
+                let refs = b.refs;
+                if refs == 0 {
+                    self.audio_out.remove_pcm(id);
+                    self.store.release(b.storage, b.len);
+                    self.sound_buffers.remove(&id);
+                }
+                Ok(u64::from(refs))
+            }
+            DsBufLock => {
+                if a[3] == 0 {
+                    return Ok(INVALID);
+                }
+                write_u64(m, a[3], 0)?;
+                if a[4] == 0 {
+                    return Ok(INVALID);
+                }
+                put32(m, a[4], 0)?;
+                if a[5] != 0 {
+                    write_u64(m, a[5], 0)?;
+                }
+                if a[6] != 0 {
+                    put32(m, a[6], 0)?;
+                }
+                let flags = a[7] as u32;
+                if flags & !3 != 0 {
+                    return Ok(INVALID);
+                }
+                let offset = if flags & 1 != 0 {
+                    b.cursors(now).1
+                } else {
+                    a[1] as u32
+                };
+                let len = if flags & 2 != 0 { b.len } else { a[2] as u32 };
+                if offset >= b.len || len == 0 || len > b.len {
+                    return Ok(INVALID);
+                }
+                let first = len.min(b.len - offset);
+                let second = len - first;
+                let pieces = [(offset, first), (0, second)];
+                if pieces
+                    .iter()
+                    .any(|&(x, w)| w != 0 && b.locks.iter().any(|&(y, h)| x < y + h && y < x + w))
+                {
+                    return Ok(INVALID);
+                }
+                write_u64(m, a[3], b.storage + u64::from(offset))?;
+                put32(m, a[4], first)?;
+                if a[5] != 0 {
+                    write_u64(m, a[5], if second != 0 { b.storage } else { 0 })?;
+                }
+                if a[6] != 0 {
+                    put32(m, a[6], second)?;
+                }
+                b.locks
+                    .extend(pieces.into_iter().filter(|&(_, len)| len != 0));
+                self.audio_out.written(id, offset, len);
+                Ok(0)
+            }
+            DsBufUnlock => {
+                for (address, size) in [(a[1], a[2] as u32), (a[3], a[4] as u32)] {
+                    if address == 0 {
+                        continue;
+                    }
+                    let Some(ix) = b
+                        .locks
+                        .iter()
+                        .position(|(at, _)| address == b.storage + u64::from(*at))
+                    else {
+                        return Ok(INVALID);
+                    };
+                    let (at, locked) = b.locks[ix];
+                    let n = size.min(locked);
+                    let mut chunk = [0u8; 4096];
+                    let mut done = 0;
+                    while done < n {
+                        let count = (n - done).min(chunk.len() as u32);
+                        let start = (at + done) as usize;
+                        m.read(b.storage + start as u64, &mut chunk[..count as usize])
+                            .map_err(|e| format!("{e:?}"))?;
+                        for (dst, byte) in b.samples.0[start..start + count as usize]
+                            .iter()
+                            .zip(&chunk)
+                        {
+                            dst.store(*byte, Ordering::Relaxed);
+                        }
+                        done += count;
+                    }
+                    if n != 0 {
+                        self.audio_out.committed(id, at, n);
+                    }
+                    b.locks.swap_remove(ix);
+                }
+                Ok(0)
+            }
+            DsBufPlay => {
+                if a[1] != 0 || a[2] != 0 || a[3] & !1 != 0 {
+                    return Ok(INVALID);
+                }
+                let start = !b.playing;
+                if start {
+                    b.generation += 1;
+                }
+                b.looping = a[3] & 1 != 0;
+                b.playing = true;
+                self.audio_out
+                    .play_ring_at(id, b.looping, b.generation, start.then_some(b.base));
+                Ok(0)
+            }
+            DsBufStop => {
+                b.base = b.cursors(now).0;
+                b.playing = false;
+                b.looping = false;
+                self.audio_out.stop_ring_generation(id, b.generation);
+                Ok(0)
+            }
+            DsBufStatus => {
+                if a[1] == 0 {
+                    return Ok(INVALID);
+                }
+                put32(
+                    m,
+                    a[1],
+                    u32::from(b.playing) | (u32::from(b.playing && b.looping) * 4),
+                )?;
+                Ok(0)
+            }
+            DsBufPosition => {
+                if a[1] == 0 && a[2] == 0 {
+                    return Ok(INVALID);
+                }
+                let (p, w) = b.cursors(now);
+                if a[1] != 0 {
+                    put32(m, a[1], p)?;
+                }
+                if a[2] != 0 {
+                    put32(m, a[2], w)?;
+                }
+                Ok(0)
+            }
+            DsBufSeek => {
+                let n = a[1] as u32;
+                if n >= b.len {
+                    return Ok(INVALID);
+                }
+                b.base = n / b.align() * b.align();
+                b.generation += 1;
+                self.audio_out.seek_ring(id, b.base, b.generation);
+                Ok(0)
+            }
+            DsBufCaps => {
+                if a[1] == 0 || read_i32(m, a[1])? != 20 {
+                    return Ok(INVALID);
+                }
+                let words = [20, b.flags | 8, b.len, 0, 0];
+                for (i, x) in words.iter().enumerate() {
+                    put32(m, a[1] + i as u64 * 4, *x)?;
+                }
+                Ok(0)
+            }
+            DsBufFormat => {
+                if a[1] == 0 && a[3] == 0 {
+                    return Ok(INVALID);
+                }
+                let mut f = [0u8; 18];
+                f[0..2].copy_from_slice(&1u16.to_le_bytes());
+                f[2..4].copy_from_slice(&b.channels.to_le_bytes());
+                f[4..8].copy_from_slice(&b.rate.to_le_bytes());
+                f[8..12].copy_from_slice(&(b.rate * b.align()).to_le_bytes());
+                f[12..14].copy_from_slice(&(b.align() as u16).to_le_bytes());
+                f[14..16].copy_from_slice(&b.bits.to_le_bytes());
+                if a[3] != 0 {
+                    put32(m, a[3], 18)?;
+                }
+                if a[1] != 0 {
+                    if (a[2] as u32) < 18 {
+                        return Ok(INVALID);
+                    }
+                    m.write(a[1], &f).map_err(|e| format!("{e:?}"))?;
+                }
+                Ok(0)
+            }
+            DsBufGetFrequency | DsBufGetPan | DsBufGetVolume | DsBufFrequency | DsBufPan
+            | DsBufVolume => {
+                let cap = match call {
+                    DsBufFrequency | DsBufGetFrequency => 0x20,
+                    DsBufPan | DsBufGetPan => 0x40,
+                    _ => 0x80,
+                };
+                if call != DsBufGetFrequency && b.flags & cap == 0 {
+                    return Ok(CONTROL_UNAVAILABLE);
+                }
+                let raw = a[1] as u32;
+                let signed = raw as i32;
+                match call {
+                    DsBufGetFrequency | DsBufGetPan | DsBufGetVolume => {
+                        if a[1] == 0 {
+                            return Ok(INVALID);
+                        }
+                        put32(
+                            m,
+                            a[1],
+                            match call {
+                                DsBufGetFrequency => b.frequency,
+                                DsBufGetPan => b.pan as u32,
+                                _ => b.volume as u32,
+                            },
+                        )?;
+                    }
+                    DsBufFrequency => {
+                        let hz = if raw == 0 { b.rate } else { raw };
+                        if !(100..=200000).contains(&hz) {
+                            return Ok(INVALID);
+                        }
+                        self.audio_out.set_frequency(id, hz)?;
+                        b.frequency = hz;
+                    }
+                    _ => {
+                        if call == DsBufVolume {
+                            if !(-10000..=0).contains(&signed) {
+                                return Ok(INVALID);
+                            }
+                            b.volume = signed;
+                        } else {
+                            if !(-10000..=10000).contains(&signed) {
+                                return Ok(INVALID);
+                            }
+                            b.pan = signed;
+                        }
+                        let vol = gain(b.volume);
+                        self.audio_out.set_stereo_gain(
+                            id,
+                            [vol * gain(-b.pan.max(0)), vol * gain(b.pan.min(0))],
+                        );
+                    }
+                }
+                Ok(0)
+            }
+            _ => Ok(UNSUPPORTED),
+        }
+    }
+}

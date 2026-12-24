@@ -4,11 +4,11 @@
 //! the shared `adv-device` store. They do not add a second device stack.
 
 mod d3d9_surface;
+mod dsound_buffer;
 
 use super::surface::guest_memory;
 use adv_cpu::amd64::GuestAddressSpace;
 use adv_device::AudioControl;
-use adv_device::mixer::PcmBlock;
 use adv_device::surface::{
     Access, Blt, BltError, BltFailure, BltSurface, MemoryClass, PixelFormat, Rect, Snapshot,
     SurfaceStore,
@@ -96,6 +96,18 @@ pub enum FrontCall {
     DsBufQuery,
     DsBufAddRef,
     DsBufRelease,
+    DsBufCaps,
+    DsBufPosition,
+    DsBufFormat,
+    DsBufStatus,
+    DsBufSeek,
+    DsBufStop,
+    DsBufGetVolume,
+    DsBufGetPan,
+    DsBufGetFrequency,
+    DsBufVolume,
+    DsBufPan,
+    DsBufFrequency,
     DsBufLock,
     DsBufUnlock,
     DsBufPlay,
@@ -183,6 +195,18 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DsBufQuery,
     FrontCall::DsBufAddRef,
     FrontCall::DsBufRelease,
+    FrontCall::DsBufCaps,
+    FrontCall::DsBufPosition,
+    FrontCall::DsBufFormat,
+    FrontCall::DsBufStatus,
+    FrontCall::DsBufSeek,
+    FrontCall::DsBufStop,
+    FrontCall::DsBufGetVolume,
+    FrontCall::DsBufGetPan,
+    FrontCall::DsBufGetFrequency,
+    FrontCall::DsBufVolume,
+    FrontCall::DsBufPan,
+    FrontCall::DsBufFrequency,
     FrontCall::DsBufLock,
     FrontCall::DsBufUnlock,
     FrontCall::DsBufPlay,
@@ -212,7 +236,7 @@ pub struct Fronts {
     posted: VecDeque<PostedMessage>,
     message_clock: Instant,
     process_dpi_context: Option<u32>,
-    audio: Vec<u8>,
+    sound_buffers: HashMap<u64, dsound_buffer::Buffer>,
     last_graph: u64,
     presented: u64,
     thunks: HashMap<FrontCall, u64>,
@@ -310,7 +334,7 @@ impl Fronts {
             posted: VecDeque::new(),
             message_clock: Instant::now(),
             process_dpi_context: None,
-            audio: Vec::new(),
+            sound_buffers: HashMap::new(),
             last_graph: 0,
             presented: 0,
             thunks,
@@ -597,19 +621,16 @@ impl Fronts {
             | FrontCall::DdSurfaceQuery
             | FrontCall::D3dQuery
             | FrontCall::DsQuery
-            | FrontCall::DsBufQuery
             | FrontCall::GraphQuery => self.query(memory, args),
             FrontCall::DdAddRef
             | FrontCall::DdSurfaceAddRef
             | FrontCall::D3dAddRef
             | FrontCall::DsAddRef
-            | FrontCall::DsBufAddRef
             | FrontCall::GraphAddRef => Ok(2),
             FrontCall::DdRelease
             | FrontCall::DdSurfaceRelease
             | FrontCall::D3dRelease
             | FrontCall::DsRelease
-            | FrontCall::DsBufRelease
             | FrontCall::GraphRelease => Ok(1),
             FrontCall::DdSetCooperative => Ok(0),
             FrontCall::DdCreateSurface => self.dd_create_surface(memory, args),
@@ -673,16 +694,25 @@ impl Fronts {
             }
             FrontCall::NotImplemented => Ok(0x8000_4001),
             FrontCall::DevPresent => self.dev_present(memory, args),
-            FrontCall::DsCreateBuffer => {
-                let buffer = self.create_object(memory, 0xd5b0, DSBUF_VTBL)?;
-                if args[2] != 0 {
-                    write_u64(memory, args[2], buffer)?;
-                }
-                Ok(0)
-            }
-            FrontCall::DsBufLock => self.ds_lock(memory, args),
-            FrontCall::DsBufUnlock => Ok(0),
-            FrontCall::DsBufPlay => self.ds_play(),
+            FrontCall::DsCreateBuffer => self.create_sound_buffer(memory, args),
+            FrontCall::DsBufQuery
+            | FrontCall::DsBufAddRef
+            | FrontCall::DsBufRelease
+            | FrontCall::DsBufLock
+            | FrontCall::DsBufUnlock
+            | FrontCall::DsBufPlay
+            | FrontCall::DsBufCaps
+            | FrontCall::DsBufPosition
+            | FrontCall::DsBufFormat
+            | FrontCall::DsBufStatus
+            | FrontCall::DsBufSeek
+            | FrontCall::DsBufStop
+            | FrontCall::DsBufGetVolume
+            | FrontCall::DsBufGetPan
+            | FrontCall::DsBufGetFrequency
+            | FrontCall::DsBufVolume
+            | FrontCall::DsBufPan
+            | FrontCall::DsBufFrequency => self.sound_buffer_call(call, memory, args),
             FrontCall::GraphRenderFile => Ok(0),
             FrontCall::ReturnZero => Ok(0),
         }
@@ -1369,40 +1399,6 @@ impl Fronts {
         Ok(0)
     }
 
-    fn ds_lock(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
-        self.audio.resize(4096, 0);
-        let buffer = self.page_handle() | 0x7f10_0000_0000;
-        map_write(memory, buffer, PAGE)?;
-        memory
-            .write(buffer, &self.audio[..(PAGE as usize).min(self.audio.len())])
-            .map_err(|error| format!("{error:?}"))?;
-        if args[3] != 0 {
-            write_u64(memory, args[3], buffer)?;
-        }
-        if args[4] != 0 {
-            memory
-                .write(args[4], &(PAGE as u32).to_le_bytes())
-                .map_err(|error| format!("{error:?}"))?;
-        }
-        Ok(0)
-    }
-
-    fn ds_play(&mut self) -> Result<u64, String> {
-        let samples: Vec<f32> = self
-            .audio
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
-            .collect();
-        let _ = self.audio_out.push_pcm(PcmBlock {
-            stream_id: 1,
-            guest_pts_us: 0,
-            sample_rate: 22050,
-            channels: 1,
-            samples,
-        });
-        Ok(0)
-    }
-
     fn create_graph(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -1555,22 +1551,22 @@ const DSBUF_VTBL: &[FrontCall] = &[
     FrontCall::DsBufQuery,
     FrontCall::DsBufAddRef,
     FrontCall::DsBufRelease,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::DsBufCaps,
+    FrontCall::DsBufPosition,
+    FrontCall::DsBufFormat,
+    FrontCall::DsBufGetVolume,
+    FrontCall::DsBufGetPan,
+    FrontCall::DsBufGetFrequency,
+    FrontCall::DsBufStatus,
+    FrontCall::NotImplemented,
     FrontCall::DsBufLock,
     FrontCall::DsBufPlay,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::DsBufSeek,
+    FrontCall::NotImplemented,
+    FrontCall::DsBufVolume,
+    FrontCall::DsBufPan,
+    FrontCall::DsBufFrequency,
+    FrontCall::DsBufStop,
     FrontCall::DsBufUnlock,
 ];
 const GRAPH_VTBL: &[FrontCall] = &[
@@ -2160,6 +2156,156 @@ mod tests {
         assert_eq!(f.store[id].version, before + 1);
     }
 
+    // spec: DEV-AUDIO-1 DEV-AUDIO-11 DEV-AUDIO-12 DEV-AUDIO-13
+    #[test]
+    fn win64_directsound_commits_locked_stereo_samples_to_the_shared_mixer() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        // Pull numeric frames from the ordinary device reader, not physical audio.
+        f.audio_out = AudioControl::new(false);
+        let desc = 0x2100;
+        let fmt = 0x2140;
+        let out = 0x2180;
+        for (i, n) in [40u32, 0xe0, 1024, 0].into_iter().enumerate() {
+            m.write(desc + i as u64 * 4, &n.to_le_bytes()).unwrap();
+        }
+        write_u64(&mut m, desc + 16, fmt).unwrap();
+        m.write(
+            fmt,
+            &[
+                1, 0, 2, 0, 0x44, 0xac, 0, 0, 0x10, 0xb1, 2, 0, 4, 0, 16, 0, 0, 0,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            f.dispatch(DS_VTBL[3], &mut m, &args(&[0, desc, out, 0]))
+                .unwrap(),
+            0
+        );
+        let id = read_u64(&m, out).unwrap();
+        let (p, n, q, k) = (0x2200, 0x2210, 0x2220, 0x2230);
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[11], &mut m, &args(&[id, 0, 0, p, n, q, k, 2]))
+                .unwrap(),
+            0
+        );
+        let data = read_u64(&m, p).unwrap();
+        let bytes = read_i32(&m, n).unwrap();
+        assert!(data > u32::MAX.into());
+        assert_eq!(bytes, 1024);
+        assert_eq!(read_u64(&m, q).unwrap(), 0);
+        let mut pcm = [0u8; 1024];
+        for frame in pcm.chunks_exact_mut(4) {
+            frame[..2].copy_from_slice(&8192i16.to_le_bytes());
+            frame[2..].copy_from_slice(&(-16384i16).to_le_bytes());
+        }
+        m.write(data, &pcm).unwrap();
+        assert_ne!(
+            f.dispatch(DSBUF_VTBL[11], &mut m, &args(&[id, 0, 4, p, n, q, k, 0]))
+                .unwrap(),
+            0
+        );
+        assert_ne!(
+            f.dispatch(DSBUF_VTBL[19], &mut m, &args(&[id, data + 4, 1024, 0, 0]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[19], &mut m, &args(&[id, data, 1024, 0, 0]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(read_u64(&m, p).unwrap(), 0);
+        assert_eq!(read_i32(&m, n).unwrap(), 0);
+        // The ring wraps in two correctly sized pieces, never two independent buffers.
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[11], &mut m, &args(&[id, 1020, 8, p, n, q, k, 0]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            (
+                read_u64(&m, p).unwrap(),
+                read_i32(&m, n).unwrap(),
+                read_u64(&m, q).unwrap(),
+                read_i32(&m, k).unwrap()
+            ),
+            (data + 1020, 4, data, 4)
+        );
+        assert_eq!(
+            f.dispatch(
+                DSBUF_VTBL[19],
+                &mut m,
+                &args(&[id, data + 1020, 4, data, 4])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[12], &mut m, &args(&[id, 0, 0, 1]))
+                .unwrap(),
+            0
+        );
+        let mut reader = f.audio_out.stream().device_reader(44100, 2).unwrap();
+        let mut samples = vec![0.0; 1024];
+        reader.read(&mut samples, 0);
+        assert!(
+            samples
+                .chunks_exact(2)
+                .any(|frame| frame[0] > 0.05 && frame[1] < -0.1),
+            "committed stereo channel values must reach the device reader"
+        );
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[9], &mut m, &args(&[id, out]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(read_i32(&m, out).unwrap() & 5, 5);
+        for (set, get, value) in [
+            (15, 6, (-300i32) as u32),
+            (16, 7, 1250u32),
+            (17, 8, 22050u32),
+        ] {
+            assert_eq!(
+                f.dispatch(DSBUF_VTBL[set], &mut m, &args(&[id, u64::from(value)]))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                f.dispatch(DSBUF_VTBL[get], &mut m, &args(&[id, out]))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(read_i32(&m, out).unwrap() as u32, value);
+        }
+        assert_eq!(f.dispatch(DSBUF_VTBL[18], &mut m, &args(&[id])).unwrap(), 0);
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[13], &mut m, &args(&[id, 13]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[4], &mut m, &args(&[id, n, k]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            (read_i32(&m, n).unwrap(), read_i32(&m, k).unwrap()),
+            (12, 12)
+        );
+        assert_eq!(f.dispatch(DSBUF_VTBL[2], &mut m, &args(&[id])).unwrap(), 0);
+        assert!(f.sound_buffers.is_empty());
+    }
+
     // spec: DEV-FRAME-17
     #[test]
     fn win64_d3d9_uploads_a_source_region_to_the_presented_frame() {
@@ -2510,16 +2656,12 @@ mod tests {
         fronts
             .dispatch(FrontCall::DsCreate, &mut memory, &args(&[0, 0x2300, 0]))
             .unwrap();
-        fronts
-            .dispatch(
-                FrontCall::DsBufLock,
-                &mut memory,
-                &args(&[0, 0, 0, 0x2310, 0x2318]),
-            )
-            .unwrap();
-        fronts
-            .dispatch(FrontCall::DsBufPlay, &mut memory, &args(&[]))
-            .unwrap();
+        assert_ne!(
+            fronts
+                .dispatch(FrontCall::DsBufPlay, &mut memory, &args(&[0]))
+                .unwrap(),
+            0
+        );
 
         fronts
             .dispatch(
