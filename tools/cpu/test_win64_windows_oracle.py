@@ -42,17 +42,20 @@ class FrozenTable(unittest.TestCase):
         self.assertTrue(flags.interpreter)
         self.assertTrue(flags.jit)
 
-    def test_gcc_calculation_images_run_on_the_interpreter(self):
+    def test_import_bearing_images_run_on_the_interpreter_and_jit(self):
         expected = {
+            "abi/win64_integer_abi.exe": 0,
+            "abi/win64_integer_abi-mismatch.exe": 73,
             "abi/win64_score_sum.exe": 76,
             "abi/win64_weighted_score.exe": 18,
             "abi/win64_clip_coordinates.exe": 13,
+            "imports/win64_imports.exe": 47,
         }
         for path, windows_exit in expected.items():
             image = oracle.FIXTURE_BY_PATH[path]
             self.assertEqual(image.windows_exit, windows_exit)
             self.assertTrue(image.interpreter)
-            self.assertFalse(image.jit)
+            self.assertTrue(image.jit)
         clang = oracle.FIXTURE_BY_PATH["compiler/win64_score_sum.exe"]
         self.assertTrue(clang.interpreter)
         self.assertTrue(clang.jit)

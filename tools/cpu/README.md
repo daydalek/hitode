@@ -253,4 +253,6 @@ hashes. That rebuild needs the same MinGW-w64 `kernel32` import library as
 the import probe. `--output-dir` is resolved from the caller's working
 directory. `--fixtures` checks a transferred directory. The import pair is
 included: `win64_imports.exe` ends with `ExitProcess` and must sit beside
-`hitodelink.dll`. This optional check does not run in CI.
+`hitodelink.dll`. The interpreter and JIT both compare that pair, and the
+other import-bearing frozen images, with the frozen Windows exits. This
+optional check does not run in CI.
