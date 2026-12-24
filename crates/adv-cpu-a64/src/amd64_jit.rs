@@ -1,6 +1,6 @@
 //! Bounded native steps for the separate AMD64 scalar state.
 use adv_cpu_core::{
-    amd64::{ScalarState, ScalarStepError, check_target},
+    amd64::{ScalarState, ScalarStepError, apply_popf, check_target},
     virtual_memory::host_page_size,
 };
 
@@ -215,6 +215,14 @@ enum QwordReadResume {
     Scas {
         step: StringStep,
         delta: u64,
+    },
+    Lods {
+        step: StringStep,
+        delta: u64,
+    },
+    PopFlags {
+        next_rip: u64,
+        next_sp: u64,
     },
     Xadd {
         reg: usize,
@@ -528,6 +536,23 @@ impl PendingRead {
                 let mut resume = string_resume(state, step, delta, Some(flags));
                 resume.rsi = None;
                 resume.commit(state);
+            }
+            QwordReadResume::Lods { step, delta } => {
+                let width = usize::from(step.width);
+                state.regs[0] = match width {
+                    1 => (state.regs[0] & !0xff) | (value & 0xff),
+                    2 => (state.regs[0] & !0xffff) | (value & 0xffff),
+                    4 => value & 0xffff_ffff,
+                    _ => value,
+                };
+                let mut resume = string_resume(state, step, delta, None);
+                resume.rdi = None;
+                resume.commit(state);
+            }
+            QwordReadResume::PopFlags { next_rip, next_sp } => {
+                state.rflags = apply_popf(state.rflags, value, 8);
+                state.regs[RSP] = next_sp;
+                state.rip = next_rip;
             }
         }
         Ok(ReadFollow::Done)
@@ -859,6 +884,46 @@ impl RegisterJit {
                     .map_err(|error| format!("{error:?}"))?;
                 return Ok(StepOutcome::Native);
             }
+            Some(DecodedStep::Scalar) => {
+                // spec: A64-ISA-33
+                state
+                    .step_scalar(bytes)
+                    .map_err(|error| format!("{error:?}"))?;
+                return Ok(StepOutcome::Native);
+            }
+            Some(DecodedStep::PushFlags { next_rip }) if allow_memory => {
+                // spec: A64-ISA-28
+                let entry = self.add_entry(0)?;
+                let sp = self.call_leaf(entry, state.regs[RSP], (-8i64) as u64);
+                return Ok(StepOutcome::CheckedWrite(PendingWrite {
+                    address: sp,
+                    value: state.rflags | 2,
+                    width: 8,
+                    resume: QwordResume {
+                        rip: next_rip,
+                        rsp: Some(sp),
+                        rflags: None,
+                        reg: None,
+                        rbp: None,
+                        rsi: None,
+                        rdi: None,
+                        rcx: None,
+                        keep_rip: false,
+                        rdx: None,
+                    },
+                }));
+            }
+            Some(DecodedStep::PopFlags { next_rip }) if allow_memory => {
+                // spec: A64-ISA-28
+                let entry = self.add_entry(0)?;
+                let sp = state.regs[RSP];
+                let next_sp = self.call_leaf(entry, sp, 8);
+                return Ok(StepOutcome::CheckedRead(PendingRead {
+                    address: sp,
+                    width: 8,
+                    resume: QwordReadResume::PopFlags { next_rip, next_sp },
+                }));
+            }
             Some(
                 DecodedStep::Memory(_)
                 | DecodedStep::StackQword { .. }
@@ -867,7 +932,9 @@ impl RegisterJit {
                 | DecodedStep::Leave { .. }
                 | DecodedStep::PushImmediate { .. }
                 | DecodedStep::Return { .. }
-                | DecodedStep::String(_),
+                | DecodedStep::String(_)
+                | DecodedStep::PushFlags { .. }
+                | DecodedStep::PopFlags { .. },
             )
             | None => return Ok(StepOutcome::Declined),
         };
@@ -1143,7 +1210,10 @@ impl RegisterJit {
         } else {
             width as u64
         };
-        let source = matches!(step.kind, StringKind::Movs | StringKind::Cmps);
+        let source = matches!(
+            step.kind,
+            StringKind::Movs | StringKind::Cmps | StringKind::Lods
+        );
         if source && step.gs && state.gs_base == 0 {
             return Ok(StepOutcome::Declined);
         }
@@ -1163,7 +1233,7 @@ impl RegisterJit {
                 width,
                 resume: QwordReadResume::Scas { step, delta },
             })),
-            StringKind::Movs | StringKind::Cmps => {
+            StringKind::Movs | StringKind::Cmps | StringKind::Lods => {
                 let mut address = state.regs[6];
                 if step.gs {
                     let entry = self.add_entry(0)?;
@@ -1175,6 +1245,8 @@ impl RegisterJit {
                         dest: state.regs[7],
                         delta,
                     }
+                } else if matches!(step.kind, StringKind::Lods) {
+                    QwordReadResume::Lods { step, delta }
                 } else {
                     QwordReadResume::CmpsSource {
                         step,
@@ -2250,10 +2322,15 @@ fn string_resume(
     flags: Option<u64>,
 ) -> QwordResume {
     let mut resume = QwordResume::plain(step.next_rip);
-    if matches!(step.kind, StringKind::Movs | StringKind::Cmps) {
+    if matches!(
+        step.kind,
+        StringKind::Movs | StringKind::Cmps | StringKind::Lods
+    ) {
         resume.rsi = Some(state.regs[6].wrapping_add(delta));
     }
-    resume.rdi = Some(state.regs[7].wrapping_add(delta));
+    if !matches!(step.kind, StringKind::Lods) {
+        resume.rdi = Some(state.regs[7].wrapping_add(delta));
+    }
     resume.rflags = flags;
     if step.repeat != StringRepeat::Once {
         let remaining = state.regs[1].wrapping_sub(1);
@@ -5190,6 +5267,8 @@ mod tests {
             &[0xc1, 0xf8, 4],                            // sar eax, 4
             &[0x48, 0xc1, 0xc0, 7],                      // rol rax, 7
             &[0xd3, 0xc8],                               // ror eax, cl
+            &[0xd1, 0xd0],                               // rcl eax, 1
+            &[0x0f, 0xa4, 0xc8, 0x04],                   // shld eax, ecx, 4
             &[0x48, 0xc1, 0xe0, 32],                     // shl rax, 32
             &[0xc1, 0xe0, 32],                           // shl eax, 32 masks to 0
             &[0x0f, 0xb6, 0xc1],                         // movzx eax, cl
@@ -5257,17 +5336,18 @@ mod tests {
         state.regs[0] = 0x1234_5678_9abc_def0;
         let before = state.clone();
         for bytes in [
-            &[0x83, 0xc4, 1][..],    // add esp, 1
-            &[0x48, 0x83, 0xc0][..], // truncated add rax, imm8
-            &[0x00, 0xe0],           // add al, ah
-            &[0xd1, 0xd0],           // rcl eax, 1
-            &[0x40, 0xf7, 0xe1],     // redundant REX on mul rcx
-            &[0x0f, 0xaf, 0x01],     // imul eax, [rcx]
-            &[0x0f, 0xbe, 0xc4],     // movsx eax, ah
-            &[0x40, 0xff, 0xc0],     // redundant REX on inc eax
-            &[0x44, 0xd1, 0xe0],     // redundant REX.R on shl eax, 1
-            &[0x4c, 0xd1, 0xe0],     // redundant REX.WR on shl rax, 1
-            &[0xd1, 0xf0],           // sal eax, 1 alias of shl
+            &[0x83, 0xc4, 1][..],      // add esp, 1
+            &[0x48, 0x83, 0xc0][..],   // truncated add rax, imm8
+            &[0x00, 0xe0],             // add al, ah
+            &[0x40, 0xf7, 0xe1],       // redundant REX on mul rcx
+            &[0x0f, 0xaf, 0x01],       // imul eax, [rcx]
+            &[0x0f, 0xbe, 0xc4],       // movsx eax, ah
+            &[0x40, 0xff, 0xc0],       // redundant REX on inc eax
+            &[0x44, 0xd1, 0xe0],       // redundant REX.R on shl eax, 1
+            &[0x4c, 0xd1, 0xe0],       // redundant REX.WR on shl rax, 1
+            &[0xd1, 0xf0],             // sal eax, 1 alias of shl
+            &[0xd1, 0x10],             // rcl dword [rax], 1
+            &[0x0f, 0xa4, 0x01, 0x04], // shld [rcx], eax, 4
         ] {
             assert!(!jit.step(&mut state, bytes).unwrap(), "{bytes:02x?}");
             assert_eq!(state, before);
@@ -5350,6 +5430,88 @@ mod tests {
             assert_eq!(state, before);
         }
         assert_eq!(jit.cache.used(), 0);
+    }
+
+    // spec: A64-ISA-28 A64-ISA-31 A64-ISA-33
+    #[test]
+    fn native_endbr_flag_shift_and_checked_stack_flags_match_the_scalar_step() {
+        let mut jit = RegisterJit::new().unwrap();
+        let mut state = ScalarState::new(0x1_2345_0000);
+        state.rflags = 0x247;
+        let mut reference = state.clone();
+        reference.step_scalar(&[0xf3, 0x0f, 0x1e, 0xfa]).unwrap();
+        assert!(jit.step(&mut state, &[0xf3, 0x0f, 0x1e, 0xfa]).unwrap());
+        assert_eq!(state, reference);
+
+        state.regs[0] = 0xaa;
+        reference = state.clone();
+        reference.step_scalar(&[0x9f]).unwrap();
+        assert!(jit.step(&mut state, &[0x9f]).unwrap());
+        assert_eq!(state, reference);
+
+        state.regs[0] = 0x8000_0000_0000_0001;
+        state.rflags |= 1;
+        reference = state.clone();
+        reference.step_scalar(&[0x48, 0xd1, 0xd0]).unwrap();
+        assert!(jit.step(&mut state, &[0x48, 0xd1, 0xd0]).unwrap());
+        assert_eq!(state, reference);
+
+        state.regs[0] = 0x1234;
+        state.regs[1] = 0xab;
+        reference = state.clone();
+        reference
+            .step_scalar(&[0x48, 0x0f, 0xa4, 0xc8, 0x04])
+            .unwrap();
+        assert!(
+            jit.step(&mut state, &[0x48, 0x0f, 0xa4, 0xc8, 0x04])
+                .unwrap()
+        );
+        assert_eq!(state, reference);
+
+        state.regs[4] = 0x2_0000_0000;
+        let outcome = jit.step_or_prepare_memory(&mut state, &[0x9c]).unwrap();
+        match outcome {
+            StepOutcome::CheckedWrite(write) => {
+                assert_eq!(write.address(), 0x1_ffff_fff8);
+                assert_eq!(write.value(), state.rflags | 2);
+                write.commit(&mut state);
+                assert_eq!(state.regs[4], 0x1_ffff_fff8);
+            }
+            _ => panic!("pushfq must prepare a checked stack write"),
+        }
+
+        const IF: u64 = 1 << 9;
+        const AC: u64 = 1 << 18;
+        const ID: u64 = 1 << 21;
+        state.rflags = 0x202;
+        state.regs[4] = 0x2_0000_0000;
+        let outcome = jit.step_or_prepare_memory(&mut state, &[0x9d]).unwrap();
+        match outcome {
+            StepOutcome::CheckedRead(mut read) => {
+                assert_eq!(read.address(), 0x2_0000_0000);
+                assert!(matches!(
+                    read.finish(&mut state, 0).unwrap(),
+                    ReadFollow::Done
+                ));
+            }
+            _ => panic!("popfq must prepare a checked stack read"),
+        }
+        assert_eq!(state.rflags & IF, IF);
+        assert_eq!(state.regs[4], 0x2_0000_0008);
+
+        state.rflags = 0x202;
+        state.regs[4] = 0x2_0000_0000;
+        let outcome = jit.step_or_prepare_memory(&mut state, &[0x9d]).unwrap();
+        match outcome {
+            StepOutcome::CheckedRead(mut read) => {
+                assert!(matches!(
+                    read.finish(&mut state, AC | ID).unwrap(),
+                    ReadFollow::Done
+                ));
+            }
+            _ => panic!("popfq must prepare a checked stack read"),
+        }
+        assert_eq!(state.rflags & (AC | ID | IF), AC | ID | IF);
     }
 
     fn retire_memory(
@@ -6037,6 +6199,8 @@ mod tests {
             (&[0xf3, 0xa4], false),                                     // rep movsb
             (&[0xf3, 0xa6], false),                                     // repe cmpsb
             (&[0xf2, 0xae], false),                                     // repne scasb
+            (&[0xac], false),                                           // lodsb
+            (&[0xf3, 0xac], false),                                     // rep lodsb
             (&[0x65, 0xa4], true),                                      // movsb gs
             (&[0x65, 0xa6], true),                                      // cmpsb gs
             (&[0x0f, 0xc1, 0xc8], false),                               // xadd eax, ecx
@@ -6328,7 +6492,6 @@ mod tests {
         for bytes in [
             &[0x64, 0x48, 0x8b, 0x00][..],
             &[0x67, 0x65, 0x48, 0x8b, 0x00],
-            &[0xf3, 0xac],
             &[0x40, 0xf7, 0xf1],
             &[0x66, 0xff, 0x10],
         ] {

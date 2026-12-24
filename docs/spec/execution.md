@@ -144,7 +144,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-15 Multibyte alignment NOPs
 
-**Rule**: AMD64 NOP r/m16 and r/m32 MUST advance RIP by their decoded length. These forms MUST NOT access the encoded operand or change other guest state.
+**Rule**: AMD64 NOP r/m16 and r/m32 MUST advance RIP by their decoded length. These forms MUST NOT access the encoded operand or change other guest state. `ENDBR64` and `ENDBR32` MUST likewise advance RIP and leave other guest state unchanged.
 **Verification**: Test
 
 ### EXEC-AMD64-16 Register dword conditional selection
@@ -169,12 +169,12 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-20 Extended AMD64 integer and condition set
 
-**Rule**: Extended AMD64 integer arithmetic, unary, shift, rotate, extension, `BSWAP` and `XCHG` instructions MUST match architectural width and flag rules. Full `Jcc`, `SETcc`, `CMOVcc`, `TEST` and `IMUL` forms MUST check memory operands, and `INC` and `DEC` MUST preserve CF.
+**Rule**: Extended AMD64 integer arithmetic, unary, shift, rotate, extension, `BSWAP` and `XCHG` instructions MUST match architectural width and flag rules. Full `Jcc`, `SETcc`, `CMOVcc`, `TEST` and `IMUL` forms MUST check memory operands, and `INC` and `DEC` MUST preserve CF. `RCL`, `RCR`, `SHLD` and `SHRD` MUST apply the architectural count mask and defined flags.
 **Verification**: Test
 
 ### EXEC-AMD64-21 Extended AMD64 SSE moves, arithmetic, comparisons and conversions
 
-**Rule**: AMD64 `MOVUPS`, `MOVUPD`, `MOVDQU`, `MOVAPD`, `MOVDQA`, `MOVD`, `MOVSS`, `MOVSD` and 128-bit bitwise SSE ops MUST obey alignment and zeroing rules. Scalar single/double arithmetic, `MIN`/`MAX`, `SQRT`, `COMI`/`UCOMI` and 32/64-bit `CVT` forms MUST honor MXCSR and preserve upper lanes.
+**Rule**: AMD64 `MOVUPS`, `MOVUPD`, `MOVDQU`, `MOVAPD`, `MOVDQA`, `MOVD`, `MOVSS`, `MOVSD` and 128-bit bitwise SSE ops MUST obey alignment and zeroing rules. Scalar `CVT` MUST honor MXCSR rounding and preserve upper lanes. Narrowing packed `CVT` MUST clear the high 64 bits, `LDMXCSR` MUST reject reserved bits above 15, and `STMXCSR` MUST store MXCSR.
 **Verification**: Test
 
 ### EXEC-AMD64-22 GS segment base and minimal Win64 TEB/PEB
@@ -184,7 +184,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-23 Stack immediates, divide/multiply, bit ops and string ops
 
-**Rule**: AMD64 immediate/memory `PUSH`, memory `POP`, `RET imm16`, single-operand `MUL`/`IMUL`/`DIV`/`IDIV`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`, flag control and `MOVS`/`STOS`/`CMPS`/`SCAS` MUST match architectural width and flag rules. `DIV` and `IDIV` MUST report divide errors without committing state, and repeated string ops MUST advance one element per step.
+**Rule**: AMD64 immediate/memory `PUSH`, memory `POP`, `RET imm16`, single-operand `MUL`/`IMUL`/`DIV`/`IDIV`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`, flag control and `MOVS`/`STOS`/`CMPS`/`SCAS` MUST match architectural width and flag rules. `DIV` and `IDIV` MUST report divide errors without committing state, and repeated string ops MUST advance one element per step. `PUSHFQ`, `POPFQ`, `LAHF`, `SAHF` and `LODS` MUST match architectural rules, with user-mode `POPFQ` leaving `IF` unchanged and writing `AC` and `ID`.
 **Verification**: Test
 
 ### EXEC-AMD64-24 Packed SSE2 integer, shuffle, mask, shift and float ops

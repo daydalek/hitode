@@ -128,11 +128,11 @@ freeze the SHA-256 values and process exits, then compare Hitode on a
 supported AArch64 host with that frozen table. Hitode does not need to run
 on Windows for this comparison. The frozen oracle is
 `tools/cpu/win64_windows_oracle.py`. It includes the integer ABI pair, the
-GCC calculation images, the JIT calculations, the Clang compiler probes and
-the import pair. Native Windows Server 2022 build 20348 exited 0, 73, 76, 18,
-13, 78, 27, 88, 76, 18, 13, 5741548, 0, 1, 56, 136 and 47 for those
-executables, in that order. `hitodelink.dll` is a companion image, not a
-process.
+GCC calculation images, the JIT calculations, the ISA flags probe, the
+Clang compiler probes and the import pair. Native Windows Server 2022
+build 20348 exited 0, 73, 76, 18, 13, 78, 27, 88, 1073749888, 76, 18, 13,
+5741548, 0, 1, 56, 136 and 47 for those executables, in that order.
+`hitodelink.dll` is a companion image, not a process.
 
 ```sh
 python3 tools/cpu/win64_windows_oracle.py --build
@@ -148,12 +148,16 @@ must report each executed guest exit equal to the frozen Windows process
 exit. The JIT must do the same for the import-free images the shared
 executor already runs. A matching interpreter and JIT result is not a
 Windows match unless each equals the frozen native exit. The GCC
-`score_sum`, `weighted_score` and `clip_coordinates` images remain frozen
-Windows samples; this AMD64 console currently stops those GCC images as
-`unsupported_instruction`. The Clang compiler probes of the same
-calculations are the Hitode comparison for those results. The import EXE
-ends with `ExitProcess`; keep `hitodelink.dll` beside it. The JIT still
-rejects that import-bearing image. This optional check does not run in CI.
+`score_sum`, `weighted_score` and `clip_coordinates` images are frozen
+Windows samples that the interpreter runs to exits 76, 18 and 13. Those
+GCC PEs contain `ENDBR64` and an import directory, so the JIT still
+refuses them as import-bearing images. The Clang compiler probes of the
+same calculations remain import-free Hitode comparisons. The import-free
+ISA flags probe covers `ENDBR64`, flag, shift, string, MXCSR and packed
+converts; the interpreter and JIT must both match the frozen Windows
+exit 1073749888. The import EXE ends with `ExitProcess`; keep
+`hitodelink.dll` beside it. The JIT still rejects that import-bearing
+image. This optional check does not run in CI.
 A Windows `adv-run.exe` is still unavailable, so Hitode execution on
 Windows stays untested.
 

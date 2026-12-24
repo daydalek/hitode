@@ -57,17 +57,17 @@ FIXTURES = (
     Fixture(
         "abi/win64_score_sum.exe",
         "2afea563fca8dcc19804798d766bbed4d107ce0a62a6c43ca0097c1e3245ad49",
-        76, False, False,
+        76, True, False,
     ),
     Fixture(
         "abi/win64_weighted_score.exe",
         "49368a6768f3e154f0ed57760fdaf33f1544a5afdcb4e1ca6269cdd91e25ed6f",
-        18, False, False,
+        18, True, False,
     ),
     Fixture(
         "abi/win64_clip_coordinates.exe",
         "5d3b05f1beafb0d7d8c796bed980294f3126b3611e3fde5b8f887017329b5c8e",
-        13, False, False,
+        13, True, False,
     ),
     Fixture(
         "abi/win64_jit_index.exe",
@@ -83,6 +83,11 @@ FIXTURES = (
         "abi/win64_jit_packed.exe",
         "9dec02182669a6a74b73d0b54986bf20b146e5ca43a70db0c9f5ea283b522406",
         88, True, True,
+    ),
+    Fixture(
+        "isa/win64_isa_flags.exe",
+        "5f351044aaf1c1a2927b06bab26f0e955b2fce991d1d7c1124ad505921ef214e",
+        1073749888, True, True,
     ),
     Fixture(
         "compiler/win64_score_sum.exe",
@@ -260,7 +265,8 @@ def build_fixtures(output: Path) -> None:
     abi = output / "abi"
     compiler = output / "compiler"
     imports = output / "imports"
-    for directory in (abi, compiler, imports):
+    isa = output / "isa"
+    for directory in (abi, compiler, imports, isa):
         directory.mkdir(parents=True, exist_ok=True)
 
     def run_tool(*command: str) -> None:
@@ -281,6 +287,36 @@ def build_fixtures(output: Path) -> None:
         )
     run_tool(python, str(TOOL_DIR / "win64_compiler_probe.py"), "--output-dir", str(compiler))
     run_tool(python, str(TOOL_DIR / "win64_import_probe.py"), "--output", str(imports))
+    build_isa_flags(isa / "win64_isa_flags.exe")
+
+
+def assemble_isa_flags(source: Path, work: Path) -> bytes:
+    """Assemble one import-free ISA probe with the JIT fixture layout."""
+    image_base = 0x140000000
+
+    def run_tool(*command: str) -> None:
+        subprocess.run(command, cwd=work, check=True, timeout=60)
+
+    run_tool("as", "--64", str(source), "-o", "probe.o")
+    run_tool("objcopy", "--only-section=.text", "-O", "pe-x86-64", "probe.o", "probe.obj")
+    # GNU ld's default PE layout emits an empty import directory.
+    (work / "index.ld").write_text(
+        f"SECTIONS {{ .text {image_base + 0x1000:#x} : {{ *(.text) }} }}\n"
+    )
+    run_tool(
+        "ld", "-m", "i386pep", "--subsystem", "console", "--strip-all",
+        "--no-insert-timestamp", "--image-base", hex(image_base),
+        "--entry", "entry", "-T", "index.ld", "probe.obj", "-o", "probe.exe",
+    )
+    return (work / "probe.exe").read_bytes()
+
+
+def build_isa_flags(output: Path) -> None:
+    """Assemble the import-free flag/shift/SIMD probe with the JIT fixture layout."""
+    with tempfile.TemporaryDirectory(prefix="hitode-isa-") as tmp:
+        output.write_bytes(
+            assemble_isa_flags(TOOL_DIR / "win64_isa_flags.S", Path(tmp))
+        )
 
 
 def copy_for_run(root: Path, item: Fixture, work: Path) -> Path:

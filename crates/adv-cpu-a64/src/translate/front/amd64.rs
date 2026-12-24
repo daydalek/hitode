@@ -1,5 +1,5 @@
 //! Decode the bounded AMD64 native console slice.
-use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
+use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 #[derive(Clone, Copy)]
 pub(crate) enum RegisterArithmetic {
@@ -383,6 +383,7 @@ pub(crate) enum StringKind {
     Stos,
     Cmps,
     Scas,
+    Lods,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -482,6 +483,13 @@ pub(crate) enum DecodedStep {
         dst: usize,
         src: usize,
         width: u8,
+        next_rip: u64,
+    },
+    Scalar,
+    PushFlags {
+        next_rip: u64,
+    },
+    PopFlags {
         next_rip: u64,
     },
 }
@@ -601,8 +609,38 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             | Code::Mfence
             | Code::Lfence
             | Code::Sfence
+            | Code::Endbr64
+            | Code::Endbr32
     ) {
         return Some(DecodedStep::Nop {
+            next_rip: insn.next_ip(),
+        });
+    }
+    if matches!(insn.code(), Code::Lahf | Code::Sahf) && insn.op_count() == 0 {
+        return Some(DecodedStep::Scalar);
+    }
+    if matches!(insn.mnemonic(), Mnemonic::Rcl | Mnemonic::Rcr)
+        && insn.op_count() == 2
+        && insn.op0_kind() == OpKind::Register
+        && matches!(insn.op1_kind(), OpKind::Immediate8 | OpKind::Register)
+    {
+        return Some(DecodedStep::Scalar);
+    }
+    if matches!(insn.mnemonic(), Mnemonic::Shld | Mnemonic::Shrd)
+        && insn.op_count() == 3
+        && insn.op0_kind() == OpKind::Register
+        && insn.op1_kind() == OpKind::Register
+        && matches!(insn.op2_kind(), OpKind::Immediate8 | OpKind::Register)
+    {
+        return Some(DecodedStep::Scalar);
+    }
+    if insn.code() == Code::Pushfq {
+        return Some(DecodedStep::PushFlags {
+            next_rip: insn.next_ip(),
+        });
+    }
+    if insn.code() == Code::Popfq {
+        return Some(DecodedStep::PopFlags {
             next_rip: insn.next_ip(),
         });
     }
@@ -2775,6 +2813,10 @@ fn decode_string(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<StringStep>
         (0xaf, true, false) => (StringKind::Scas, 2),
         (0xaf, false, false) => (StringKind::Scas, 4),
         (0xaf, false, true) => (StringKind::Scas, 8),
+        (0xac, false, false) => (StringKind::Lods, 1),
+        (0xad, true, false) => (StringKind::Lods, 2),
+        (0xad, false, false) => (StringKind::Lods, 4),
+        (0xad, false, true) => (StringKind::Lods, 8),
         _ => return None,
     };
     Some(StringStep {

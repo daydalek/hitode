@@ -32,13 +32,27 @@ class FrozenTable(unittest.TestCase):
         self.assertEqual(
             oracle.FIXTURE_BY_PATH["compiler/win64_stack_frame.exe"].windows_exit, 5741548,
         )
-        self.assertEqual(len(oracle.FIXTURES), 18)
+        self.assertEqual(len(oracle.FIXTURES), 19)
+        flags = oracle.FIXTURE_BY_PATH["isa/win64_isa_flags.exe"]
+        self.assertEqual(flags.windows_exit, 1073749888)
+        self.assertEqual(
+            flags.sha256,
+            "5f351044aaf1c1a2927b06bab26f0e955b2fce991d1d7c1124ad505921ef214e",
+        )
+        self.assertTrue(flags.interpreter)
+        self.assertTrue(flags.jit)
 
-    def test_gcc_calculation_images_are_frozen_without_a_hitode_claim(self):
-        score = oracle.FIXTURE_BY_PATH["abi/win64_score_sum.exe"]
-        self.assertEqual(score.windows_exit, 76)
-        self.assertFalse(score.interpreter)
-        self.assertFalse(score.jit)
+    def test_gcc_calculation_images_run_on_the_interpreter(self):
+        expected = {
+            "abi/win64_score_sum.exe": 76,
+            "abi/win64_weighted_score.exe": 18,
+            "abi/win64_clip_coordinates.exe": 13,
+        }
+        for path, windows_exit in expected.items():
+            image = oracle.FIXTURE_BY_PATH[path]
+            self.assertEqual(image.windows_exit, windows_exit)
+            self.assertTrue(image.interpreter)
+            self.assertFalse(image.jit)
         clang = oracle.FIXTURE_BY_PATH["compiler/win64_score_sum.exe"]
         self.assertTrue(clang.interpreter)
         self.assertTrue(clang.jit)
@@ -89,6 +103,24 @@ class Judgment(unittest.TestCase):
         )
         self.assertTrue(truncated)
 
+    def test_isa_flags_compares_the_full_windows_process_exit(self):
+        errors = oracle.judge_backend(
+            "isa/win64_isa_flags.exe",
+            "interpreter",
+            {"stop_reason": "guest_exit", "guest_exit_code": 1073749888},
+            128,
+            1073749888,
+        )
+        self.assertEqual(errors, [])
+        truncated = oracle.judge_backend(
+            "isa/win64_isa_flags.exe",
+            "interpreter",
+            {"stop_reason": "guest_exit", "guest_exit_code": 128},
+            128,
+            1073749888,
+        )
+        self.assertTrue(truncated)
+
     def test_table_verdict_uses_the_same_judgment_as_the_command(self):
         report = {"stop_reason": "guest_exit", "guest_exit_code": 47}
         self.assertEqual(oracle.format_cell(report, 47, 47), "47 match")
@@ -119,7 +151,7 @@ class Build(unittest.TestCase):
                 text=True, capture_output=True, timeout=90,
             )
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            self.assertIn("Verified 18 fixture hashes", result.stdout)
+            self.assertIn("Verified 19 fixture hashes", result.stdout)
             oracle.verify_hashes(Path(tmp))
 
     def test_relative_output_dir_is_resolved_from_the_caller(self):
