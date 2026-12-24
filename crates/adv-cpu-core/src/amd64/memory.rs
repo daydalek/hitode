@@ -111,6 +111,19 @@ impl GuestAddressSpace {
         Ok(())
     }
 
+    /// Permissions of the page that contains `address`, if that page is mapped.
+    pub fn page_permissions(&self, address: u64) -> Option<Permissions> {
+        self.pages
+            .get(&(address & !PAGE_MASK))
+            .map(|page| page.permissions)
+    }
+
+    /// Lowest mapped page at or above `address`.
+    pub fn next_mapped_page(&self, address: u64) -> Option<u64> {
+        let page = address & !PAGE_MASK;
+        self.pages.range(page..).next().map(|(&base, _)| base)
+    }
+
     /// On error, the caller's output is not changed.
     pub fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemoryError> {
         self.preflight(address, out.len(), Access::Read)?;

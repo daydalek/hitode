@@ -6059,4 +6059,319 @@ mod tests {
         seh.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
         assert_eq!(run_kernel32_guest("worker-seh", &symbols, &seh), 0x78);
     }
+
+    // spec: EXEC-AMD64-59
+    #[test]
+    fn virtual_query_and_module_handle_ex_describe_the_console_image() {
+        let symbols = ["GetModuleHandleA", "VirtualQuery", "GetModuleHandleExW"];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x58, 0x31, 0xdb, 0x31, 0xc9]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x49, 0x89, 0xc4, 0x48, 0x89, 0xc1]); // r12 = handle
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x20, 0x41, 0xb8, 48, 0, 0, 0]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[
+            0x83, 0xf8, 48, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0x01, 0xc3,
+        ]);
+        code.extend_from_slice(&[
+            0x81, 0x7c, 0x24, 0x40, 0x00, 0x10, 0x00, 0x00, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0,
+            0x01, 0xc3,
+        ]);
+        code.extend_from_slice(&[
+            0x81, 0x7c, 0x24, 0x48, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0,
+            0x01, 0xc3,
+        ]);
+        code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2, 0x4c, 0x8d, 0x44, 0x24, 0x50]);
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x85, 0xc0, 0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0, 0x01, 0xc3]);
+        code.extend_from_slice(&[
+            0x4c, 0x39, 0x64, 0x24, 0x50, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0x01, 0xc3,
+        ]);
+        code.extend_from_slice(&[0x83, 0xfb, 0x05, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0]);
+        code.extend_from_slice(&[0x6b, 0xc0, 37, 0x01, 0xd8, 0x48, 0x83, 0xc4, 0x58, 0xc3]);
+        assert_eq!(run_kernel32_guest("query-module", &symbols, &code), 42);
+    }
+
+    // spec: EXEC-AMD64-59
+    #[test]
+    fn vectored_handlers_continue_execution_before_and_after_frames() {
+        let symbols = [
+            "AddVectoredExceptionHandler",
+            "AddVectoredContinueHandler",
+            "RaiseException",
+        ];
+        let mut first = Vec::new();
+        first.extend_from_slice(&[0x48, 0x83, 0xec, 0x28, 0xb9, 1, 0, 0, 0]);
+        emit_lea_reg_rva(&mut first, 0x48, 0x15, 0x10c0);
+        emit_call_iat(&mut first, 0);
+        first.extend_from_slice(&[
+            0xb9, 0x55, 0, 0, 0, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+        ]);
+        emit_call_iat(&mut first, 2);
+        first.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        first.resize(0xc0, 0x90);
+        first.extend_from_slice(&[
+            0x48, 0x8b, 0x41, 0x08, // mov rax, [rcx+8]
+            0x48, 0xc7, 0x40, 0x78, 42, 0, 0, 0, // Context.Rax = 42
+            0xb8, 0xff, 0xff, 0xff, 0xff, // EXCEPTION_CONTINUE_EXECUTION
+            0xc3,
+        ]);
+        assert_eq!(run_kernel32_guest("veh-first", &symbols, &first), 42);
+
+        let mut cont = Vec::new();
+        cont.extend_from_slice(&[0x48, 0x83, 0xec, 0x28, 0xb9, 1, 0, 0, 0]);
+        emit_lea_reg_rva(&mut cont, 0x48, 0x15, 0x10c0);
+        emit_call_iat(&mut cont, 1);
+        cont.extend_from_slice(&[
+            0xb9, 0x55, 0, 0, 0, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+        ]);
+        emit_call_iat(&mut cont, 2);
+        cont.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        cont.resize(0xc0, 0x90);
+        cont.extend_from_slice(&[
+            0x48, 0x8b, 0x41, 0x08, 0x48, 0xc7, 0x40, 0x78, 42, 0, 0, 0, 0xb8, 0xff, 0xff, 0xff,
+            0xff, 0xc3,
+        ]);
+        assert_eq!(run_kernel32_guest("veh-continue", &symbols, &cont), 42);
+    }
+
+    // spec: EXEC-AMD64-59
+    #[test]
+    fn srw_locks_and_init_once_run_on_the_console() {
+        let symbols = [
+            "InitializeSRWLock",
+            "AcquireSRWLockExclusive",
+            "TryAcquireSRWLockExclusive",
+            "ReleaseSRWLockExclusive",
+            "AcquireSRWLockShared",
+            "TryAcquireSRWLockShared",
+            "ReleaseSRWLockShared",
+            "InitOnceExecuteOnce",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x48, 0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 1);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x85, 0xc0, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xd8]); // ebx = try failed
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x85, 0xc0, 0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0, 0x01, 0xc3]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 6);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x28]);
+        emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x1180);
+        code.extend_from_slice(&[0x45, 0x31, 0xc0, 0x4c, 0x8d, 0x4c, 0x24, 0x30]);
+        emit_call_iat(&mut code, 7);
+        code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x28]);
+        emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x1180);
+        code.extend_from_slice(&[0x45, 0x31, 0xc0, 0x4c, 0x8d, 0x4c, 0x24, 0x30]);
+        emit_call_iat(&mut code, 7);
+        code.extend_from_slice(&[
+            0x48, 0x83, 0x7c, 0x24, 0x30, 7, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0x01, 0xc3,
+        ]);
+        code.extend_from_slice(&[0x83, 0xfb, 0x03, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0]);
+        code.extend_from_slice(&[0x6b, 0xc0, 39, 0x01, 0xd8, 0x48, 0x83, 0xc4, 0x48, 0xc3]);
+        code.resize(0x180, 0x90);
+        code.extend_from_slice(&[
+            0x49, 0xc7, 0x00, 7, 0, 0, 0, // mov qword [r8], 7
+            0xb8, 1, 0, 0, 0, 0xc3,
+        ]);
+        assert_eq!(run_kernel32_guest("srw-once", &symbols, &code), 42);
+    }
+
+    // spec: EXEC-AMD64-59
+    #[test]
+    fn crt_threads_and_condition_variables_schedule_workers() {
+        let imports = [
+            ("ucrtbase.dll", &["_beginthreadex", "_endthreadex"][..]),
+            (
+                "kernel32.dll",
+                &[
+                    "WaitForSingleObject",
+                    "GetExitCodeThread",
+                    "InitializeCriticalSection",
+                    "EnterCriticalSection",
+                    "LeaveCriticalSection",
+                    "InitializeConditionVariable",
+                    "SleepConditionVariableCS",
+                    "WakeConditionVariable",
+                    "CreateThread",
+                    "HeapAlloc",
+                    "GetProcessHeap",
+                ][..],
+            ),
+        ];
+        // Slot map: 0 begin, 1 end, 2 wait, 3 exit, 4 init cs, 5 enter, 6 leave,
+        // 7 init cv, 8 sleep, 9 wake, 10 create, 11 heapalloc, 12 heap.
+        let exe_code = |s: &[u32]| {
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x48, 0x83, 0xec, 0x58]);
+            emit_call_rva(&mut code, s[12]);
+            code.extend_from_slice(&[0x48, 0x89, 0xc1, 0x31, 0xd2, 0x41, 0xb8, 80, 0, 0, 0]);
+            emit_call_rva(&mut code, s[11]);
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // block: cs, cv, flag
+            code.extend_from_slice(&[0x48, 0x89, 0xc1]);
+            emit_call_rva(&mut code, s[4]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20, 0x48, 0x83, 0xc1, 40]);
+            emit_call_rva(&mut code, s[7]);
+            code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2]);
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x1180);
+            code.extend_from_slice(&[0x41, 0xb9, 42, 0, 0, 0]);
+            code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+            emit_call_rva(&mut code, s[0]);
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38, 0xba, 0xff, 0xff, 0xff, 0xff]);
+            emit_call_rva(&mut code, s[2]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38, 0x48, 0x8d, 0x54, 0x24, 0x40]);
+            emit_call_rva(&mut code, s[3]);
+            code.extend_from_slice(&[0x8b, 0x5c, 0x24, 0x40]); // ebx = crt exit
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+            emit_call_rva(&mut code, s[5]);
+            code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2]);
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x11c0);
+            code.extend_from_slice(&[0x4c, 0x8b, 0x4c, 0x24, 0x20]);
+            code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+            emit_call_rva(&mut code, s[10]);
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38]);
+            let wait_loop = code.len();
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20, 0x48, 0x83, 0x79, 0x30, 0]);
+            let skip = code.len();
+            code.extend_from_slice(&[0x75, 0x00]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20, 0x48, 0x83, 0xc1, 40]);
+            code.extend_from_slice(&[
+                0x48, 0x8b, 0x54, 0x24, 0x20, 0x41, 0xb8, 0xff, 0xff, 0xff, 0xff,
+            ]);
+            emit_call_rva(&mut code, s[8]);
+            let back = code.len();
+            code.extend_from_slice(&[0xeb, 0x00]);
+            code[skip + 1] = (code.len() - (skip + 2)) as u8;
+            code[back + 1] = ((wait_loop as i32) - (back as i32 + 2)) as u8;
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+            emit_call_rva(&mut code, s[6]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38, 0xba, 0xff, 0xff, 0xff, 0xff]);
+            emit_call_rva(&mut code, s[2]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x20, 0x03, 0x58, 0x30]);
+            code.extend_from_slice(&[0x89, 0xd8, 0x48, 0x83, 0xc4, 0x58, 0xc3]);
+            code.resize(0x180, 0x90);
+            let mut worker = Vec::new();
+            worker.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]);
+            let worker_at = 0x1180 + worker.len() as u32;
+            emit_call_rva_at(&mut worker, s[1], worker_at);
+            worker.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+            code.extend_from_slice(&worker);
+            code.resize(0x1c0, 0x90);
+            let mut cv = Vec::new();
+            cv.extend_from_slice(&[0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0x4c, 0x24, 0x20]);
+            let enter_at = 0x11c0 + cv.len() as u32;
+            emit_call_rva_at(&mut cv, s[5], enter_at);
+            cv.extend_from_slice(&[
+                0x48, 0x8b, 0x4c, 0x24, 0x20, 0x48, 0xc7, 0x41, 0x30, 20, 0, 0, 0,
+            ]);
+            cv.extend_from_slice(&[0x48, 0x83, 0xc1, 40]);
+            let wake_at = 0x11c0 + cv.len() as u32;
+            emit_call_rva_at(&mut cv, s[9], wake_at);
+            cv.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+            let leave_at = 0x11c0 + cv.len() as u32;
+            emit_call_rva_at(&mut cv, s[6], leave_at);
+            cv.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+            code.extend_from_slice(&cv);
+            code
+        };
+        let dir = temp_dir("crt-cv");
+        let exe_path = dir.join("lifecycle.exe");
+        std::fs::write(&exe_path, multi_import_exe(&imports, exe_code)).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(62));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn emit_call_rva_at(code: &mut Vec<u8>, slot: u32, rva: u32) {
+        let next_rip = rva as i32 + 6;
+        let disp = slot as i32 - next_rip;
+        code.extend_from_slice(&[0xff, 0x15]);
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    // spec: EXEC-AMD64-59
+    #[test]
+    fn disable_thread_library_calls_skips_dll_thread_attach() {
+        let mut dll = linked_dll(0x1020, false);
+        put(&mut dll, SECTION + 8, &0x60u32.to_le_bytes());
+        put(
+            &mut dll,
+            0x400,
+            &[
+                0x48, 0x8b, 0x05, 0x01, 0x20, 0, 0, // mov rax, [rip+0x2001] -> 0x3008
+                0xc3,
+            ],
+        );
+        put(
+            &mut dll,
+            0x420,
+            &[
+                0x83, 0xfa, 0x02, // cmp edx, DLL_THREAD_ATTACH
+                0x75, 0x07, 0x48, 0xff, 0x05, 0xdc, 0x1f, 0, 0, // inc qword [rip]
+                0xb8, 1, 0, 0, 0, 0xc3,
+            ],
+        );
+        let imports = [(
+            "kernel32.dll",
+            &[
+                "LoadLibraryA",
+                "DisableThreadLibraryCalls",
+                "CreateThread",
+                "WaitForSingleObject",
+                "GetProcAddress",
+            ][..],
+        )];
+        let dir = temp_dir("disable-thread-calls");
+        let exe_path = dir.join("lifecycle.exe");
+        let mut exe = multi_import_exe(&imports, |s| {
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x48, 0x83, 0xec, 0x48]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x0d, 0x2600);
+            emit_call_rva(&mut code, s[0]);
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38, 0x48, 0x89, 0xc1]);
+            emit_call_rva(&mut code, s[1]);
+            code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2]);
+            emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x1180);
+            code.extend_from_slice(&[0x45, 0x31, 0xc9]);
+            code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+            emit_call_rva(&mut code, s[2]);
+            code.extend_from_slice(&[0x48, 0x89, 0xc1, 0xba, 0xff, 0xff, 0xff, 0xff]);
+            emit_call_rva(&mut code, s[3]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38]);
+            emit_lea_reg_rva(&mut code, 0x48, 0x15, 0x2620);
+            emit_call_rva(&mut code, s[4]);
+            code.extend_from_slice(&[0xff, 0xd0]);
+            code.extend_from_slice(&[0x83, 0xf8, 0x00, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0]);
+            code.extend_from_slice(&[0x6b, 0xc0, 39, 0x83, 0xc0, 3]);
+            code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x48, 0xc3]);
+            code.resize(0x180, 0x90);
+            code.extend_from_slice(&[0x31, 0xc0, 0xc3]);
+            code
+        });
+        put(&mut exe, 0xc00, b"hitodelink.dll\0");
+        put(&mut exe, 0xc20, b"hitode_by_name\0");
+        std::fs::write(&exe_path, exe).unwrap();
+        std::fs::write(dir.join("hitodelink.dll"), dll).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        assert_eq!(run(&options).unwrap(), Some(42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

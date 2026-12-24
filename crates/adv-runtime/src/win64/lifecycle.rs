@@ -1,7 +1,7 @@
 //! Cooperative Win64 console threads: per-thread TEB, stack and saved CPU
 //! state. Wait, TLS and exception dispatch stay on the shared kernel32 and
 //! SEH paths; this module only records the extra guest threads those paths
-//! schedule.
+//! schedule, including condition, SRW and one-time initialization waits.
 
 use adv_cpu::amd64::ScalarState;
 
@@ -35,8 +35,36 @@ pub(super) struct GuestThread {
 /// A wait or critical-section acquire that yielded back to the scheduler.
 #[derive(Clone)]
 pub(super) enum ThreadWait {
-    Handles { handles: Vec<u64>, wait_all: bool },
-    CriticalSection { cs_ptr: u64 },
+    Handles {
+        handles: Vec<u64>,
+        wait_all: bool,
+    },
+    CriticalSection {
+        cs_ptr: u64,
+    },
+    Cond {
+        cv: u64,
+        lock: CondLock,
+        woken: bool,
+        timed_out: bool,
+    },
+    Srw {
+        lock: u64,
+        exclusive: bool,
+    },
+    InitOnce {
+        once: u64,
+        func: u64,
+        param: u64,
+        context: u64,
+    },
+}
+
+/// Lock released around a condition-variable wait and reacquired afterwards.
+#[derive(Clone, Copy)]
+pub(super) enum CondLock {
+    CriticalSection(u64),
+    Srw { lock: u64, exclusive: bool },
 }
 
 impl GuestThread {

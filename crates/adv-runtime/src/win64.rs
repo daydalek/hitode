@@ -5,6 +5,8 @@
 //! The interpreter and the AArch64 JIT share this loader and executor.
 //! Cooperative threads reuse that executor: each thread has its own TEB,
 //! stack and static TLS, and waits schedule other ready threads.
+//! Console process thunks cover query, module handles, vectored handlers,
+//! condition variables, SRW locks and one-time initialization.
 //! The JIT still refuses imports. Declined instructions and TLS callbacks
 //! run through the interpreter on the same executor.
 //! Software surfaces use the shared `adv-device` store through an AMD64
@@ -115,8 +117,9 @@ impl Amd64Source {
     }
 }
 
-/// Preferred guest mappings and the frame a caller would create for the entry
+/// Loaded guest mappings and the frame a caller would create for the entry
 /// point. This is layout information, not a completed Windows process.
+/// `entry` is the loaded entry after any EXE rebase.
 pub struct ConsoleLayout<'a> {
     pub image: Pe64Image<'a>,
     pub entry: u64,
@@ -339,7 +342,7 @@ impl Executable {
         let mut occupied = Vec::new();
         // Keep stack, TEB, PEB and thunk pages out of image allocation.
         occupied.push(thunk_base..STACK_TOP);
-        let exe_base = allocate_module_base(headers.image_base, exe_size, module_limit, &occupied)?;
+        let exe_base = loaded_exe_base(&layout.image, layout.stack_reserve_low)?;
         if exe_base != headers.image_base {
             let _ = layout.image.relocations_for(exe_base).map_err(invalid_pe)?;
         }
@@ -548,6 +551,7 @@ impl Executable {
             loaded_modules.push(LoadedModule {
                 name: std::mem::take(&mut name_by_idx[index]),
                 base,
+                size: u64::from(image.mapped_size()),
                 entry_va: if entry_rva != 0 {
                     base + u64::from(entry_rva)
                 } else {
@@ -556,6 +560,7 @@ impl Executable {
                 exports,
                 ref_count: 1,
                 pinned: true,
+                thread_calls: true,
             });
         }
         let attach_modules: Vec<lifecycle::ThreadAttachModule> = init_order
@@ -577,6 +582,8 @@ impl Executable {
             started,
             pdata,
         );
+        k32.exe_size = exe_size;
+        k32.thunk_base = thunk_base;
 
         let finish = |exec: &GuestExec<'_>, stop| {
             Ok(ConsoleRun {
@@ -728,8 +735,9 @@ impl Executable {
             return Err(unsupported("AMD64 entry is not executable"));
         }
 
+        let loaded = loaded_exe_base(&image, stack_reserve_low)?;
         Ok(ConsoleLayout {
-            entry: base + u64::from(h.entry_rva),
+            entry: loaded + u64::from(h.entry_rva),
             image,
             stack: STACK_TOP - commit..STACK_TOP,
             stack_reserve_low,
@@ -1122,6 +1130,37 @@ impl GuestExec<'_> {
                             return Ok(CallOutcome::Stopped(stop));
                         }
                     }
+                    ThunkOutcome::SleepCond {
+                        cv,
+                        lock,
+                        timeout_ms,
+                    } => match self.sleep_condition(state, frame_rsp, cv, lock, timeout_ms)? {
+                        Some(ok) => state.regs[0] = u64::from(ok),
+                        None => return Ok(CallOutcome::Yield),
+                    },
+                    ThunkOutcome::AcquireSrw { lock, exclusive } => {
+                        if !self.acquire_srw_wait(state, frame_rsp, lock, exclusive)? {
+                            return Ok(CallOutcome::Yield);
+                        }
+                    }
+                    ThunkOutcome::InitOnce {
+                        once,
+                        func,
+                        param,
+                        context,
+                    } => {
+                        match self.run_init_once(state, frame_rsp, once, func, param, context)? {
+                            Some(ok) => state.regs[0] = u64::from(ok),
+                            None => return Ok(CallOutcome::Yield),
+                        }
+                        if let Some(stop) = self.take_process_stop() {
+                            return Ok(CallOutcome::Stopped(stop));
+                        }
+                    }
+                    ThunkOutcome::WakeCond { cv, all } => {
+                        self.wake_condition(cv, all);
+                        state.regs[0] = 0;
+                    }
                 }
                 if state.rip == ROOT_RETURN {
                     if state.regs[RSP] != frame_rsp + 8 {
@@ -1247,6 +1286,17 @@ impl GuestExec<'_> {
         seh::write_context(self.memory, unwind_ctx_va, state)?;
 
         let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+        self.memory
+            .write(exc_ptrs_va, &exc_rec_va.to_le_bytes())
+            .map_err(runtime_error)?;
+        self.memory
+            .write(exc_ptrs_va + 8, &live_ctx_va.to_le_bytes())
+            .map_err(runtime_error)?;
+        if let Some(result) =
+            self.run_vectored_handlers(state, live_ctx_va, exc_ptrs_va, sub_rsp, false)?
+        {
+            return Ok(result);
+        }
 
         for _ in 0..MAX_FRAMES {
             let mut probe = ScalarState::new(0);
@@ -1316,13 +1366,13 @@ impl GuestExec<'_> {
             }
         }
 
+        if let Some(result) =
+            self.run_vectored_handlers(state, live_ctx_va, exc_ptrs_va, sub_rsp, true)?
+        {
+            return Ok(result);
+        }
+
         if self.k32.unhandled_filter != 0 {
-            self.memory
-                .write(exc_ptrs_va, &exc_rec_va.to_le_bytes())
-                .map_err(runtime_error)?;
-            self.memory
-                .write(exc_ptrs_va + 8, &live_ctx_va.to_le_bytes())
-                .map_err(runtime_error)?;
             match self.call_at(self.k32.unhandled_filter, [exc_ptrs_va, 0, 0, 0], sub_rsp)? {
                 CallOutcome::Stopped(stop) => return Ok(DispatchResult::Stopped(stop)),
                 CallOutcome::ThreadExit(code) => {
@@ -1681,10 +1731,12 @@ impl GuestExec<'_> {
             self.k32.modules.push(LoadedModule {
                 name,
                 base,
+                size: u64::from(new_images[existing_count + i].mapped_size()),
                 entry_va,
                 exports: std::mem::take(&mut all_exports[existing_count + i]),
                 ref_count: 1,
                 pinned: false,
+                thread_calls: true,
             });
             self.attach_modules.push(lifecycle::ThreadAttachModule {
                 base,
@@ -2059,7 +2111,7 @@ impl GuestExec<'_> {
         if !self.threads[self.current].started {
             return self.start_worker();
         }
-        if self.threads[self.current].waiting {
+        if self.threads[self.current].waiting || self.threads[self.current].wait.is_some() {
             return self.retry_wait();
         }
         if self.threads[self.current].saved.is_some() {
@@ -2097,6 +2149,63 @@ impl GuestExec<'_> {
                     Ok(CallOutcome::Yield)
                 }
             }
+            Some(lifecycle::ThreadWait::Cond {
+                cv: _,
+                lock,
+                woken,
+                timed_out,
+            }) => {
+                if !woken && !timed_out {
+                    return Ok(CallOutcome::Yield);
+                }
+                if !self.try_reacquire_cond_lock(lock)? {
+                    return Ok(CallOutcome::Yield);
+                }
+                self.threads[self.current].waiting = false;
+                self.threads[self.current].wait = None;
+                let mut state = self.threads[self.current]
+                    .saved
+                    .take()
+                    .ok_or_else(|| runtime_error("AMD64 wait resumed without saved state"))?;
+                state.regs[0] = u64::from(woken && !timed_out);
+                if timed_out {
+                    self.k32.set_last_error(self.memory, 1460)?;
+                }
+                state.gs_base = self.teb_base;
+                let frame_rsp = self.threads[self.current].saved_frame_rsp;
+                self.drive(&mut state, frame_rsp)
+            }
+            Some(lifecycle::ThreadWait::Srw { lock, exclusive }) => {
+                if self.k32.try_acquire_srw(lock, exclusive) {
+                    self.threads[self.current].waiting = false;
+                    self.threads[self.current].wait = None;
+                    self.resume_saved()
+                } else {
+                    Ok(CallOutcome::Yield)
+                }
+            }
+            Some(lifecycle::ThreadWait::InitOnce {
+                once,
+                func,
+                param,
+                context,
+            }) => {
+                let frame_rsp = self.threads[self.current].saved_frame_rsp;
+                let mut state = self.threads[self.current]
+                    .saved
+                    .take()
+                    .ok_or_else(|| runtime_error("AMD64 wait resumed without saved state"))?;
+                state.gs_base = self.teb_base;
+                match self.run_init_once(&mut state, frame_rsp, once, func, param, context)? {
+                    Some(ok) => {
+                        self.threads[self.current].waiting = false;
+                        self.threads[self.current].wait = None;
+                        state.regs[0] = u64::from(ok);
+                        self.drive(&mut state, frame_rsp)
+                    }
+                    None => Ok(CallOutcome::Yield),
+                }
+            }
             None => {
                 self.threads[self.current].waiting = false;
                 self.resume_saved()
@@ -2117,7 +2226,7 @@ impl GuestExec<'_> {
                     CallOutcome::Yield => return Ok(CallOutcome::Yield),
                 }
             }
-            if module.entry != 0 {
+            if module.entry != 0 && self.k32.thread_calls_enabled(module.base) {
                 match self.call(module.entry, [module.base, DLL_THREAD_ATTACH, 0])? {
                     CallOutcome::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
                     CallOutcome::ThreadExit(code) => return Ok(CallOutcome::ThreadExit(code)),
@@ -2158,7 +2267,7 @@ impl GuestExec<'_> {
         self.k32.mark_thread_exited(id, code);
         const DLL_THREAD_DETACH: u64 = lifecycle::DLL_THREAD_DETACH;
         for module in self.attach_modules.clone() {
-            if module.entry != 0 {
+            if module.entry != 0 && self.k32.thread_calls_enabled(module.base) {
                 let _ = self.call(module.entry, [module.base, DLL_THREAD_DETACH, 0])?;
             }
         }
@@ -2235,6 +2344,268 @@ impl GuestExec<'_> {
                 return Ok(true);
             }
             state.gs_base = self.teb_base;
+        }
+    }
+
+    fn run_vectored_handlers(
+        &mut self,
+        state: &mut ScalarState,
+        live_ctx_va: u64,
+        exc_ptrs_va: u64,
+        sub_rsp: u64,
+        cont: bool,
+    ) -> io::Result<Option<DispatchResult>> {
+        for func in self.k32.vectored_handlers(cont) {
+            match self.call_at(func, [exc_ptrs_va, 0, 0, 0], sub_rsp)? {
+                CallOutcome::Stopped(stop) => return Ok(Some(DispatchResult::Stopped(stop))),
+                CallOutcome::ThreadExit(code) => {
+                    return Ok(Some(DispatchResult::Stopped(ConsoleStop::GuestExit(code))));
+                }
+                CallOutcome::Yield => {}
+                CallOutcome::Returned(val) if val as i32 == -1 => {
+                    seh::read_context(self.memory, live_ctx_va, state)?;
+                    return Ok(Some(DispatchResult::Handled));
+                }
+                CallOutcome::Returned(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn release_cond_lock(&mut self, lock: lifecycle::CondLock) -> io::Result<()> {
+        match lock {
+            lifecycle::CondLock::CriticalSection(cs_ptr) => {
+                self.k32.leave_critical_section(self.memory, cs_ptr)
+            }
+            lifecycle::CondLock::Srw { lock, exclusive } => {
+                self.k32.release_srw(lock, exclusive);
+                Ok(())
+            }
+        }
+    }
+
+    fn try_reacquire_cond_lock(&mut self, lock: lifecycle::CondLock) -> io::Result<bool> {
+        match lock {
+            lifecycle::CondLock::CriticalSection(cs_ptr) => {
+                if self.k32.critical_section_busy(self.memory, cs_ptr)? {
+                    Ok(false)
+                } else {
+                    self.k32.enter_critical_section(self.memory, cs_ptr)?;
+                    Ok(true)
+                }
+            }
+            lifecycle::CondLock::Srw { lock, exclusive } => {
+                Ok(self.k32.try_acquire_srw(lock, exclusive))
+            }
+        }
+    }
+
+    fn cond_wait_flags(&self) -> (bool, bool) {
+        match self.threads[self.current].wait {
+            Some(lifecycle::ThreadWait::Cond {
+                woken, timed_out, ..
+            }) => (woken, timed_out),
+            _ => (false, false),
+        }
+    }
+
+    fn sleep_condition(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+        cv: u64,
+        lock: lifecycle::CondLock,
+        timeout_ms: u32,
+    ) -> io::Result<Option<bool>> {
+        self.release_cond_lock(lock)?;
+        self.threads[self.current].wait = Some(lifecycle::ThreadWait::Cond {
+            cv,
+            lock,
+            woken: false,
+            timed_out: timeout_ms == 0,
+        });
+        loop {
+            let (woken, timed_out) = self.cond_wait_flags();
+            if woken || timed_out {
+                if !self.try_reacquire_cond_lock(lock)? {
+                    if self.yield_on_quantum {
+                        self.save_resume(state, frame_rsp);
+                        self.threads[self.current].waiting = true;
+                        return Ok(None);
+                    }
+                    if !self.has_other_progress() {
+                        match lock {
+                            lifecycle::CondLock::CriticalSection(cs_ptr) => {
+                                self.k32.enter_critical_section(self.memory, cs_ptr)?;
+                            }
+                            lifecycle::CondLock::Srw { lock, exclusive } => {
+                                let _ = self.k32.try_acquire_srw(lock, exclusive);
+                            }
+                        }
+                    } else {
+                        if let Some(stop) = self.run_ready_others()? {
+                            self.pending_stop = Some(stop);
+                        }
+                        state.gs_base = self.teb_base;
+                        continue;
+                    }
+                }
+                self.threads[self.current].waiting = false;
+                self.threads[self.current].wait = None;
+                if timed_out && !woken {
+                    self.k32.set_last_error(self.memory, 1460)?;
+                    return Ok(Some(false));
+                }
+                return Ok(Some(true));
+            }
+            if self.yield_on_quantum {
+                self.save_resume(state, frame_rsp);
+                self.threads[self.current].waiting = true;
+                return Ok(None);
+            }
+            if !self.has_other_progress() {
+                if let Some(lifecycle::ThreadWait::Cond { timed_out, .. }) =
+                    &mut self.threads[self.current].wait
+                {
+                    *timed_out = true;
+                }
+                continue;
+            }
+            if let Some(stop) = self.run_ready_others()? {
+                self.pending_stop = Some(stop);
+            }
+            state.gs_base = self.teb_base;
+        }
+    }
+
+    fn acquire_srw_wait(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+        lock: u64,
+        exclusive: bool,
+    ) -> io::Result<bool> {
+        loop {
+            if self.k32.try_acquire_srw(lock, exclusive) {
+                return Ok(true);
+            }
+            if self.yield_on_quantum {
+                self.save_resume(state, frame_rsp);
+                self.threads[self.current].waiting = true;
+                self.threads[self.current].wait =
+                    Some(lifecycle::ThreadWait::Srw { lock, exclusive });
+                return Ok(false);
+            }
+            if !self.has_other_progress() {
+                return Ok(self.k32.try_acquire_srw(lock, exclusive));
+            }
+            if let Some(stop) = self.run_ready_others()? {
+                self.pending_stop = Some(stop);
+                return Ok(true);
+            }
+            state.gs_base = self.teb_base;
+        }
+    }
+
+    fn run_init_once(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+        once: u64,
+        func: u64,
+        param: u64,
+        context: u64,
+    ) -> io::Result<Option<bool>> {
+        loop {
+            if let Some(done) = self.k32.once_done(once) {
+                if context != 0 {
+                    self.memory
+                        .write(context, &done.to_le_bytes())
+                        .map_err(runtime_error)?;
+                }
+                return Ok(Some(true));
+            }
+            if let Some(owner) = self.k32.once_running(once) {
+                if owner == self.threads[self.current].id {
+                    return Ok(Some(false));
+                }
+                if self.yield_on_quantum {
+                    self.save_resume(state, frame_rsp);
+                    self.threads[self.current].waiting = true;
+                    self.threads[self.current].wait = Some(lifecycle::ThreadWait::InitOnce {
+                        once,
+                        func,
+                        param,
+                        context,
+                    });
+                    return Ok(None);
+                }
+                if !self.has_other_progress() {
+                    return Ok(Some(false));
+                }
+                if let Some(stop) = self.run_ready_others()? {
+                    self.pending_stop = Some(stop);
+                }
+                state.gs_base = self.teb_base;
+                continue;
+            }
+            self.k32.once_begin(once);
+            let scratch = self.ensure_exception_scratch()?;
+            let slot = scratch + 0xc00;
+            self.memory
+                .write(slot, &0u64.to_le_bytes())
+                .map_err(runtime_error)?;
+            let sub_rsp = ((state.regs[4].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+            match self.call_at(func, [once, param, slot, 0], sub_rsp)? {
+                CallOutcome::Stopped(stop) => {
+                    self.k32.once_finish(once, false, 0);
+                    self.pending_stop = Some(stop);
+                    return Ok(Some(false));
+                }
+                CallOutcome::ThreadExit(code) => {
+                    self.k32.once_finish(once, false, 0);
+                    self.pending_stop = Some(ConsoleStop::GuestExit(code));
+                    return Ok(Some(false));
+                }
+                CallOutcome::Yield => {
+                    self.k32.once_finish(once, false, 0);
+                    return Ok(Some(false));
+                }
+                CallOutcome::Returned(value) => {
+                    let mut buf = [0u8; 8];
+                    self.memory.read(slot, &mut buf).map_err(runtime_error)?;
+                    let ctx = u64::from_le_bytes(buf);
+                    let ok = value as u32 != 0;
+                    self.k32.once_finish(once, ok, ctx);
+                    if ok && context != 0 {
+                        self.memory
+                            .write(context, &ctx.to_le_bytes())
+                            .map_err(runtime_error)?;
+                    }
+                    return Ok(Some(ok));
+                }
+            }
+        }
+    }
+
+    fn wake_condition(&mut self, cv: u64, all: bool) {
+        for thread in &mut self.threads {
+            if let Some(lifecycle::ThreadWait::Cond {
+                cv: wait_cv,
+                woken,
+                timed_out,
+                ..
+            }) = &mut thread.wait
+                && *wait_cv == cv
+                && !*woken
+                && !*timed_out
+            {
+                *woken = true;
+                thread.waiting = false;
+                if !all {
+                    break;
+                }
+            }
         }
     }
 
@@ -2634,6 +3005,16 @@ fn overlaps(occupied: &[Range<u64>], range: &Range<u64>) -> bool {
     occupied
         .iter()
         .any(|used| range.start < used.end && used.start < range.end)
+}
+
+fn loaded_exe_base(image: &Pe64Image<'_>, stack_reserve_low: u64) -> io::Result<u64> {
+    let headers = image.headers();
+    let size = u64::from(image.mapped_size());
+    let stack_guard = stack_reserve_low - PAGE;
+    let thunk_base = stack_guard - 3 * PAGE;
+    let module_limit = thunk_base - PAGE;
+    let occupied = [thunk_base..STACK_TOP];
+    allocate_module_base(headers.image_base, size, module_limit, &occupied)
 }
 
 fn allocate_module_base(
@@ -4456,6 +4837,18 @@ mod tests {
         let result = run_bytes(pointer_image(COLLIDE, true)).unwrap();
         assert_eq!(result.stop, ConsoleStop::GuestExit(61));
         assert_eq!(result.entry, ALLOC_GRANULARITY + 0x1000);
+    }
+
+    // spec: EXEC-AMD64-58
+    #[test]
+    fn relocatable_layout_entry_is_the_loaded_entry() {
+        let file = pointer_image(COLLIDE, true);
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        let layout = exe.console_layout().unwrap();
+        assert_eq!(layout.entry, ALLOC_GRANULARITY + 0x1000);
+        assert_ne!(layout.entry, COLLIDE + 0x1000);
     }
 
     // spec: EXEC-AMD64-58
