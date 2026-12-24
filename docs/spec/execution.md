@@ -197,9 +197,9 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Without an app-local `kernel32.dll`, the AMD64 console loader MUST bind supported `kernel32.dll` imports to unmapped host thunk slots. Unsupported symbols MUST be rejected at load time. Dispatched thunks MUST honor the Win64 calling convention, sync `LastError` in TEB, and terminate on `ExitProcess`.
 **Verification**: Test
 
-### EXEC-AMD64-26 Explicit import-free native console
+### EXEC-AMD64-26 Explicit native console
 
-**Rule**: The AMD64 native console MUST share the interpreter loader and executor, require an explicit backend, reject imports, and run TLS callbacks. An admitted instruction MUST execute natively from executable guest bytes, while a declined instruction MUST run one interpreter step. It MUST separately count native register, vector, control, `CPUID` and `RDTSC` steps, plus checked guest reads and writes, excluding a checked plain root return.
+**Rule**: The AMD64 native console MUST share the interpreter loader and executor, require an explicit backend, bind imports, and run TLS callbacks. An admitted instruction MUST execute natively from executable guest bytes, while a declined instruction or unsupported call MUST run one interpreter step. It MUST separately count native register, vector, control, `CPUID` and `RDTSC` steps, plus checked guest reads and writes, excluding a checked plain root return.
 **Verification**: Test
 
 ### EXEC-AMD64-27 Win64 static TLS and DllMain initialization

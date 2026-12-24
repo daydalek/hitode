@@ -145,19 +145,20 @@ needs the MinGW-w64 `kernel32` import library for the import pair.
 `--output-dir` is resolved from the caller's working directory. `--fixtures`
 accepts a transferred directory instead. With `--adv-run`, the interpreter
 must report each executed guest exit equal to the frozen Windows process
-exit. The JIT must do the same for the import-free images the shared
-executor already runs. A matching interpreter and JIT result is not a
-Windows match unless each equals the frozen native exit. The GCC
-`score_sum`, `weighted_score` and `clip_coordinates` images are frozen
-Windows samples that the interpreter runs to exits 76, 18 and 13. Those
-GCC PEs contain `ENDBR64` and an import directory, so the JIT still
-refuses them as import-bearing images. The Clang compiler probes of the
-same calculations remain import-free Hitode comparisons. The import-free
+exit. The JIT must do the same for the images the shared executor already
+runs, including import-bearing images. A matching interpreter and JIT
+result is not a Windows match unless each equals the frozen native exit.
+The GCC `score_sum`, `weighted_score` and `clip_coordinates` images are
+frozen Windows samples. Those GCC PEs contain `ENDBR64` and an import
+directory. The interpreter and JIT must match the frozen Windows exits
+76, 18 and 13. The integer ABI pair is also import-bearing; both backends
+must match exits 0 and 73. The Clang compiler probes of the same
+calculations remain import-free Hitode comparisons. The import-free
 ISA flags probe covers `ENDBR64`, flag, shift, string, MXCSR and packed
 converts; the interpreter and JIT must both match the frozen Windows
 exit 1073749888. The import EXE ends with `ExitProcess`; keep
-`hitodelink.dll` beside it. The JIT still rejects that import-bearing
-image. This optional check does not run in CI.
+`hitodelink.dll` beside it. The interpreter and JIT must both match the
+frozen Windows exit 47. This optional check does not run in CI.
 A Windows `adv-run.exe` is still unavailable, so Hitode execution on
 Windows stays untested.
 
@@ -181,7 +182,8 @@ After a relocatable EXE rebase, the console layout entry is the loaded entry.
 Builtin thunks also bind `_beginthreadex`, `_endthreadex`, `VirtualQuery`,
 `GetModuleHandleExW`, `DisableThreadLibraryCalls`, vectored handlers,
 condition variables, SRW locks and `InitOnceExecuteOnce`.
-The JIT still rejects import-bearing images with a load error.
+The JIT binds imports through that shared loader. A declined instruction
+or unsupported call runs one interpreter step and then continues.
 
 Software surfaces stay in the shared `adv-device` store. That store names
 guest pixels with addresses wider than 32 bits. The 32-bit Wine fronts
@@ -190,8 +192,9 @@ console installs no GDI, DirectDraw, Direct3D, DirectSound, DirectShow or
 input fronts; a later personality would adapt this store instead of adding
 a second device stack.
 
-On supported AArch64 hosts, the import-free headless console accepts an
-explicit `--backend jit` for 8-bit through 64-bit register MOV and immediate MOV,
+On supported AArch64 hosts, the AMD64 headless console accepts an
+explicit `--backend jit` for import-bearing and import-free images, covering
+8-bit through 64-bit register MOV and immediate MOV,
 64-bit MOV between RBP and RSP, ADD RSP and SUB RSP with a sign-extended immediate, scaled LEA,
 register MOVZX, MOVSX and MOVSXD,
 canonical register or memory ADD, ADC, SUB, SBB, CMP, TEST, XOR, AND, OR, INC, DEC, NOT or NEG,
@@ -209,9 +212,10 @@ RET or RET imm16, and prefix-free `CPUID` and `RDTSC`.
 The shared loader binds `gs_base` to the TEB, so a GS dereference uses that
 base. LEA ignores the GS base. A GS dereference still declines while
 `gs_base` is clear.
-A checked root return finishes execution. A declined instruction runs one
-interpreter step on the same executor. An instruction that the interpreter
-also rejects still stops as `unsupported_instruction`.
+A checked root return finishes execution. A declined instruction or
+unsupported call runs one interpreter step on the same executor. An
+instruction that the interpreter also rejects still stops as
+`unsupported_instruction`.
 `instructions` counts all retired guest instructions;
 `native_instructions` counts native register, vector, control, `CPUID` and `RDTSC` steps. Memory transfers use native
 address calculation followed by a checked guest access. Completed reads and writes appear

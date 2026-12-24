@@ -1,13 +1,11 @@
-//! Native AMD64 steps for the shared console executor. The loader still
-//! refuses import-bearing images. Declined instructions and TLS callbacks
-//! run through the interpreter on the same executor.
+//! Native AMD64 steps for the shared console executor. The shared loader
+//! binds imports. Declined instructions, unsupported calls and TLS
+//! callbacks run through the interpreter on the same executor.
 
-use super::{unsupported, validate_loader_directories};
 use adv_cpu::{
     amd64::{GuestAddressSpace, ScalarState, ScalarStep, ScalarStepError},
     amd64_jit::{ReadFollow, RegisterJit, StepOutcome},
 };
-use adv_pe::{Pe64Image, dir};
 use std::io;
 
 /// Counts kept by the native console report, separate from retired instructions.
@@ -22,19 +20,6 @@ pub(super) struct NativeCounts {
 pub(super) enum NativeStep {
     Retired(ScalarStep),
     Fallback,
-}
-
-pub(super) fn require_freestanding(image: &Pe64Image<'_>) -> io::Result<()> {
-    let headers = image.headers();
-    validate_loader_directories(headers)?;
-    let iat = headers.dirs[dir::IAT];
-    let imports = headers.dirs[dir::IMPORT];
-    if iat.rva != 0 || iat.size != 0 || imports.rva != 0 || imports.size != 0 {
-        return Err(unsupported(
-            "AMD64 JIT requires an import-free freestanding console image",
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn new_jit() -> io::Result<RegisterJit> {
