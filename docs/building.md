@@ -130,7 +130,7 @@ on Windows for this comparison. The frozen oracle is
 `tools/cpu/win64_windows_oracle.py`. It includes the integer ABI pair, the
 GCC calculation images, the JIT calculations, the ISA flags probe, the
 Clang compiler probes and the import pair. Native Windows Server 2022
-build 20348 exited 0, 73, 76, 18, 13, 78, 27, 88, 8106, 76, 18, 13,
+build 20348 exited 0, 73, 76, 18, 13, 78, 27, 88, 1073749888, 76, 18, 13,
 5741548, 0, 1, 56, 136 and 47 for those executables, in that order.
 `hitodelink.dll` is a companion image, not a process.
 
@@ -155,11 +155,9 @@ refuses them as import-bearing images. The Clang compiler probes of the
 same calculations remain import-free Hitode comparisons. The import-free
 ISA flags probe covers `ENDBR64`, flag, shift, string, MXCSR and packed
 converts; the interpreter and JIT must both match the frozen Windows
-exit 8106. The sampled PE remains that frozen image until a native
-Windows sample of a later `win64_isa_flags.S` rebuild exists. The import
-EXE ends with `ExitProcess`; keep `hitodelink.dll`
-beside it. The JIT still rejects that import-bearing image. This optional
-check does not run in CI.
+exit 1073749888. The import EXE ends with `ExitProcess`; keep
+`hitodelink.dll` beside it. The JIT still rejects that import-bearing
+image. This optional check does not run in CI.
 A Windows `adv-run.exe` is still unavailable, so Hitode execution on
 Windows stays untested.
 

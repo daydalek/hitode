@@ -34,10 +34,10 @@ class FrozenTable(unittest.TestCase):
         )
         self.assertEqual(len(oracle.FIXTURES), 19)
         flags = oracle.FIXTURE_BY_PATH["isa/win64_isa_flags.exe"]
-        self.assertEqual(flags.windows_exit, 8106)
+        self.assertEqual(flags.windows_exit, 1073749888)
         self.assertEqual(
             flags.sha256,
-            "11a34e89f4bf66cdd5c83f43d26264a135716ee0d2131a30cfab4affec92f1b6",
+            "5f351044aaf1c1a2927b06bab26f0e955b2fce991d1d7c1124ad505921ef214e",
         )
         self.assertTrue(flags.interpreter)
         self.assertTrue(flags.jit)
@@ -100,6 +100,24 @@ class Judgment(unittest.TestCase):
             {"stop_reason": "guest_exit", "guest_exit_code": 236},
             236,
             5741548,
+        )
+        self.assertTrue(truncated)
+
+    def test_isa_flags_compares_the_full_windows_process_exit(self):
+        errors = oracle.judge_backend(
+            "isa/win64_isa_flags.exe",
+            "interpreter",
+            {"stop_reason": "guest_exit", "guest_exit_code": 1073749888},
+            128,
+            1073749888,
+        )
+        self.assertEqual(errors, [])
+        truncated = oracle.judge_backend(
+            "isa/win64_isa_flags.exe",
+            "interpreter",
+            {"stop_reason": "guest_exit", "guest_exit_code": 128},
+            128,
+            1073749888,
         )
         self.assertTrue(truncated)
 

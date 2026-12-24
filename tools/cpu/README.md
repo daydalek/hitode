@@ -240,7 +240,7 @@ values and process exits are frozen in `win64_windows_oracle.py`. Hitode on a
 supported host compares guest exits with that table. Matching interpreter and
 JIT results are not a Windows match unless each equals the frozen native
 exit. The table includes the import-free ISA flags probe
-`isa/win64_isa_flags.exe`, whose frozen Windows process exit is 8106.
+`isa/win64_isa_flags.exe`, whose frozen Windows process exit is 1073749888.
 
 ```sh
 python3 tools/cpu/win64_windows_oracle.py --build

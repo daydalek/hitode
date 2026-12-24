@@ -29,41 +29,6 @@ from win64_import_probe import mingw_kernel32_available
 ROOT = Path(__file__).resolve().parents[2]
 TOOL_DIR = Path(__file__).resolve().parent
 WINDOWS_BUILD = "Windows Server 2022 Datacenter build 20348"
-# Sampled ISA probe source. The current win64_isa_flags.S is the pending
-# replacement and is not frozen until a native Windows sample of those bytes.
-FROZEN_ISA_FLAGS_SOURCE = """\
-# Authored AMD64 probe for flag, shift, string, MXCSR and packed converts.
-# spec: EXEC-AMD64-15 EXEC-AMD64-20 EXEC-AMD64-21 EXEC-AMD64-23
-.text
-.globl entry
-entry:
-    endbr64
-    subq $32, %rsp
-    movl $0x1f80, (%rsp)
-    ldmxcsr (%rsp)
-    stmxcsr 4(%rsp)
-    movl $1, %eax
-    movl $2, %ecx
-    shldl $4, %ecx, %eax
-    shrdl $4, %ecx, %eax
-    stc
-    rcll $1, %eax
-    lahf
-    sahf
-    pushfq
-    popfq
-    leaq 16(%rsp), %rsi
-    movl $0x0000002a, 16(%rsp)
-    lodsl
-    movd %eax, %xmm1
-    cvtdq2ps %xmm1, %xmm0
-    cvtps2dq %xmm0, %xmm2
-    movd %xmm2, %eax
-    addl 4(%rsp), %eax
-    addq $32, %rsp
-    ret
-.section .note.GNU-stack,"",@progbits
-"""
 
 
 @dataclass(frozen=True)
@@ -121,8 +86,8 @@ FIXTURES = (
     ),
     Fixture(
         "isa/win64_isa_flags.exe",
-        "11a34e89f4bf66cdd5c83f43d26264a135716ee0d2131a30cfab4affec92f1b6",
-        8106, True, True,
+        "5f351044aaf1c1a2927b06bab26f0e955b2fce991d1d7c1124ad505921ef214e",
+        1073749888, True, True,
     ),
     Fixture(
         "compiler/win64_score_sum.exe",
@@ -347,23 +312,11 @@ def assemble_isa_flags(source: Path, work: Path) -> bytes:
 
 
 def build_isa_flags(output: Path) -> None:
-    """Rebuild the sampled ISA probe, keeping a pending source change unfrozen."""
-    frozen = FIXTURE_BY_PATH["isa/win64_isa_flags.exe"].sha256
+    """Assemble the import-free flag/shift/SIMD probe with the JIT fixture layout."""
     with tempfile.TemporaryDirectory(prefix="hitode-isa-") as tmp:
-        work = Path(tmp)
-        current = assemble_isa_flags(TOOL_DIR / "win64_isa_flags.S", work)
-        if sha256(current).hexdigest() == frozen:
-            output.write_bytes(current)
-            return
-        sampled_source = work / "frozen.S"
-        sampled_source.write_text(FROZEN_ISA_FLAGS_SOURCE, encoding="utf-8")
-        sampled = assemble_isa_flags(sampled_source, work)
-        if sha256(sampled).hexdigest() != frozen:
-            raise SystemExit(
-                "frozen ISA flags source no longer reproduces the sampled PE "
-                f"{frozen}"
-            )
-        output.write_bytes(sampled)
+        output.write_bytes(
+            assemble_isa_flags(TOOL_DIR / "win64_isa_flags.S", Path(tmp))
+        )
 
 
 def copy_for_run(root: Path, item: Fixture, work: Path) -> Path:
