@@ -112,11 +112,6 @@ pub(crate) enum PackedLogic {
 }
 
 pub(crate) enum RegisterOperand {
-    ScaledAddress {
-        base: usize,
-        index: usize,
-        shift: usize,
-    },
     Lea {
         address: GuestAddress,
         wide: bool,
@@ -427,12 +422,6 @@ pub(crate) enum DecodedStep {
         source: usize,
         next_rip: u64,
     },
-    TransferQword {
-        transfer: QwordTransfer,
-        base: usize,
-        displacement: i8,
-        next_rip: u64,
-    },
     StackQword {
         transfer: QwordTransfer,
         next_rip: u64,
@@ -660,7 +649,14 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
                 [0x48 | 0x49 | 0x4c | 0x4d, 0x89, 0xc0..=0xff]
             ) =>
         {
-            RegisterOperand::Copy64(gpr_index(insn.op1_register())?)
+            let source = insn.op1_register();
+            let dest = insn.op0_register();
+            let source = if frame_pointer_copy(source, dest) {
+                any_gpr64(source)?
+            } else {
+                gpr_index(source)?
+            };
+            RegisterOperand::Copy64(source)
         }
         Code::Add_rm32_r32 | Code::Sub_rm32_r32 | Code::Cmp_rm32_r32
             if matches!(
@@ -1031,6 +1027,15 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         RegisterOperand::Logic(operation, _) if operation.is_dword() => {
             dword_gpr_index(insn.op0_register())?
         }
+        RegisterOperand::Arithmetic(
+            RegisterArithmetic::Add | RegisterArithmetic::Sub,
+            AluSource::Immediate(_),
+        ) if insn.op0_register() == Register::RSP => 4,
+        RegisterOperand::Copy64(source)
+            if frame_pointer_copy_index(*source, insn.op0_register()) =>
+        {
+            insn.op0_register().number()
+        }
         _ => gpr_index(insn.op0_register())?,
     };
     Some(DecodedStep::Register(RegisterStep {
@@ -1122,11 +1127,7 @@ fn decode_immediate_alu(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<Re
             } else {
                 imm
             };
-            let rm = if wide {
-                gpr_index(insn.op0_register())?
-            } else {
-                dword_gpr_index(insn.op0_register())?
-            };
+            let rm = immediate_destination(group, wide, insn)?;
             return immediate_group(group, rm as u8, imm, wide, insn);
         }
         [0xf7, modrm @ 0xc0..=0xff, a, b, c, d] if modrm & 0x38 == 0 => {
@@ -1162,11 +1163,7 @@ fn immediate_group(
     wide: bool,
     insn: &iced_x86::Instruction,
 ) -> Option<RegisterOperand> {
-    let dst = if wide {
-        gpr_index(insn.op0_register())?
-    } else {
-        dword_gpr_index(insn.op0_register())?
-    };
+    let dst = immediate_destination(group, wide, insn)?;
     if dst & 7 != usize::from(rm & 7) {
         return None;
     }
@@ -1469,6 +1466,27 @@ fn gpr_index(register: Register) -> Option<usize> {
 
 fn any_gpr64(register: Register) -> Option<usize> {
     register.is_gpr64().then(|| register.number())
+}
+
+fn frame_pointer_copy(source: Register, dest: Register) -> bool {
+    matches!(
+        (source, dest),
+        (Register::RSP, Register::RBP) | (Register::RBP, Register::RSP)
+    )
+}
+
+fn frame_pointer_copy_index(source: usize, dest: Register) -> bool {
+    (source == 4 && dest == Register::RBP) || (source == 5 && dest == Register::RSP)
+}
+
+fn immediate_destination(group: u8, wide: bool, insn: &iced_x86::Instruction) -> Option<usize> {
+    if wide && matches!(group, 0 | 5) {
+        any_gpr64(insn.op0_register())
+    } else if wide {
+        gpr_index(insn.op0_register())
+    } else {
+        dword_gpr_index(insn.op0_register())
+    }
 }
 
 fn any_gpr32(register: Register) -> Option<usize> {

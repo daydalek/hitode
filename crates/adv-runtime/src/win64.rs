@@ -122,6 +122,23 @@ pub enum ConsoleStop {
     InstructionLimit,
 }
 
+/// Classify a console startup or execution error for the host report.
+pub fn console_failure_reason(error: &io::Error) -> &'static str {
+    let message = error.to_string();
+    if message == "AMD64 unsupported instruction" {
+        "unsupported_instruction"
+    } else if message.starts_with("AMD64 memory fault:") {
+        "memory_fault"
+    } else if error.kind() == io::ErrorKind::InvalidData
+        || error.kind() == io::ErrorKind::Unsupported
+        || error.kind() == io::ErrorKind::InvalidInput
+    {
+        "load_failure"
+    } else {
+        "failed"
+    }
+}
+
 /// Outcome of the bounded guest entry with the number of retired instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsoleResult {
@@ -418,7 +435,7 @@ impl Executable {
                 layout.stack.end - layout.stack.start,
                 map_write,
             )
-            .map_err(runtime_error)?;
+            .map_err(map_error)?;
         // Map minimal Win64 TEB and PEB pages below the stack guard.
         memory
             .map_zeroed(teb_base, 2 * PAGE, map_write)
@@ -663,7 +680,7 @@ impl GuestExec<'_> {
                             DispatchResult::Unhandled => {}
                         }
                     }
-                    return Err(runtime_error(err));
+                    return Err(guest_error(err));
                 }
             };
             self.retired += 1;
@@ -1834,8 +1851,8 @@ fn map_image_writable(
         let size = u64::from(region.virtual_size);
         memory
             .map_zeroed(address, size, map_write)
-            .map_err(runtime_error)?;
-        memory.write(address, region.data).map_err(runtime_error)?;
+            .map_err(map_error)?;
+        memory.write(address, region.data).map_err(map_error)?;
     }
     Ok(())
 }
@@ -1858,7 +1875,7 @@ fn protect_image(
                     execute: region.characteristics & scn::MEM_EXECUTE != 0,
                 },
             )
-            .map_err(runtime_error)?;
+            .map_err(map_error)?;
     }
     Ok(())
 }
@@ -2026,12 +2043,36 @@ fn invalid_pe(error: adv_pe::PeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
+fn map_error(error: impl std::fmt::Debug) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("AMD64 image map failed: {error:?}"),
+    )
+}
+
 fn runtime_error(error: impl std::fmt::Debug) -> io::Error {
     io::Error::other(format!("AMD64 guest: {error:?}"))
 }
 
 fn unsupported(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message)
+}
+
+fn memory_fault(error: impl std::fmt::Debug) -> io::Error {
+    io::Error::other(format!("AMD64 memory fault: {error:?}"))
+}
+
+fn guest_error(error: ScalarStepError) -> io::Error {
+    match error {
+        ScalarStepError::Unsupported(_)
+        | ScalarStepError::InvalidEncoding
+        | ScalarStepError::Incomplete => unsupported("AMD64 unsupported instruction"),
+        ScalarStepError::Read(_)
+        | ScalarStepError::Write(_)
+        | ScalarStepError::Fetch(_)
+        | ScalarStepError::NonCanonicalTarget(_) => memory_fault(error),
+        other => runtime_error(other),
+    }
 }
 
 #[cfg(test)]
@@ -2614,7 +2655,7 @@ mod tests {
             &mut file,
             callee,
             &[
-                0x83, 0xc0, 1, // add eax, 1
+                0x83, 0xc0, 1,    // add eax, 1
                 0xc3, // ret
             ],
         );
@@ -2689,6 +2730,167 @@ mod tests {
         );
     }
 
+    fn frame_bytes(size: u32) -> Vec<u8> {
+        let mut code = Vec::new();
+        if size <= 127 {
+            code.extend_from_slice(&[0x48, 0x83, 0xec, size as u8]);
+        } else {
+            code.extend_from_slice(&[0x48, 0x81, 0xec]);
+            code.extend_from_slice(&size.to_le_bytes());
+        }
+        code.extend_from_slice(&[
+            0x48, 0xc7, 0x04, 0x24, 26, 0, 0, 0, // mov qword [rsp], 26
+            0x8b, 0x04, 0x24, // mov eax, [rsp]
+        ]);
+        if size <= 127 {
+            code.extend_from_slice(&[0x48, 0x83, 0xc4, size as u8]);
+        } else {
+            code.extend_from_slice(&[0x48, 0x81, 0xc4]);
+            code.extend_from_slice(&size.to_le_bytes());
+        }
+        code.push(0xc3);
+        code
+    }
+
+    // spec: EXEC-AMD64-18
+    #[test]
+    fn stack_frames_of_56_136_and_4096_bytes_store_a_local() {
+        for size in [56u32, 136, 4096] {
+            let mut file = console_image();
+            put(&mut file, 0x200, &frame_bytes(size));
+            let exe = Executable::read_candidate(Cursor::new(&file))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                exe.run_console(Duration::from_secs(1)).unwrap().stop,
+                ConsoleStop::GuestExit(26),
+                "frame {size}"
+            );
+        }
+    }
+
+    // spec: EXEC-AMD64-18
+    #[test]
+    fn failed_store_below_the_stack_does_not_commit_a_page() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0x48, 0x8d, 0x84, 0x24, 0x00, 0xf0, 0xff, 0xff, // lea rax, [rsp-4096]
+                0x48, 0xc7, 0x00, 1, 0, 0, 0, // mov qword [rax], 1
+                0xc3,
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert!(exe.run_console(Duration::from_secs(1)).is_err());
+
+        let mut file = console_image();
+        put(&mut file, 0x200, &frame_bytes(4096));
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_console(Duration::from_secs(1)).unwrap().stop,
+            ConsoleStop::GuestExit(26)
+        );
+    }
+
+    // spec: A64-ISA-9 A64-ISA-10 A64-ISA-27 EXEC-AMD64-18 EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_console_runs_56_136_and_4096_byte_frames() {
+        for size in [56u32, 136, 4096] {
+            let mut file = console_image();
+            put(&mut file, 0x200, &frame_bytes(size));
+            let exe = Executable::read_candidate(Cursor::new(&file))
+                .unwrap()
+                .unwrap();
+            let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+            assert_eq!(
+                result.outcome.stop,
+                ConsoleStop::GuestExit(26),
+                "frame {size}"
+            );
+            assert_eq!(result.outcome.instructions, 5);
+            assert_eq!(result.native_instructions, 2);
+            assert_eq!(result.checked_read_instructions, 1);
+            assert_eq!(result.checked_write_instructions, 1);
+        }
+
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0x55, // push rbp
+                0x48, 0x89, 0xe5, // mov rbp, rsp
+                0x48, 0x83, 0xec, 56, // sub rsp, 56
+                0x48, 0xc7, 0x04, 0x24, 26, 0, 0, 0, // mov qword [rsp], 26
+                0x8b, 0x04, 0x24, // mov eax, [rsp]
+                0x48, 0x89, 0xec, // mov rsp, rbp
+                0x5d, // pop rbp
+                0xc3,
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(26));
+    }
+
+    // spec: EXEC-AMD64-18 EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_failed_store_below_the_stack_does_not_commit_a_page() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0x48, 0x8d, 0x84, 0x24, 0x00, 0xf0, 0xff, 0xff, // lea rax, [rsp-4096]
+                0x48, 0xc7, 0x00, 1, 0, 0, 0, // mov qword [rax], 1
+                0xc3,
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert!(exe.run_jit_console(Duration::from_secs(1)).is_err());
+
+        let mut file = console_image();
+        put(&mut file, 0x200, &frame_bytes(4096));
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_jit_console(Duration::from_secs(1))
+                .unwrap()
+                .outcome
+                .stop,
+            ConsoleStop::GuestExit(26)
+        );
+    }
+
     #[test]
     fn refuses_one_sided_loader_directories() {
         for (directory, rva, size) in [
@@ -2714,6 +2916,225 @@ mod tests {
                 "directory {directory}: {rva:#x}+{size:#x}",
             );
         }
+    }
+
+    fn write_section(
+        v: &mut [u8],
+        index: usize,
+        name: &[u8; 8],
+        vsize: u32,
+        rva: u32,
+        raw_size: u32,
+        raw_off: u32,
+        chars: u32,
+    ) {
+        let base = SECTION + index * 40;
+        put(v, base, name);
+        for (offset, value) in [
+            (8, vsize),
+            (12, rva),
+            (16, raw_size),
+            (20, raw_off),
+            (36, chars),
+        ] {
+            put(v, base + offset, &value.to_le_bytes());
+        }
+    }
+
+    fn tls_callback_image() -> Vec<u8> {
+        let mut exe = vec![0; 0x800];
+        put(&mut exe, 0, b"MZ");
+        put(&mut exe, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut exe, 0x80, b"PE\0\0\x64\x86\x03\0");
+        put(&mut exe, 0x94, b"\xf0\0\x22\0");
+        put(&mut exe, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 24, &BASE.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, 0x4000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut exe, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut exe, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut exe, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 9 * 8, &0x2000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 112 + 9 * 8 + 4, &40u32.to_le_bytes());
+        write_section(
+            &mut exe,
+            0,
+            b".text\0\0\0",
+            0x100,
+            0x1000,
+            0x200,
+            0x200,
+            scn::MEM_READ | scn::MEM_EXECUTE,
+        );
+        write_section(
+            &mut exe,
+            1,
+            b".rdata\0\0",
+            0x100,
+            0x2000,
+            0x200,
+            0x400,
+            scn::MEM_READ,
+        );
+        write_section(
+            &mut exe,
+            2,
+            b".data\0\0\0",
+            0x100,
+            0x3000,
+            0x200,
+            0x600,
+            scn::MEM_READ | scn::MEM_WRITE,
+        );
+        put(&mut exe, 0x400, &(BASE + 0x2040).to_le_bytes());
+        put(&mut exe, 0x408, &(BASE + 0x2044).to_le_bytes());
+        put(&mut exe, 0x410, &(BASE + 0x3004).to_le_bytes());
+        put(&mut exe, 0x418, &(BASE + 0x2060).to_le_bytes());
+        put(&mut exe, 0x440, &11u32.to_le_bytes());
+        put(&mut exe, 0x460, &(BASE + 0x1040).to_le_bytes());
+        put(&mut exe, 0x600, &11u32.to_le_bytes());
+        // Entry: mov eax, [rip+0x1ffa] ; ret. The loaded dword starts at 11.
+        put(&mut exe, 0x200, &[0x8b, 0x05, 0xfa, 0x1f, 0x00, 0x00, 0xc3]);
+        // TLS callback: mov dword [rip+0x1fb6], 77 ; ret
+        put(
+            &mut exe,
+            0x240,
+            &[
+                0xc7, 0x05, 0xb6, 0x1f, 0x00, 0x00, 0x4d, 0x00, 0x00, 0x00, 0xc3,
+            ],
+        );
+        exe
+    }
+
+    // spec: EXEC-AMD64-27
+    #[test]
+    fn interpreter_runs_tls_callback_before_returning_the_updated_value() {
+        let exe = Executable::read_candidate(Cursor::new(tls_callback_image()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_console(Duration::from_secs(1)).unwrap().stop,
+            ConsoleStop::GuestExit(77)
+        );
+    }
+
+    // spec: EXEC-AMD64-26 EXEC-AMD64-27
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_rejects_tls_callbacks_instead_of_reporting_guest_exit() {
+        let exe = Executable::read_candidate(Cursor::new(tls_callback_image()))
+            .unwrap()
+            .unwrap();
+        let error = match exe.run_jit_console(Duration::from_secs(1)) {
+            Err(error) => error,
+            Ok(_) => panic!("JIT accepted an image with TLS callbacks"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(error.to_string(), "AMD64 JIT does not run TLS callbacks");
+        assert_eq!(console_failure_reason(&error), "load_failure");
+    }
+
+    // spec: EXEC-AMD64-55
+    #[test]
+    fn console_failures_distinguish_instruction_memory_and_load_causes() {
+        let mut unsupported_image = console_image();
+        put(&mut unsupported_image, 0x200, &[0x0f, 0x05, 0xc3]); // syscall; ret
+        let unsupported = Executable::read_candidate(Cursor::new(&unsupported_image))
+            .unwrap()
+            .unwrap()
+            .run_console(Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(unsupported.to_string(), "AMD64 unsupported instruction");
+        assert_eq!(
+            console_failure_reason(&unsupported),
+            "unsupported_instruction"
+        );
+
+        let mut fault_image = console_image();
+        put(
+            &mut fault_image,
+            0x200,
+            &[0x8b, 0x04, 0x25, 0, 0, 0, 0, 0xc3],
+        ); // mov eax, [0]
+        let fault = Executable::read_candidate(Cursor::new(&fault_image))
+            .unwrap()
+            .unwrap()
+            .run_console(Duration::from_secs(1))
+            .unwrap_err();
+        assert!(
+            fault.to_string().starts_with("AMD64 memory fault:"),
+            "{fault}"
+        );
+        assert_eq!(console_failure_reason(&fault), "memory_fault");
+
+        let mut bad = console_image();
+        put(&mut bad, OPTIONAL, &0x10bu16.to_le_bytes());
+        let load = Executable::read_candidate(Cursor::new(&bad))
+            .unwrap()
+            .unwrap()
+            .run_console(Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(console_failure_reason(&load), "load_failure");
+    }
+
+    // spec: EXEC-AMD64-26 EXEC-AMD64-55
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_failures_distinguish_instruction_and_memory_causes() {
+        let mut unsupported_image = console_image();
+        put(&mut unsupported_image, 0x200, &[0x0f, 0x05, 0xc3]);
+        let unsupported = match Executable::read_candidate(Cursor::new(&unsupported_image))
+            .unwrap()
+            .unwrap()
+            .run_jit_console(Duration::from_secs(1))
+        {
+            Err(error) => error,
+            Ok(_) => panic!("JIT accepted an unsupported instruction"),
+        };
+        assert_eq!(
+            console_failure_reason(&unsupported),
+            "unsupported_instruction"
+        );
+
+        let mut fault_image = console_image();
+        put(
+            &mut fault_image,
+            0x200,
+            &[0x8b, 0x04, 0x25, 0, 0, 0, 0, 0xc3],
+        );
+        let fault = match Executable::read_candidate(Cursor::new(&fault_image))
+            .unwrap()
+            .unwrap()
+            .run_jit_console(Duration::from_secs(1))
+        {
+            Err(error) => error,
+            Ok(_) => panic!("JIT accepted a memory fault as success"),
+        };
+        assert_eq!(console_failure_reason(&fault), "memory_fault");
     }
 
     #[test]

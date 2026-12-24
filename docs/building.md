@@ -122,15 +122,18 @@ Record the actual Windows build, digest and exit value. A Linux oracle result
 is not a Windows run. Even a matching native result verifies this calculation,
 not Wine startup or title compatibility.
 
-The freestanding AMD64 console report distinguishes `time_limit` and
-`instruction_limit`. Each reports the instructions already retired, with
-`guest_exit_code` set to `null` and a nonzero host process status.
+The freestanding AMD64 console report distinguishes `time_limit`,
+`instruction_limit`, `unsupported_instruction`, `memory_fault` and
+`load_failure`. Each of those stops reports `guest_exit_code` as `null`
+and a nonzero host process status. Limit reports keep the instructions
+already retired.
 The standalone stack can commit one adjacent page of its PE reserve after
 a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
 
 On supported AArch64 hosts, the import-free headless console accepts an
-explicit `--backend jit` for 8-bit through 64-bit register MOV and immediate MOV, scaled LEA,
+explicit `--backend jit` for 8-bit through 64-bit register MOV and immediate MOV,
+64-bit MOV between RBP and RSP, ADD RSP and SUB RSP with a sign-extended immediate, scaled LEA,
 register MOVZX, MOVSX and MOVSXD,
 canonical register or memory ADD, ADC, SUB, SBB, CMP, TEST, XOR, AND, OR, INC, DEC, NOT or NEG,
 including 8-bit and 16-bit forms, sign-extended immediate forms, shifts and rotates by 1, CL or imm8,
@@ -146,7 +149,9 @@ register PUSH or POP, immediate PUSH, LEAVE, direct, register or memory CALL,
 RET or RET imm16, and prefix-free `CPUID` and `RDTSC`.
 A GS dereference declines while `gs_base` is clear, and LEA ignores the GS base.
 A checked root return finishes execution. Unsupported instructions fail rather
-than falling back. `instructions` counts all retired guest instructions;
+than falling back. An image with TLS callbacks fails with a load error, because
+this path does not run those callbacks and must not report `guest_exit`.
+`instructions` counts all retired guest instructions;
 `native_instructions` counts native register, vector, control, `CPUID` and `RDTSC` steps. Memory transfers use native
 address calculation followed by a checked guest access. Completed reads and writes appear
 separately as `checked_read_instructions` and `checked_write_instructions` when nonzero.
@@ -163,6 +168,28 @@ instructions and 13 native. The fixture writes only volatile XMM0-XMM5
 and uses higher registers only as sources. Guest XMM registers start
 at zero, so this checks dispatch and retirement, not vector values.
 The seeded packed CPU test checks full vectors, including high destinations.
+
+Paired compiler probes record interpreter and JIT results for the same
+import-free PE. On x86-64 Linux with Clang and GNU binutils:
+
+```sh
+python3 tools/cpu/win64_compiler_probe.py
+python3 tools/cpu/win64_compiler_probe.py --adv-run path/to/adv-run
+```
+
+The runner cross-compiles the existing C calculations with Clang and
+builds authored RCX and RSP adjustment probes. Interpreter results are
+76, 18, 13, 5741548 and 0 for `score_sum`, `weighted_score`,
+`clip_coordinates`, `stack_frame` and `sse2_abi`. `adjust_rcx` returns
+1. `adjust_rsp56` and `adjust_rsp136` return 56 and 136. An AArch64
+runner or its QEMU wrapper is required for the JIT column. The RCX and
+RSP adjustments, `weighted_score`, `clip_coordinates` and `stack_frame`
+match the interpreter. `score_sum` and `sse2_abi` stop with
+`unsupported_instruction`. A pass requires the host status to equal the
+low eight bits of the guest exit. `--require-jit` needs `--adv-run`.
+The check writes `target/win64-compiler-probes/results.json` with
+`complete` set only after every selected case finishes. This optional
+check does not run in CI.
 
 `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` checks
 build-to-build guest outputs, not agreement with Windows. On a native

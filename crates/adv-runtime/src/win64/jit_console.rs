@@ -1,8 +1,10 @@
-//! Explicit, import-free AMD64 console path. It never starts a Windows loader.
+//! Explicit, import-free AMD64 console path. It never starts a Windows loader
+//! and refuses images whose TLS callbacks it does not run.
 
 use super::{
     ConsoleResult, ConsoleStop, Executable, JitConsoleResult, PAGE, RETIRE_LIMIT, ROOT_RETURN,
-    map_image_writable, protect_image, runtime_error, unsupported, validate_loader_directories,
+    guest_error, invalid_pe, map_error, map_image_writable, memory_fault, protect_image,
+    unsupported, validate_loader_directories,
 };
 use adv_cpu::{
     amd64::{GuestAddressSpace, Permissions, ScalarState, ScalarStep, ScalarStepError},
@@ -20,8 +22,10 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
     require_freestanding(&layout.image)?;
     let image_base = layout.image.headers().image_base;
     let stack_size = layout.stack.end - layout.stack.start;
-    let max_pages = (u64::from(layout.image.mapped_size()) + stack_size) / PAGE;
+    let stack_reserve = layout.stack.end - layout.stack_reserve_low;
+    let max_pages = (u64::from(layout.image.mapped_size()) + stack_reserve) / PAGE;
     let mut memory = GuestAddressSpace::new(max_pages as usize);
+    let mut committed_low = layout.stack.start;
     let writable = Permissions {
         read: true,
         write: true,
@@ -31,10 +35,10 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
     protect_image(&mut memory, &layout.image, image_base)?;
     memory
         .map_zeroed(layout.stack.start, stack_size, writable)
-        .map_err(runtime_error)?;
+        .map_err(map_error)?;
     memory
         .write(layout.rsp, &ROOT_RETURN.to_le_bytes())
-        .map_err(runtime_error)?;
+        .map_err(map_error)?;
 
     let mut state = ScalarState::new(layout.entry);
     state.regs[4] = layout.rsp;
@@ -69,6 +73,7 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
             ));
         }
 
+        let previous_rsp = state.regs[4];
         let step = memory
             .with_executable_bytes(state.rip, |bytes| {
                 // This is the only interpreter step; it cannot run before a native leaf.
@@ -84,11 +89,11 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
                     .map(Some)
                     .map_err(io::Error::other)
             })
-            .map_err(runtime_error)??;
+            .map_err(|error| memory_fault(ScalarStepError::Fetch(error)))??;
 
         match step {
             Some(StepOutcome::Declined) => {
-                return Err(unsupported("AMD64 JIT instruction is unsupported"));
+                return Err(unsupported("AMD64 unsupported instruction"));
             }
             Some(StepOutcome::Native) => native_instructions += 1,
             Some(StepOutcome::CheckedRead(read)) => {
@@ -120,7 +125,7 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
                 }
             }
             None => {
-                let step = state.step(&mut memory).map_err(runtime_error)?;
+                let step = state.step(&mut memory).map_err(guest_error)?;
                 if step != ScalarStep::Returned
                     || state.rip != ROOT_RETURN
                     || state.regs[4] != layout.rsp + 8
@@ -138,6 +143,15 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
                 ));
             }
         }
+        commit_adjacent_stack_page(
+            &mut memory,
+            previous_rsp,
+            state.regs[4],
+            &mut committed_low,
+            layout.stack.end,
+            layout.stack_reserve_low,
+            writable,
+        )?;
     }
     Ok(finish(
         ConsoleStop::InstructionLimit,
@@ -158,7 +172,7 @@ fn finish_read(
     loop {
         let value = read_guest(memory, read.address(), read.width())?;
         reads += 1;
-        match read.finish(state, value).map_err(runtime_error)? {
+        match read.finish(state, value).map_err(guest_error)? {
             ReadFollow::Done => return Ok((reads, writes)),
             ReadFollow::Read(next) => read = next,
             ReadFollow::Write(write) => {
@@ -176,7 +190,7 @@ fn read_guest(memory: &GuestAddressSpace, address: u64, width: usize) -> io::Res
     memory
         .read(address, &mut value[..width])
         .map_err(ScalarStepError::Read)
-        .map_err(runtime_error)?;
+        .map_err(guest_error)?;
     Ok(u64::from_le_bytes(value))
 }
 
@@ -189,7 +203,31 @@ fn write_guest(
     memory
         .write(address, &value.to_le_bytes()[..width])
         .map_err(ScalarStepError::Write)
-        .map_err(runtime_error)
+        .map_err(guest_error)
+}
+
+fn commit_adjacent_stack_page(
+    memory: &mut GuestAddressSpace,
+    previous_rsp: u64,
+    rsp: u64,
+    committed_low: &mut u64,
+    stack_end: u64,
+    stack_reserve_low: u64,
+    writable: Permissions,
+) -> io::Result<()> {
+    // spec: EXEC-AMD64-18
+    if rsp < *committed_low
+        && (*committed_low..stack_end).contains(&previous_rsp)
+        && let Some(adjacent) = committed_low.checked_sub(PAGE)
+        && rsp >= adjacent
+        && adjacent >= stack_reserve_low
+    {
+        memory
+            .map_zeroed(adjacent, PAGE, writable)
+            .map_err(map_error)?;
+        *committed_low = adjacent;
+    }
+    Ok(())
 }
 
 fn require_freestanding(image: &Pe64Image<'_>) -> io::Result<()> {
@@ -201,6 +239,13 @@ fn require_freestanding(image: &Pe64Image<'_>) -> io::Result<()> {
         return Err(unsupported(
             "AMD64 JIT requires an import-free freestanding console image",
         ));
+    }
+    // spec: EXEC-AMD64-26
+    if let Some(tls) = image.tls().map_err(invalid_pe)? {
+        let callbacks = image.tls_callbacks(&tls).map_err(invalid_pe)?;
+        if !callbacks.is_empty() {
+            return Err(unsupported("AMD64 JIT does not run TLS callbacks"));
+        }
     }
     Ok(())
 }
