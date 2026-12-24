@@ -274,14 +274,13 @@ impl Fronts {
             let Some(src) = self.d3d_surfaces.get(&a[1]) else {
                 return Ok(D3DERR_INVALIDCALL);
             };
-            // Software support: same-format, distinct default-pool targets. Do not
-            // silently substitute point for a requested linear filter.
+            // Only distinct, same-format default-pool surfaces can be stretched.
             if src.device != a[0]
                 || src.pool != 0
                 || src.format != dst.format
                 || src.id == dst.id
                 || (src.implicit && !dst.implicit)
-                || a[5] > 1
+                || a[5] > 2
                 || self.store[src.id].locked.is_some()
             {
                 return Ok(D3DERR_INVALIDCALL);
@@ -289,6 +288,21 @@ impl Fronts {
             let Some(sr) = self.surface_region(m, src.id, a[2]) else {
                 return Ok(D3DERR_INVALIDCALL);
             };
+            let scaled = (sr.w, sr.h) != (dr.w, dr.h);
+            if scaled && !dst.implicit {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            if scaled && a[5] == 2 {
+                #[cfg(feature = "gpu")]
+                {
+                    self.store
+                        .linear_blit_to_cpu(src.id, sr, dst.id, dr, &mut guest_memory(m))?;
+                    return Ok(0);
+                }
+                // Without a linear sampler, never silently substitute point.
+                #[cfg(not(feature = "gpu"))]
+                return Ok(D3DERR_INVALIDCALL);
+            }
             self.store.blit(
                 src.id,
                 sr,

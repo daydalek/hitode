@@ -1,6 +1,7 @@
 /* Win64 Wine Direct3D 9 probe. Build:
  *   win64_d3d9.exe
  * Clears, uploads, reads back and presents non-square software frames.
+ * Pass "linear" to require real linear filtering (GPU build or native D3D9).
  * Success writes wine64-d3d9.txt. The PE is hashed;
  * its Windows exit is not frozen until those exact bytes run once on native
  * Windows x64.
@@ -9,7 +10,7 @@
 #include <windows.h>
 #include <d3d9.h>
 
-static int upload_and_read_pixels(IDirect3DDevice9 *dev) {
+static int upload_and_read_pixels(IDirect3DDevice9 *dev, int require_linear) {
     IDirect3DSurface9 *back = NULL, *src = NULL, *readback = NULL, *scene = NULL;
     D3DSURFACE_DESC desc;
     D3DLOCKED_RECT lr;
@@ -54,6 +55,36 @@ static int upload_and_read_pixels(IDirect3DDevice9 *dev) {
              (row[5] & 0xffffff) == 0x864b23 && (row[6] & 0xffffff) == 0xa1a2a3;
     }
     if (FAILED(IDirect3DSurface9_UnlockRect(readback))) ok = 0;
+    if (ok && require_linear) {
+        const RECT linear = {1, 1, 6, 4};
+        if (FAILED(IDirect3DSurface9_LockRect(src, &lr, NULL, 0))) { ok = 0; goto done; }
+        ((DWORD *)lr.pBits)[0] = 0xff001711;
+        ((DWORD *)lr.pBits)[1] = 0xff501711;
+        ((DWORD *)lr.pBits)[2] = 0xffa01711;
+        ok = 0;
+        if (FAILED(IDirect3DSurface9_UnlockRect(src)) ||
+            FAILED(IDirect3DDevice9_UpdateSurface(dev, src, NULL, scene, NULL)) ||
+            FAILED(IDirect3DDevice9_ColorFill(dev, back, NULL, 0xffa1a2a3)) ||
+            FAILED(IDirect3DDevice9_StretchRect(dev, scene, NULL, back, &linear, D3DTEXF_LINEAR)) ||
+            FAILED(IDirect3DDevice9_GetRenderTargetData(dev, back, readback)) ||
+            FAILED(IDirect3DSurface9_LockRect(readback, &lr, NULL, D3DLOCK_READONLY))) goto done;
+        {
+            /* Full-width enlargement phase from the existing Win32 HAL oracle. */
+            static const int reds[] = {0, 20, 60, 100, 140};
+            ok = 1;
+            for (int y = 0; y != 5; ++y) {
+                const DWORD *row = (const DWORD *)((const BYTE *)lr.pBits + y * lr.Pitch);
+                for (int x = 0; x != 7; ++x) {
+                    if (y > 0 && y < 4 && x > 0 && x < 6) {
+                        int difference = (int)((row[x] >> 16) & 255) - reds[x - 1];
+                        if (difference < -1 || difference > 1 || (row[x] & 0xffff) != 0x1711)
+                            ok = 0;
+                    } else if ((row[x] & 0xffffff) != 0xa1a2a3) ok = 0;
+                }
+            }
+        }
+        if (FAILED(IDirect3DSurface9_UnlockRect(readback))) ok = 0;
+    }
 done:
     if (scene) IDirect3DSurface9_Release(scene);
     if (readback) IDirect3DSurface9_Release(readback);
@@ -62,7 +93,7 @@ done:
     return ok;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
     IDirect3DDevice9 *device = 0;
     D3DPRESENT_PARAMETERS pp;
@@ -84,7 +115,7 @@ int main(void) {
     if (IDirect3DDevice9_Clear(device, 0, 0, D3DCLEAR_TARGET, 0xff0000aa, 1.0f, 0)) {
         return 4;
     }
-    if (!upload_and_read_pixels(device)) return 9;
+    if (!upload_and_read_pixels(device, argc == 2 && !lstrcmpA(argv[1], "linear"))) return 9;
     if (IDirect3DDevice9_Present(device, 0, 0, 0, 0)) {
         return 5;
     }

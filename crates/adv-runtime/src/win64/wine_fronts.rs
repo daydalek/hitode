@@ -2493,7 +2493,7 @@ mod tests {
             0
         );
         assert_eq!(
-            f.dispatch(DEV_VTBL[34], &mut m, &args(&[device, scene, 0, back, 0, 2]))
+            f.dispatch(DEV_VTBL[34], &mut m, &args(&[device, scene, 0, back, 0, 3]))
                 .unwrap(),
             D3DERR_INVALIDCALL
         );
@@ -2529,6 +2529,96 @@ mod tests {
             f.dispatch(DEV_VTBL[17], &mut m, &args(&[device])).unwrap(),
             0
         );
+        // Exact-size LINEAR copies do not require filtering. A true resize
+        // must interpolate both axes or report that the sampler is unavailable.
+        words(&mut m, dst_pt, &[0, 0, 3, 2]);
+        assert_eq!(
+            f.dispatch(
+                DEV_VTBL[34],
+                &mut m,
+                &args(&[device, scene, 0, back, dst_pt, 2])
+            )
+            .unwrap(),
+            0
+        );
+        for y in 0..2 {
+            for x in 0..3 {
+                words(&mut m, src_rect, &[x, y, x + 1, y + 1]);
+                let color = 0xff00_0011 | ((x * 80) << 16) | ((y * 128) << 8);
+                assert_eq!(
+                    f.dispatch(
+                        DEV_VTBL[35],
+                        &mut m,
+                        &args(&[device, scene, src_rect, u64::from(color)])
+                    )
+                    .unwrap(),
+                    0
+                );
+            }
+        }
+        words(&mut m, dst_pt, &[2, 1, 7, 4]);
+        let linear = args(&[device, scene, 0, back, dst_pt, 2]);
+        for pass in 0..2 {
+            assert_eq!(
+                f.dispatch(DEV_VTBL[35], &mut m, &args(&[device, back, 0, 0xffa1_b2c3]))
+                    .unwrap(),
+                0
+            );
+            if pass == 1 {
+                assert_eq!(
+                    f.dispatch(
+                        DEV_VTBL[35],
+                        &mut m,
+                        &args(&[device, scene, 0, 0xff38_6374])
+                    )
+                    .unwrap(),
+                    0
+                );
+            }
+            let status = f.dispatch(DEV_VTBL[34], &mut m, &linear).unwrap();
+            assert_eq!(
+                status,
+                if cfg!(feature = "gpu") {
+                    0
+                } else {
+                    D3DERR_INVALIDCALL
+                }
+            );
+            assert_eq!(
+                f.dispatch(DEV_VTBL[32], &mut m, &args(&[device, back, readback]))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                f.dispatch(vt[13], &mut m, &args(&[readback, locked, 0, 0x10]))
+                    .unwrap(),
+                0
+            );
+            let ptr = read_u64(&m, locked + 8).unwrap();
+            for y in 0..5 {
+                for x in 0..8 {
+                    let expected =
+                        if !cfg!(feature = "gpu") || !(2..7).contains(&x) || !(1..4).contains(&y) {
+                            0xffa1_b2c3
+                        } else if pass == 1 {
+                            0xff38_6374
+                        } else {
+                            // Full-axis enlargement uses the Windows HAL phase pinned
+                            // in adv-dx/d3d9/stretch/tests.rs: (src-1)/(dst-1)
+                            // at pixel centres, then minus half a texel.
+                            let red = [0, 20, 60, 100, 140][(x - 2) as usize];
+                            let green = [0, 32, 96][(y - 1) as usize];
+                            0xff00_0011 | (red << 16) | (green << 8)
+                        };
+                    assert_eq!(
+                        read_i32(&m, ptr + y * stride + x * 4).unwrap() as u32,
+                        expected,
+                        "linear pass={pass}, ({x},{y})"
+                    );
+                }
+            }
+            assert_eq!(f.dispatch(vt[14], &mut m, &args(&[readback])).unwrap(), 0);
+        }
         assert_eq!(f.dispatch(vt[2], &mut m, &args(&[scene])).unwrap(), 0);
         assert_eq!(f.dispatch(vt[2], &mut m, &args(&[back])).unwrap(), 0);
         assert_eq!(

@@ -55,7 +55,7 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 
 ### DEV-FRAME-17 Win64 D3D9 software surface transfers
 
-**Rule**: UpdateSurface MUST copy matching system-memory RGB pixels into a default-pool surface at the specified point. Point stretching MUST change only the destination rectangle. Incompatible or locked surfaces MUST fail, and readback MUST preserve the full target without scaling or format conversion.
+**Rule**: UpdateSurface MUST copy matching system-memory RGB pixels into a default-pool surface at the specified point. Point and GPU-backed linear stretching MUST preserve pixels outside the destination rectangle without substituting point sampling when linear filtering is unavailable. Incompatible or locked surfaces MUST fail, and readback MUST preserve the full target without scaling or format conversion.
 **Verification**: Test
 
 ### DEV-FRAME-6 Full-frame transitions
