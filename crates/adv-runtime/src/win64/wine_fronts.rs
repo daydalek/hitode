@@ -7,7 +7,9 @@ use super::surface::guest_memory;
 use adv_cpu::amd64::GuestAddressSpace;
 use adv_device::AudioControl;
 use adv_device::mixer::PcmBlock;
-use adv_device::surface::{PixelFormat, Rect, Snapshot, SurfaceStore};
+use adv_device::surface::{
+    Blt, BltError, BltFailure, BltSurface, MemoryClass, PixelFormat, Rect, Snapshot, SurfaceStore,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -783,7 +785,7 @@ impl Fronts {
         let (width, height) = if args[1] != 0 {
             let width = read_i32(memory, args[1] + 12)?.unsigned_abs().max(1);
             let height = read_i32(memory, args[1] + 8)?.unsigned_abs().max(1);
-            (width.min(640), height.min(480))
+            (width, height)
         } else {
             (64, 64)
         };
@@ -819,13 +821,82 @@ impl Fronts {
     }
 
     fn dd_blt(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
-        let dest = read_u64(memory, args[0] + 8)? as u32;
-        if let Some(view) = self.store.get(dest) {
-            let rect = view.rect();
-            self.store
-                .fill_raw(dest, rect, 0xff112233, &mut guest_memory(memory))?;
+        const INVALID: u64 = 0x8007_0057;
+        const INVALID_RECT: u64 = 0x8876_0096;
+        const UNSUPPORTED: u64 = 0x8000_4001;
+        const COLOR_FILL: u32 = 0x400;
+        let flags = args[4] as u32;
+        // The software command completes synchronously. Other effects are not implemented.
+        if flags & !(COLOR_FILL | 0x200 | 0x0100_0000 | 0x0800_0000) != 0 {
+            return Ok(UNSUPPORTED);
         }
-        Ok(0)
+        let mut fx = [0u8; 128]; // Win64 DDBLTFX
+        if args[5] != 0 {
+            if memory.read(args[5], &mut fx).is_err() || fx[0..4] != 128u32.to_le_bytes() {
+                return Ok(INVALID);
+            }
+        } else if flags & COLOR_FILL != 0 {
+            return Ok(INVALID);
+        }
+        let mut targets = [BltSurface {
+            id: 0,
+            rect: Rect::default(),
+            memory: MemoryClass::System,
+        }; 2];
+        let n = if flags & COLOR_FILL != 0 { 1 } else { 2 };
+        for (i, t) in targets.iter_mut().enumerate().take(n) {
+            let obj = args[2 * i];
+            let rect = args[2 * i + 1];
+            if obj == 0 {
+                return Ok(INVALID);
+            }
+            let Some(tag) = obj.checked_add(8) else {
+                return Ok(INVALID);
+            };
+            let Ok(id) = u32::try_from(read_u64(memory, tag)?) else {
+                return Ok(INVALID);
+            };
+            let Some(view) = self.store.get(id) else {
+                return Ok(INVALID);
+            };
+            let bounds = view.rect();
+            let r = if rect == 0 {
+                bounds
+            } else {
+                let [l, t, r, b] = rect_words(memory, rect)?;
+                if l < 0 || t < 0 || r <= l || b <= t || r as u32 > bounds.w || b as u32 > bounds.h
+                {
+                    return Ok(INVALID_RECT);
+                }
+                Rect {
+                    x: l as u32,
+                    y: t as u32,
+                    w: (r - l) as u32,
+                    h: (b - t) as u32,
+                }
+            };
+            *t = BltSurface {
+                id,
+                rect: r,
+                memory: MemoryClass::System,
+            };
+        }
+        let op = if flags & COLOR_FILL != 0 {
+            Blt::Fill(u32::from_le_bytes(fx[104..108].try_into().unwrap()))
+        } else {
+            Blt::Copy {
+                source: targets[1],
+                mirror: [false; 2],
+                key: None,
+            }
+        };
+        match self.store.blt(targets[0], op, &mut guest_memory(memory)) {
+            Ok(_) => Ok(0),
+            Err(BltFailure::Storage(e)) => Err(e),
+            Err(BltFailure::Rule(BltError::InvalidRect)) => Ok(INVALID_RECT),
+            Err(BltFailure::Rule(BltError::InvalidArgument)) => Ok(INVALID),
+            Err(BltFailure::Rule(_)) => Ok(UNSUPPORTED),
+        }
     }
 
     fn create_d3d_device(
@@ -1577,6 +1648,115 @@ mod tests {
             0
         );
         assert!(fronts.store.get(surface).is_none());
+    }
+
+    // spec: DEV-FRAME-15 DEV-FRAME-16
+    #[test]
+    fn win64_directdraw_blt_uses_source_region_and_fill_color() {
+        let (mut memory, mut f) = fronts();
+        memory
+            .map_zeroed(
+                0x2000,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        let desc = 0x2100;
+        let out = 0x2200;
+        let dst_rect = 0x2300;
+        let src_rect = 0x2340;
+        let fx = 0x2400;
+        let words = |m: &mut GuestAddressSpace, ptr: u64, ls: &[u32]| {
+            for (i, v) in ls.iter().enumerate() {
+                m.write(ptr + i as u64 * 4, &v.to_le_bytes()).unwrap();
+            }
+        };
+        let mut create = |w, h| {
+            words(&mut memory, desc + 8, &[h, w]);
+            assert_eq!(
+                f.dispatch(
+                    FrontCall::DdCreateSurface,
+                    &mut memory,
+                    &args(&[0, desc, out])
+                )
+                .unwrap(),
+                0
+            );
+            read_u64(&memory, out).unwrap()
+        };
+        let src = create(3, 2);
+        let dst = create(701, 4);
+        let src_id = read_u64(&memory, src + 8).unwrap() as u32;
+        let dst_id = read_u64(&memory, dst + 8).unwrap() as u32;
+        let source = f.store[src_id].pixels;
+        words(
+            &mut memory,
+            source,
+            &[
+                0xff000011, 0xff000022, 0xff000033, 0xff000044, 0xff000055, 0xff000066,
+            ],
+        );
+        let dest = f.store[dst_id].pixels;
+        let pitch = u64::from(f.store[dst_id].pitch);
+        words(&mut memory, fx, &[128]);
+        words(&mut memory, fx + 104, &[0xffeeddcc]);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DdBlt,
+                &mut memory,
+                &args(&[dst, 0, 0, 0, 0x400, fx])
+            )
+            .unwrap(),
+            0
+        );
+        words(&mut memory, src_rect, &[1, 1, 3, 2]);
+        words(&mut memory, dst_rect, &[696, 2, 700, 3]);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DdBlt,
+                &mut memory,
+                &args(&[dst, dst_rect, src, src_rect, 0x0100_0000, 0])
+            )
+            .unwrap(),
+            0
+        );
+        for (x, c) in [
+            (695, 0xffeeddccu32),
+            (696, 0xff000055),
+            (699, 0xff000066),
+            (700, 0xffeeddcc),
+        ] {
+            assert_eq!(
+                read_i32(&memory, dest + 2 * pitch + x * 4).unwrap() as u32,
+                c
+            );
+        }
+        let rc = f
+            .dispatch(
+                FrontCall::DdBlt,
+                &mut memory,
+                &args(&[dst, 0, src, 0, 0x8000, 0]),
+            )
+            .unwrap();
+        assert_ne!(rc, 0);
+        words(&mut memory, src_rect, &[1, 1, 4, 2]);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DdBlt,
+                &mut memory,
+                &args(&[dst, 0, src, src_rect, 0, 0])
+            )
+            .unwrap(),
+            0x8876_0096
+        );
+        assert_eq!(
+            read_i32(&memory, dest + 2 * pitch + 696 * 4).unwrap() as u32,
+            0xff000055
+        );
     }
 
     // spec: DEV-FRAME-15 EXEC-AMD64-61

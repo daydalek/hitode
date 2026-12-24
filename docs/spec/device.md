@@ -48,6 +48,11 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 **Rule**: A Win64 personality MUST adapt GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input onto the shared surface store. Software pixels those fronts publish MUST keep 64-bit guest addresses. Win64 software D3D9 devices MUST retain a correctly sized color backbuffer across Clear and Present, with color clears clipped to the active viewport.
 **Verification**: Test
 
+### DEV-FRAME-16 Win64 DirectDraw software copies
+
+**Rule**: A Win64 DirectDraw software Blt MUST copy the requested source region or fill the destination region with the supplied color. Unsupported effects MUST NOT replace the operation with a fixed color or report a successful copy.
+**Verification**: Test
+
 ### DEV-FRAME-6 Full-frame transitions
 
 **Rule**: Writable DirectDraw Unlock MUST damage its locked rectangle, while read-only Unlock MUST NOT publish. Unrestricted locks, palette changes, storage flips, and size/format changes MUST damage the whole surface. Video composition and removal MUST rebuild the full base before unchanged composition.
