@@ -900,14 +900,13 @@ fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
             } else {
                 0
             };
+            let wf = if matches!(op, Amd64Alu::And | Amd64Alu::Or | Amd64Alu::Xor) {
+                ARITH_FLAGS & !FLAG_AF
+            } else {
+                ARITH_FLAGS
+            };
             let writes_dst = !matches!(op, Amd64Alu::Cmp);
-            (
-                PureNative,
-                rf,
-                ARITH_FLAGS,
-                writes_dst && rsp_eq(dst),
-                false,
-            )
+            (PureNative, rf, wf, writes_dst && rsp_eq(dst), false)
         }
         Amd64Op::AluRM { op, dst, .. } => {
             let rf = if matches!(op, Amd64Alu::Adc | Amd64Alu::Sbb) {
@@ -915,14 +914,13 @@ fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
             } else {
                 0
             };
+            let wf = if matches!(op, Amd64Alu::And | Amd64Alu::Or | Amd64Alu::Xor) {
+                ARITH_FLAGS & !FLAG_AF
+            } else {
+                ARITH_FLAGS
+            };
             let writes_dst = !matches!(op, Amd64Alu::Cmp);
-            (
-                CheckedRead,
-                rf,
-                ARITH_FLAGS,
-                writes_dst && rsp_eq(dst),
-                true,
-            )
+            (CheckedRead, rf, wf, writes_dst && rsp_eq(dst), true)
         }
         Amd64Op::AluMR { op, .. } | Amd64Op::AluMImm { op, .. } => {
             let rf = if matches!(op, Amd64Alu::Adc | Amd64Alu::Sbb) {
@@ -930,18 +928,23 @@ fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
             } else {
                 0
             };
+            let wf = if matches!(op, Amd64Alu::And | Amd64Alu::Or | Amd64Alu::Xor) {
+                ARITH_FLAGS & !FLAG_AF
+            } else {
+                ARITH_FLAGS
+            };
             let acc = if matches!(op, Amd64Alu::Cmp) {
                 CheckedRead
             } else {
                 CheckedReadWrite
             };
-            (acc, rf, ARITH_FLAGS, false, true)
+            (acc, rf, wf, false, true)
         }
         Amd64Op::TestRR { .. } | Amd64Op::TestRImm { .. } => {
-            (PureNative, 0, ARITH_FLAGS, false, false)
+            (PureNative, 0, ARITH_FLAGS & !FLAG_AF, false, false)
         }
         Amd64Op::TestRM { .. } | Amd64Op::TestMImm { .. } => {
-            (CheckedRead, 0, ARITH_FLAGS, false, true)
+            (CheckedRead, 0, ARITH_FLAGS & !FLAG_AF, false, true)
         }
         Amd64Op::IncR(dst) | Amd64Op::DecR(dst) => {
             (PureNative, 0, ARITH_FLAGS & !FLAG_CF, rsp_eq(dst), false)

@@ -37,8 +37,17 @@ RULES = {
 }
 RULES["native::run"] = set(RULES) - {"cpu"}
 RULES["executor"] = RULES["native::run"]
-# The explicit AMD64 arithmetic slice is not part of the existing dispatcher.
-RULES["amd64_jit"] = {"asm", "cache", "encode", "translate::front"}
+# The AMD64 block and SSA JIT shares emitters, optimizer and code cache.
+RULES["amd64_jit"] = {
+    "asm",
+    "cache",
+    "encode",
+    "policy",
+    "runtime",
+    "translate::front",
+    "translate::jit",
+    "translate::opt",
+}
 # lib.rs exposes the crate's public entry points.
 RULES["lib"] = {"amd64_jit", "cache", "cpu", "executor"}
 # The translation root exposes its public types from their owning modules.

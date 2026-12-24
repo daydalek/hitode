@@ -1,0 +1,413 @@
+//! Scalar and packed SSE/SSE2 AArch64 lowering for AMD64 blocks.
+//!
+//! Guards non-default MXCSR rounding or unmasked FP exceptions back to the
+//! interpreter so exact architectural MXCSR behavior is preserved.
+
+use super::abi::{
+    ADDR_REG, RFLAGS_REG, SCRATCH, STATE_OFF_MXCSR, STATE_REG, emit_mov_imm64, xmm_reg,
+};
+use super::mem::{emit_addr, emit_align_check, emit_tlb_read, emit_tlb_write};
+use crate::asm::{Asm, Label};
+use crate::encode::{self, Arr, Cond, Float, Logic, Reg, Same, Size, Unary, VReg, VSize};
+use crate::translate::front::amd64::block::{
+    Amd64SseArithKind, Amd64SseCmpKind, Amd64SseCvtKind, Amd64SseIntKind, Amd64SseLogicKind,
+    Amd64SseMoveKind, Amd64SseOperand, RFLAGS_AF, RFLAGS_CF, RFLAGS_OF, RFLAGS_PF, RFLAGS_SF,
+    RFLAGS_ZF,
+};
+use adv_cpu_core::OperandWidth;
+
+/// Scratch vector registers (strictly above resident `v0..=v15`).
+const VTMP0: VReg = VReg::new(16);
+const VTMP1: VReg = VReg::new(17);
+
+/// Default MXCSR control mask: RC=00 (nearest), FZ=0, DAZ=0, masks=all 1 (`0x1f80`).
+pub const MXCSR_CONTROL_MASK: u64 = 0xffc0;
+pub const MXCSR_DEFAULT_CONTROL: u64 = 0x1f80;
+
+/// Guard that MXCSR uses default rounding/masks/FTZ/DAZ before FP arithmetic.
+pub fn emit_mxcsr_default_guard(a: &mut Asm, fallback: Label) {
+    a.emit(encode::ldr(Size::W, SCRATCH, STATE_REG, STATE_OFF_MXCSR));
+    a.emit(encode::and_imm(
+        Size::W,
+        SCRATCH,
+        SCRATCH,
+        MXCSR_CONTROL_MASK,
+    ));
+    emit_mov_imm64(a, Reg::new(0), MXCSR_DEFAULT_CONTROL);
+    a.emit(encode::cmp(
+        Size::W,
+        SCRATCH,
+        Reg::new(0),
+        encode::Shift::Lsl,
+        0,
+    ));
+    a.b_cond(Cond::Ne, fallback);
+}
+
+pub fn emit_sse_move(
+    a: &mut Asm,
+    kind: Amd64SseMoveKind,
+    dst_xmm: Option<u8>,
+    src_xmm: Option<u8>,
+    addr: Option<crate::translate::front::amd64::block::Amd64Addr>,
+    aligned: bool,
+    gs_fault: Label,
+    misalign_fault: Label,
+    fault_exit: Label,
+) {
+    match (dst_xmm, src_xmm, addr) {
+        (Some(d), Some(s), None) => {
+            let vd = xmm_reg(d);
+            let vs = xmm_reg(s);
+            match kind {
+                Amd64SseMoveKind::Movss => {
+                    // Preserve upper 96 bits of destination!
+                    a.emit(encode::vins(2, vd, 0, vs, 0));
+                }
+                Amd64SseMoveKind::Movsd => {
+                    // Preserve upper 64 bits of destination!
+                    a.emit(encode::vins(3, vd, 0, vs, 0));
+                }
+                _ => {
+                    if vd != vs {
+                        a.emit(encode::vmov(true, vd, vs));
+                    }
+                }
+            }
+        }
+        (Some(d), None, Some(mem)) => {
+            emit_addr(a, mem, false, Some(gs_fault));
+            if aligned {
+                emit_align_check(a, 16, misalign_fault);
+            }
+            let width = match kind {
+                Amd64SseMoveKind::Movss => 4,
+                Amd64SseMoveKind::Movsd => 8,
+                _ => 16,
+            };
+            // Scalar loads from memory zero the upper lanes automatically with ldr S/D!
+            emit_tlb_read(a, width, None, Some(xmm_reg(d)), true, fault_exit);
+        }
+        (None, Some(s), Some(mem)) => {
+            emit_addr(a, mem, false, Some(gs_fault));
+            if aligned {
+                emit_align_check(a, 16, misalign_fault);
+            }
+            let width = match kind {
+                Amd64SseMoveKind::Movss => 4,
+                Amd64SseMoveKind::Movsd => 8,
+                _ => 16,
+            };
+            emit_tlb_write(a, width, None, Some(xmm_reg(s)), true, fault_exit);
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn load_sse_src(
+    a: &mut Asm,
+    src: Amd64SseOperand,
+    width: usize,
+    aligned: bool,
+    gs_fault: Label,
+    misalign_fault: Label,
+    fault_exit: Label,
+) -> VReg {
+    match src {
+        Amd64SseOperand::Xmm(s) => xmm_reg(s),
+        Amd64SseOperand::Mem(mem) => {
+            emit_addr(a, mem, false, Some(gs_fault));
+            if aligned && width == 16 {
+                emit_align_check(a, 16, misalign_fault);
+            }
+            emit_tlb_read(a, width, None, Some(VTMP0), true, fault_exit);
+            VTMP0
+        }
+        Amd64SseOperand::Gpr(_) => unreachable!(),
+    }
+}
+
+pub fn emit_sse_arith(
+    a: &mut Asm,
+    kind: Amd64SseArithKind,
+    dst: u8,
+    src: Amd64SseOperand,
+    aligned: bool,
+    mxcsr_fallback: Label,
+    gs_fault: Label,
+    misalign_fault: Label,
+    fault_exit: Label,
+) {
+    emit_mxcsr_default_guard(a, mxcsr_fallback);
+    let width = match kind {
+        Amd64SseArithKind::Addss
+        | Amd64SseArithKind::Subss
+        | Amd64SseArithKind::Mulss
+        | Amd64SseArithKind::Divss
+        | Amd64SseArithKind::Sqrtss => 4,
+        Amd64SseArithKind::Addsd
+        | Amd64SseArithKind::Subsd
+        | Amd64SseArithKind::Mulsd
+        | Amd64SseArithKind::Divsd
+        | Amd64SseArithKind::Sqrtsd => 8,
+        _ => 16,
+    };
+    let vs = load_sse_src(a, src, width, aligned, gs_fault, misalign_fault, fault_exit);
+    let vd = xmm_reg(dst);
+    match kind {
+        Amd64SseArithKind::Addss => {
+            a.emit(encode::sfloat(Float::Fadd, VTMP1, vd, vs));
+            a.emit(encode::vins(2, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Subss => {
+            a.emit(encode::sfloat(Float::Fsub, VTMP1, vd, vs));
+            a.emit(encode::vins(2, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Mulss => {
+            a.emit(encode::sfloat(Float::Fmul, VTMP1, vd, vs));
+            a.emit(encode::vins(2, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Divss => {
+            a.emit(encode::sfloat(Float::Fdiv, VTMP1, vd, vs));
+            a.emit(encode::vins(2, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Sqrtss => {
+            a.emit(encode::fsqrt(true, false, VTMP1, vs));
+            a.emit(encode::vins(2, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Addsd => {
+            a.emit(encode::dfloat(Float::Fadd, VTMP1, vd, vs));
+            a.emit(encode::vins(3, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Subsd => {
+            a.emit(encode::dfloat(Float::Fsub, VTMP1, vd, vs));
+            a.emit(encode::vins(3, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Mulsd => {
+            a.emit(encode::dfloat(Float::Fmul, VTMP1, vd, vs));
+            a.emit(encode::vins(3, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Divsd => {
+            a.emit(encode::dfloat(Float::Fdiv, VTMP1, vd, vs));
+            a.emit(encode::vins(3, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Sqrtsd => {
+            a.emit(encode::fsqrt(true, true, VTMP1, vs));
+            a.emit(encode::vins(3, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Addps => a.emit(encode::vfloat(Float::Fadd, true, vd, vd, vs)),
+        Amd64SseArithKind::Subps => a.emit(encode::vfloat(Float::Fsub, true, vd, vd, vs)),
+        Amd64SseArithKind::Mulps => a.emit(encode::vfloat(Float::Fmul, true, vd, vd, vs)),
+        Amd64SseArithKind::Divps => a.emit(encode::vfloat(Float::Fdiv, true, vd, vd, vs)),
+        Amd64SseArithKind::Sqrtps => a.emit(encode::fsqrt(false, false, vd, vs)),
+        Amd64SseArithKind::Addpd => a.emit(encode::vfloat_2d(Float::Fadd, vd, vd, vs)),
+        Amd64SseArithKind::Subpd => a.emit(encode::vfloat_2d(Float::Fsub, vd, vd, vs)),
+        Amd64SseArithKind::Mulpd => a.emit(encode::vfloat_2d(Float::Fmul, vd, vd, vs)),
+        Amd64SseArithKind::Divpd => a.emit(encode::vfloat_2d(Float::Fdiv, vd, vd, vs)),
+        Amd64SseArithKind::Sqrtpd => a.emit(encode::fsqrt(false, true, vd, vs)),
+    }
+}
+
+pub fn emit_sse_logic(
+    a: &mut Asm,
+    kind: Amd64SseLogicKind,
+    dst: u8,
+    src: Amd64SseOperand,
+    aligned: bool,
+    gs_fault: Label,
+    misalign_fault: Label,
+    fault_exit: Label,
+) {
+    let vs = load_sse_src(a, src, 16, aligned, gs_fault, misalign_fault, fault_exit);
+    let vd = xmm_reg(dst);
+    let op = match kind {
+        Amd64SseLogicKind::Xorps | Amd64SseLogicKind::Xorpd | Amd64SseLogicKind::Pxor => Logic::Eor,
+        Amd64SseLogicKind::Andps | Amd64SseLogicKind::Andpd | Amd64SseLogicKind::Pand => Logic::And,
+        Amd64SseLogicKind::Orps | Amd64SseLogicKind::Orpd | Amd64SseLogicKind::Por => Logic::Orr,
+    };
+    a.emit(encode::vlogic(op, true, vd, vd, vs));
+}
+
+pub fn emit_sse_int_arith(
+    a: &mut Asm,
+    kind: Amd64SseIntKind,
+    dst: u8,
+    src: Amd64SseOperand,
+    aligned: bool,
+    gs_fault: Label,
+    misalign_fault: Label,
+    fault_exit: Label,
+) {
+    let vs = load_sse_src(a, src, 16, aligned, gs_fault, misalign_fault, fault_exit);
+    let vd = xmm_reg(dst);
+    let (op, arr) = match kind {
+        Amd64SseIntKind::Paddd => (Same::Add, Arr::S4),
+        Amd64SseIntKind::Psubd => (Same::Sub, Arr::S4),
+        Amd64SseIntKind::Paddq => (Same::Add, Arr::D2),
+        Amd64SseIntKind::Psubq => (Same::Sub, Arr::D2),
+    };
+    a.emit(encode::vsame(op, arr, vd, vd, vs));
+}
+
+/// Emit `UCOMISS`/`UCOMISD`/`COMISS`/`COMISD`, writing exact `ZF`, `PF`, `CF`
+/// and clearing `OF`, `SF`, `AF` in `RFLAGS_REG` (`x14`).
+pub fn emit_sse_cmp(
+    a: &mut Asm,
+    kind: Amd64SseCmpKind,
+    dst: u8,
+    src: Amd64SseOperand,
+    gs_fault: Label,
+    fault_exit: Label,
+) {
+    let width = match kind {
+        Amd64SseCmpKind::Ucomiss | Amd64SseCmpKind::Comiss => 4,
+        Amd64SseCmpKind::Ucomisd | Amd64SseCmpKind::Comisd => 8,
+    };
+    let vs = load_sse_src(a, src, width, false, gs_fault, fault_exit, fault_exit);
+    let vd = xmm_reg(dst);
+    match kind {
+        Amd64SseCmpKind::Ucomiss => a.emit(encode::fcmps(vd, vs)),
+        Amd64SseCmpKind::Comiss => a.emit(encode::fcmpes(vd, vs)),
+        Amd64SseCmpKind::Ucomisd => a.emit(encode::fcmp(vd, vs)),
+        Amd64SseCmpKind::Comisd => a.emit(encode::fcmpe(vd, vs)),
+    }
+    // AArch64 fcmp sets NZCV:
+    // - Greater:   0010 (GT)  -> ZF=0, PF=0, CF=0
+    // - Less:      1000 (MI)  -> ZF=0, PF=0, CF=1
+    // - Equal:     0110 (EQ)  -> ZF=1, PF=0, CF=0
+    // - Unordered: 0011 (VS)  -> ZF=1, PF=1, CF=1
+    let clear_mask = !(RFLAGS_CF | RFLAGS_PF | RFLAGS_AF | RFLAGS_ZF | RFLAGS_SF | RFLAGS_OF);
+    emit_mov_imm64(a, SCRATCH, clear_mask);
+    a.emit(encode::and(
+        Size::X,
+        RFLAGS_REG,
+        RFLAGS_REG,
+        SCRATCH,
+        encode::Shift::Lsl,
+        0,
+    ));
+    // CF = (N==1 || V==1) -> Lo (C==0) covers both Less (1000) and Wait: Unordered is 0011 (C=1, V=1)!
+    // Specifically:
+    //   ZF = (Z==1 || V==1)
+    //   PF = (V==1)
+    //   CF = (N==1 || V==1)
+    let is_unord = a.label();
+    let is_eq = a.label();
+    let is_lt = a.label();
+    let cmp_done = a.label();
+    a.b_cond(Cond::Vs, is_unord);
+    a.b_cond(Cond::Eq, is_eq);
+    a.b_cond(Cond::Mi, is_lt);
+    a.b(cmp_done);
+
+    a.bind(is_unord);
+    emit_mov_imm64(a, SCRATCH, RFLAGS_ZF | RFLAGS_PF | RFLAGS_CF);
+    a.emit(encode::orr(
+        Size::X,
+        RFLAGS_REG,
+        RFLAGS_REG,
+        SCRATCH,
+        encode::Shift::Lsl,
+        0,
+    ));
+    a.b(cmp_done);
+
+    a.bind(is_eq);
+    a.emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_ZF));
+    a.b(cmp_done);
+
+    a.bind(is_lt);
+    a.emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_CF));
+    a.bind(cmp_done);
+}
+
+pub fn emit_sse_cvt(
+    a: &mut Asm,
+    kind: Amd64SseCvtKind,
+    dst: Amd64SseOperand,
+    src: Amd64SseOperand,
+    mxcsr_fallback: Label,
+    gs_fault: Label,
+    fault_exit: Label,
+) {
+    emit_mxcsr_default_guard(a, mxcsr_fallback);
+    match kind {
+        Amd64SseCvtKind::Cvtsi2ss | Amd64SseCvtKind::Cvtsi2sd => {
+            let Amd64SseOperand::Xmm(d) = dst else {
+                unreachable!()
+            };
+            let vd = xmm_reg(d);
+            let is_double = kind == Amd64SseCvtKind::Cvtsi2sd;
+            match src {
+                Amd64SseOperand::Gpr(g) => {
+                    let size = if g.width == OperandWidth::Bits64 {
+                        Size::X
+                    } else {
+                        Size::W
+                    };
+                    let rs = super::abi::gpr_reg(g.index);
+                    if is_double {
+                        a.emit(encode::scvtf(size, VTMP1, rs));
+                        a.emit(encode::vins(3, vd, 0, VTMP1, 0));
+                    } else {
+                        a.emit(encode::scvtf_s(size, VTMP1, rs));
+                        a.emit(encode::vins(2, vd, 0, VTMP1, 0));
+                    }
+                }
+                Amd64SseOperand::Mem(mem) => {
+                    emit_addr(a, mem, false, Some(gs_fault));
+                    emit_tlb_read(a, 4, Some(Reg::new(0)), None, true, fault_exit);
+                    if is_double {
+                        a.emit(encode::scvtf(Size::W, VTMP1, Reg::new(0)));
+                        a.emit(encode::vins(3, vd, 0, VTMP1, 0));
+                    } else {
+                        a.emit(encode::scvtf_s(Size::W, VTMP1, Reg::new(0)));
+                        a.emit(encode::vins(2, vd, 0, VTMP1, 0));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        Amd64SseCvtKind::Cvttss2si | Amd64SseCvtKind::Cvttsd2si => {
+            let Amd64SseOperand::Gpr(g) = dst else {
+                unreachable!()
+            };
+            let size = if g.width == OperandWidth::Bits64 {
+                Size::X
+            } else {
+                Size::W
+            };
+            let width = if kind == Amd64SseCvtKind::Cvttsd2si {
+                8
+            } else {
+                4
+            };
+            let vs = load_sse_src(a, src, width, false, gs_fault, fault_exit, fault_exit);
+            let rd = super::abi::gpr_reg(g.index);
+            if width == 8 {
+                a.emit(encode::fcvt_int_mode(size, 3, rd, vs));
+            } else {
+                a.emit(encode::fcvt_int_s_mode(size, 3, rd, vs));
+            }
+        }
+        Amd64SseCvtKind::Cvtss2sd => {
+            let Amd64SseOperand::Xmm(d) = dst else {
+                unreachable!()
+            };
+            let vd = xmm_reg(d);
+            let vs = load_sse_src(a, src, 4, false, gs_fault, fault_exit, fault_exit);
+            a.emit(encode::unary(Unary::Widen, VTMP1, vs));
+            a.emit(encode::vins(3, vd, 0, VTMP1, 0));
+        }
+        Amd64SseCvtKind::Cvtsd2ss => {
+            let Amd64SseOperand::Xmm(d) = dst else {
+                unreachable!()
+            };
+            let vd = xmm_reg(d);
+            let vs = load_sse_src(a, src, 8, false, gs_fault, fault_exit, fault_exit);
+            a.emit(encode::unary(Unary::Narrow, VTMP1, vs));
+            a.emit(encode::vins(2, vd, 0, VTMP1, 0));
+        }
+    }
+    let _ = ADDR_REG;
+}

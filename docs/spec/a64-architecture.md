@@ -27,7 +27,7 @@ Instruction-level contracts are in [a64.md](a64.md). The shared execution contra
 | `native::offload` | `native::store`, `native::plan`, `runtime`, `translate::opt` |
 | `native::run`, `executor` | every row above |
 | `cpu` | `executor` |
-| `amd64_jit` | `asm`, `cache`, `encode`, `translate::front` |
+| `amd64_jit` | `asm`, `cache`, `encode`, `policy`, `runtime`, `translate::front`, `translate::jit`, `translate::opt` |
 
 Every module MAY use `policy` and MAY use `jit_map` behind its enable switch. Only `translate::front` MAY use `iced_x86`. Only `executor` and `native::offload` MAY use `adv_cpu_core::interpreter`.
 
