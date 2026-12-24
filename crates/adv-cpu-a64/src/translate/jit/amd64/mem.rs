@@ -2,9 +2,9 @@
 //! fast paths for AMD64 native code (both Tier-1 and Tier-2 SSA).
 
 use super::abi::{
-    ADDR_REG, Amd64Exit, Amd64FaultKind, RT_OFF_FAULT_ADDR, RT_OFF_FAULT_KIND,
-    RT_OFF_MEM_READ_SLOW, RT_OFF_MEM_WRITE_SLOW, RT_OFF_READ_TLB, RT_OFF_WRITE_TLB, RT_REG,
-    SCRATCH, SP, STATE_OFF_GS_BASE, STATE_REG, TLB_ENTRIES, emit_add_u32, emit_mov_imm64,
+    ADDR_REG, Amd64FaultKind, RT_OFF_FAULT_ADDR, RT_OFF_FAULT_KIND, RT_OFF_MEM_READ_SLOW,
+    RT_OFF_MEM_WRITE_SLOW, RT_OFF_READ_TLB, RT_OFF_WRITE_TLB, RT_REG, SCRATCH, SP,
+    STATE_OFF_GS_BASE, STATE_REG, TLB_ENTRIES, emit_add_u32, emit_mov_imm64,
     emit_save_and_call_helper,
 };
 use crate::asm::{Asm, Label};
@@ -250,6 +250,18 @@ pub fn emit_tlb_write(
     save_xmm: bool,
     fault_exit: Label,
 ) {
+    emit_tlb_write_smc(a, width, src_gpr, src_xmm, save_xmm, fault_exit, None);
+}
+
+pub fn emit_tlb_write_smc(
+    a: &mut Asm,
+    width: usize,
+    src_gpr: Option<Reg>,
+    src_xmm: Option<VReg>,
+    save_xmm: bool,
+    fault_exit: Label,
+    smc_exit: Option<Label>,
+) {
     debug_assert!(matches!(width, 1 | 2 | 4 | 8 | 16));
     let slow = a.label();
     let done = a.label();
@@ -334,6 +346,11 @@ pub fn emit_tlb_write(
     a.emit(encode::mov_sp(Reg::new(3), SP));
     emit_save_and_call_helper(a, RT_OFF_MEM_WRITE_SLOW, save_xmm);
     a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
-    a.cbz(Size::X, true, Reg::new(0), fault_exit);
+    a.emit(encode::cmp_imm(Size::X, Reg::new(0), 1, false));
+    a.b_cond(Cond::Eq, fault_exit);
+    if let Some(smc) = smc_exit {
+        a.emit(encode::cmp_imm(Size::X, Reg::new(0), 2, false));
+        a.b_cond(Cond::Eq, smc);
+    }
     a.bind(done);
 }

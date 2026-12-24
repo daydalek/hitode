@@ -201,6 +201,7 @@ struct ConsoleRun {
     native_instructions: u64,
     checked_read_instructions: u64,
     checked_write_instructions: u64,
+    stats: adv_cpu::amd64_jit::Amd64Stats,
 }
 
 /// Outcome of the explicitly selected native console, not the interpreter ABI.
@@ -209,6 +210,7 @@ pub struct JitConsoleResult {
     pub native_instructions: u64,
     pub checked_read_instructions: u64,
     pub checked_write_instructions: u64,
+    pub stats: adv_cpu::amd64_jit::Amd64Stats,
 }
 
 impl Executable {
@@ -242,9 +244,28 @@ impl Executable {
         limit: Duration,
         search_dir: Option<&Path>,
     ) -> io::Result<JitConsoleResult> {
+        self.run_jit_console_with_retire_limit(limit, RETIRE_LIMIT, search_dir)
+    }
+
+    /// Run the native console with an explicit guest instruction budget.
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    pub fn run_jit_console_with_retire_limit(
+        &self,
+        limit: Duration,
+        retire_limit: u64,
+        search_dir: Option<&Path>,
+    ) -> io::Result<JitConsoleResult> {
         let run = self.run_console_with_loader(
             limit,
-            RETIRE_LIMIT,
+            retire_limit,
             search_dir.map(Path::to_path_buf),
             |name| match search_dir {
                 Some(dir) => read_app_local_dll(dir, name),
@@ -257,6 +278,7 @@ impl Executable {
             native_instructions: run.native_instructions,
             checked_read_instructions: run.checked_read_instructions,
             checked_write_instructions: run.checked_write_instructions,
+            stats: run.stats,
         })
     }
 
@@ -287,6 +309,26 @@ impl Executable {
     pub fn run_jit_console_in(
         &self,
         _limit: Duration,
+        _search_dir: Option<&Path>,
+    ) -> io::Result<JitConsoleResult> {
+        Err(unsupported(
+            "AMD64 console JIT requires a supported AArch64 host",
+        ))
+    }
+
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    )))]
+    pub fn run_jit_console_with_retire_limit(
+        &self,
+        _limit: Duration,
+        _retire_limit: u64,
         _search_dir: Option<&Path>,
     ) -> io::Result<JitConsoleResult> {
         Err(unsupported(
@@ -633,6 +675,30 @@ impl Executable {
         k32.thunk_base = thunk_base;
 
         let finish = |exec: &GuestExec<'_>, stop| {
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                )
+            ))]
+            let stats = exec
+                .jit
+                .as_ref()
+                .map(jit_console::sync_stats)
+                .unwrap_or_default();
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                )
+            )))]
+            let stats = adv_cpu::amd64_jit::Amd64Stats::default();
             Ok(ConsoleRun {
                 result: ConsoleResult {
                     stop,
@@ -642,6 +708,7 @@ impl Executable {
                 native_instructions: exec.native_instructions,
                 checked_read_instructions: exec.checked_read_instructions,
                 checked_write_instructions: exec.checked_write_instructions,
+                stats,
             })
         };
         let mut exec = GuestExec {
@@ -694,7 +761,7 @@ impl Executable {
                 )
             ))]
             jit: match engine {
-                ConsoleEngine::Jit => Some(jit_console::new_jit()?),
+                ConsoleEngine::Jit => Some(jit_console::new_block_engine()?),
                 ConsoleEngine::Interpreter => None,
             },
         };
@@ -859,48 +926,12 @@ struct GuestExec<'a> {
             target_os = "ios"
         )
     ))]
-    jit: Option<adv_cpu::amd64_jit::RegisterJit>,
+    jit: Option<adv_cpu::amd64_jit::Amd64BlockEngine>,
 }
 
 impl GuestExec<'_> {
     fn step_guest(&mut self, state: &mut ScalarState) -> Result<ScalarStep, StepError> {
-        match self.engine {
-            ConsoleEngine::Interpreter => state.step(self.memory).map_err(StepError::Guest),
-            #[cfg(all(
-                target_arch = "aarch64",
-                any(
-                    target_os = "linux",
-                    target_os = "android",
-                    target_os = "macos",
-                    target_os = "ios"
-                )
-            ))]
-            ConsoleEngine::Jit => {
-                let mut counts = jit_console::NativeCounts {
-                    native_instructions: self.native_instructions,
-                    checked_read_instructions: self.checked_read_instructions,
-                    checked_write_instructions: self.checked_write_instructions,
-                };
-                let step = {
-                    let jit = self.jit.as_mut().ok_or_else(|| {
-                        StepError::Host(unsupported(
-                            "AMD64 JIT memory step ran before the translator started",
-                        ))
-                    })?;
-                    jit_console::step(self.memory, state, jit, &mut counts, self.root_rsp)
-                        .map_err(StepError::Host)?
-                };
-                self.native_instructions = counts.native_instructions;
-                self.checked_read_instructions = counts.checked_read_instructions;
-                self.checked_write_instructions = counts.checked_write_instructions;
-                match step {
-                    jit_console::NativeStep::Retired(step) => Ok(step),
-                    jit_console::NativeStep::Fallback => {
-                        state.step(self.memory).map_err(StepError::Guest)
-                    }
-                }
-            }
-        }
+        state.step(self.memory).map_err(StepError::Guest)
     }
 
     fn call(&mut self, entry: u64, args: [u64; 3]) -> io::Result<CallOutcome> {
@@ -935,8 +966,334 @@ impl GuestExec<'_> {
         result
     }
 
-    fn drive_loop(&mut self, state: &mut ScalarState, frame_rsp: u64) -> io::Result<CallOutcome> {
+    fn maybe_grow_stack(
+        &mut self,
+        state: &ScalarState,
+        previous_rsp: u64,
+        map_write: Permissions,
+    ) -> io::Result<bool> {
         const RSP: usize = 4;
+        let rsp = state.regs[RSP];
+        if rsp < self.committed_low
+            && (self.committed_low..self.stack_end).contains(&previous_rsp)
+            && let Some(adjacent) = self.committed_low.checked_sub(PAGE)
+            && rsp >= adjacent
+            && adjacent >= self.stack_reserve_low
+        {
+            self.memory
+                .map_zeroed(adjacent, PAGE, map_write)
+                .map_err(runtime_error)?;
+            self.committed_low = adjacent;
+            self.memory
+                .write(self.teb_base + 0x10, &self.committed_low.to_le_bytes())
+                .map_err(runtime_error)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn handle_thunk(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+        thunk: Thunk,
+    ) -> io::Result<Option<CallOutcome>> {
+        const RSP: usize = 4;
+        match self.k32.dispatch(thunk, state, self.memory, self.thunks)? {
+            ThunkOutcome::Continue => {
+                let id = self.threads[self.current].id;
+                if self.k32.thread_is_exited(id) && !self.threads[self.current].exited {
+                    return self
+                        .exit_current_thread(self.k32.thread_exit_code(id))
+                        .map(Some);
+                }
+            }
+            ThunkOutcome::Exit(exit_code) => {
+                return Ok(Some(CallOutcome::Stopped(ConsoleStop::GuestExit(
+                    exit_code,
+                ))));
+            }
+            ThunkOutcome::RaiseException {
+                code,
+                flags,
+                address,
+                params,
+            } => match self.dispatch_exception(state, code, flags, address, &params)? {
+                DispatchResult::Handled => {}
+                DispatchResult::Unhandled => {
+                    return Ok(Some(CallOutcome::Stopped(ConsoleStop::GuestExit(code))));
+                }
+                DispatchResult::Stopped(stop) => {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+            },
+            ThunkOutcome::UnwindEx {
+                target_frame,
+                target_ip,
+                exception_record,
+                return_value,
+                context_record,
+            } => {
+                if let Some(stop) = self.unwind_ex(
+                    state,
+                    target_frame,
+                    target_ip,
+                    exception_record,
+                    return_value,
+                    context_record,
+                )? {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+            }
+            ThunkOutcome::LoadLibrary { name, flags } => {
+                if let Some(stop) = self.load_library(state, &name, flags)? {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+            }
+            ThunkOutcome::FreeLibrary { handle } => {
+                if let Some(stop) = self.free_library(state, handle)? {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+            }
+            ThunkOutcome::CallFlsCallback { callback, value } => {
+                let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+                if let CallOutcome::Stopped(stop) =
+                    self.call_at(callback, [value, 0, 0, 0], sub_rsp)?
+                {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+                state.regs[0] = 1;
+            }
+            ThunkOutcome::RunCallbacks {
+                callbacks,
+                stop_on_nonzero,
+                exit_after,
+            } => {
+                let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+                let mut final_ret = 0u64;
+                for cb in callbacks {
+                    match self.call_at(cb, [0, 0, 0, 0], sub_rsp)? {
+                        CallOutcome::Stopped(stop) => {
+                            return Ok(Some(CallOutcome::Stopped(stop)));
+                        }
+                        CallOutcome::ThreadExit(code) => {
+                            return Ok(Some(CallOutcome::ThreadExit(code)));
+                        }
+                        CallOutcome::Yield => {}
+                        CallOutcome::Returned(val) => {
+                            if stop_on_nonzero && (val as i32) != 0 {
+                                final_ret = u64::from(val as u32);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(code) = exit_after {
+                    return Ok(Some(CallOutcome::Stopped(ConsoleStop::GuestExit(code))));
+                }
+                state.regs[0] = final_ret;
+            }
+            ThunkOutcome::Qsort {
+                base,
+                nmemb,
+                size,
+                compar,
+            } => {
+                let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+                if let Some(stop) = self.run_qsort(base, nmemb, size, compar, sub_rsp)? {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+            }
+            ThunkOutcome::Bsearch {
+                key,
+                base,
+                nmemb,
+                size,
+                compar,
+            } => {
+                let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+                match self.run_bsearch(key, base, nmemb, size, compar, sub_rsp)? {
+                    Ok(found) => state.regs[0] = found,
+                    Err(stop) => return Ok(Some(CallOutcome::Stopped(stop))),
+                }
+            }
+            ThunkOutcome::CreateThread {
+                start,
+                param,
+                flags,
+                stack_size,
+                thread_id_ptr,
+            } => {
+                state.regs[0] =
+                    self.create_guest_thread(start, param, flags, stack_size, thread_id_ptr)?;
+            }
+            ThunkOutcome::ExitThread(code) => {
+                return self.exit_current_thread(code).map(Some);
+            }
+            ThunkOutcome::Wait {
+                handles,
+                wait_all,
+                timeout_ms,
+            } => {
+                match self.wait_for_handles(state, frame_rsp, &handles, wait_all, timeout_ms)? {
+                    Some(result) => state.regs[0] = result,
+                    None => return Ok(Some(CallOutcome::Yield)),
+                }
+                if let Some(stop) = self.take_process_stop() {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+            }
+            ThunkOutcome::Sleep { milliseconds } => {
+                self.k32.add_sleep(milliseconds);
+                if let Some(stop) = self.run_ready_others()? {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+                state.regs[0] = 0;
+            }
+            ThunkOutcome::SwitchToThread => {
+                let switched = self.has_other_ready();
+                if let Some(stop) = self.run_ready_others()? {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+                state.regs[0] = u64::from(switched);
+            }
+            ThunkOutcome::EnterCriticalSection { cs_ptr } => {
+                if !self.enter_critical_section_wait(state, frame_rsp, cs_ptr)? {
+                    return Ok(Some(CallOutcome::Yield));
+                }
+                if let Some(stop) = self.take_process_stop() {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+            }
+            ThunkOutcome::SleepCond {
+                cv,
+                lock,
+                timeout_ms,
+            } => match self.sleep_condition(state, frame_rsp, cv, lock, timeout_ms)? {
+                Some(ok) => state.regs[0] = u64::from(ok),
+                None => return Ok(Some(CallOutcome::Yield)),
+            },
+            ThunkOutcome::AcquireSrw { lock, exclusive } => {
+                if !self.acquire_srw_wait(state, frame_rsp, lock, exclusive)? {
+                    return Ok(Some(CallOutcome::Yield));
+                }
+            }
+            ThunkOutcome::InitOnce {
+                once,
+                func,
+                param,
+                context,
+            } => {
+                match self.run_init_once(state, frame_rsp, once, func, param, context)? {
+                    Some(ok) => state.regs[0] = u64::from(ok),
+                    None => return Ok(Some(CallOutcome::Yield)),
+                }
+                if let Some(stop) = self.take_process_stop() {
+                    return Ok(Some(CallOutcome::Stopped(stop)));
+                }
+            }
+            ThunkOutcome::WakeCond { cv, all } => {
+                self.wake_condition(cv, all);
+                state.regs[0] = 0;
+            }
+        }
+        if state.rip == ROOT_RETURN {
+            if state.regs[RSP] != frame_rsp + 8 {
+                return Err(unsupported(match self.engine {
+                    ConsoleEngine::Interpreter => "AMD64 guest did not return from its root entry",
+                    #[cfg(all(
+                        target_arch = "aarch64",
+                        any(
+                            target_os = "linux",
+                            target_os = "android",
+                            target_os = "macos",
+                            target_os = "ios"
+                        )
+                    ))]
+                    ConsoleEngine::Jit => "AMD64 JIT did not return from the console entry",
+                }));
+            }
+            return Ok(Some(CallOutcome::Returned(state.regs[0])));
+        }
+        Ok(None)
+    }
+
+    fn step_one_interpreter(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+        map_write: Permissions,
+        count_as_interp_fallback: bool,
+    ) -> io::Result<Option<CallOutcome>> {
+        const RSP: usize = 4;
+        let previous_rsp = state.regs[RSP];
+        state.tsc = self.tsc.clone();
+        let step = match self.step_guest(state) {
+            Ok(step) => {
+                self.tsc = state.tsc.clone();
+                step
+            }
+            Err(StepError::Guest(err)) => {
+                if let Some((code, params)) = fault_to_exception(&err) {
+                    let fault_rip = state.rip;
+                    match self.dispatch_exception(state, code, 0, fault_rip, &params)? {
+                        DispatchResult::Handled => return Ok(None),
+                        DispatchResult::Stopped(stop) => {
+                            return Ok(Some(CallOutcome::Stopped(stop)));
+                        }
+                        DispatchResult::Unhandled => {}
+                    }
+                }
+                return Err(guest_error(err));
+            }
+            Err(StepError::Host(err)) => return Err(err),
+        };
+        self.retired += 1;
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        ))]
+        if count_as_interp_fallback && let Some(jit) = self.jit.as_mut() {
+            jit.stats.interpreter_instructions += 1;
+            jit.stats.guest_instructions += 1;
+        }
+        let _ = count_as_interp_fallback;
+        if let Some(stop) = self.maybe_yield(state, frame_rsp)? {
+            return Ok(Some(stop));
+        }
+        if state.rip == ROOT_RETURN {
+            if step != ScalarStep::Returned || state.regs[RSP] != frame_rsp + 8 {
+                return Err(unsupported(match self.engine {
+                    ConsoleEngine::Interpreter => "AMD64 guest did not return from its root entry",
+                    #[cfg(all(
+                        target_arch = "aarch64",
+                        any(
+                            target_os = "linux",
+                            target_os = "android",
+                            target_os = "macos",
+                            target_os = "ios"
+                        )
+                    ))]
+                    ConsoleEngine::Jit => "AMD64 JIT did not return from the console entry",
+                }));
+            }
+            return Ok(Some(CallOutcome::Returned(state.regs[0])));
+        }
+        if let Some(thunk) = self.thunks.lookup(state.rip) {
+            return self.handle_thunk(state, frame_rsp, thunk);
+        }
+        // A completed stack-pointer decrement may open one reserved page.
+        // Existing data accesses are never retried to grow the stack.
+        self.maybe_grow_stack(state, previous_rsp, map_write)?;
+        Ok(None)
+    }
+
+    fn drive_loop(&mut self, state: &mut ScalarState, frame_rsp: u64) -> io::Result<CallOutcome> {
         let map_write = Permissions {
             read: true,
             write: true,
@@ -947,306 +1304,170 @@ impl GuestExec<'_> {
             if self.started.elapsed() >= self.limit {
                 return Ok(CallOutcome::Stopped(ConsoleStop::TimeLimit));
             }
-            let previous_rsp = state.regs[RSP];
-            state.tsc = self.tsc.clone();
-            let stepped = self.step_guest(state);
-            let step = match stepped {
-                Ok(step) => {
-                    self.tsc = state.tsc.clone();
-                    step
-                }
-                Err(StepError::Guest(err)) => {
-                    if let Some((code, params)) = fault_to_exception(&err) {
-                        let fault_rip = state.rip;
-                        match self.dispatch_exception(state, code, 0, fault_rip, &params)? {
-                            DispatchResult::Handled => continue,
-                            DispatchResult::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
-                            DispatchResult::Unhandled => {}
-                        }
+            match self.engine {
+                ConsoleEngine::Interpreter => {
+                    if let Some(outcome) =
+                        self.step_one_interpreter(state, frame_rsp, map_write, false)?
+                    {
+                        return Ok(outcome);
                     }
-                    return Err(guest_error(err));
                 }
-                Err(StepError::Host(err)) => return Err(err),
-            };
-            self.retired += 1;
-            if let Some(stop) = self.maybe_yield(state, frame_rsp)? {
-                return Ok(stop);
-            }
-            if state.rip == ROOT_RETURN {
-                let returned = match self.engine {
-                    ConsoleEngine::Interpreter => step == ScalarStep::Returned,
-                    #[cfg(all(
-                        target_arch = "aarch64",
-                        any(
-                            target_os = "linux",
-                            target_os = "android",
-                            target_os = "macos",
-                            target_os = "ios"
-                        )
-                    ))]
-                    ConsoleEngine::Jit => true,
-                };
-                if !returned || state.regs[RSP] != frame_rsp + 8 {
-                    return Err(unsupported(match self.engine {
-                        ConsoleEngine::Interpreter => {
-                            "AMD64 guest did not return from its root entry"
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    any(
+                        target_os = "linux",
+                        target_os = "android",
+                        target_os = "macos",
+                        target_os = "ios"
+                    )
+                ))]
+                ConsoleEngine::Jit => {
+                    if let Some(thunk) = self.thunks.lookup(state.rip) {
+                        if let Some(outcome) = self.handle_thunk(state, frame_rsp, thunk)? {
+                            return Ok(outcome);
                         }
-                        #[cfg(all(
-                            target_arch = "aarch64",
-                            any(
-                                target_os = "linux",
-                                target_os = "android",
-                                target_os = "macos",
-                                target_os = "ios"
-                            )
-                        ))]
-                        ConsoleEngine::Jit => "AMD64 JIT did not return from the console entry",
-                    }));
-                }
-                return Ok(CallOutcome::Returned(state.regs[0]));
-            }
-            if let Some(thunk) = self.thunks.lookup(state.rip) {
-                match self.k32.dispatch(thunk, state, self.memory, self.thunks)? {
-                    ThunkOutcome::Continue => {
-                        let id = self.threads[self.current].id;
-                        if self.k32.thread_is_exited(id) && !self.threads[self.current].exited {
-                            return self.exit_current_thread(self.k32.thread_exit_code(id));
-                        }
+                        continue;
                     }
-                    ThunkOutcome::Exit(exit_code) => {
-                        return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(exit_code)));
-                    }
-                    ThunkOutcome::RaiseException {
-                        code,
-                        flags,
-                        address,
-                        params,
-                    } => match self.dispatch_exception(state, code, flags, address, &params)? {
-                        DispatchResult::Handled => {}
-                        DispatchResult::Unhandled => {
-                            return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(code)));
-                        }
-                        DispatchResult::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
-                    },
-                    ThunkOutcome::UnwindEx {
-                        target_frame,
-                        target_ip,
-                        exception_record,
-                        return_value,
-                        context_record,
-                    } => {
-                        if let Some(stop) = self.unwind_ex(
+                    let slice_budget = (self.retire_limit - self.retired)
+                        .min(if self.has_other_progress() {
+                            lifecycle::QUANTUM.saturating_sub(self.slice_retired).max(1)
+                        } else {
+                            65_536
+                        })
+                        .min(65_536);
+                    let thunk_range = self.k32.thunk_base..self.k32.thunk_base + PAGE;
+                    state.tsc = self.tsc.clone();
+                    let outcome = {
+                        let jit = self.jit.as_mut().ok_or_else(|| {
+                            unsupported("AMD64 JIT memory step ran before the translator started")
+                        })?;
+                        let res = jit_console::run_slice(
+                            jit,
+                            self.memory,
                             state,
-                            target_frame,
-                            target_ip,
-                            exception_record,
-                            return_value,
-                            context_record,
-                        )? {
-                            return Ok(CallOutcome::Stopped(stop));
-                        }
-                    }
-                    ThunkOutcome::LoadLibrary { name, flags } => {
-                        if let Some(stop) = self.load_library(state, &name, flags)? {
-                            return Ok(CallOutcome::Stopped(stop));
-                        }
-                    }
-                    ThunkOutcome::FreeLibrary { handle } => {
-                        if let Some(stop) = self.free_library(state, handle)? {
-                            return Ok(CallOutcome::Stopped(stop));
-                        }
-                    }
-                    ThunkOutcome::CallFlsCallback { callback, value } => {
-                        let sub_rsp =
-                            ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
-                        if let CallOutcome::Stopped(stop) =
-                            self.call_at(callback, [value, 0, 0, 0], sub_rsp)?
-                        {
-                            return Ok(CallOutcome::Stopped(stop));
-                        }
-                        state.regs[0] = 1;
-                    }
-                    ThunkOutcome::RunCallbacks {
-                        callbacks,
-                        stop_on_nonzero,
-                        exit_after,
-                    } => {
-                        let sub_rsp =
-                            ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
-                        let mut final_ret = 0u64;
-                        for cb in callbacks {
-                            match self.call_at(cb, [0, 0, 0, 0], sub_rsp)? {
-                                CallOutcome::Stopped(stop) => {
-                                    return Ok(CallOutcome::Stopped(stop));
-                                }
-                                CallOutcome::ThreadExit(code) => {
-                                    return Ok(CallOutcome::ThreadExit(code));
-                                }
-                                CallOutcome::Yield => {}
-                                CallOutcome::Returned(val) => {
-                                    if stop_on_nonzero && (val as i32) != 0 {
-                                        final_ret = u64::from(val as u32);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(code) = exit_after {
-                            return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(code)));
-                        }
-                        state.regs[0] = final_ret;
-                    }
-                    ThunkOutcome::Qsort {
-                        base,
-                        nmemb,
-                        size,
-                        compar,
-                    } => {
-                        let sub_rsp =
-                            ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
-                        if let Some(stop) = self.run_qsort(base, nmemb, size, compar, sub_rsp)? {
-                            return Ok(CallOutcome::Stopped(stop));
-                        }
-                    }
-                    ThunkOutcome::Bsearch {
-                        key,
-                        base,
-                        nmemb,
-                        size,
-                        compar,
-                    } => {
-                        let sub_rsp =
-                            ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
-                        match self.run_bsearch(key, base, nmemb, size, compar, sub_rsp)? {
-                            Ok(found) => state.regs[0] = found,
-                            Err(stop) => return Ok(CallOutcome::Stopped(stop)),
-                        }
-                    }
-                    ThunkOutcome::CreateThread {
-                        start,
-                        param,
-                        flags,
-                        stack_size,
-                        thread_id_ptr,
-                    } => {
-                        state.regs[0] = self.create_guest_thread(
-                            start,
-                            param,
-                            flags,
-                            stack_size,
-                            thread_id_ptr,
+                            slice_budget,
+                            frame_rsp,
+                            self.committed_low,
+                            self.stack_end,
+                            Some(thunk_range),
                         )?;
-                    }
-                    ThunkOutcome::ExitThread(code) => {
-                        return self.exit_current_thread(code);
-                    }
-                    ThunkOutcome::Wait {
-                        handles,
-                        wait_all,
-                        timeout_ms,
-                    } => {
-                        match self
-                            .wait_for_handles(state, frame_rsp, &handles, wait_all, timeout_ms)?
-                        {
-                            Some(result) => state.regs[0] = result,
-                            None => return Ok(CallOutcome::Yield),
-                        }
-                        if let Some(stop) = self.take_process_stop() {
-                            return Ok(CallOutcome::Stopped(stop));
-                        }
-                    }
-                    ThunkOutcome::Sleep { milliseconds } => {
-                        self.k32.add_sleep(milliseconds);
-                        if let Some(stop) = self.run_ready_others()? {
-                            return Ok(CallOutcome::Stopped(stop));
-                        }
-                        state.regs[0] = 0;
-                    }
-                    ThunkOutcome::SwitchToThread => {
-                        let switched = self.has_other_ready();
-                        if let Some(stop) = self.run_ready_others()? {
-                            return Ok(CallOutcome::Stopped(stop));
-                        }
-                        state.regs[0] = u64::from(switched);
-                    }
-                    ThunkOutcome::EnterCriticalSection { cs_ptr } => {
-                        if !self.enter_critical_section_wait(state, frame_rsp, cs_ptr)? {
-                            return Ok(CallOutcome::Yield);
-                        }
-                        if let Some(stop) = self.take_process_stop() {
-                            return Ok(CallOutcome::Stopped(stop));
-                        }
-                    }
-                    ThunkOutcome::SleepCond {
-                        cv,
-                        lock,
-                        timeout_ms,
-                    } => match self.sleep_condition(state, frame_rsp, cv, lock, timeout_ms)? {
-                        Some(ok) => state.regs[0] = u64::from(ok),
-                        None => return Ok(CallOutcome::Yield),
-                    },
-                    ThunkOutcome::AcquireSrw { lock, exclusive } => {
-                        if !self.acquire_srw_wait(state, frame_rsp, lock, exclusive)? {
-                            return Ok(CallOutcome::Yield);
-                        }
-                    }
-                    ThunkOutcome::InitOnce {
-                        once,
-                        func,
-                        param,
-                        context,
-                    } => {
-                        match self.run_init_once(state, frame_rsp, once, func, param, context)? {
-                            Some(ok) => state.regs[0] = u64::from(ok),
-                            None => return Ok(CallOutcome::Yield),
-                        }
-                        if let Some(stop) = self.take_process_stop() {
-                            return Ok(CallOutcome::Stopped(stop));
-                        }
-                    }
-                    ThunkOutcome::WakeCond { cv, all } => {
-                        self.wake_condition(cv, all);
-                        state.regs[0] = 0;
-                    }
-                }
-                if state.rip == ROOT_RETURN {
-                    if state.regs[RSP] != frame_rsp + 8 {
-                        return Err(unsupported(match self.engine {
-                            ConsoleEngine::Interpreter => {
-                                "AMD64 guest did not return from its root entry"
+                        self.native_instructions = jit.stats.native_instructions;
+                        self.checked_read_instructions = jit.stats.checked_read_instructions;
+                        self.checked_write_instructions = jit.stats.checked_write_instructions;
+                        res
+                    };
+                    self.tsc = state.tsc.clone();
+                    match outcome {
+                        adv_cpu::amd64_jit::Amd64SliceOutcome::ThunkEntry { retired } => {
+                            self.retired += retired;
+                            if retired > 0 {
+                                self.slice_retired = self.slice_retired.saturating_add(retired - 1);
+                                if let Some(stop) = self.maybe_yield(state, frame_rsp)? {
+                                    return Ok(stop);
+                                }
                             }
-                            #[cfg(all(
-                                target_arch = "aarch64",
-                                any(
-                                    target_os = "linux",
-                                    target_os = "android",
-                                    target_os = "macos",
-                                    target_os = "ios"
-                                )
-                            ))]
-                            ConsoleEngine::Jit => "AMD64 JIT did not return from the console entry",
-                        }));
+                            if let Some(thunk) = self.thunks.lookup(state.rip)
+                                && let Some(out) = self.handle_thunk(state, frame_rsp, thunk)?
+                            {
+                                return Ok(out);
+                            }
+                        }
+                        adv_cpu::amd64_jit::Amd64SliceOutcome::RootReturn { retired } => {
+                            self.retired += retired;
+                            self.slice_retired = self.slice_retired.saturating_add(retired);
+                            let interp_start = Instant::now();
+                            let out =
+                                self.step_one_interpreter(state, frame_rsp, map_write, true)?;
+                            if let Some(jit) = self.jit.as_mut() {
+                                jit.stats.interpreter_execution_time += interp_start.elapsed();
+                            }
+                            if let Some(out) = out {
+                                return Ok(out);
+                            }
+                        }
+                        adv_cpu::amd64_jit::Amd64SliceOutcome::Fallback { retired, .. } => {
+                            self.retired += retired;
+                            self.slice_retired = self.slice_retired.saturating_add(retired);
+                            let interp_start = Instant::now();
+                            let out =
+                                self.step_one_interpreter(state, frame_rsp, map_write, true)?;
+                            if let Some(jit) = self.jit.as_mut() {
+                                jit.stats.interpreter_execution_time += interp_start.elapsed();
+                            }
+                            if let Some(out) = out {
+                                return Ok(out);
+                            }
+                        }
+                        adv_cpu::amd64_jit::Amd64SliceOutcome::StackGrowth {
+                            prev_rsp,
+                            retired,
+                        } => {
+                            self.retired += retired;
+                            if retired > 0 {
+                                self.slice_retired = self.slice_retired.saturating_add(retired - 1);
+                            }
+                            self.maybe_grow_stack(state, prev_rsp, map_write)?;
+                            if retired > 0
+                                && let Some(stop) = self.maybe_yield(state, frame_rsp)?
+                            {
+                                return Ok(stop);
+                            }
+                        }
+                        adv_cpu::amd64_jit::Amd64SliceOutcome::Fault { error, retired } => {
+                            self.retired += retired;
+                            self.slice_retired = self.slice_retired.saturating_add(retired);
+                            if let Some((code, params)) = fault_to_exception(&error) {
+                                let fault_rip = state.rip;
+                                match self.dispatch_exception(state, code, 0, fault_rip, &params)? {
+                                    DispatchResult::Handled => continue,
+                                    DispatchResult::Stopped(stop) => {
+                                        return Ok(CallOutcome::Stopped(stop));
+                                    }
+                                    DispatchResult::Unhandled => {}
+                                }
+                            }
+                            return Err(guest_error(error));
+                        }
+                        adv_cpu::amd64_jit::Amd64SliceOutcome::BudgetPartial {
+                            remaining,
+                            retired,
+                        } => {
+                            self.retired += retired;
+                            if retired > 0 {
+                                self.slice_retired = self.slice_retired.saturating_add(retired - 1);
+                                if let Some(stop) = self.maybe_yield(state, frame_rsp)? {
+                                    return Ok(stop);
+                                }
+                            }
+                            for _ in 0..remaining {
+                                if self.retired >= self.retire_limit {
+                                    break;
+                                }
+                                if self.started.elapsed() >= self.limit {
+                                    return Ok(CallOutcome::Stopped(ConsoleStop::TimeLimit));
+                                }
+                                let interp_start = Instant::now();
+                                let out =
+                                    self.step_one_interpreter(state, frame_rsp, map_write, true)?;
+                                if let Some(jit) = self.jit.as_mut() {
+                                    jit.stats.interpreter_execution_time += interp_start.elapsed();
+                                }
+                                if let Some(out) = out {
+                                    return Ok(out);
+                                }
+                            }
+                        }
+                        adv_cpu::amd64_jit::Amd64SliceOutcome::BudgetExhausted { retired } => {
+                            self.retired += retired;
+                            if retired > 0 {
+                                self.slice_retired = self.slice_retired.saturating_add(retired - 1);
+                                if let Some(stop) = self.maybe_yield(state, frame_rsp)? {
+                                    return Ok(stop);
+                                }
+                            }
+                        }
                     }
-                    return Ok(CallOutcome::Returned(state.regs[0]));
                 }
-                continue;
-            }
-            // A completed stack-pointer decrement may open one reserved page.
-            // Existing data accesses are never retried to grow the stack.
-            let rsp = state.regs[RSP];
-            if rsp < self.committed_low
-                && (self.committed_low..self.stack_end).contains(&previous_rsp)
-                && let Some(adjacent) = self.committed_low.checked_sub(PAGE)
-                && rsp >= adjacent
-                && adjacent >= self.stack_reserve_low
-            {
-                self.memory
-                    .map_zeroed(adjacent, PAGE, map_write)
-                    .map_err(runtime_error)?;
-                self.committed_low = adjacent;
-                self.memory
-                    .write(self.teb_base + 0x10, &self.committed_low.to_le_bytes())
-                    .map_err(runtime_error)?;
             }
         }
         Ok(CallOutcome::Stopped(ConsoleStop::InstructionLimit))
@@ -3964,11 +4185,14 @@ mod tests {
     }
 
     // spec: EXEC-AMD64-26 A64-ISA-15
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
     ))]
     #[test]
     fn jit_console_memory_integer_forms_reach_the_guest_exit() {

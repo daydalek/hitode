@@ -2,7 +2,7 @@
 //! helpers for continuous AMD64 block execution (both Tier-1 and Tier-2 SSA).
 
 use crate::asm::Asm;
-use crate::encode::{self, Cond, Index, Reg, Size, VReg, VSize};
+use crate::encode::{self, Index, Reg, Size, VReg, VSize};
 use adv_cpu_core::amd64::{Access, GuestAddressSpace, MemoryError, PAGE_SIZE, ScalarState};
 use std::mem::offset_of;
 
@@ -78,6 +78,7 @@ pub enum Amd64Exit {
     DivideError = 9,
     MxcsrFallback = 10,
     SegmentFallback = 11,
+    SelfModifyingCode = 12,
 }
 
 #[repr(u32)]
@@ -360,6 +361,7 @@ pub extern "C" fn default_mem_write_slow(
             buf[8..16].copy_from_slice(&(*val_ptr.add(1)).to_le_bytes());
         }
     }
+    let cg_before = memory.code_generation();
     if let Err(err) = memory.write(addr, &buf[..len]) {
         record_memory_error(rt, err, Access::Write);
         return 1;
@@ -374,7 +376,11 @@ pub extern "C" fn default_mem_write_slow(
             host_page: host_page as usize,
         };
     }
-    0
+    if memory.code_generation() != cg_before {
+        2
+    } else {
+        0
+    }
 }
 
 pub extern "C" fn default_rdtsc_helper(rt: *mut Amd64Runtime) -> u64 {

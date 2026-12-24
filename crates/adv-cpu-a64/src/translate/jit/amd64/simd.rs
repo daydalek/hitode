@@ -8,7 +8,7 @@ use super::abi::{
 };
 use super::mem::{emit_addr, emit_align_check, emit_tlb_read, emit_tlb_write};
 use crate::asm::{Asm, Label};
-use crate::encode::{self, Arr, Cond, Float, Logic, Reg, Same, Size, Unary, VReg, VSize};
+use crate::encode::{self, Arr, Cond, Float, Logic, Reg, Same, Size, Unary, VReg};
 use crate::translate::front::amd64::block::{
     Amd64SseArithKind, Amd64SseCmpKind, Amd64SseCvtKind, Amd64SseIntKind, Amd64SseLogicKind,
     Amd64SseMoveKind, Amd64SseOperand, RFLAGS_AF, RFLAGS_CF, RFLAGS_OF, RFLAGS_PF, RFLAGS_SF,

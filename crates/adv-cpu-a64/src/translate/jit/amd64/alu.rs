@@ -11,17 +11,17 @@ use super::abi::{
     RT_OFF_CHECKED_READS, RT_OFF_CHECKED_WRITES, RT_OFF_CPUID_HELPER, RT_OFF_DIV_HELPER,
     RT_OFF_EXECUTED_BLOCKS, RT_OFF_INDIRECT_TABLE, RT_OFF_PREV_RSP, RT_OFF_PURE_NATIVE,
     RT_OFF_RDTSC_HELPER, RT_OFF_ROOT_RSP, RT_OFF_STACK_COMMITTED_LOW, RT_REG, SCRATCH, SP, VAL_REG,
-    emit_add_u32, emit_cmp_imm64, emit_jump_exit, emit_jump_exit_dyn_rip, emit_ldr_x,
-    emit_mov_imm64, emit_save_and_call_helper, emit_str_x, gpr_reg,
+    emit_add_u32, emit_jump_exit, emit_jump_exit_dyn_rip, emit_ldr_x, emit_mov_imm64,
+    emit_save_and_call_helper, emit_str_x, gpr_reg,
 };
-use super::mem::{emit_addr, emit_tlb_read, emit_tlb_write};
+use super::mem::{emit_addr, emit_tlb_read, emit_tlb_write, emit_tlb_write_smc};
 use super::simd;
 use crate::asm::{Asm, Label};
 use crate::encode::{self, Cond, Reg, Shift, Size};
 use crate::translate::front::amd64::block::{
     Amd64Alu, Amd64BitTest, Amd64Block, Amd64Cond, Amd64FlagOp, Amd64Op, Amd64Reg, Amd64Shift,
     Amd64SignExtend, Amd64Terminator, FLAG_AF, FLAG_CF, FLAG_OF, FLAG_PF, FLAG_SF, FLAG_ZF,
-    RFLAGS_AF, RFLAGS_CF, RFLAGS_DF, RFLAGS_OF, RFLAGS_PF, RFLAGS_SF, RFLAGS_ZF,
+    RFLAGS_CF, RFLAGS_DF, RFLAGS_OF, RFLAGS_SF, RFLAGS_ZF,
 };
 use adv_cpu_core::OperandWidth;
 
@@ -156,6 +156,11 @@ enum ColdKind {
         refund: u32,
     },
     Fallback {
+        inst_idx: u32,
+        rip: u64,
+        refund: u32,
+    },
+    SelfModifyingCode {
         inst_idx: u32,
         rip: u64,
         refund: u32,
@@ -767,6 +772,21 @@ impl BlockCompiler<'_> {
                         self.block_id,
                     );
                 }
+                ColdKind::SelfModifyingCode {
+                    inst_idx,
+                    rip,
+                    refund,
+                } => {
+                    self.emit_flush_counts_partial(inst_idx);
+                    emit_add_countdown(&mut self.a, refund);
+                    emit_jump_exit(
+                        &mut self.a,
+                        Amd64Exit::SelfModifyingCode,
+                        rip,
+                        inst_idx,
+                        self.block_id,
+                    );
+                }
             }
         }
     }
@@ -1060,7 +1080,7 @@ impl BlockCompiler<'_> {
         }
     }
 
-    fn emit_inst(&mut self, idx: u32, op: &Amd64Op, rip: u64, _next_rip: u64, live_after: u8) {
+    fn emit_inst(&mut self, idx: u32, op: &Amd64Op, rip: u64, next_rip: u64, live_after: u8) {
         match *op {
             Amd64Op::Nop | Amd64Op::Fence => {}
             Amd64Op::FlagOp(flag) => {
@@ -1141,15 +1161,21 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
                 emit_addr(&mut self.a, addr, false, Some(gs));
                 self.read_reg(src, Reg::new(5));
-                emit_tlb_write(
+                emit_tlb_write_smc(
                     &mut self.a,
                     src.width.bytes() as usize,
                     Some(Reg::new(5)),
                     None,
                     true,
                     fault,
+                    Some(smc),
                 );
             }
             Amd64Op::MovMImm { addr, width, imm } => {
@@ -1164,15 +1190,21 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
                 emit_addr(&mut self.a, addr, false, Some(gs));
                 emit_mov_imm64(&mut self.a, Reg::new(5), imm);
-                emit_tlb_write(
+                emit_tlb_write_smc(
                     &mut self.a,
                     width.bytes() as usize,
                     Some(Reg::new(5)),
                     None,
                     true,
                     fault,
+                    Some(smc),
                 );
             }
             Amd64Op::Movzx {
@@ -1330,6 +1362,7 @@ impl BlockCompiler<'_> {
             }
             Amd64Op::SetccM { cc, addr } => {
                 self.emit_cond_bit(cc, Reg::new(5));
+                self.flush_pending_flags();
                 let gs = self.new_cold(ColdKind::ZeroGs {
                     inst_idx: idx,
                     rip,
@@ -1340,8 +1373,21 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
                 emit_addr(&mut self.a, addr, false, Some(gs));
-                emit_tlb_write(&mut self.a, 1, Some(Reg::new(5)), None, true, fault);
+                emit_tlb_write_smc(
+                    &mut self.a,
+                    1,
+                    Some(Reg::new(5)),
+                    None,
+                    true,
+                    fault,
+                    Some(smc),
+                );
             }
             Amd64Op::SignExtendAcc(kind) => {
                 let rax = gpr_reg(0);
@@ -1456,6 +1502,11 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
                 emit_addr(&mut self.a, addr, false, Some(gs));
                 emit_tlb_read(
                     &mut self.a,
@@ -1466,7 +1517,12 @@ impl BlockCompiler<'_> {
                     fault,
                 );
                 self.read_reg(src, Reg::new(1));
-                let write_res = self.emit_alu(
+                let write_res = op != Amd64Alu::Cmp;
+                if write_res {
+                    self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                    self.a.emit(encode::str(Size::X, RFLAGS_REG, SP, 0));
+                }
+                self.emit_alu(
                     op,
                     src.width,
                     Reg::new(0),
@@ -1475,14 +1531,29 @@ impl BlockCompiler<'_> {
                     live_after,
                 );
                 if write_res {
-                    emit_tlb_write(
+                    self.flush_pending_flags();
+                    let wfault = self.a.label();
+                    let wsmc = self.a.label();
+                    let wdone = self.a.label();
+                    emit_tlb_write_smc(
                         &mut self.a,
                         src.width.bytes() as usize,
                         Some(Reg::new(5)),
                         None,
                         true,
-                        fault,
+                        wfault,
+                        Some(wsmc),
                     );
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(wdone);
+                    self.a.bind(wfault);
+                    self.a.emit(encode::ldr(Size::X, RFLAGS_REG, SP, 0));
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(fault);
+                    self.a.bind(wsmc);
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(smc);
+                    self.a.bind(wdone);
                 }
             }
             Amd64Op::AluMImm {
@@ -1502,6 +1573,11 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
                 emit_addr(&mut self.a, addr, false, Some(gs));
                 emit_tlb_read(
                     &mut self.a,
@@ -1512,17 +1588,36 @@ impl BlockCompiler<'_> {
                     fault,
                 );
                 emit_mov_imm64(&mut self.a, Reg::new(1), imm);
-                let write_res =
-                    self.emit_alu(op, width, Reg::new(0), Reg::new(1), Reg::new(5), live_after);
+                let write_res = op != Amd64Alu::Cmp;
                 if write_res {
-                    emit_tlb_write(
+                    self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                    self.a.emit(encode::str(Size::X, RFLAGS_REG, SP, 0));
+                }
+                self.emit_alu(op, width, Reg::new(0), Reg::new(1), Reg::new(5), live_after);
+                if write_res {
+                    self.flush_pending_flags();
+                    let wfault = self.a.label();
+                    let wsmc = self.a.label();
+                    let wdone = self.a.label();
+                    emit_tlb_write_smc(
                         &mut self.a,
                         width.bytes() as usize,
                         Some(Reg::new(5)),
                         None,
                         true,
-                        fault,
+                        wfault,
+                        Some(wsmc),
                     );
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(wdone);
+                    self.a.bind(wfault);
+                    self.a.emit(encode::ldr(Size::X, RFLAGS_REG, SP, 0));
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(fault);
+                    self.a.bind(wsmc);
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(smc);
+                    self.a.bind(wdone);
                 }
             }
             Amd64Op::TestRR { lhs, rhs } => {
@@ -1614,10 +1709,10 @@ impl BlockCompiler<'_> {
             Amd64Op::IncR(dst) => self.emit_inc_dec_r(dst, true, live_after),
             Amd64Op::DecR(dst) => self.emit_inc_dec_r(dst, false, live_after),
             Amd64Op::IncM { addr, width } => {
-                self.emit_inc_dec_m(idx, rip, addr, width, true, live_after)
+                self.emit_inc_dec_m(idx, rip, next_rip, addr, width, true, live_after)
             }
             Amd64Op::DecM { addr, width } => {
-                self.emit_inc_dec_m(idx, rip, addr, width, false, live_after)
+                self.emit_inc_dec_m(idx, rip, next_rip, addr, width, false, live_after)
             }
             Amd64Op::NegR(dst) => {
                 self.read_reg(dst, Reg::new(1));
@@ -1644,6 +1739,11 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
                 emit_addr(&mut self.a, addr, false, Some(gs));
                 emit_tlb_read(
                     &mut self.a,
@@ -1653,6 +1753,8 @@ impl BlockCompiler<'_> {
                     true,
                     fault,
                 );
+                self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                self.a.emit(encode::str(Size::X, RFLAGS_REG, SP, 0));
                 self.a.emit(encode::movz(Size::X, Reg::new(0), 0, 0));
                 self.emit_alu(
                     Amd64Alu::Sub,
@@ -1662,14 +1764,29 @@ impl BlockCompiler<'_> {
                     Reg::new(5),
                     live_after,
                 );
-                emit_tlb_write(
+                self.flush_pending_flags();
+                let wfault = self.a.label();
+                let wsmc = self.a.label();
+                let wdone = self.a.label();
+                emit_tlb_write_smc(
                     &mut self.a,
                     width.bytes() as usize,
                     Some(Reg::new(5)),
                     None,
                     true,
-                    fault,
+                    wfault,
+                    Some(wsmc),
                 );
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(wdone);
+                self.a.bind(wfault);
+                self.a.emit(encode::ldr(Size::X, RFLAGS_REG, SP, 0));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(fault);
+                self.a.bind(wsmc);
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(smc);
+                self.a.bind(wdone);
             }
             Amd64Op::NotR(dst) => {
                 self.read_reg(dst, Reg::new(0));
@@ -1688,6 +1805,11 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
                 emit_addr(&mut self.a, addr, false, Some(gs));
                 emit_tlb_read(
                     &mut self.a,
@@ -1698,13 +1820,14 @@ impl BlockCompiler<'_> {
                     fault,
                 );
                 self.a.emit(encode::mvn(Size::X, Reg::new(5), Reg::new(5)));
-                emit_tlb_write(
+                emit_tlb_write_smc(
                     &mut self.a,
                     width.bytes() as usize,
                     Some(Reg::new(5)),
                     None,
                     true,
                     fault,
+                    Some(smc),
                 );
             }
             Amd64Op::Imul2 { dst, src } => {
@@ -2059,6 +2182,11 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
                 let w = width.bytes() as u32;
                 self.a.emit(encode::mov(Size::X, ADDR_REG, gpr_reg(4)));
                 emit_tlb_read(
@@ -2072,13 +2200,14 @@ impl BlockCompiler<'_> {
                 self.a
                     .emit(encode::add_imm(Size::X, gpr_reg(4), gpr_reg(4), w, false));
                 emit_addr(&mut self.a, addr, false, Some(gs));
-                emit_tlb_write(
+                emit_tlb_write_smc(
                     &mut self.a,
                     w as usize,
                     Some(Reg::new(5)),
                     None,
                     true,
                     fault,
+                    Some(smc),
                 );
             }
             Amd64Op::Rdtsc => {
@@ -2110,6 +2239,9 @@ impl BlockCompiler<'_> {
                 addr,
                 aligned,
             } => {
+                if addr.is_some() {
+                    self.flush_pending_flags();
+                }
                 let gs = self.new_cold(ColdKind::ZeroGs {
                     inst_idx: idx,
                     rip,
@@ -2143,6 +2275,7 @@ impl BlockCompiler<'_> {
                 src,
                 aligned,
             } => {
+                self.flush_pending_flags();
                 let mx = self.new_cold(ColdKind::MxcsrFallback {
                     inst_idx: idx,
                     rip,
@@ -2171,6 +2304,7 @@ impl BlockCompiler<'_> {
                 src,
                 aligned,
             } => {
+                self.flush_pending_flags();
                 let gs = self.new_cold(ColdKind::ZeroGs {
                     inst_idx: idx,
                     rip,
@@ -2194,6 +2328,7 @@ impl BlockCompiler<'_> {
                 src,
                 aligned,
             } => {
+                self.flush_pending_flags();
                 let gs = self.new_cold(ColdKind::ZeroGs {
                     inst_idx: idx,
                     rip,
@@ -2226,6 +2361,7 @@ impl BlockCompiler<'_> {
                 simd::emit_sse_cmp(&mut self.a, kind, dst, src, gs, fault);
             }
             Amd64Op::SseCvt { kind, dst, src } => {
+                self.flush_pending_flags();
                 let mx = self.new_cold(ColdKind::MxcsrFallback {
                     inst_idx: idx,
                     rip,
@@ -2468,10 +2604,12 @@ impl BlockCompiler<'_> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_inc_dec_m(
         &mut self,
         idx: u32,
         rip: u64,
+        next_rip: u64,
         addr: crate::translate::front::amd64::block::Amd64Addr,
         width: OperandWidth,
         is_inc: bool,
@@ -2488,6 +2626,11 @@ impl BlockCompiler<'_> {
             rip,
             refund: self.inst_count - idx,
         });
+        let smc = self.new_cold(ColdKind::SelfModifyingCode {
+            inst_idx: idx + 1,
+            rip: next_rip,
+            refund: self.inst_count - (idx + 1),
+        });
         emit_addr(&mut self.a, addr, false, Some(gs));
         emit_tlb_read(
             &mut self.a,
@@ -2497,6 +2640,8 @@ impl BlockCompiler<'_> {
             true,
             fault,
         );
+        self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+        self.a.emit(encode::str(Size::X, RFLAGS_REG, SP, 0));
         self.a.emit(encode::movz(Size::X, Reg::new(1), 1, 0));
         let size = if width == OperandWidth::Bits64 {
             Size::X
@@ -2518,14 +2663,28 @@ impl BlockCompiler<'_> {
             Some(Reg::new(1)),
         );
         self.flush_pending_flags();
-        emit_tlb_write(
+        let wfault = self.a.label();
+        let wsmc = self.a.label();
+        let wdone = self.a.label();
+        emit_tlb_write_smc(
             &mut self.a,
             width.bytes() as usize,
             Some(Reg::new(5)),
             None,
             true,
-            fault,
+            wfault,
+            Some(wsmc),
         );
+        self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+        self.a.b(wdone);
+        self.a.bind(wfault);
+        self.a.emit(encode::ldr(Size::X, RFLAGS_REG, SP, 0));
+        self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+        self.a.b(fault);
+        self.a.bind(wsmc);
+        self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+        self.a.b(smc);
+        self.a.bind(wdone);
     }
 
     fn emit_imul_signed(
