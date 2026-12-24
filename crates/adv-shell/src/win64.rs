@@ -146,7 +146,7 @@ fn run_console(
         .unwrap_or(Duration::from_secs(5));
     let image = source.snapshot()?;
     if options.win64_jit_requested {
-        let result = image.run_jit_console(limit)?;
+        let result = image.run_jit_console_in(limit, search_dir)?;
         return Ok((
             result.outcome,
             Some(result.native_instructions),
@@ -534,7 +534,7 @@ mod tests {
         }
     }
 
-    // spec: EXEC-AMD64-19
+    // spec: EXEC-AMD64-19 EXEC-AMD64-26
     #[test]
     fn app_local_dll_imports_rebase_and_bind_name_and_ordinal_exports() {
         let dir = temp_dir("imports");
@@ -545,7 +545,7 @@ mod tests {
         std::fs::write(&exe_path, importing_exe(b"HITODELINK.DLL\0")).unwrap();
         std::fs::write(&dll_path, linked_dll(0, false)).unwrap();
 
-        let mut options = Options::new(exe_path, dir.clone());
+        let mut options = Options::new(exe_path.clone(), dir.clone());
         options.headless = true;
         options.jit = false;
         options.report = Some(report_path.clone());
@@ -553,6 +553,41 @@ mod tests {
         let report = std::fs::read_to_string(&report_path).unwrap();
         assert!(report.contains("\"stop_reason\":\"guest_exit\""));
         assert!(report.contains("\"guest_exit_code\":47"));
+
+        let mut jit = Options::new(exe_path, dir.clone());
+        jit.headless = true;
+        jit.jit = true;
+        jit.win64_jit_requested = true;
+        jit.report = Some(report_path.clone());
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        ))]
+        {
+            assert_eq!(run(&jit).unwrap(), Some(47));
+            let report = std::fs::read_to_string(&report_path).unwrap();
+            assert!(report.contains("\"backend\":\"jit\""));
+            assert!(report.contains("\"stop_reason\":\"guest_exit\""));
+            assert!(report.contains("\"guest_exit_code\":47"));
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        )))]
+        {
+            let error = run(&jit).unwrap_err();
+            assert!(error.contains("supported AArch64 host"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -726,7 +761,7 @@ mod tests {
         code.extend_from_slice(&disp.to_le_bytes());
     }
 
-    // spec: EXEC-AMD64-25
+    // spec: EXEC-AMD64-25 EXEC-AMD64-26
     #[test]
     fn builtin_kernel32_thunks_support_heap_tls_errors_and_exit_process() {
         let symbols = [
@@ -783,7 +818,7 @@ mod tests {
         let report_path = dir.join("report.json");
         std::fs::write(&exe_path, kernel32_exe(&symbols, &code)).unwrap();
 
-        let mut options = Options::new(exe_path, dir.clone());
+        let mut options = Options::new(exe_path.clone(), dir.clone());
         options.headless = true;
         options.jit = false;
         options.report = Some(report_path.clone());
@@ -791,6 +826,41 @@ mod tests {
         let report = std::fs::read_to_string(&report_path).unwrap();
         assert!(report.contains("\"stop_reason\":\"guest_exit\""));
         assert!(report.contains("\"guest_exit_code\":66"));
+
+        let mut jit = Options::new(exe_path, dir.clone());
+        jit.headless = true;
+        jit.jit = true;
+        jit.win64_jit_requested = true;
+        jit.report = Some(report_path.clone());
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        ))]
+        {
+            assert_eq!(run(&jit).unwrap(), Some(66));
+            let report = std::fs::read_to_string(&report_path).unwrap();
+            assert!(report.contains("\"backend\":\"jit\""));
+            assert!(report.contains("\"stop_reason\":\"guest_exit\""));
+            assert!(report.contains("\"guest_exit_code\":66"));
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        )))]
+        {
+            let error = run(&jit).unwrap_err();
+            assert!(error.contains("supported AArch64 host"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

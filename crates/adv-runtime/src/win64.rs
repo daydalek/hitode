@@ -7,8 +7,9 @@
 //! stack and static TLS, and waits schedule other ready threads.
 //! Console process thunks cover query, module handles, vectored handlers,
 //! condition variables, SRW locks and one-time initialization.
-//! The JIT still refuses imports. Declined instructions and TLS callbacks
-//! run through the interpreter on the same executor.
+//! The JIT shares import binding with the interpreter. Declined
+//! instructions, unsupported calls and TLS callbacks run through the
+//! interpreter on the same executor.
 //! Software surfaces use the shared `adv-device` store through an AMD64
 //! guest-memory adapter. GDI, DirectDraw, Direct3D, DirectSound, DirectShow
 //! and input fronts are not installed on this console.
@@ -194,7 +195,7 @@ pub struct JitConsoleResult {
 }
 
 impl Executable {
-    /// The native console still refuses import-bearing images.
+    /// Run the native console with no external DLL search directory.
     #[cfg(all(
         target_arch = "aarch64",
         any(
@@ -205,11 +206,33 @@ impl Executable {
         )
     ))]
     pub fn run_jit_console(&self, limit: Duration) -> io::Result<JitConsoleResult> {
+        self.run_jit_console_in(limit, None)
+    }
+
+    /// Run the native console, resolving single-file app-local AMD64 DLL
+    /// imports from `search_dir` when present.
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    pub fn run_jit_console_in(
+        &self,
+        limit: Duration,
+        search_dir: Option<&Path>,
+    ) -> io::Result<JitConsoleResult> {
         let run = self.run_console_with_loader(
             limit,
             RETIRE_LIMIT,
-            None,
-            |_| Ok(None),
+            search_dir.map(Path::to_path_buf),
+            |name| match search_dir {
+                Some(dir) => read_app_local_dll(dir, name),
+                None => Ok(None),
+            },
             ConsoleEngine::Jit,
         )?;
         Ok(JitConsoleResult {
@@ -230,6 +253,25 @@ impl Executable {
         )
     )))]
     pub fn run_jit_console(&self, _limit: Duration) -> io::Result<JitConsoleResult> {
+        Err(unsupported(
+            "AMD64 console JIT requires a supported AArch64 host",
+        ))
+    }
+
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    )))]
+    pub fn run_jit_console_in(
+        &self,
+        _limit: Duration,
+        _search_dir: Option<&Path>,
+    ) -> io::Result<JitConsoleResult> {
         Err(unsupported(
             "AMD64 console JIT requires a supported AArch64 host",
         ))
@@ -320,18 +362,6 @@ impl Executable {
         let layout = self.console_layout()?;
         let headers = layout.image.headers();
         validate_loader_directories(headers)?;
-        #[cfg(all(
-            target_arch = "aarch64",
-            any(
-                target_os = "linux",
-                target_os = "android",
-                target_os = "macos",
-                target_os = "ios"
-            )
-        ))]
-        if matches!(engine, ConsoleEngine::Jit) {
-            jit_console::require_freestanding(&layout.image)?;
-        }
 
         let stack_guard = layout.stack_reserve_low - PAGE;
         let peb_base = stack_guard - PAGE;
@@ -3388,6 +3418,71 @@ mod tests {
         v
     }
 
+    fn kernel32_exit_image(code: u32) -> Vec<u8> {
+        let mut v = vec![0; 0x800];
+        put(&mut v, 0, b"MZ");
+        put(&mut v, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut v, 0x80, b"PE\0\0\x64\x86\x02\0");
+        put(&mut v, 0x94, b"\xf0\0\x22\0");
+        put(&mut v, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut v, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 24, &BASE.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, 0x3000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut v, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut v, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut v, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 8, &0x2000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12, &40u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8, &0x2100u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8 + 4, &16u32.to_le_bytes());
+        put(&mut v, SECTION, b".text\0\0\0");
+        for (offset, value) in [
+            (8, 0x200u32),
+            (12, 0x1000),
+            (16, 0x200),
+            (20, 0x200),
+            (36, scn::MEM_READ | scn::MEM_EXECUTE),
+        ] {
+            put(&mut v, SECTION + offset, &value.to_le_bytes());
+        }
+        put(&mut v, SECTION + 40, b".rdata\0\0");
+        for (offset, value) in [
+            (8, 0x400u32),
+            (12, 0x2000),
+            (16, 0x400),
+            (20, 0x400),
+            (36, scn::MEM_READ),
+        ] {
+            put(&mut v, SECTION + 40 + offset, &value.to_le_bytes());
+        }
+        put(
+            &mut v,
+            0x200,
+            &[
+                0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+                0xb9, 0, 0, 0, 0, // mov ecx, code
+                0xff, 0x15, 0xf1, 0x10, 0x00, 0x00, // call [rip+0x10f1] -> IAT
+            ],
+        );
+        put(&mut v, 0x205, &code.to_le_bytes());
+        put(&mut v, 0x400, &0x2080u32.to_le_bytes());
+        put(&mut v, 0x400 + 12, &0x2040u32.to_le_bytes());
+        put(&mut v, 0x400 + 16, &0x2100u32.to_le_bytes());
+        put(&mut v, 0x440, b"KERNEL32.dll\0");
+        put(&mut v, 0x480, &0x2180u64.to_le_bytes());
+        put(&mut v, 0x500, &0x2180u64.to_le_bytes());
+        put(&mut v, 0x582, b"ExitProcess\0");
+        v
+    }
+
     #[test]
     fn candidate_uses_owned_bytes_and_high_guest_entry() {
         let mut file = console_image();
@@ -4371,6 +4466,30 @@ mod tests {
         );
     }
 
+    // spec: EXEC-AMD64-25 EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_runs_import_bearing_images() {
+        let file = kernel32_exit_image(47);
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_console(Duration::from_secs(1)).unwrap().stop,
+            ConsoleStop::GuestExit(47)
+        );
+        let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(47));
+    }
+
     // spec: EXEC-AMD64-26
     #[cfg(all(
         target_arch = "aarch64",
@@ -4382,26 +4501,27 @@ mod tests {
         )
     ))]
     #[test]
-    fn jit_rejects_import_bearing_images() {
+    fn jit_console_falls_back_to_the_interpreter_for_a_declined_call() {
         let mut file = console_image();
-        put(&mut file, OPTIONAL + 108, &16u32.to_le_bytes());
-        let at = OPTIONAL + 112 + dir::IMPORT * 8;
-        put(&mut file, at, &0x1100u32.to_le_bytes());
-        put(&mut file, at + 4, &20u32.to_le_bytes());
-        let error = match Executable::read_candidate(Cursor::new(&file))
-            .unwrap()
-            .unwrap()
-            .run_jit_console(Duration::from_secs(1))
-        {
-            Err(error) => error,
-            Ok(_) => panic!("JIT accepted an import-bearing image"),
-        };
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(
-            error.to_string(),
-            "AMD64 JIT requires an import-free freestanding console image"
+        put(
+            &mut file,
+            0x200,
+            &[
+                0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax, 42
+                0x40, 0xe8, 0x01, 0x00, 0x00, 0x00, // rex call helper
+                0xc3, // ret
+                0xc3, // helper: ret
+            ],
         );
-        assert_eq!(console_failure_reason(&error), "load_failure");
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_console(Duration::from_secs(1)).unwrap().stop,
+            ConsoleStop::GuestExit(42)
+        );
+        let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(42));
     }
 
     // spec: EXEC-AMD64-26

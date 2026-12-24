@@ -47,27 +47,27 @@ FIXTURES = (
     Fixture(
         "abi/win64_integer_abi.exe",
         "e502a037105cb7cb6f2a78fa442324a2aab22b5e39568d994f85abc8b0e65489",
-        0, True, False,
+        0, True, True,
     ),
     Fixture(
         "abi/win64_integer_abi-mismatch.exe",
         "299b7817b83092dbfa427ca11622ff516c8df8ac60b961c43815a24b307e52ca",
-        73, True, False,
+        73, True, True,
     ),
     Fixture(
         "abi/win64_score_sum.exe",
         "2afea563fca8dcc19804798d766bbed4d107ce0a62a6c43ca0097c1e3245ad49",
-        76, True, False,
+        76, True, True,
     ),
     Fixture(
         "abi/win64_weighted_score.exe",
         "49368a6768f3e154f0ed57760fdaf33f1544a5afdcb4e1ca6269cdd91e25ed6f",
-        18, True, False,
+        18, True, True,
     ),
     Fixture(
         "abi/win64_clip_coordinates.exe",
         "5d3b05f1beafb0d7d8c796bed980294f3126b3611e3fde5b8f887017329b5c8e",
-        13, True, False,
+        13, True, True,
     ),
     Fixture(
         "abi/win64_jit_index.exe",
@@ -132,7 +132,7 @@ FIXTURES = (
     Fixture(
         "imports/win64_imports.exe",
         "d060ff0415890618e3345b5c800086e3b62ffad3dc14fc71e6469723e20bfc15",
-        47, True, False, companion="imports/hitodelink.dll",
+        47, True, True, companion="imports/hitodelink.dll",
     ),
     Fixture(
         "imports/hitodelink.dll",
