@@ -184,10 +184,12 @@ builds authored RCX and RSP adjustment probes. Interpreter results are
 1. `adjust_rsp56` and `adjust_rsp136` return 56 and 136. An AArch64
 runner or its QEMU wrapper is required for the JIT column. The RCX and
 RSP adjustments, `weighted_score`, `clip_coordinates` and `stack_frame`
-match the interpreter. `score_sum` and `sse2_abi` stop with an
-unsupported JIT instruction. The check writes
-`target/win64-compiler-probes/results.json`. This optional check does
-not run in CI.
+match the interpreter. `score_sum` and `sse2_abi` stop with
+`unsupported_instruction`. A pass requires the host status to equal the
+low eight bits of the guest exit. `--require-jit` needs `--adv-run`.
+The check writes `target/win64-compiler-probes/results.json` with
+`complete` set only after every selected case finishes. This optional
+check does not run in CI.
 
 `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` checks
 build-to-build guest outputs, not agreement with Windows. On a native

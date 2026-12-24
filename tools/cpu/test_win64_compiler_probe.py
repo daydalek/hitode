@@ -60,6 +60,53 @@ class Judgment(unittest.TestCase):
         )
 
 
+class Classification(unittest.TestCase):
+    def test_unsupported_baseline_uses_the_stop_reason(self):
+        matched = probe.interpret_run(
+            {"stop_reason": "unsupported_instruction", "guest_exit_code": None},
+            1, "unrelated diagnostic", 76,
+        )
+        self.assertEqual(matched["outcome"], "unsupported")
+        missing = probe.interpret_run({}, 1, "AMD64 unsupported instruction", 76)
+        self.assertEqual(missing["outcome"], "failed")
+        other = probe.interpret_run(
+            {"stop_reason": "memory_fault", "guest_exit_code": None},
+            1, "AMD64 unsupported instruction", 76,
+        )
+        self.assertEqual(other["outcome"], "memory_fault")
+        host = probe.interpret_run(
+            {}, 1, "AMD64 JIT requires a supported AArch64 host", 76,
+        )
+        self.assertEqual(host["outcome"], "host_unsupported")
+
+    def test_pass_requires_the_low_eight_bit_host_exit(self):
+        passed = probe.interpret_run(
+            {"stop_reason": "guest_exit", "guest_exit_code": 5741548},
+            236, "", 5741548,
+        )
+        self.assertEqual(passed["outcome"], "pass")
+        disagreed = probe.interpret_run(
+            {"stop_reason": "guest_exit", "guest_exit_code": 76},
+            1, "", 76,
+        )
+        self.assertEqual(disagreed["outcome"], "host_mismatch")
+        case = probe.CASE_BY_NAME["score_sum"]
+        errors = probe.judge_row(
+            case, disagreed, {"outcome": "unsupported", "exit": None},
+        )
+        self.assertTrue(any("interpreter" in error for error in errors))
+
+
+class Cli(unittest.TestCase):
+    def test_require_jit_without_a_runner_is_rejected(self):
+        result = subprocess.run(
+            [sys.executable, str(TOOL), "--require-jit"],
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--require-jit needs --adv-run", result.stderr)
+
+
 class Build(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

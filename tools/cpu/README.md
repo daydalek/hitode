@@ -210,10 +210,13 @@ Authored assembly covers RCX and RSP adjustments. Interpreter exits are
 `adjust_rsp56` and `adjust_rsp136`. The JIT column needs an AArch64
 `adv-run` or a QEMU wrapper. The RCX and RSP adjustments,
 `weighted_score`, `clip_coordinates` and `stack_frame` must match the
-interpreter. `score_sum` and `sse2_abi` record an unsupported JIT
-instruction as the baseline for later SIMD work. Generated PE files and
-`results.json` stay under `target/win64-compiler-probes`. This optional
-check does not run in CI.
+interpreter. `score_sum` and `sse2_abi` record `unsupported_instruction`
+as the baseline for later SIMD work. A guest pass also requires the
+host status to match the low eight bits of the guest exit.
+`--require-jit` needs `--adv-run`. Generated PE files and
+`results.json` stay under `target/win64-compiler-probes`; `complete` is
+true only after every selected case finishes. This optional check does
+not run in CI.
 
 # Windows x64 app-local import probe
 

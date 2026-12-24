@@ -192,13 +192,44 @@ def runner_command(runner: Path) -> list[str]:
     return [str(runner.resolve(strict=True))]
 
 
-def classify_failure(stderr: str) -> str:
-    text = stderr.lower()
-    if "requires a supported aarch64 host" in text:
-        return "host_unsupported"
-    if "unsupported" in text:
-        return "unsupported"
-    return "failed"
+def host_exit_code(guest_exit: int) -> int:
+    return guest_exit & 0xFF
+
+
+def interpret_run(
+    report: dict[str, object], host_exit: int, diagnostic: str, expected: int,
+) -> dict[str, object]:
+    status = report.get("guest_exit_code")
+    stop = report.get("stop_reason")
+    result = {
+        "exit": status if type(status) is int else None,
+        "host_exit": host_exit,
+        "stop_reason": stop,
+    }
+    # The host status is the low eight bits of the guest code.
+    if stop == "guest_exit" and type(status) is int:
+        if host_exit != host_exit_code(status):
+            result["outcome"] = "host_mismatch"
+        elif status == expected:
+            result["outcome"] = "pass"
+        else:
+            result["outcome"] = "mismatch"
+        return result
+    if stop == "unsupported_instruction":
+        result["outcome"] = "unsupported"
+        result["stderr"] = diagnostic.strip()
+        return result
+    if "requires a supported aarch64 host" in diagnostic.lower():
+        result["outcome"] = "host_unsupported"
+        result["stderr"] = diagnostic.strip()
+        return result
+    if isinstance(stop, str) and stop:
+        result["outcome"] = stop
+        result["stderr"] = diagnostic.strip()
+        return result
+    result["outcome"] = "failed"
+    result["stderr"] = diagnostic.strip()
+    return result
 
 
 def run_guest(
@@ -223,24 +254,12 @@ def run_guest(
             loaded = {}
         if isinstance(loaded, dict):
             report = loaded
-    status = report.get("guest_exit_code")
-    stop = report.get("stop_reason")
-    # The host status is the low eight bits of the guest code.
-    if stop == "guest_exit" and type(status) is int:
-        outcome = "pass" if status == expected else "mismatch"
-        return {
-            "outcome": outcome,
-            "exit": status,
-            "host_exit": process.returncode,
-            "stop_reason": stop,
-        }
-    return {
-        "outcome": classify_failure(process.stderr + process.stdout),
-        "exit": status if type(status) is int else None,
-        "host_exit": process.returncode,
-        "stop_reason": stop,
-        "stderr": (process.stderr or process.stdout).strip(),
-    }
+    diagnostic = (process.stderr or "") + (process.stdout or "")
+    return interpret_run(report, process.returncode, diagnostic, expected)
+
+
+def write_results(path: Path, cases: list[dict[str, object]], complete: bool) -> None:
+    path.write_text(json.dumps({"complete": complete, "cases": cases}, indent=2) + "\n")
 
 
 def judge_row(case: Case, interpreter: dict[str, object], jit: dict[str, object] | None) -> list[str]:
@@ -321,40 +340,49 @@ def main() -> None:
         help="directory for generated PE files and the result table",
     )
     args = parser.parse_args()
+    if args.require_jit and args.adv_run is None:
+        parser.error("--require-jit needs --adv-run")
     require_tools()
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
+    results_path = output_dir / "results.json"
+    write_results(results_path, [], False)
     runner = runner_command(args.adv_run) if args.adv_run is not None else None
     rows = []
     errors: list[str] = []
-    recorded = []
-    for case in selected_cases(args.case):
-        with tempfile.TemporaryDirectory(prefix="hitode-compiler-") as tmp:
-            work = Path(tmp)
-            probe, digest = build_case(case, work, output_dir)
-            (work / "probe.exe").write_bytes(probe)
-            print(
-                f"Native {case.name} returned {case.expected}; PE SHA-256 {digest}",
-                flush=True,
-            )
-            interpreter = {"outcome": "not_run", "exit": None}
-            jit = None
-            if runner is not None:
-                interpreter = run_guest(runner, work, "interpreter", case.expected)
-                jit = run_guest(runner, work, "jit", case.expected)
-                if args.require_jit and jit["outcome"] == "host_unsupported":
-                    errors.append(f"{case.name}: JIT host is unsupported")
-                errors.extend(judge_row(case, interpreter, jit))
-            rows.append((case, interpreter, jit))
-            recorded.append({
-                "case": case.name,
-                "expected": case.expected,
-                "sha256": digest,
-                "interpreter": interpreter,
-                "jit": jit,
-            })
+    recorded: list[dict[str, object]] = []
+    try:
+        for case in selected_cases(args.case):
+            with tempfile.TemporaryDirectory(prefix="hitode-compiler-") as tmp:
+                work = Path(tmp)
+                probe, digest = build_case(case, work, output_dir)
+                (work / "probe.exe").write_bytes(probe)
+                print(
+                    f"Native {case.name} returned {case.expected}; PE SHA-256 {digest}",
+                    flush=True,
+                )
+                interpreter: dict[str, object] = {"outcome": "not_run", "exit": None}
+                jit = None
+                if runner is not None:
+                    interpreter = run_guest(runner, work, "interpreter", case.expected)
+                    jit = run_guest(runner, work, "jit", case.expected)
+                    if args.require_jit and jit["outcome"] == "host_unsupported":
+                        errors.append(f"{case.name}: JIT host is unsupported")
+                    errors.extend(judge_row(case, interpreter, jit))
+                rows.append((case, interpreter, jit))
+                recorded.append({
+                    "case": case.name,
+                    "expected": case.expected,
+                    "sha256": digest,
+                    "interpreter": interpreter,
+                    "jit": jit,
+                })
+                write_results(results_path, recorded, False)
+    except subprocess.TimeoutExpired as error:
+        write_results(results_path, recorded, False)
+        raise SystemExit(f"compiler probe timed out: {error}") from None
     print_table(rows)
-    (output_dir / "results.json").write_text(json.dumps(recorded, indent=2) + "\n")
+    write_results(results_path, recorded, True)
     if errors:
         raise SystemExit("\n".join(errors))
 
