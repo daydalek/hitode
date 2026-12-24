@@ -17,6 +17,10 @@ hitode_win64_link_entry:
     movl $5, %ecx
     call_export hitode_by_ordinal
     addq 32(%rsp), %rax
+    movl %eax, %ecx
+.ifdef PE_ENTRY
+    call_export ExitProcess
+.endif
     addq $40, %rsp
     ret
 .endif

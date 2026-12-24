@@ -122,6 +122,41 @@ Record the actual Windows build, digest and exit value. A Linux oracle result
 is not a Windows run. Even a matching native result verifies this calculation,
 not Wine startup or title compatibility.
 
+The authored Win64 fixtures follow the same native-sampling rule as the
+Win32 probes: sample those exact hashed bytes on native Windows x64 once,
+freeze the SHA-256 values and process exits, then compare Hitode on a
+supported AArch64 host with that frozen table. Hitode does not need to run
+on Windows for this comparison. The frozen oracle is
+`tools/cpu/win64_windows_oracle.py`. It includes the integer ABI pair, the
+GCC calculation images, the JIT calculations, the Clang compiler probes and
+the import pair. Native Windows Server 2022 build 20348 exited 0, 73, 76, 18,
+13, 78, 27, 88, 76, 18, 13, 5741548, 0, 1, 56, 136 and 47 for those
+executables, in that order. `hitodelink.dll` is a companion image, not a
+process.
+
+```sh
+python3 tools/cpu/win64_windows_oracle.py --build
+python3 tools/cpu/win64_windows_oracle.py --adv-run path/to/adv-run --require-jit
+python3 -m unittest discover -s tools/cpu -p 'test_win64_windows_oracle.py'
+```
+
+`--build` rebuilds the fixtures and requires the frozen hashes. The rebuild
+needs the MinGW-w64 `kernel32` import library for the import pair.
+`--output-dir` is resolved from the caller's working directory. `--fixtures`
+accepts a transferred directory instead. With `--adv-run`, the interpreter
+must report each executed guest exit equal to the frozen Windows process
+exit. The JIT must do the same for the import-free images the shared
+executor already runs. A matching interpreter and JIT result is not a
+Windows match unless each equals the frozen native exit. The GCC
+`score_sum`, `weighted_score` and `clip_coordinates` images remain frozen
+Windows samples; this AMD64 console currently stops those GCC images as
+`unsupported_instruction`. The Clang compiler probes of the same
+calculations are the Hitode comparison for those results. The import EXE
+ends with `ExitProcess`; keep `hitodelink.dll` beside it. The JIT still
+rejects that import-bearing image. This optional check does not run in CI.
+A Windows `adv-run.exe` is still unavailable, so Hitode execution on
+Windows stays untested.
+
 The freestanding AMD64 console report distinguishes `time_limit`,
 `instruction_limit`, `unsupported_instruction`, `memory_fault` and
 `load_failure`. Each of those stops reports `guest_exit_code` as `null`

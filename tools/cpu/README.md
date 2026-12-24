@@ -219,13 +219,37 @@ not run in CI.
 
 # Windows x64 app-local import probe
 
-On x86-64 Linux with GCC, host GNU binutils and the `x86_64-w64-mingw32`
-GNU assembler and linker, run `python3 tools/cpu/win64_import_probe.py`.
-This runs the native `ms_abi` version, checks the two real PE IAT calls and
+On x86-64 Linux with GCC, host GNU binutils, the `x86_64-w64-mingw32`
+GNU assembler and linker, and the MinGW-w64 `kernel32` import library,
+run `python3 tools/cpu/win64_import_probe.py`.
+This runs the native `ms_abi` version, checks the three real PE IAT calls and
 prints SHA-256 for `target/win64-imports/win64_imports.exe` and `hitodelink.dll`.
 Both PE images prefer `0x140000000`. The DLL has no entry point or runtime
 service dependency; its first return reads a relocated pointer. The EXE calls
-that export by name and a second, unnamed export by ordinal 7. Keeping the
-two files together, the expected Windows process exit code is 47 (the low
-32 bits of the native oracle's `0x123456700000002f`). The build command does
-not itself execute either PE, and there is no Wine loader acceptance claim.
+that export by name and a second, unnamed export by ordinal 7, then ends
+with `kernel32` `ExitProcess`. Keeping the two files together, the expected
+Windows process exit code is 47 (the low 32 bits of the native oracle's
+`0x123456700000002f`). The native oracle still returns the 64-bit sum. The
+build command does not itself execute either PE, and there is no Wine loader
+acceptance claim.
+
+# Frozen native Windows AMD64 exits
+
+Native Windows sampled the hashed authored PE fixtures once. Those SHA-256
+values and process exits are frozen in `win64_windows_oracle.py`. Hitode on a
+supported host compares guest exits with that table. Matching interpreter and
+JIT results are not a Windows match unless each equals the frozen native
+exit.
+
+```sh
+python3 tools/cpu/win64_windows_oracle.py --build
+python3 tools/cpu/win64_windows_oracle.py --adv-run path/to/adv-run --require-jit
+python3 -m unittest discover -s tools/cpu -p 'test_win64_windows_oracle.py'
+```
+
+`--build` rebuilds the fixtures on x86-64 Linux and requires the frozen
+hashes. That rebuild needs the same MinGW-w64 `kernel32` import library as
+the import probe. `--output-dir` is resolved from the caller's working
+directory. `--fixtures` checks a transferred directory. The import pair is
+included: `win64_imports.exe` ends with `ExitProcess` and must sit beside
+`hitodelink.dll`. This optional check does not run in CI.
