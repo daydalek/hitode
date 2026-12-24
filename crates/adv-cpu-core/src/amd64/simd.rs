@@ -85,6 +85,15 @@ pub(super) enum Op {
         width: usize,
     },
     Convert(ConvertOp),
+    PackedConvert {
+        from: u8,
+        to: u8,
+        count: usize,
+        trunc: bool,
+    },
+    Mxcsr {
+        store: bool,
+    },
     PackedInt {
         op: PackedIntOp,
         width: usize,
@@ -314,6 +323,56 @@ impl Op {
             Code::Cvttsd2si_r32_xmmm64 | Code::Cvttsd2si_r64_xmmm64 => {
                 Self::Convert(ConvertOp::Sd2Si { trunc: true })
             }
+            Code::Cvtdq2ps_xmm_xmmm128 => Self::PackedConvert {
+                from: 2,
+                to: 0,
+                count: 4,
+                trunc: false,
+            },
+            Code::Cvtps2dq_xmm_xmmm128 => Self::PackedConvert {
+                from: 0,
+                to: 2,
+                count: 4,
+                trunc: false,
+            },
+            Code::Cvttps2dq_xmm_xmmm128 => Self::PackedConvert {
+                from: 0,
+                to: 2,
+                count: 4,
+                trunc: true,
+            },
+            Code::Cvtdq2pd_xmm_xmmm64 => Self::PackedConvert {
+                from: 2,
+                to: 1,
+                count: 2,
+                trunc: false,
+            },
+            Code::Cvtps2pd_xmm_xmmm64 => Self::PackedConvert {
+                from: 0,
+                to: 1,
+                count: 2,
+                trunc: false,
+            },
+            Code::Cvtpd2ps_xmm_xmmm128 => Self::PackedConvert {
+                from: 1,
+                to: 0,
+                count: 2,
+                trunc: false,
+            },
+            Code::Cvtpd2dq_xmm_xmmm128 => Self::PackedConvert {
+                from: 1,
+                to: 2,
+                count: 2,
+                trunc: false,
+            },
+            Code::Cvttpd2dq_xmm_xmmm128 => Self::PackedConvert {
+                from: 1,
+                to: 2,
+                count: 2,
+                trunc: true,
+            },
+            Code::Ldmxcsr_m32 => Self::Mxcsr { store: false },
+            Code::Stmxcsr_m32 => Self::Mxcsr { store: true },
             Code::Paddb_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::Add,
                 width: 1,
@@ -617,6 +676,13 @@ impl Op {
                 Ok(())
             }
             Self::Convert(op) => execute_convert(state, insn, op, space.as_deref()),
+            Self::PackedConvert {
+                from,
+                to,
+                count,
+                trunc,
+            } => execute_packed_convert(state, insn, from, to, count, trunc, space.as_deref()),
+            Self::Mxcsr { store } => execute_mxcsr(state, insn, store, space),
             Self::PackedInt { op, width } => {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
                 let rhs = read(state, insn, 16, true, space.as_deref())?;
@@ -881,6 +947,87 @@ fn commit_mxcsr(state: &mut ScalarState, pre: u16, post: u16) -> Result<(), Scal
     if flags & !masks != 0 {
         return Err(ScalarStepError::SimdException);
     }
+    Ok(())
+}
+
+fn execute_mxcsr(
+    state: &mut ScalarState,
+    insn: &Instruction,
+    store: bool,
+    space: Option<&mut GuestAddressSpace>,
+) -> Result<(), ScalarStepError> {
+    let unsupported = ScalarStepError::Unsupported(insn.code());
+    let space = space.ok_or(unsupported)?;
+    let at = state.address(insn, 0, true)?;
+    if store {
+        space
+            .write(at, &state.mxcsr.to_le_bytes())
+            .map_err(ScalarStepError::Write)
+    } else {
+        let mut buf = [0u8; 4];
+        space.read(at, &mut buf).map_err(ScalarStepError::Read)?;
+        let value = u32::from_le_bytes(buf);
+        if value & !0xffff != 0 {
+            return Err(ScalarStepError::GeneralProtection);
+        }
+        state.mxcsr = value;
+        Ok(())
+    }
+}
+
+fn execute_packed_convert(
+    state: &mut ScalarState,
+    insn: &Instruction,
+    from: u8,
+    to: u8,
+    count: usize,
+    trunc: bool,
+    space: Option<&GuestAddressSpace>,
+) -> Result<(), ScalarStepError> {
+    let unsupported = ScalarStepError::Unsupported(insn.code());
+    let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+    let source_width = if from == 1 { 8 } else { 4 };
+    let target_width = if to == 1 { 8 } else { 4 };
+    let aligned = insn.op1_kind() == OpKind::Memory && count * source_width == 16;
+    let source = read(state, insn, count * source_width, aligned, space)?;
+    let mxcsr = state.mxcsr;
+    let rc = if trunc {
+        1
+    } else {
+        sf::rounding(u16::from(((mxcsr >> 13) & 3) as u8))
+    };
+    let mut out = [0u8; 16];
+    let mut pre = 0u16;
+    let mut post = 0u16;
+    for lane in 0..count {
+        let raw = lane_at(&source, lane * source_width, source_width);
+        let mut a = raw;
+        if from != 2 {
+            if to == 2 {
+                if is_denormal(a, source_width) && mxcsr & 0x40 != 0 {
+                    a &= if source_width == 4 { 1 << 31 } else { 1 << 63 };
+                }
+            } else {
+                let (converted, de) =
+                    input_denormal(mxcsr, a, source_width, !is_nan(a, source_width));
+                a = converted;
+                pre |= de;
+            }
+        }
+        sf::configure_sse(mxcsr);
+        let mut result = sf::sse_convert(a, from, to, rc);
+        let flags = sf::flags();
+        pre |= flags & 0x07;
+        post |= flags & 0x38;
+        if to != 2 && mxcsr & 0x8000 != 0 && is_denormal(result, target_width) {
+            post |= 0x30;
+            result &= if target_width == 4 { 1 << 31 } else { 1 << 63 };
+        }
+        out[lane * target_width..lane * target_width + target_width]
+            .copy_from_slice(&result.to_le_bytes()[..target_width]);
+    }
+    commit_mxcsr(state, pre, post)?;
+    state.xmm[index] = out;
     Ok(())
 }
 
@@ -1475,5 +1622,120 @@ mod tests {
         expected.mxcsr |= 4;
         assert_eq!(s.step(&mut space), Err(ScalarStepError::SimdException));
         assert_eq!(s, expected);
+    }
+
+    // spec: EXEC-AMD64-21 EXEC-AMD64-24
+    #[test]
+    fn mxcsr_load_store_and_packed_converts_follow_rounding_and_reserved_bits() {
+        let code = 0x1_7000_0000_u64;
+        let data = 0x2_7000_0000_u64;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut space = GuestAddressSpace::new(2);
+        space.map_zeroed(code, page, rw).unwrap();
+        space.map_zeroed(data, page, rw).unwrap();
+        space.write(data, &0x1f80u32.to_le_bytes()).unwrap();
+        space
+            .write(
+                code,
+                &[
+                    0x0f, 0xae, 0x11, // ldmxcsr [rcx]
+                    0x0f, 0xae, 0x19, // stmxcsr [rcx]
+                    0x0f, 0x5b, 0xc1, // cvtdq2ps xmm0, xmm1
+                    0x66, 0x0f, 0x5b, 0xd3, // cvtps2dq xmm2, xmm3
+                    0xf3, 0x0f, 0x5b, 0xe5, // cvttps2dq xmm4, xmm5
+                    0xf3, 0x0f, 0xe6, 0xf7, // cvtdq2pd xmm6, xmm7
+                    0x0f, 0x5a, 0xc1, // cvtps2pd xmm0, xmm1
+                    0x66, 0x0f, 0x5a, 0xd3, // cvtpd2ps xmm2, xmm3
+                    0xf2, 0x0f, 0xe6, 0xe5, // cvtpd2dq xmm4, xmm5
+                    0x66, 0x0f, 0xe6, 0xf7, // cvttpd2dq xmm6, xmm7
+                ],
+            )
+            .unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+
+        let mut s = ScalarState::new(code);
+        s.regs[1] = data;
+        s.mxcsr = 0x1f80;
+        s.step(&mut space).unwrap();
+        assert_eq!(s.mxcsr, 0x1f80);
+        s.mxcsr = 0x1d80;
+        s.step(&mut space).unwrap();
+        let mut stored = [0u8; 4];
+        space.read(data, &mut stored).unwrap();
+        assert_eq!(u32::from_le_bytes(stored), 0x1d80);
+
+        space.write(data, &0x0001_1f80u32.to_le_bytes()).unwrap();
+        s.rip = code;
+        let before = s.clone();
+        assert_eq!(s.step(&mut space), Err(ScalarStepError::GeneralProtection));
+        assert_eq!(s, before);
+
+        s.rip = code + 6;
+        s.mxcsr = 0x1f80;
+        for (lane, value) in [1i32, -2, 3, -4].into_iter().enumerate() {
+            s.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        s.step(&mut space).unwrap(); // cvtdq2ps
+        for (lane, value) in [1.0f32, -2.0, 3.0, -4.0].into_iter().enumerate() {
+            assert_eq!(
+                f32::from_bits(lane_at(&s.xmm[0], lane * 4, 4) as u32),
+                value
+            );
+        }
+        for (lane, value) in [1.25f32, -2.5, 3.75, -4.0].into_iter().enumerate() {
+            s.xmm[3][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            s.xmm[5][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        s.step(&mut space).unwrap(); // cvtps2dq nearest
+        assert_eq!(lane_at(&s.xmm[2], 0, 4) as i32, 1);
+        assert_eq!(lane_at(&s.xmm[2], 4, 4) as i32, -2);
+        s.step(&mut space).unwrap(); // cvttps2dq
+        assert_eq!(lane_at(&s.xmm[4], 0, 4) as i32, 1);
+        assert_eq!(lane_at(&s.xmm[4], 4, 4) as i32, -2);
+
+        s.xmm[7][..4].copy_from_slice(&5i32.to_le_bytes());
+        s.xmm[7][4..8].copy_from_slice(&(-6i32).to_le_bytes());
+        s.step(&mut space).unwrap(); // cvtdq2pd
+        assert_eq!(f64::from_bits(lane_at(&s.xmm[6], 0, 8)), 5.0);
+        assert_eq!(f64::from_bits(lane_at(&s.xmm[6], 8, 8)), -6.0);
+
+        s.xmm[1][..4].copy_from_slice(&1.5f32.to_le_bytes());
+        s.xmm[1][4..8].copy_from_slice(&(-2.5f32).to_le_bytes());
+        s.step(&mut space).unwrap(); // cvtps2pd
+        assert_eq!(f64::from_bits(lane_at(&s.xmm[0], 0, 8)), 1.5);
+        assert_eq!(f64::from_bits(lane_at(&s.xmm[0], 8, 8)), -2.5);
+
+        s.xmm[3][..8].copy_from_slice(&3.5f64.to_le_bytes());
+        s.xmm[3][8..].copy_from_slice(&(-4.5f64).to_le_bytes());
+        s.step(&mut space).unwrap(); // cvtpd2ps
+        assert_eq!(f32::from_bits(lane_at(&s.xmm[2], 0, 4) as u32), 3.5);
+        assert_eq!(f32::from_bits(lane_at(&s.xmm[2], 4, 4) as u32), -4.5);
+        assert_eq!(&s.xmm[2][8..], &[0; 8]);
+
+        s.xmm[5][..8].copy_from_slice(&1.6f64.to_le_bytes());
+        s.xmm[5][8..].copy_from_slice(&(-1.6f64).to_le_bytes());
+        s.step(&mut space).unwrap(); // cvtpd2dq
+        assert_eq!(lane_at(&s.xmm[4], 0, 4) as i32, 2);
+        assert_eq!(lane_at(&s.xmm[4], 4, 4) as i32, -2);
+        s.xmm[7][..8].copy_from_slice(&1.6f64.to_le_bytes());
+        s.xmm[7][8..].copy_from_slice(&(-1.6f64).to_le_bytes());
+        s.step(&mut space).unwrap(); // cvttpd2dq
+        assert_eq!(lane_at(&s.xmm[6], 0, 4) as i32, 1);
+        assert_eq!(lane_at(&s.xmm[6], 4, 4) as i32, -1);
     }
 }

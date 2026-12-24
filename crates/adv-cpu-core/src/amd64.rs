@@ -41,6 +41,7 @@ pub enum ScalarStepError {
     MisalignedSimd(u64),
     SimdException,
     DivideError,
+    GeneralProtection,
     Incomplete,
     InvalidEncoding,
     Unsupported(Code),
@@ -98,6 +99,8 @@ impl ScalarState {
                 | Code::Mfence
                 | Code::Lfence
                 | Code::Sfence
+                | Code::Endbr64
+                | Code::Endbr32
         ) {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
@@ -128,7 +131,10 @@ impl ScalarState {
         {
             return self.control(insn, space);
         }
-        if matches!(insn.mnemonic(), M::Push | M::Pop | M::Leave) {
+        if matches!(
+            insn.mnemonic(),
+            M::Push | M::Pop | M::Leave | M::Pushfq | M::Popfq | M::Pushf | M::Popf
+        ) {
             return self.stack(insn, space);
         }
         if self.sign_extend_accumulator(insn) {
@@ -139,6 +145,9 @@ impl ScalarState {
             return self.execute_unary(insn, space);
         }
         if insn.op_count() == 3 {
+            if matches!(insn.mnemonic(), M::Shld | M::Shrd) {
+                return self.execute_double_shift(insn, space);
+            }
             if insn.mnemonic() != M::Imul {
                 return Err(unsupported);
             }
@@ -234,7 +243,7 @@ impl ScalarState {
                 let (value, flags) = arithmetic(op, left, right, width, self.rflags);
                 ((op != M::Cmp).then_some(value), flags)
             }
-            op @ (M::Shl | M::Shr | M::Sar | M::Rol | M::Ror) => {
+            op @ (M::Shl | M::Shr | M::Sar | M::Rol | M::Ror | M::Rcl | M::Rcr) => {
                 let width = dst.width();
                 let left = dst.read(self, space.as_deref(), unsupported)?;
                 let count = self.source(insn, 1, space.as_deref())?;
@@ -317,6 +326,15 @@ impl ScalarState {
             Code::Clc => self.rflags &= !CF,
             Code::Stc => self.rflags |= CF,
             Code::Cmc => self.rflags ^= CF,
+            Code::Lahf => {
+                let ah = ((self.rflags & (SF | ZF | AF | PF | CF)) | 0x02) as u8;
+                self.regs[0] = (self.regs[0] & !0xff00) | (u64::from(ah) << 8);
+            }
+            Code::Sahf => {
+                let ah = self.regs[0] >> 8;
+                self.rflags =
+                    (self.rflags & !(SF | ZF | AF | PF | CF)) | (ah & (SF | ZF | AF | PF | CF));
+            }
             _ => return false,
         }
         true
@@ -667,6 +685,7 @@ impl ScalarState {
             Stos,
             Cmps,
             Scas,
+            Lods,
         }
         let (kind, width) = match insn.code() {
             Code::Movsb_m8_m8 => (Kind::Movs, 1),
@@ -685,6 +704,10 @@ impl ScalarState {
             Code::Scasw_AX_m16 => (Kind::Scas, 2),
             Code::Scasd_EAX_m32 => (Kind::Scas, 4),
             Code::Scasq_RAX_m64 => (Kind::Scas, 8),
+            Code::Lodsb_AL_m8 => (Kind::Lods, 1),
+            Code::Lodsw_AX_m16 => (Kind::Lods, 2),
+            Code::Lodsd_EAX_m32 => (Kind::Lods, 4),
+            Code::Lodsq_RAX_m64 => (Kind::Lods, 8),
             _ => return None,
         };
         Some(self.step_string(insn, space, kind as u8, width))
@@ -709,7 +732,7 @@ impl ScalarState {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
         }
-        let src_seg_base = if matches!(kind, 0 | 2) {
+        let src_seg_base = if matches!(kind, 0 | 2 | 4) {
             match insn.memory_segment() {
                 Register::FS => return Err(unsupported),
                 Register::GS if self.gs_base == 0 => return Err(unsupported),
@@ -776,6 +799,21 @@ impl ScalarState {
                 let (_, flags) = arithmetic(Mnemonic::Cmp, self.regs[0], right, width, self.rflags);
                 next_flags = flags;
                 self.regs[RDI] = rdi.wrapping_add(delta);
+            }
+            4 => {
+                // LODS: AL/AX/EAX/RAX <- [seg:RSI]
+                let mut buf = [0u8; 8];
+                space
+                    .read(rsi.wrapping_add(src_seg_base), &mut buf[..width])
+                    .map_err(ScalarStepError::Read)?;
+                let value = u64::from_le_bytes(buf);
+                self.regs[0] = match width {
+                    1 => (self.regs[0] & !0xff) | (value & 0xff),
+                    2 => (self.regs[0] & !0xffff) | (value & 0xffff),
+                    4 => value & 0xffff_ffff,
+                    _ => value,
+                };
+                self.regs[RSI] = rsi.wrapping_add(delta);
             }
             _ => unreachable!(),
         }
@@ -1056,6 +1094,26 @@ impl ScalarState {
                 let saved = read_qword(space, frame)?;
                 self.regs[RSP] = frame.wrapping_add(8);
                 self.regs[RBP] = saved;
+            }
+            Code::Pushfq | Code::Pushfw => {
+                let width = if insn.code() == Code::Pushfw { 2 } else { 8 };
+                let sp = self.regs[RSP].wrapping_sub(width as u64);
+                let value = self.rflags | 2;
+                space
+                    .write(sp, &value.to_le_bytes()[..width])
+                    .map_err(ScalarStepError::Write)?;
+                self.regs[RSP] = sp;
+            }
+            Code::Popfq | Code::Popfw => {
+                let width = if insn.code() == Code::Popfw { 2 } else { 8 };
+                let sp = self.regs[RSP];
+                let mut buf = [0u8; 8];
+                space
+                    .read(sp, &mut buf[..width])
+                    .map_err(ScalarStepError::Read)?;
+                let loaded = u64::from_le_bytes(buf);
+                self.rflags = apply_popf(self.rflags, loaded, width);
+                self.regs[RSP] = sp.wrapping_add(width as u64);
             }
             _ => return Err(unsupported),
         }
@@ -1422,6 +1480,91 @@ fn arithmetic(op: Mnemonic, left: u64, right: u64, width: usize, flags: u64) -> 
     (value, flags_with(flags, defined | PF | ZF | SF, result))
 }
 
+fn apply_popf(previous: u64, loaded: u64, width: usize) -> u64 {
+    const USER: u64 = CF | PF | AF | ZF | SF | DF | OF | (1 << 8) | (1 << 9) | (1 << 14);
+    let mask = if width == 2 { USER & 0xffff } else { USER };
+    ((previous & !mask) | (loaded & mask)) | 2
+}
+
+impl ScalarState {
+    fn execute_double_shift(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let dst = self.place(insn, 0)?;
+        if dst.width() == 1 {
+            return Err(unsupported);
+        }
+        let source = self.source(insn, 1, space.as_deref())?;
+        let count = self.source(insn, 2, space.as_deref())?;
+        let left = dst.read(self, space.as_deref(), unsupported)?;
+        let (value, flags) = double_shift(
+            insn.mnemonic() == Mnemonic::Shld,
+            left,
+            source,
+            count,
+            dst.width(),
+            self.rflags,
+        );
+        dst.write(self, space, value, unsupported)?;
+        self.rflags = flags;
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+}
+
+fn double_shift(
+    left_shift: bool,
+    value: u64,
+    source: u64,
+    count: u64,
+    width: usize,
+    flags: u64,
+) -> (u64, u64) {
+    let bits = (8 * width) as u32;
+    let mask = mask(width);
+    let value = value & mask;
+    let source = source & mask;
+    let count = (count & if width == 8 { 63 } else { 31 }) as u32;
+    if count == 0 {
+        return (value, flags);
+    }
+    let concat = if left_shift {
+        (u128::from(value) << bits) | u128::from(source)
+    } else {
+        (u128::from(source) << bits) | u128::from(value)
+    };
+    let result = if width == 2 && count > 16 {
+        if left_shift {
+            u64::from(((concat as u32).rotate_left(count) >> 16) as u16)
+        } else {
+            u64::from((concat as u32).rotate_right(count) as u16)
+        }
+    } else if left_shift {
+        ((concat << count) >> bits) as u64
+    } else {
+        (concat >> count) as u64
+    } & mask;
+    let carry_bit = if left_shift {
+        bits * 2 - count
+    } else {
+        count - 1
+    };
+    let carry = u64::from(concat & (1u128 << carry_bit) != 0);
+    let mut defined = CF | PF | ZF | SF;
+    let mut extra = carry
+        | flag((result as u8).count_ones() & 1 == 0, PF)
+        | flag(result == 0, ZF)
+        | flag(result & (1 << (bits - 1)) != 0, SF);
+    if count == 1 {
+        defined |= OF;
+        extra |= u64::from(((value ^ result) >> (bits - 1)) & 1 != 0) * OF;
+    }
+    (result, flags_with(flags, defined, extra))
+}
+
 fn signed_multiply(left: u64, right: u64, width: usize, flags: u64) -> (u64, u64) {
     let shift = 64 - 8 * width;
     let sign_extend = |low: u64| i128::from(((low << shift) as i64) >> shift);
@@ -1516,6 +1659,39 @@ fn shift_rotate(op: Mnemonic, left: u64, count: u64, width: usize, flags: u64) -
                 | flag(value == 0, ZF)
                 | flag(sign_bit != 0, SF);
             (value, flags_with(flags, defined, result))
+        }
+        Mnemonic::Rcl | Mnemonic::Rcr => {
+            let n = count % (bits + 1);
+            if n == 0 {
+                return (left, flags);
+            }
+            let cf = u128::from(flags & CF != 0);
+            let extended = (cf << bits) | u128::from(left);
+            let width_bits = bits + 1;
+            let all = if width_bits == 65 {
+                u128::MAX >> 63
+            } else {
+                (1u128 << width_bits) - 1
+            };
+            let rotated = if op == Mnemonic::Rcl {
+                ((extended << n) | (extended >> (width_bits - n))) & all
+            } else {
+                ((extended >> n) | (extended << (width_bits - n))) & all
+            };
+            let value = (rotated as u64) & mask;
+            let carry = u64::from(rotated & (1u128 << bits) != 0);
+            let mut defined = CF;
+            let mut extra = carry;
+            if count == 1 {
+                defined |= OF;
+                let of = if op == Mnemonic::Rcl {
+                    u64::from((value >> (bits - 1)) & 1 != carry)
+                } else {
+                    ((value >> (bits - 1)) ^ (value >> (bits - 2))) & 1
+                };
+                extra |= of * OF;
+            }
+            (value, flags_with(flags, defined, extra))
         }
         Mnemonic::Sar => {
             let signed = sign_extend_bits(left, width) as i64;
@@ -1966,6 +2142,8 @@ mod tests {
         for bytes in [
             &[0x0f, 0x1f, 0x40, 0][..],                           // nopl 0(rax)
             &[0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0], // nopw with SIB and disp32
+            &[0xf3, 0x0f, 0x1e, 0xfa],                            // endbr64
+            &[0xf3, 0x0f, 0x1e, 0xfb],                            // endbr32
         ] {
             expected.rip += bytes.len() as u64;
             assert_eq!(s.step_scalar(bytes), Ok(ScalarStep::Advanced));
@@ -2032,6 +2210,85 @@ mod tests {
             ));
             assert_eq!(state, before);
         }
+    }
+
+    // spec: EXEC-AMD64-20 EXEC-AMD64-23
+    #[test]
+    fn flag_stack_double_shift_rotate_and_lods_follow_architectural_rules() {
+        let mut s = ScalarState::new(0x1_1234_0000);
+        s.regs[0] = 0x0000_0000_0000_00aa;
+        s.rflags = CF | PF | AF | ZF | SF | 0x202;
+        s.step_scalar(&[0x9f]).unwrap(); // lahf
+        assert_eq!(
+            (s.regs[0] >> 8) as u8,
+            (CF | PF | AF | ZF | SF | 0x02) as u8
+        );
+        s.regs[0] = 0x0000_0000_0000_c500;
+        s.step_scalar(&[0x9e]).unwrap(); // sahf
+        assert_eq!(s.rflags & (CF | PF | AF | ZF | SF), CF | PF | ZF | SF);
+        assert_eq!(s.rflags & AF, 0);
+
+        s.regs[0] = 0x8000_0000_0000_0001;
+        s.rflags = CF | 0x202;
+        s.step_scalar(&[0x48, 0xd1, 0xd0]).unwrap(); // rcl rax, 1
+        assert_eq!(s.regs[0], 0x0000_0000_0000_0003);
+        assert_eq!(s.rflags & CF, CF);
+
+        s.regs[0] = 0x1234;
+        s.regs[1] = 0xf000_0000_0000_0000;
+        s.rflags = 0x202;
+        s.step_scalar(&[0x48, 0x0f, 0xa4, 0xc8, 0x04]).unwrap(); // shld rax, rcx, 4
+        assert_eq!(s.regs[0], 0x1234f);
+        s.regs[0] = 0x1234;
+        s.regs[1] = 0xb;
+        s.step_scalar(&[0x48, 0x0f, 0xac, 0xc8, 0x04]).unwrap(); // shrd rax, rcx, 4
+        assert_eq!(s.regs[0], 0xb000_0000_0000_0123);
+
+        let code = 0x1_1234_0000;
+        let stack = 0x2_3456_0000;
+        let data = 0x3_4567_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(3);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(stack, page, rw).unwrap();
+        mem.map_zeroed(data, page, rw).unwrap();
+        mem.write(data, &[0x5a, 0x00]).unwrap();
+        mem.write(
+            code,
+            &[
+                0x9c, // pushfq
+                0x9d, // popfq
+                0xac, // lodsb
+            ],
+        )
+        .unwrap();
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+        let mut t = ScalarState::new(code);
+        t.regs[4] = stack + 64;
+        t.regs[RSI] = data;
+        t.rflags = CF | 0x202;
+        t.step(&mut mem).unwrap();
+        assert_eq!(read_qword(&mem, stack + 56).unwrap(), CF | 0x202);
+        t.rflags = 0x202;
+        t.step(&mut mem).unwrap();
+        assert_eq!(t.rflags & CF, CF);
+        t.step(&mut mem).unwrap();
+        assert_eq!(t.regs[0] & 0xff, 0x5a);
+        assert_eq!(t.regs[RSI], data + 1);
     }
 
     // spec: EXEC-AMD64-54

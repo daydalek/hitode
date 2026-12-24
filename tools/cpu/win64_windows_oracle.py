@@ -57,17 +57,17 @@ FIXTURES = (
     Fixture(
         "abi/win64_score_sum.exe",
         "2afea563fca8dcc19804798d766bbed4d107ce0a62a6c43ca0097c1e3245ad49",
-        76, False, False,
+        76, True, False,
     ),
     Fixture(
         "abi/win64_weighted_score.exe",
         "49368a6768f3e154f0ed57760fdaf33f1544a5afdcb4e1ca6269cdd91e25ed6f",
-        18, False, False,
+        18, True, False,
     ),
     Fixture(
         "abi/win64_clip_coordinates.exe",
         "5d3b05f1beafb0d7d8c796bed980294f3126b3611e3fde5b8f887017329b5c8e",
-        13, False, False,
+        13, True, False,
     ),
     Fixture(
         "abi/win64_jit_index.exe",

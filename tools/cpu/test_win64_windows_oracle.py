@@ -34,10 +34,10 @@ class FrozenTable(unittest.TestCase):
         )
         self.assertEqual(len(oracle.FIXTURES), 18)
 
-    def test_gcc_calculation_images_are_frozen_without_a_hitode_claim(self):
+    def test_gcc_calculation_images_run_on_the_interpreter(self):
         score = oracle.FIXTURE_BY_PATH["abi/win64_score_sum.exe"]
         self.assertEqual(score.windows_exit, 76)
-        self.assertFalse(score.interpreter)
+        self.assertTrue(score.interpreter)
         self.assertFalse(score.jit)
         clang = oracle.FIXTURE_BY_PATH["compiler/win64_score_sum.exe"]
         self.assertTrue(clang.interpreter)

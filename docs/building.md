@@ -148,10 +148,11 @@ must report each executed guest exit equal to the frozen Windows process
 exit. The JIT must do the same for the import-free images the shared
 executor already runs. A matching interpreter and JIT result is not a
 Windows match unless each equals the frozen native exit. The GCC
-`score_sum`, `weighted_score` and `clip_coordinates` images remain frozen
-Windows samples; this AMD64 console currently stops those GCC images as
-`unsupported_instruction`. The Clang compiler probes of the same
-calculations are the Hitode comparison for those results. The import EXE
+`score_sum`, `weighted_score` and `clip_coordinates` images are frozen
+Windows samples that the interpreter runs to exits 76, 18 and 13. Those
+GCC PEs contain `ENDBR64` and an import directory, so the JIT still
+refuses them as import-bearing images. The Clang compiler probes of the
+same calculations remain import-free Hitode comparisons. The import EXE
 ends with `ExitProcess`; keep `hitodelink.dll` beside it. The JIT still
 rejects that import-bearing image. This optional check does not run in CI.
 A Windows `adv-run.exe` is still unavailable, so Hitode execution on
