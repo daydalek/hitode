@@ -32,12 +32,20 @@ class Judgment(unittest.TestCase):
         rsp = probe.CASE_BY_NAME["adjust_rsp56"]
         self.assertEqual(
             probe.judge_row(
-                rsp, {"outcome": "pass", "exit": 56}, {"outcome": "unsupported", "exit": None},
+                rsp, {"outcome": "pass", "exit": 56}, {"outcome": "pass", "exit": 56},
+            ),
+            [],
+        )
+        remaining = probe.CASE_BY_NAME["score_sum"]
+        self.assertEqual(
+            probe.judge_row(
+                remaining, {"outcome": "pass", "exit": 76},
+                {"outcome": "unsupported", "exit": None},
             ),
             [],
         )
         improved = probe.judge_row(
-            rsp, {"outcome": "pass", "exit": 56}, {"outcome": "pass", "exit": 56},
+            remaining, {"outcome": "pass", "exit": 76}, {"outcome": "pass", "exit": 76},
         )
         self.assertTrue(any("update the recorded baseline" in error for error in improved))
 

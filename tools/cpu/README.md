@@ -204,14 +204,14 @@ python3 -m unittest discover -s tools/cpu -p 'test_win64_compiler_probe.py'
 ```
 
 Clang cross-compiles the existing C calculations to Windows x64 objects.
-Authored assembly covers an RCX adjustment that both backends execute and
-RSP adjustments that the interpreter executes. Interpreter exits are 76,
-18, 13, 5741548, 0, 1, 56 and 136 for `score_sum`, `weighted_score`,
+Authored assembly covers RCX and RSP adjustments. Interpreter exits are
+76, 18, 13, 5741548, 0, 1, 56 and 136 for `score_sum`, `weighted_score`,
 `clip_coordinates`, `stack_frame`, `sse2_abi`, `adjust_rcx`,
 `adjust_rsp56` and `adjust_rsp136`. The JIT column needs an AArch64
-`adv-run` or a QEMU wrapper. The RCX case must match the interpreter.
-The other cases record an unsupported JIT instruction as the baseline
-for later stack-frame and SIMD work. Generated PE files and
+`adv-run` or a QEMU wrapper. The RCX and RSP adjustments,
+`weighted_score`, `clip_coordinates` and `stack_frame` must match the
+interpreter. `score_sum` and `sse2_abi` record an unsupported JIT
+instruction as the baseline for later SIMD work. Generated PE files and
 `results.json` stay under `target/win64-compiler-probes`. This optional
 check does not run in CI.
 

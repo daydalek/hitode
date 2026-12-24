@@ -150,7 +150,8 @@ RET or RET imm16, and prefix-free `CPUID` and `RDTSC`.
 A GS dereference declines while `gs_base` is clear, and LEA ignores the GS base.
 A checked root return finishes execution. Unsupported instructions fail rather
 than falling back. An image with TLS callbacks fails with a load error, because
-this path does not run those callbacks and must not report `guest_exit`. `instructions` counts all retired guest instructions;
+this path does not run those callbacks and must not report `guest_exit`.
+`instructions` counts all retired guest instructions;
 `native_instructions` counts native register, vector, control, `CPUID` and `RDTSC` steps. Memory transfers use native
 address calculation followed by a checked guest access. Completed reads and writes appear
 separately as `checked_read_instructions` and `checked_write_instructions` when nonzero.
@@ -181,11 +182,12 @@ builds authored RCX and RSP adjustment probes. Interpreter results are
 76, 18, 13, 5741548 and 0 for `score_sum`, `weighted_score`,
 `clip_coordinates`, `stack_frame` and `sse2_abi`. `adjust_rcx` returns
 1. `adjust_rsp56` and `adjust_rsp136` return 56 and 136. An AArch64
-runner or its QEMU wrapper is required for the JIT column. The RCX
-adjustment matches the interpreter. The compiler-generated cases and
-the RSP adjustments stop with an unsupported JIT instruction. The check
-writes `target/win64-compiler-probes/results.json`. This optional check
-does not run in CI.
+runner or its QEMU wrapper is required for the JIT column. The RCX and
+RSP adjustments, `weighted_score`, `clip_coordinates` and `stack_frame`
+match the interpreter. `score_sum` and `sse2_abi` stop with an
+unsupported JIT instruction. The check writes
+`target/win64-compiler-probes/results.json`. This optional check does
+not run in CI.
 
 `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` checks
 build-to-build guest outputs, not agreement with Windows. On a native

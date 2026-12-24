@@ -44,19 +44,28 @@ class Case:
 
 CASES = (
     Case("score_sum", TOOL_DIR / "win64_score_sum.c", "entry", 76, "c", CALC_FLAGS),
-    Case("weighted_score", TOOL_DIR / "win64_weighted_score.c", "entry", 18, "c", CALC_FLAGS),
-    Case("clip_coordinates", TOOL_DIR / "win64_clip_coordinates.c", "entry", 13, "c", CALC_FLAGS),
+    Case(
+        "weighted_score", TOOL_DIR / "win64_weighted_score.c", "entry", 18, "c", CALC_FLAGS,
+        jit_baseline="pass",
+    ),
+    Case(
+        "clip_coordinates", TOOL_DIR / "win64_clip_coordinates.c", "entry", 13, "c", CALC_FLAGS,
+        jit_baseline="pass",
+    ),
     Case(
         "stack_frame", TOOL_DIR / "win64_stack_frame.c", "hitode_win64_stack_frame",
-        5741548, "c", FRAME_FLAGS, "stack",
+        5741548, "c", FRAME_FLAGS, "stack", jit_baseline="pass",
     ),
     Case(
         "sse2_abi", TOOL_DIR / "win64_sse2_abi.c", "hitode_win64_sse2",
         0, "c", FRAME_FLAGS, "sse2",
     ),
     Case("adjust_rcx", TOOL_DIR / "win64_adjust_rcx.S", "entry", 1, "asm", jit_baseline="pass"),
-    Case("adjust_rsp56", TOOL_DIR / "win64_adjust_rsp56.S", "entry", 56, "asm"),
-    Case("adjust_rsp136", TOOL_DIR / "win64_adjust_rsp136.S", "entry", 136, "asm"),
+    Case("adjust_rsp56", TOOL_DIR / "win64_adjust_rsp56.S", "entry", 56, "asm", jit_baseline="pass"),
+    Case(
+        "adjust_rsp136", TOOL_DIR / "win64_adjust_rsp136.S", "entry", 136, "asm",
+        jit_baseline="pass",
+    ),
 )
 CASE_BY_NAME = {case.name: case for case in CASES}
 
