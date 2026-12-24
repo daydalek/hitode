@@ -26,6 +26,7 @@ pub enum FrontCall {
     UserCreateWindow,
     UserShowWindow,
     UserGetDc,
+    UserGetDesktopWindow,
     UserReleaseDc,
     UserBeginPaint,
     UserEndPaint,
@@ -94,6 +95,7 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::UserCreateWindow,
     FrontCall::UserShowWindow,
     FrontCall::UserGetDc,
+    FrontCall::UserGetDesktopWindow,
     FrontCall::UserReleaseDc,
     FrontCall::UserBeginPaint,
     FrontCall::UserEndPaint,
@@ -155,6 +157,7 @@ pub struct Fronts {
     next_handle: u64,
     dcs: HashMap<u64, Dc>,
     windows: HashMap<u64, Window>,
+    desktop: u64,
     dibs: HashMap<u64, u32>,
     keys: [u8; 256],
     audio: Vec<u8>,
@@ -203,6 +206,7 @@ impl Fronts {
             next_handle: 0x1000,
             dcs: HashMap::new(),
             windows: HashMap::new(),
+            desktop: 0,
             dibs: HashMap::new(),
             keys: [0; 256],
             audio: Vec::new(),
@@ -216,9 +220,95 @@ impl Fronts {
         self.presented
     }
 
+    pub fn create_bitmap(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        width: u32,
+        height: u32,
+    ) -> Result<u64, String> {
+        let surface = self.store.create(
+            width.clamp(1, 640),
+            height.clamp(1, 480),
+            false,
+            PixelFormat::Bgra32,
+            &mut guest_memory(memory),
+        )?;
+        let handle = self.handle();
+        self.dibs.insert(handle, surface);
+        Ok(handle)
+    }
+
+    pub fn write_bitmap_object(
+        &self,
+        memory: &mut GuestAddressSpace,
+        count: u32,
+        buffer: u64,
+    ) -> Result<u64, String> {
+        if buffer == 0 || count < 32 {
+            return Ok(32);
+        }
+        memory
+            .write(buffer, &0i32.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        memory
+            .write(buffer + 4, &64i32.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        memory
+            .write(buffer + 8, &64i32.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        memory
+            .write(buffer + 12, &256i32.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        memory
+            .write(buffer + 16, &1u16.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        memory
+            .write(buffer + 18, &32u16.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))?;
+        write_u64(memory, buffer + 24, 0)?;
+        Ok(32)
+    }
+
+    pub fn desktop_window(&mut self, memory: &mut GuestAddressSpace) -> Result<u64, String> {
+        if self.desktop != 0 {
+            return Ok(self.desktop);
+        }
+        let hwnd = self.create_window(memory, &[0, 0, 0, 0, 0, 0, 640, 480])?;
+        self.desktop = hwnd;
+        Ok(hwnd)
+    }
+
+    pub fn write_screen_rect(
+        &self,
+        memory: &mut GuestAddressSpace,
+        rect: u64,
+    ) -> Result<u64, String> {
+        if rect != 0 {
+            memory
+                .write(rect, &0i32.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+            memory
+                .write(rect + 4, &0i32.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+            memory
+                .write(rect + 8, &640i32.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+            memory
+                .write(rect + 12, &480i32.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        Ok(1)
+    }
+
     fn handle(&mut self) -> u64 {
         let handle = self.next_handle;
         self.next_handle += 4;
+        handle
+    }
+
+    fn page_handle(&mut self) -> u64 {
+        let handle = (self.next_handle + PAGE - 1) & !(PAGE - 1);
+        self.next_handle = handle + PAGE;
         handle
     }
 
@@ -252,6 +342,7 @@ impl Fronts {
             FrontCall::UserCreateWindow => self.create_window(memory, args),
             FrontCall::UserShowWindow => Ok(1),
             FrontCall::UserGetDc => self.create_dc(memory, args[0]),
+            FrontCall::UserGetDesktopWindow => self.desktop_window(memory),
             FrontCall::UserBeginPaint => {
                 let dc = self.create_dc(memory, args[0])?;
                 if args[1] != 0 {
@@ -486,8 +577,8 @@ impl Fronts {
         tag: u64,
         slots: &[FrontCall],
     ) -> Result<u64, String> {
-        let vtbl = self.handle() | 0x7f00_0000_0000;
-        let object = self.handle() | 0x7f00_0000_0000;
+        let vtbl = self.page_handle() | 0x7f00_0000_0000;
+        let object = self.page_handle() | 0x7f00_0000_0000;
         map_write(memory, vtbl, PAGE)?;
         map_write(memory, object, PAGE)?;
         for (index, call) in slots.iter().enumerate() {
@@ -510,9 +601,16 @@ impl Fronts {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u64, String> {
+        let (width, height) = if args[1] != 0 {
+            let width = read_i32(memory, args[1] + 12)?.unsigned_abs().max(1);
+            let height = read_i32(memory, args[1] + 8)?.unsigned_abs().max(1);
+            (width.min(640), height.min(480))
+        } else {
+            (64, 64)
+        };
         let surface = self.store.create(
-            64,
-            64,
+            width,
+            height,
             false,
             PixelFormat::Bgra32,
             &mut guest_memory(memory),
@@ -536,7 +634,7 @@ impl Fronts {
             memory
                 .write(desc + 16, &pitch.to_le_bytes())
                 .map_err(|error| format!("{error:?}"))?;
-            write_u64(memory, desc + 24, pixels)?;
+            write_u64(memory, desc + 0x28, pixels)?;
         }
         Ok(0)
     }
@@ -573,7 +671,7 @@ impl Fronts {
 
     fn ds_lock(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
         self.audio.resize(4096, 0);
-        let buffer = (self.handle() | 0x7f10_0000_0000) & !0xfff;
+        let buffer = self.page_handle() | 0x7f10_0000_0000;
         map_write(memory, buffer, PAGE)?;
         memory
             .write(buffer, &self.audio[..(PAGE as usize).min(self.audio.len())])
@@ -624,9 +722,9 @@ const DD_VTBL: &[FrontCall] = &[
     FrontCall::DdAddRef,
     FrontCall::DdRelease,
     FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
     FrontCall::DdCreateSurface,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
@@ -674,6 +772,7 @@ const DDS_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
+    FrontCall::ReturnZero,
     FrontCall::DdUnlock,
 ];
 const D3D_VTBL: &[FrontCall] = &[
@@ -699,6 +798,7 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::DevQuery,
     FrontCall::DevAddRef,
     FrontCall::DevRelease,
+    FrontCall::ReturnZero, // TestCooperativeLevel
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
@@ -712,7 +812,7 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::DevPresent,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
@@ -739,19 +839,6 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::DevClear,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::DevPresent,
 ];
 const DS_VTBL: &[FrontCall] = &[
     FrontCall::DsQuery,
@@ -763,6 +850,7 @@ const DSBUF_VTBL: &[FrontCall] = &[
     FrontCall::DsBufQuery,
     FrontCall::DsBufAddRef,
     FrontCall::DsBufRelease,
+    FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,

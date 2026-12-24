@@ -392,6 +392,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: A Wine64 session MUST relocate a builtin whose preferred base is occupied by a different image. `NtQueryVirtualMemory` class `MemoryWineUnixFuncs` MUST return that module's Unix function table.
 **Verification**: Test
 
+### EXEC-AMD64-65 Win64 win32k syscalls
+
+**Rule**: A Wine64 session MUST serve win32k system calls through the shared GDI, user and input fronts. `NtUserGetSystemDpiForProcess` MUST return 96. `NtUserInitializeClientPfnArrays` MUST succeed.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

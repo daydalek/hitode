@@ -1,8 +1,10 @@
 //! Wine64 process: PE modules, Unix libraries, NT dispatch and shared fronts.
 //!
 //! A paired AMD64 application starts through this session. Drawing, mixing
-//! and decoding stay in the shared `adv-device` store.
+//! and decoding stay in the shared `adv-device` store. Win32k system calls
+//! from guest `win32u` use those same fronts.
 
+use super::win32k64::WIN32K;
 use super::wine_fronts::{FRONT_CALLS, FrontCall, Fronts};
 use super::wine_nt::{Nt, SyscallEffect, map_pe_bytes};
 use super::wine_server::{Client, ServerProcess};
@@ -540,6 +542,7 @@ impl Session {
                 {
                     return Ok(code);
                 }
+                self.patch_loaded_fronts()?;
                 self.retired += 1;
                 continue;
             }
@@ -593,11 +596,82 @@ impl Session {
         Ok(None)
     }
 
+    fn win32k(&mut self, state: &ScalarState) -> Result<u64, String> {
+        let number = state.regs[0] as usize;
+        let Some(&(name, _)) = WIN32K.get(number - 0x1000) else {
+            self.nt.missing.push(format!("syscall {number}"));
+            return Ok(0);
+        };
+        let args = win64_args(&self.memory, state);
+        let fronts = self
+            .fronts
+            .as_mut()
+            .ok_or_else(|| "Win64 fronts are not installed".to_string())?;
+        let call = match name {
+            "NtUserGetSystemDpiForProcess" => return Ok(96),
+            "NtUserInitializeClientPfnArrays" | "NtUserInitialize" => return Ok(0),
+            "NtGdiOpenDCW" | "NtGdiCreateCompatibleDC" => FrontCall::GdiCreateCompatibleDc,
+            "NtUserCallNoParam" => {
+                return win32k_call_no_param(fronts, &mut self.memory, args[0] as u32);
+            }
+            "NtUserCallOneParam" => {
+                return win32k_call_one_param(fronts, &mut self.memory, args[0], args[1] as u32);
+            }
+            "NtUserFindExistingCursorIcon" => return Ok(0),
+            "NtGdiCreateBitmap" => {
+                return fronts.create_bitmap(&mut self.memory, args[0] as u32, args[1] as u32);
+            }
+            "NtGdiCreateCompatibleBitmap" => {
+                return fronts.create_bitmap(&mut self.memory, args[1] as u32, args[2] as u32);
+            }
+            "NtGdiGetDCObject" => {
+                return fronts.create_bitmap(&mut self.memory, 64, 64);
+            }
+            "NtGdiExtGetObjectW" => {
+                return fronts.write_bitmap_object(&mut self.memory, args[1] as u32, args[2]);
+            }
+            "NtGdiGetDeviceCaps" => return Ok(device_cap(args[1] as i32)),
+            "NtGdiCreateDIBSection" => FrontCall::GdiCreateDibSection,
+            "NtGdiBitBlt" => FrontCall::GdiBitBlt,
+            "NtGdiPatBlt" => FrontCall::GdiPatBlt,
+            "NtGdiDeleteObjectApp" => FrontCall::GdiDeleteObject,
+            "NtUserGetDC" | "NtUserGetDCEx" | "NtUserGetWindowDC" => FrontCall::UserGetDc,
+            "NtUserReleaseDC" => FrontCall::UserReleaseDc,
+            "NtUserGetAsyncKeyState" => FrontCall::UserGetAsyncKeyState,
+            "NtUserGetKeyboardState" => FrontCall::UserGetKeyboardState,
+            "NtUserCreateWindowEx" => FrontCall::UserCreateWindow,
+            "NtUserShowWindow" => FrontCall::UserShowWindow,
+            "NtUserDestroyWindow" => FrontCall::UserDestroyWindow,
+            _ => {
+                self.nt.missing.push(name.to_string());
+                return Ok(0);
+            }
+        };
+        match fronts.dispatch(call, &mut self.memory, &args) {
+            Ok(value) => Ok(value),
+            Err(error) if guest_memory_fault(&error) => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
     fn dispatch_syscall(
         &mut self,
         state: &mut ScalarState,
         client: Option<&mut Client>,
     ) -> io::Result<Option<u32>> {
+        if state.regs[0] >= 0x1000 {
+            let status = self.win32k(state).map_err(|error| {
+                io::Error::other(format!("{error}; win32k rip={:#x}", state.rip))
+            })?;
+            state.regs[0] = status;
+            if is_syscall(&self.memory, state.rip) {
+                state.rip = state.rip.wrapping_add(2);
+                state.regs[RCX] = state.rip;
+            } else {
+                ret_from_thunk(&self.memory, state);
+            }
+            return Ok(None);
+        }
         let effect = match self.nt.syscall(&mut self.memory, state, client) {
             Err(error) if guest_memory_fault(&error) => SyscallEffect::Status(0xc000_0005),
             Err(error) => {
@@ -631,12 +705,14 @@ impl Session {
         if self.retired < self.front_scan_at {
             return Ok(());
         }
-        self.front_scan_at = self.retired.saturating_add(4096);
+        self.front_scan_at = self.retired.saturating_add(256);
         for name in [
             "gdi32.dll",
             "user32.dll",
             "ddraw.dll",
             "d3d9.dll",
+            "wined3d.dll",
+            "opengl32.dll",
             "dsound.dll",
             "ole32.dll",
             "combase.dll",
@@ -654,6 +730,12 @@ impl Session {
             if let Some(base) = self.find_mapped_module(&image) {
                 self.add_module(name, base, &image)?;
                 self.hook_front_exports(name, base, &image)?;
+                if matches!(
+                    name,
+                    "ddraw.dll" | "d3d9.dll" | "wined3d.dll" | "opengl32.dll"
+                ) {
+                    stub_dllmain(&mut self.memory, base, &image)?;
+                }
             }
         }
         Ok(())
@@ -744,6 +826,7 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
             FrontCall::UserCreateWindow
         }
         ("user32.dll", "ShowWindow") => FrontCall::UserShowWindow,
+        ("user32.dll", "GetDesktopWindow") => FrontCall::UserGetDesktopWindow,
         ("user32.dll", "GetDC") => FrontCall::UserGetDc,
         ("user32.dll", "ReleaseDC") => FrontCall::UserReleaseDc,
         ("user32.dll", "BeginPaint") => FrontCall::UserBeginPaint,
@@ -785,6 +868,32 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         }
         _ => return None,
     })
+}
+
+fn stub_dllmain(
+    memory: &mut GuestAddressSpace,
+    base: u64,
+    image: &Pe64Image<'_>,
+) -> io::Result<()> {
+    let entry = base + u64::from(image.headers().entry_rva);
+    let page = entry & !(PAGE - 1);
+    if let Some(perms) = memory.page_permissions(page) {
+        memory
+            .protect(
+                page,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: perms.execute,
+                },
+            )
+            .map_err(map_error)?;
+    }
+    memory
+        .write(entry, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3])
+        .map_err(map_error)?;
+    Ok(())
 }
 
 fn hook_export(memory: &mut GuestAddressSpace, target: u64, thunk: u64) -> io::Result<()> {
@@ -930,6 +1039,63 @@ fn ret_from_thunk(memory: &GuestAddressSpace, state: &mut ScalarState) {
     state.rip = ret;
 }
 
+fn win32k_call_no_param(
+    fronts: &mut Fronts,
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    code: u32,
+) -> Result<u64, String> {
+    match code {
+        0 => fronts.desktop_window(memory),
+        1 => Ok(0x0010_0008),
+        6 => Ok(1),
+        _ => Ok(0),
+    }
+}
+
+fn win32k_call_one_param(
+    fronts: &mut Fronts,
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    arg: u64,
+    code: u32,
+) -> Result<u64, String> {
+    match code {
+        1 | 2 | 11 | 12 => Ok(1),
+        5 | 10 => fronts.write_screen_rect(memory, arg),
+        6 => Ok(0x00c0_c0c0),
+        7 | 8 => Ok(0x200),
+        9 => Ok(system_metric(arg as u32)),
+        14 => {
+            if arg != 0 {
+                memory
+                    .write(arg, &[0u8; 256])
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+            Ok(1)
+        }
+        _ => Ok(0),
+    }
+}
+
+fn device_cap(index: i32) -> u64 {
+    match index {
+        8 => 640,
+        10 => 480,
+        12 => 32,
+        14 => 1,
+        88 | 90 => 96,
+        _ => 1,
+    }
+}
+
+fn system_metric(index: u32) -> u64 {
+    match index {
+        0 => 640,
+        1 => 480,
+        2 | 3 | 20 | 21 => 16,
+        _ => 1,
+    }
+}
+
 fn guest_memory_fault(error: &str) -> bool {
     error.contains("Unmapped")
         || error.contains("NonCanonical")
@@ -1015,45 +1181,157 @@ mod tests {
         assert_eq!(outcome.exit, 0);
     }
 
-    // spec: EXEC-AMD64-61 EXEC-AMD64-64
+    fn hashed_wine64_probe(
+        dist: &Path,
+        source_name: &str,
+        exe_name: &str,
+        libs: &[&str],
+        marker: &str,
+        expect: &[u8],
+    ) {
+        let dir = std::env::temp_dir().join(format!("hitode-win64-{exe_name}"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join(source_name);
+        let exe = dir.join(exe_name);
+        let mut command = Command::new("x86_64-w64-mingw32-gcc");
+        command.args(["-O2", "-s", "-o"]).arg(&exe).arg(&source);
+        command.args(libs);
+        let status = command.status().expect("x86_64-w64-mingw32-gcc");
+        assert!(status.success(), "{exe_name} compile failed");
+        let digest = sha256(&exe);
+        assert_eq!(digest.len(), 64);
+        eprintln!("{exe_name} sha256 {digest}");
+        let prefix = dir.join("prefix");
+        let outcome = run_wine(&exe, dist, &prefix, Duration::from_secs(180))
+            .unwrap_or_else(|error| panic!("Wine64 session failed for {exe_name}: {error}"));
+        let written = [
+            prefix.join("drive_c").join(marker),
+            prefix.join("drive_c/windows/system32").join(marker),
+        ];
+        let body = written.iter().find_map(|path| fs::read(path).ok());
+        assert_eq!(
+            body.as_deref(),
+            Some(expect),
+            "hashed probe {exe_name} {digest} wrote {body:?}; exit {}; missing {:?}",
+            outcome.exit,
+            outcome.missing
+        );
+        // The Linux session result is not a frozen Windows exit.
+        assert_eq!(outcome.exit, 0);
+        assert!(
+            !outcome
+                .missing
+                .iter()
+                .any(|name| name == "NtUserInitializeClientPfnArrays"
+                    || name == "NtUserGetSystemDpiForProcess"),
+            "win32k startup syscalls missing: {:?}",
+            outcome.missing
+        );
+    }
+
+    // spec: EXEC-AMD64-61 EXEC-AMD64-64 EXEC-AMD64-65
     #[test]
     fn wine64_session_draws_a_hashed_gdi_probe() {
         let Some(dist) = wine64_dist() else {
             eprintln!("skipped: ADV_WINE64_DIST is not set");
             return;
         };
-        let dir = std::env::temp_dir().join("hitode-win64-gdi-probe");
-        let _ = fs::create_dir_all(&dir);
-        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/win64_gdi.c");
-        let exe = dir.join("win64_gdi.exe");
-        let status = Command::new("x86_64-w64-mingw32-gcc")
-            .args(["-O2", "-s", "-o"])
-            .arg(&exe)
-            .arg(&source)
-            .args(["-lgdi32"])
-            .status()
-            .expect("x86_64-w64-mingw32-gcc");
-        assert!(status.success(), "Win64 GDI probe compile failed");
-        let digest = sha256(&exe);
-        assert_eq!(digest.len(), 64);
-        eprintln!("win64_gdi.exe sha256 {digest}");
-        let prefix = dir.join("prefix");
-        let outcome = run_wine(&exe, &dist, &prefix, Duration::from_secs(180))
-            .unwrap_or_else(|error| panic!("Wine64 GDI session failed: {error}"));
-        let written = [
-            prefix.join("drive_c/wine64-gdi.txt"),
-            prefix.join("drive_c/windows/system32/wine64-gdi.txt"),
-        ];
-        let body = written.iter().find_map(|path| fs::read(path).ok());
-        assert_eq!(
-            body.as_deref(),
-            Some(b"gdi".as_slice()),
-            "hashed GDI probe {digest} wrote {body:?}; exit {}; missing {:?}",
-            outcome.exit,
-            outcome.missing
+        hashed_wine64_probe(
+            &dist,
+            "win64_gdi.c",
+            "win64_gdi.exe",
+            &["-lgdi32"],
+            "wine64-gdi.txt",
+            b"gdi",
         );
-        // The Linux session result is not a frozen Windows exit.
-        assert_eq!(outcome.exit, 0);
+    }
+
+    // spec: DEV-FRAME-15 EXEC-AMD64-61
+    #[test]
+    fn wine64_session_locks_a_hashed_directdraw_probe() {
+        let Some(dist) = wine64_dist() else {
+            eprintln!("skipped: ADV_WINE64_DIST is not set");
+            return;
+        };
+        hashed_wine64_probe(
+            &dist,
+            "win64_ddraw.c",
+            "win64_ddraw.exe",
+            &["-lddraw"],
+            "wine64-ddraw.txt",
+            b"dd",
+        );
+    }
+
+    // spec: DEV-FRAME-15 EXEC-AMD64-61
+    #[test]
+    fn wine64_session_presents_a_hashed_d3d9_probe() {
+        let Some(dist) = wine64_dist() else {
+            eprintln!("skipped: ADV_WINE64_DIST is not set");
+            return;
+        };
+        hashed_wine64_probe(
+            &dist,
+            "win64_d3d9.c",
+            "win64_d3d9.exe",
+            &["-ld3d9"],
+            "wine64-d3d9.txt",
+            b"d3",
+        );
+    }
+
+    // spec: DEV-FRAME-15 EXEC-AMD64-61
+    #[test]
+    fn wine64_session_plays_a_hashed_directsound_probe() {
+        let Some(dist) = wine64_dist() else {
+            eprintln!("skipped: ADV_WINE64_DIST is not set");
+            return;
+        };
+        hashed_wine64_probe(
+            &dist,
+            "win64_dsound.c",
+            "win64_dsound.exe",
+            &["-ldsound"],
+            "wine64-dsound.txt",
+            b"ds",
+        );
+    }
+
+    // spec: DEV-FRAME-15 EXEC-AMD64-61
+    #[test]
+    fn wine64_session_opens_a_hashed_directshow_probe() {
+        let Some(dist) = wine64_dist() else {
+            eprintln!("skipped: ADV_WINE64_DIST is not set");
+            return;
+        };
+        hashed_wine64_probe(
+            &dist,
+            "win64_dshow.c",
+            "win64_dshow.exe",
+            &["-lole32", "-lstrmiids", "-luuid"],
+            "wine64-dshow.txt",
+            b"dv",
+        );
+    }
+
+    // spec: DEV-FRAME-15 EXEC-AMD64-61
+    #[test]
+    fn wine64_session_reads_a_hashed_input_probe() {
+        let Some(dist) = wine64_dist() else {
+            eprintln!("skipped: ADV_WINE64_DIST is not set");
+            return;
+        };
+        hashed_wine64_probe(
+            &dist,
+            "win64_input.c",
+            "win64_input.exe",
+            &["-luser32"],
+            "wine64-input.txt",
+            b"in",
+        );
     }
 
     #[test]

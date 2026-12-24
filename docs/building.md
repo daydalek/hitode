@@ -191,11 +191,13 @@ input fronts. A Wine64 session adapts those fronts onto the same store.
 
 `adv-run --wine DIST` starts an AMD64 image when `DIST` is a Wine64
 distribution. The session relocates a builtin whose preferred base is
-already taken and returns that module's Unix function table. The
-freestanding console path remains `--headless --backend interpreter`
+already taken and returns that module's Unix function table. Win32k
+system calls from guest `win32u` go through the same GDI, user and
+input fronts. The freestanding console path remains `--headless --backend interpreter`
 without `--wine`. Tests that need the Wine64 tree read `ADV_WINE64_DIST`.
-Unset, they print `skipped`; that run is not a pass. A new hashed Win64
-probe records its SHA-256 and does not freeze a Windows exit until those
+Unset, they print `skipped`; that run is not a pass. Hashed probes cover
+the file, GDI, DirectDraw, Direct3D 9, DirectSound, DirectShow and input
+paths. Each records its SHA-256 and does not freeze a Windows exit until those
 exact bytes have one native Windows x64 sample. This host does not run
 Hitode on Windows.
 

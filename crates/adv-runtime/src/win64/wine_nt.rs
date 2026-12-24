@@ -184,6 +184,7 @@ impl Nt {
             "NtQueryDefaultLocale" | "NtQueryDefaultUILanguage" | "NtQueryInstallUILanguage" => {
                 SyscallEffect::Status(self.query_locale(memory, &args, name)?)
             }
+            "NtSetValueKey" => SyscallEffect::Status(STATUS_SUCCESS),
             "NtOpenKey" | "NtOpenKeyEx" => {
                 SyscallEffect::Status(self.open_key(memory, &args, client)?)
             }
@@ -271,8 +272,8 @@ impl Nt {
     }
 
     fn module_unix_call(&mut self, handle: u64, code: u32) -> u32 {
-        // win32u's only Unix entry registers its syscall table. Drawing stays
-        // on the shared fronts, so a successful init is enough for DllMain.
+        // win32u's Unix init only registers its syscall table. The session
+        // serves those win32k calls through the shared fronts.
         if self.unix_funcs.get("win32u").copied() == Some(handle) && code == 0 {
             return STATUS_SUCCESS;
         }
