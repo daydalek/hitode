@@ -1,8 +1,12 @@
-//! Preferred-address image, app-local DLL binding, minimal builtin
+//! Console image mapping, app-local DLL binding, minimal builtin
 //! `kernel32.dll` thunks and initial stack geometry for an AMD64 guest.
+//! A relocatable EXE uses its preferred base when that range is free;
+//! otherwise the loader applies DIR64 relocations at another base.
 //! The interpreter and the AArch64 JIT share this loader and executor.
 //! Cooperative threads reuse that executor: each thread has its own TEB,
 //! stack and static TLS, and waits schedule other ready threads.
+//! Console process thunks cover query, module handles, vectored handlers,
+//! condition variables, SRW locks and one-time initialization.
 //! The JIT still refuses imports. Declined instructions and TLS callbacks
 //! run through the interpreter on the same executor.
 //! Software surfaces use the shared `adv-device` store through an AMD64
@@ -19,7 +23,7 @@ use adv_cpu::amd64::{
     GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions, ScalarState, ScalarStep,
     ScalarStepError,
 };
-use adv_pe::{Export, ExportTarget, ImportName, Pe64Headers, Pe64Image, dir, scn};
+use adv_pe::{Export, ExportTarget, ImportName, Pe64Headers, Pe64Image, dir, file_flags, scn};
 use kernel32::{Kernel32Host, LoadedModule, Thunk, ThunkOutcome, ThunkTable};
 use std::{
     collections::HashMap,
@@ -113,8 +117,9 @@ impl Amd64Source {
     }
 }
 
-/// Preferred guest mappings and the frame a caller would create for the entry
+/// Loaded guest mappings and the frame a caller would create for the entry
 /// point. This is layout information, not a completed Windows process.
+/// `entry` is the loaded entry after any EXE rebase.
 pub struct ConsoleLayout<'a> {
     pub image: Pe64Image<'a>,
     pub entry: u64,
@@ -258,8 +263,9 @@ impl Executable {
         Ok(Self(bytes.into_boxed_slice()))
     }
 
-    /// Run a console image at its preferred address with a bounded private
-    /// guest stack and no external DLL search directory.
+    /// Run a console image with a bounded private guest stack and no
+    /// external DLL search directory. A relocatable image may load away
+    /// from its preferred address when that range cannot be used.
     pub fn run_console(&self, limit: Duration) -> io::Result<ConsoleResult> {
         self.run_console_in(limit, None)
     }
@@ -332,9 +338,15 @@ impl Executable {
         let teb_base = peb_base - PAGE;
         let thunk_base = teb_base - PAGE;
         let module_limit = thunk_base - PAGE;
-        let exe_base = headers.image_base;
         let exe_size = u64::from(layout.image.mapped_size());
         let mut occupied = Vec::new();
+        // Keep stack, TEB, PEB and thunk pages out of image allocation.
+        occupied.push(thunk_base..STACK_TOP);
+        let exe_base = loaded_exe_base(&layout.image, layout.stack_reserve_low)?;
+        if exe_base != headers.image_base {
+            let _ = layout.image.relocations_for(exe_base).map_err(invalid_pe)?;
+        }
+        let exe_entry = exe_base + u64::from(headers.entry_rva);
         occupied.push(exe_base..exe_base + exe_size);
         let mut total_image_bytes = exe_size;
 
@@ -434,15 +446,10 @@ impl Executable {
         // Map all modules writable first, apply DIR64 relocations, patch all
         // IAT slots, and then apply final section permissions.
         map_image_writable(&mut memory, &layout.image, exe_base, map_write)?;
+        apply_image_relocations(&mut memory, &layout.image, exe_base)?;
         for (image, &base) in dll_images.iter().zip(&dll_bases) {
             map_image_writable(&mut memory, image, base, map_write)?;
-            if base != image.headers().image_base {
-                for fixup in image.relocations_for(base).map_err(invalid_pe)? {
-                    memory
-                        .write(base + u64::from(fixup.rva), &fixup.value.to_le_bytes())
-                        .map_err(runtime_error)?;
-                }
-            }
+            apply_image_relocations(&mut memory, image, base)?;
         }
 
         let mut thunks = ThunkTable::new(thunk_base);
@@ -544,6 +551,7 @@ impl Executable {
             loaded_modules.push(LoadedModule {
                 name: std::mem::take(&mut name_by_idx[index]),
                 base,
+                size: u64::from(image.mapped_size()),
                 entry_va: if entry_rva != 0 {
                     base + u64::from(entry_rva)
                 } else {
@@ -552,6 +560,7 @@ impl Executable {
                 exports,
                 ref_count: 1,
                 pinned: true,
+                thread_calls: true,
             });
         }
         let attach_modules: Vec<lifecycle::ThreadAttachModule> = init_order
@@ -573,13 +582,15 @@ impl Executable {
             started,
             pdata,
         );
+        k32.exe_size = exe_size;
+        k32.thunk_base = thunk_base;
 
         let finish = |exec: &GuestExec<'_>, stop| {
             Ok(ConsoleRun {
                 result: ConsoleResult {
                     stop,
                     instructions: exec.retired,
-                    entry: layout.entry,
+                    entry: exe_entry,
                 },
                 native_instructions: exec.native_instructions,
                 checked_read_instructions: exec.checked_read_instructions,
@@ -672,7 +683,7 @@ impl Executable {
                 return finish(&exec, stop);
             }
         }
-        match exec.call(layout.entry, [0, 0, 0])? {
+        match exec.call(exe_entry, [0, 0, 0])? {
             CallOutcome::Returned(val) => finish(&exec, ConsoleStop::GuestExit(val as u32)),
             CallOutcome::Stopped(stop) => finish(&exec, stop),
             CallOutcome::ThreadExit(code) => {
@@ -712,11 +723,10 @@ impl Executable {
         let module_limit = stack_reserve_low - 5 * PAGE;
         let base = h.image_base;
         let size = u64::from(image.mapped_size());
-        if base < PAGE
-            || !base.is_multiple_of(PAGE)
-            || size > IMAGE_LIMIT
-            || base.checked_add(size).is_none_or(|end| end > module_limit)
-        {
+        if base < PAGE || !base.is_multiple_of(PAGE) || size > IMAGE_LIMIT {
+            return Err(unsupported("AMD64 preferred image range cannot be mapped"));
+        }
+        if !preferred_range_fits(base, size, module_limit) && !image_has_relocations(&image) {
             return Err(unsupported("AMD64 preferred image range cannot be mapped"));
         }
 
@@ -725,8 +735,9 @@ impl Executable {
             return Err(unsupported("AMD64 entry is not executable"));
         }
 
+        let loaded = loaded_exe_base(&image, stack_reserve_low)?;
         Ok(ConsoleLayout {
-            entry: base + u64::from(h.entry_rva),
+            entry: loaded + u64::from(h.entry_rva),
             image,
             stack: STACK_TOP - commit..STACK_TOP,
             stack_reserve_low,
@@ -1119,6 +1130,37 @@ impl GuestExec<'_> {
                             return Ok(CallOutcome::Stopped(stop));
                         }
                     }
+                    ThunkOutcome::SleepCond {
+                        cv,
+                        lock,
+                        timeout_ms,
+                    } => match self.sleep_condition(state, frame_rsp, cv, lock, timeout_ms)? {
+                        Some(ok) => state.regs[0] = u64::from(ok),
+                        None => return Ok(CallOutcome::Yield),
+                    },
+                    ThunkOutcome::AcquireSrw { lock, exclusive } => {
+                        if !self.acquire_srw_wait(state, frame_rsp, lock, exclusive)? {
+                            return Ok(CallOutcome::Yield);
+                        }
+                    }
+                    ThunkOutcome::InitOnce {
+                        once,
+                        func,
+                        param,
+                        context,
+                    } => {
+                        match self.run_init_once(state, frame_rsp, once, func, param, context)? {
+                            Some(ok) => state.regs[0] = u64::from(ok),
+                            None => return Ok(CallOutcome::Yield),
+                        }
+                        if let Some(stop) = self.take_process_stop() {
+                            return Ok(CallOutcome::Stopped(stop));
+                        }
+                    }
+                    ThunkOutcome::WakeCond { cv, all } => {
+                        self.wake_condition(cv, all);
+                        state.regs[0] = 0;
+                    }
                 }
                 if state.rip == ROOT_RETURN {
                     if state.regs[RSP] != frame_rsp + 8 {
@@ -1244,6 +1286,17 @@ impl GuestExec<'_> {
         seh::write_context(self.memory, unwind_ctx_va, state)?;
 
         let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+        self.memory
+            .write(exc_ptrs_va, &exc_rec_va.to_le_bytes())
+            .map_err(runtime_error)?;
+        self.memory
+            .write(exc_ptrs_va + 8, &live_ctx_va.to_le_bytes())
+            .map_err(runtime_error)?;
+        if let Some(result) =
+            self.run_vectored_handlers(state, live_ctx_va, exc_ptrs_va, sub_rsp, false)?
+        {
+            return Ok(result);
+        }
 
         for _ in 0..MAX_FRAMES {
             let mut probe = ScalarState::new(0);
@@ -1313,13 +1366,13 @@ impl GuestExec<'_> {
             }
         }
 
+        if let Some(result) =
+            self.run_vectored_handlers(state, live_ctx_va, exc_ptrs_va, sub_rsp, true)?
+        {
+            return Ok(result);
+        }
+
         if self.k32.unhandled_filter != 0 {
-            self.memory
-                .write(exc_ptrs_va, &exc_rec_va.to_le_bytes())
-                .map_err(runtime_error)?;
-            self.memory
-                .write(exc_ptrs_va + 8, &live_ctx_va.to_le_bytes())
-                .map_err(runtime_error)?;
             match self.call_at(self.k32.unhandled_filter, [exc_ptrs_va, 0, 0, 0], sub_rsp)? {
                 CallOutcome::Stopped(stop) => return Ok(DispatchResult::Stopped(stop)),
                 CallOutcome::ThreadExit(code) => {
@@ -1616,13 +1669,7 @@ impl GuestExec<'_> {
         };
         for (image, &base) in new_images.iter().zip(&new_bases) {
             map_image_writable(self.memory, image, base, map_write)?;
-            if base != image.headers().image_base {
-                for fixup in image.relocations_for(base).map_err(invalid_pe)? {
-                    self.memory
-                        .write(base + u64::from(fixup.rva), &fixup.value.to_le_bytes())
-                        .map_err(runtime_error)?;
-                }
-            }
+            apply_image_relocations(self.memory, image, base)?;
         }
         for (image, &base) in new_images.iter().zip(&new_bases) {
             bind_imports(
@@ -1684,10 +1731,12 @@ impl GuestExec<'_> {
             self.k32.modules.push(LoadedModule {
                 name,
                 base,
+                size: u64::from(new_images[existing_count + i].mapped_size()),
                 entry_va,
                 exports: std::mem::take(&mut all_exports[existing_count + i]),
                 ref_count: 1,
                 pinned: false,
+                thread_calls: true,
             });
             self.attach_modules.push(lifecycle::ThreadAttachModule {
                 base,
@@ -2062,7 +2111,7 @@ impl GuestExec<'_> {
         if !self.threads[self.current].started {
             return self.start_worker();
         }
-        if self.threads[self.current].waiting {
+        if self.threads[self.current].waiting || self.threads[self.current].wait.is_some() {
             return self.retry_wait();
         }
         if self.threads[self.current].saved.is_some() {
@@ -2100,6 +2149,63 @@ impl GuestExec<'_> {
                     Ok(CallOutcome::Yield)
                 }
             }
+            Some(lifecycle::ThreadWait::Cond {
+                cv: _,
+                lock,
+                woken,
+                timed_out,
+            }) => {
+                if !woken && !timed_out {
+                    return Ok(CallOutcome::Yield);
+                }
+                if !self.try_reacquire_cond_lock(lock)? {
+                    return Ok(CallOutcome::Yield);
+                }
+                self.threads[self.current].waiting = false;
+                self.threads[self.current].wait = None;
+                let mut state = self.threads[self.current]
+                    .saved
+                    .take()
+                    .ok_or_else(|| runtime_error("AMD64 wait resumed without saved state"))?;
+                state.regs[0] = u64::from(woken && !timed_out);
+                if timed_out {
+                    self.k32.set_last_error(self.memory, 1460)?;
+                }
+                state.gs_base = self.teb_base;
+                let frame_rsp = self.threads[self.current].saved_frame_rsp;
+                self.drive(&mut state, frame_rsp)
+            }
+            Some(lifecycle::ThreadWait::Srw { lock, exclusive }) => {
+                if self.k32.try_acquire_srw(lock, exclusive) {
+                    self.threads[self.current].waiting = false;
+                    self.threads[self.current].wait = None;
+                    self.resume_saved()
+                } else {
+                    Ok(CallOutcome::Yield)
+                }
+            }
+            Some(lifecycle::ThreadWait::InitOnce {
+                once,
+                func,
+                param,
+                context,
+            }) => {
+                let frame_rsp = self.threads[self.current].saved_frame_rsp;
+                let mut state = self.threads[self.current]
+                    .saved
+                    .take()
+                    .ok_or_else(|| runtime_error("AMD64 wait resumed without saved state"))?;
+                state.gs_base = self.teb_base;
+                match self.run_init_once(&mut state, frame_rsp, once, func, param, context)? {
+                    Some(ok) => {
+                        self.threads[self.current].waiting = false;
+                        self.threads[self.current].wait = None;
+                        state.regs[0] = u64::from(ok);
+                        self.drive(&mut state, frame_rsp)
+                    }
+                    None => Ok(CallOutcome::Yield),
+                }
+            }
             None => {
                 self.threads[self.current].waiting = false;
                 self.resume_saved()
@@ -2120,7 +2226,7 @@ impl GuestExec<'_> {
                     CallOutcome::Yield => return Ok(CallOutcome::Yield),
                 }
             }
-            if module.entry != 0 {
+            if module.entry != 0 && self.k32.thread_calls_enabled(module.base) {
                 match self.call(module.entry, [module.base, DLL_THREAD_ATTACH, 0])? {
                     CallOutcome::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
                     CallOutcome::ThreadExit(code) => return Ok(CallOutcome::ThreadExit(code)),
@@ -2161,7 +2267,7 @@ impl GuestExec<'_> {
         self.k32.mark_thread_exited(id, code);
         const DLL_THREAD_DETACH: u64 = lifecycle::DLL_THREAD_DETACH;
         for module in self.attach_modules.clone() {
-            if module.entry != 0 {
+            if module.entry != 0 && self.k32.thread_calls_enabled(module.base) {
                 let _ = self.call(module.entry, [module.base, DLL_THREAD_DETACH, 0])?;
             }
         }
@@ -2238,6 +2344,268 @@ impl GuestExec<'_> {
                 return Ok(true);
             }
             state.gs_base = self.teb_base;
+        }
+    }
+
+    fn run_vectored_handlers(
+        &mut self,
+        state: &mut ScalarState,
+        live_ctx_va: u64,
+        exc_ptrs_va: u64,
+        sub_rsp: u64,
+        cont: bool,
+    ) -> io::Result<Option<DispatchResult>> {
+        for func in self.k32.vectored_handlers(cont) {
+            match self.call_at(func, [exc_ptrs_va, 0, 0, 0], sub_rsp)? {
+                CallOutcome::Stopped(stop) => return Ok(Some(DispatchResult::Stopped(stop))),
+                CallOutcome::ThreadExit(code) => {
+                    return Ok(Some(DispatchResult::Stopped(ConsoleStop::GuestExit(code))));
+                }
+                CallOutcome::Yield => {}
+                CallOutcome::Returned(val) if val as i32 == -1 => {
+                    seh::read_context(self.memory, live_ctx_va, state)?;
+                    return Ok(Some(DispatchResult::Handled));
+                }
+                CallOutcome::Returned(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn release_cond_lock(&mut self, lock: lifecycle::CondLock) -> io::Result<()> {
+        match lock {
+            lifecycle::CondLock::CriticalSection(cs_ptr) => {
+                self.k32.leave_critical_section(self.memory, cs_ptr)
+            }
+            lifecycle::CondLock::Srw { lock, exclusive } => {
+                self.k32.release_srw(lock, exclusive);
+                Ok(())
+            }
+        }
+    }
+
+    fn try_reacquire_cond_lock(&mut self, lock: lifecycle::CondLock) -> io::Result<bool> {
+        match lock {
+            lifecycle::CondLock::CriticalSection(cs_ptr) => {
+                if self.k32.critical_section_busy(self.memory, cs_ptr)? {
+                    Ok(false)
+                } else {
+                    self.k32.enter_critical_section(self.memory, cs_ptr)?;
+                    Ok(true)
+                }
+            }
+            lifecycle::CondLock::Srw { lock, exclusive } => {
+                Ok(self.k32.try_acquire_srw(lock, exclusive))
+            }
+        }
+    }
+
+    fn cond_wait_flags(&self) -> (bool, bool) {
+        match self.threads[self.current].wait {
+            Some(lifecycle::ThreadWait::Cond {
+                woken, timed_out, ..
+            }) => (woken, timed_out),
+            _ => (false, false),
+        }
+    }
+
+    fn sleep_condition(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+        cv: u64,
+        lock: lifecycle::CondLock,
+        timeout_ms: u32,
+    ) -> io::Result<Option<bool>> {
+        self.release_cond_lock(lock)?;
+        self.threads[self.current].wait = Some(lifecycle::ThreadWait::Cond {
+            cv,
+            lock,
+            woken: false,
+            timed_out: timeout_ms == 0,
+        });
+        loop {
+            let (woken, timed_out) = self.cond_wait_flags();
+            if woken || timed_out {
+                if !self.try_reacquire_cond_lock(lock)? {
+                    if self.yield_on_quantum {
+                        self.save_resume(state, frame_rsp);
+                        self.threads[self.current].waiting = true;
+                        return Ok(None);
+                    }
+                    if !self.has_other_progress() {
+                        match lock {
+                            lifecycle::CondLock::CriticalSection(cs_ptr) => {
+                                self.k32.enter_critical_section(self.memory, cs_ptr)?;
+                            }
+                            lifecycle::CondLock::Srw { lock, exclusive } => {
+                                let _ = self.k32.try_acquire_srw(lock, exclusive);
+                            }
+                        }
+                    } else {
+                        if let Some(stop) = self.run_ready_others()? {
+                            self.pending_stop = Some(stop);
+                        }
+                        state.gs_base = self.teb_base;
+                        continue;
+                    }
+                }
+                self.threads[self.current].waiting = false;
+                self.threads[self.current].wait = None;
+                if timed_out && !woken {
+                    self.k32.set_last_error(self.memory, 1460)?;
+                    return Ok(Some(false));
+                }
+                return Ok(Some(true));
+            }
+            if self.yield_on_quantum {
+                self.save_resume(state, frame_rsp);
+                self.threads[self.current].waiting = true;
+                return Ok(None);
+            }
+            if !self.has_other_progress() {
+                if let Some(lifecycle::ThreadWait::Cond { timed_out, .. }) =
+                    &mut self.threads[self.current].wait
+                {
+                    *timed_out = true;
+                }
+                continue;
+            }
+            if let Some(stop) = self.run_ready_others()? {
+                self.pending_stop = Some(stop);
+            }
+            state.gs_base = self.teb_base;
+        }
+    }
+
+    fn acquire_srw_wait(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+        lock: u64,
+        exclusive: bool,
+    ) -> io::Result<bool> {
+        loop {
+            if self.k32.try_acquire_srw(lock, exclusive) {
+                return Ok(true);
+            }
+            if self.yield_on_quantum {
+                self.save_resume(state, frame_rsp);
+                self.threads[self.current].waiting = true;
+                self.threads[self.current].wait =
+                    Some(lifecycle::ThreadWait::Srw { lock, exclusive });
+                return Ok(false);
+            }
+            if !self.has_other_progress() {
+                return Ok(self.k32.try_acquire_srw(lock, exclusive));
+            }
+            if let Some(stop) = self.run_ready_others()? {
+                self.pending_stop = Some(stop);
+                return Ok(true);
+            }
+            state.gs_base = self.teb_base;
+        }
+    }
+
+    fn run_init_once(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+        once: u64,
+        func: u64,
+        param: u64,
+        context: u64,
+    ) -> io::Result<Option<bool>> {
+        loop {
+            if let Some(done) = self.k32.once_done(once) {
+                if context != 0 {
+                    self.memory
+                        .write(context, &done.to_le_bytes())
+                        .map_err(runtime_error)?;
+                }
+                return Ok(Some(true));
+            }
+            if let Some(owner) = self.k32.once_running(once) {
+                if owner == self.threads[self.current].id {
+                    return Ok(Some(false));
+                }
+                if self.yield_on_quantum {
+                    self.save_resume(state, frame_rsp);
+                    self.threads[self.current].waiting = true;
+                    self.threads[self.current].wait = Some(lifecycle::ThreadWait::InitOnce {
+                        once,
+                        func,
+                        param,
+                        context,
+                    });
+                    return Ok(None);
+                }
+                if !self.has_other_progress() {
+                    return Ok(Some(false));
+                }
+                if let Some(stop) = self.run_ready_others()? {
+                    self.pending_stop = Some(stop);
+                }
+                state.gs_base = self.teb_base;
+                continue;
+            }
+            self.k32.once_begin(once);
+            let scratch = self.ensure_exception_scratch()?;
+            let slot = scratch + 0xc00;
+            self.memory
+                .write(slot, &0u64.to_le_bytes())
+                .map_err(runtime_error)?;
+            let sub_rsp = ((state.regs[4].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
+            match self.call_at(func, [once, param, slot, 0], sub_rsp)? {
+                CallOutcome::Stopped(stop) => {
+                    self.k32.once_finish(once, false, 0);
+                    self.pending_stop = Some(stop);
+                    return Ok(Some(false));
+                }
+                CallOutcome::ThreadExit(code) => {
+                    self.k32.once_finish(once, false, 0);
+                    self.pending_stop = Some(ConsoleStop::GuestExit(code));
+                    return Ok(Some(false));
+                }
+                CallOutcome::Yield => {
+                    self.k32.once_finish(once, false, 0);
+                    return Ok(Some(false));
+                }
+                CallOutcome::Returned(value) => {
+                    let mut buf = [0u8; 8];
+                    self.memory.read(slot, &mut buf).map_err(runtime_error)?;
+                    let ctx = u64::from_le_bytes(buf);
+                    let ok = value as u32 != 0;
+                    self.k32.once_finish(once, ok, ctx);
+                    if ok && context != 0 {
+                        self.memory
+                            .write(context, &ctx.to_le_bytes())
+                            .map_err(runtime_error)?;
+                    }
+                    return Ok(Some(ok));
+                }
+            }
+        }
+    }
+
+    fn wake_condition(&mut self, cv: u64, all: bool) {
+        for thread in &mut self.threads {
+            if let Some(lifecycle::ThreadWait::Cond {
+                cv: wait_cv,
+                woken,
+                timed_out,
+                ..
+            }) = &mut thread.wait
+                && *wait_cv == cv
+                && !*woken
+                && !*timed_out
+            {
+                *woken = true;
+                thread.waiting = false;
+                if !all {
+                    break;
+                }
+            }
         }
     }
 
@@ -2639,6 +3007,16 @@ fn overlaps(occupied: &[Range<u64>], range: &Range<u64>) -> bool {
         .any(|used| range.start < used.end && used.start < range.end)
 }
 
+fn loaded_exe_base(image: &Pe64Image<'_>, stack_reserve_low: u64) -> io::Result<u64> {
+    let headers = image.headers();
+    let size = u64::from(image.mapped_size());
+    let stack_guard = stack_reserve_low - PAGE;
+    let thunk_base = stack_guard - 3 * PAGE;
+    let module_limit = thunk_base - PAGE;
+    let occupied = [thunk_base..STACK_TOP];
+    allocate_module_base(headers.image_base, size, module_limit, &occupied)
+}
+
 fn allocate_module_base(
     preferred: u64,
     size: u64,
@@ -2681,6 +3059,33 @@ fn allocate_module_base(
         }
     }
     Err(unsupported("AMD64 module address space exhausted"))
+}
+
+fn preferred_range_fits(base: u64, size: u64, module_limit: u64) -> bool {
+    base.checked_add(size)
+        .is_some_and(|end| end <= module_limit)
+}
+
+fn image_has_relocations(image: &Pe64Image<'_>) -> bool {
+    let headers = image.headers();
+    headers.dirs[dir::BASERELOC].is_present()
+        && headers.characteristics & file_flags::RELOCS_STRIPPED == 0
+}
+
+fn apply_image_relocations(
+    memory: &mut GuestAddressSpace,
+    image: &Pe64Image<'_>,
+    base: u64,
+) -> io::Result<()> {
+    if base == image.headers().image_base {
+        return Ok(());
+    }
+    for fixup in image.relocations_for(base).map_err(invalid_pe)? {
+        memory
+            .write(base + u64::from(fixup.rva), &fixup.value.to_le_bytes())
+            .map_err(runtime_error)?;
+    }
+    Ok(())
 }
 
 fn map_image_writable(
@@ -4143,5 +4548,384 @@ mod tests {
                 .to_string(),
             "AMD64 guest did not return from its root entry",
         );
+    }
+
+    const COLLIDE: u64 = STACK_TOP - PAGE;
+
+    fn reloc_blocks(fixups: &[u32]) -> Vec<u8> {
+        let mut pages: Vec<(u32, Vec<u32>)> = Vec::new();
+        for &rva in fixups {
+            let page = rva & !0xfff;
+            if let Some((_, entries)) = pages.iter_mut().find(|(at, _)| *at == page) {
+                entries.push(rva);
+            } else {
+                pages.push((page, vec![rva]));
+            }
+        }
+        let mut bytes = Vec::new();
+        for (page, entries) in pages {
+            let mut block = Vec::new();
+            block.extend_from_slice(&page.to_le_bytes());
+            let size = 8 + entries.len() * 2 + usize::from(entries.len() % 2 == 1) * 2;
+            block.extend_from_slice(&(size as u32).to_le_bytes());
+            for &rva in &entries {
+                let entry = (10u16 << 12) | (rva as u16 & 0xfff);
+                block.extend_from_slice(&entry.to_le_bytes());
+            }
+            if entries.len() % 2 == 1 {
+                block.extend_from_slice(&0u16.to_le_bytes());
+            }
+            bytes.extend_from_slice(&block);
+        }
+        bytes
+    }
+
+    fn pointer_image(preferred: u64, reloc: bool) -> Vec<u8> {
+        let sections = if reloc { 3u16 } else { 2 };
+        let mut v = vec![0; if reloc { 0xc00 } else { 0x800 }];
+        put(&mut v, 0, b"MZ");
+        put(&mut v, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut v, 0x80, b"PE\0\0\x64\x86");
+        put(&mut v, 0x86, &sections.to_le_bytes());
+        put(&mut v, 0x94, b"\xf0\0\x22\0");
+        put(&mut v, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut v, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 24, &preferred.to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, if reloc { 0x5000 } else { 0x4000 }),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut v, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut v, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut v, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        write_section(
+            &mut v,
+            0,
+            b".text\0\0\0",
+            0x20,
+            0x1000,
+            0x200,
+            0x200,
+            scn::MEM_READ | scn::MEM_EXECUTE,
+        );
+        write_section(
+            &mut v,
+            1,
+            b".data\0\0\0",
+            0x20,
+            0x3000,
+            0x200,
+            0x400,
+            scn::MEM_READ | scn::MEM_WRITE,
+        );
+        put(&mut v, 0x400, &(preferred + 0x3008).to_le_bytes());
+        put(&mut v, 0x408, &61u32.to_le_bytes());
+        put(
+            &mut v,
+            0x200,
+            &[
+                0x48, 0x8b, 0x05, 0xf9, 0x1f, 0, 0, // mov rax, [rip+0x1ff9] -> 0x3000
+                0x8b, 0x00, // mov eax, [rax]
+                0xc3,
+            ],
+        );
+        if reloc {
+            let relocs = reloc_blocks(&[0x3000]);
+            write_section(
+                &mut v,
+                2,
+                b".reloc\0\0",
+                relocs.len() as u32,
+                0x4000,
+                0x200,
+                0x600,
+                scn::MEM_READ,
+            );
+            put(
+                &mut v,
+                OPTIONAL + 112 + dir::BASERELOC * 8,
+                &0x4000u32.to_le_bytes(),
+            );
+            put(
+                &mut v,
+                OPTIONAL + 112 + dir::BASERELOC * 8 + 4,
+                &(relocs.len() as u32).to_le_bytes(),
+            );
+            put(&mut v, 0x600, &relocs);
+        }
+        v
+    }
+
+    fn tls_image_at(preferred: u64, reloc: bool) -> Vec<u8> {
+        let mut exe = tls_callback_image();
+        if preferred != BASE {
+            put(&mut exe, OPTIONAL + 24, &preferred.to_le_bytes());
+            for (offset, rva) in [
+                (0x400, 0x2040u64),
+                (0x408, 0x2044),
+                (0x410, 0x3004),
+                (0x418, 0x2060),
+                (0x460, 0x1040),
+            ] {
+                put(&mut exe, offset, &(preferred + rva).to_le_bytes());
+            }
+        }
+        if !reloc {
+            return exe;
+        }
+        // Four section headers need SizeOfHeaders 0x400, so move the raw pages.
+        let text = exe[0x200..0x400].to_vec();
+        let rdata = exe[0x400..0x600].to_vec();
+        let data = exe[0x600..0x800].to_vec();
+        exe.resize(0xc00, 0);
+        exe[0x200..0x400].fill(0);
+        exe[0x400..0x600].copy_from_slice(&text);
+        exe[0x600..0x800].copy_from_slice(&rdata);
+        exe[0x800..0xa00].copy_from_slice(&data);
+        put(&mut exe, 0x86, &4u16.to_le_bytes());
+        put(&mut exe, OPTIONAL + 56, &0x5000u32.to_le_bytes());
+        put(&mut exe, OPTIONAL + 60, &0x400u32.to_le_bytes());
+        put(&mut exe, SECTION + 20, &0x400u32.to_le_bytes());
+        put(&mut exe, SECTION + 40 + 20, &0x600u32.to_le_bytes());
+        put(&mut exe, SECTION + 80 + 20, &0x800u32.to_le_bytes());
+        let relocs = reloc_blocks(&[0x2000, 0x2008, 0x2010, 0x2018, 0x2060]);
+        write_section(
+            &mut exe,
+            3,
+            b".reloc\0\0",
+            relocs.len() as u32,
+            0x4000,
+            0x200,
+            0xa00,
+            scn::MEM_READ,
+        );
+        put(
+            &mut exe,
+            OPTIONAL + 112 + dir::BASERELOC * 8,
+            &0x4000u32.to_le_bytes(),
+        );
+        put(
+            &mut exe,
+            OPTIONAL + 112 + dir::BASERELOC * 8 + 4,
+            &(relocs.len() as u32).to_le_bytes(),
+        );
+        put(&mut exe, 0xa00, &relocs);
+        exe
+    }
+
+    fn kernel32_image(preferred: u64, reloc: bool, symbols: &[&str], code: &[u8]) -> Vec<u8> {
+        let mut v = vec![0; if reloc { 0xe00 } else { 0xc00 }];
+        put(&mut v, 0, b"MZ");
+        put(&mut v, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut v, 0x80, b"PE\0\0\x64\x86");
+        put(&mut v, 0x86, &(if reloc { 3u16 } else { 2 }).to_le_bytes());
+        put(&mut v, 0x94, b"\xf0\0\x22\0");
+        put(&mut v, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut v, OPTIONAL + 16, &0x1000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 24, &preferred.to_le_bytes());
+        let iat_size = ((symbols.len() + 1) * 8) as u32;
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, if reloc { 0x5000 } else { 0x4000 }),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut v, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut v, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut v, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 8, &0x2000u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12, &40u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8, &0x2100u32.to_le_bytes());
+        put(&mut v, OPTIONAL + 112 + 12 * 8 + 4, &iat_size.to_le_bytes());
+        write_section(
+            &mut v,
+            0,
+            b".text\0\0\0",
+            0x200,
+            0x1000,
+            0x200,
+            0x200,
+            scn::MEM_READ | scn::MEM_EXECUTE,
+        );
+        write_section(
+            &mut v,
+            1,
+            b".rdata\0\0",
+            0x400,
+            0x2000,
+            0x400,
+            0x400,
+            scn::MEM_READ,
+        );
+        put(&mut v, 0x200, code);
+        put(&mut v, 0x400, &0x2080u32.to_le_bytes());
+        put(&mut v, 0x400 + 12, &0x2040u32.to_le_bytes());
+        put(&mut v, 0x400 + 16, &0x2100u32.to_le_bytes());
+        put(&mut v, 0x440, b"KERNEL32.dll\0");
+        let mut name_rva = 0x2180u32;
+        for (i, sym) in symbols.iter().enumerate() {
+            let slot_off = i * 8;
+            put(&mut v, 0x480 + slot_off, &u64::from(name_rva).to_le_bytes());
+            put(&mut v, 0x500 + slot_off, &u64::from(name_rva).to_le_bytes());
+            let raw = 0x400 + (name_rva - 0x2000) as usize;
+            put(&mut v, raw + 2, sym.as_bytes());
+            v[raw + 2 + sym.len()] = 0;
+            name_rva = (name_rva + 2 + sym.len() as u32 + 1 + 1) & !1;
+        }
+        if reloc {
+            write_section(
+                &mut v,
+                2,
+                b".reloc\0\0",
+                8,
+                0x4000,
+                0x200,
+                0x800,
+                scn::MEM_READ,
+            );
+            // An empty relocation directory is enough to mark the image relocatable.
+            put(
+                &mut v,
+                OPTIONAL + 112 + dir::BASERELOC * 8,
+                &0x4000u32.to_le_bytes(),
+            );
+            put(
+                &mut v,
+                OPTIONAL + 112 + dir::BASERELOC * 8 + 4,
+                &8u32.to_le_bytes(),
+            );
+            put(&mut v, 0x800, &0x1000u32.to_le_bytes());
+            put(&mut v, 0x804, &8u32.to_le_bytes());
+        }
+        v
+    }
+
+    fn emit_call_iat(code: &mut Vec<u8>, index: usize) {
+        let iat_rva = 0x2100i32 + (index as i32) * 8;
+        let next_rip = 0x1000i32 + (code.len() as i32) + 6;
+        let disp = iat_rva - next_rip;
+        code.extend_from_slice(&[0xff, 0x15]);
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    fn run_bytes(bytes: Vec<u8>) -> io::Result<ConsoleResult> {
+        Executable::read_candidate(Cursor::new(&bytes))
+            .unwrap()
+            .unwrap()
+            .run_console(Duration::from_secs(1))
+    }
+
+    // spec: EXEC-AMD64-58
+    #[test]
+    fn preferred_console_image_still_loads_above_four_gibibytes() {
+        let result = run_bytes(pointer_image(BASE, false)).unwrap();
+        assert_eq!(result.stop, ConsoleStop::GuestExit(61));
+        assert_eq!(result.entry, BASE + 0x1000);
+    }
+
+    // spec: EXEC-AMD64-58
+    #[test]
+    fn relocatable_exe_loads_at_a_different_base_and_uses_the_relocated_pointer() {
+        let result = run_bytes(pointer_image(COLLIDE, true)).unwrap();
+        assert_eq!(result.stop, ConsoleStop::GuestExit(61));
+        assert_eq!(result.entry, ALLOC_GRANULARITY + 0x1000);
+    }
+
+    // spec: EXEC-AMD64-58
+    #[test]
+    fn relocatable_layout_entry_is_the_loaded_entry() {
+        let file = pointer_image(COLLIDE, true);
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        let layout = exe.console_layout().unwrap();
+        assert_eq!(layout.entry, ALLOC_GRANULARITY + 0x1000);
+        assert_ne!(layout.entry, COLLIDE + 0x1000);
+    }
+
+    // spec: EXEC-AMD64-58
+    #[test]
+    fn unrebased_exe_fails_when_preferred_range_cannot_be_mapped() {
+        let error = run_bytes(pointer_image(COLLIDE, false)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    // spec: EXEC-AMD64-58 EXEC-AMD64-27
+    #[test]
+    fn relocated_exe_resolves_static_tls_at_the_loaded_base() {
+        let result = run_bytes(tls_image_at(COLLIDE, true)).unwrap();
+        assert_eq!(result.stop, ConsoleStop::GuestExit(77));
+        assert_eq!(result.entry, ALLOC_GRANULARITY + 0x1000);
+    }
+
+    // spec: EXEC-AMD64-58 EXEC-AMD64-25
+    #[test]
+    fn relocated_exe_binds_imports_and_publishes_the_loaded_image_base() {
+        let mut code = vec![0x48, 0x83, 0xec, 0x28];
+        code.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[
+            0x48, 0x89, 0xc3, // mov rbx, rax
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0x60, 0, 0, 0, // mov rax, gs:[0x60]
+            0x48, 0x3b, 0x58, 0x10, // cmp rbx, [rax+0x10]
+            0x0f, 0x94, 0xc0, // sete al
+            0x0f, 0xb6, 0xc0, // movzx eax, al
+            0x83, 0xf0, 0x01, // xor eax, 1  -> 0 on match
+            0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ]);
+        let result =
+            run_bytes(kernel32_image(COLLIDE, true, &["GetModuleHandleA"], &code)).unwrap();
+        assert_eq!(result.stop, ConsoleStop::GuestExit(0));
+        assert_eq!(result.entry, ALLOC_GRANULARITY + 0x1000);
+    }
+
+    // spec: EXEC-AMD64-58
+    #[test]
+    fn console_keeps_equal_low_words_as_distinct_guest_addresses() {
+        let mut code = vec![0x48, 0x83, 0xec, 0x28];
+        code.extend_from_slice(&[
+            0x31, 0xc9, // xor ecx, ecx  first allocation anywhere
+            0xba, 0x00, 0x10, 0, 0, // mov edx, 0x1000
+            0x41, 0xb8, 0x00, 0x30, 0, 0, // mov r8d, MEM_COMMIT|MEM_RESERVE
+            0x41, 0xb9, 0x04, 0, 0, 0, // mov r9d, PAGE_READWRITE
+        ]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[
+            0x48, 0x89, 0xc3, // mov rbx, rax  low mapping
+            0xc7, 0x03, 0x51, 0, 0, 0, // mov dword [rbx], 0x51
+            0x48, 0x89, 0xd9, // mov rcx, rbx
+            0x48, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, // movabs rax, 4GiB
+            0x48, 0x01, 0xc1, // add rcx, rax  same low 32 bits
+            0xba, 0x00, 0x10, 0, 0, 0x41, 0xb8, 0x00, 0x30, 0, 0, 0x41, 0xb9, 0x04, 0, 0, 0,
+        ]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[
+            0x48, 0x85, 0xc0, // test rax, rax
+            0x74, 0x35, // jz fail
+            0x48, 0x89, 0xc1, // mov rcx, rax
+            0x48, 0x89, 0xc8, // mov rax, rcx
+            0x48, 0x29, 0xd8, // sub rax, rbx
+            0x48, 0xba, 0x00, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, // movabs rdx, 4GiB
+            0x48, 0x39, 0xd0, // cmp rax, rdx
+            0x75, 0x1d, // jne fail
+            0xc7, 0x01, 0x62, 0, 0, 0, // mov dword [rcx], 0x62
+            0x81, 0x3b, 0x51, 0, 0, 0, // cmp dword [rbx], 0x51
+            0x75, 0x0f, // jne fail
+            0x81, 0x39, 0x62, 0, 0, 0, // cmp dword [rcx], 0x62
+            0x75, 0x07, // jne fail
+            0x31, 0xc0, // xor eax, eax
+            0x48, 0x83, 0xc4, 0x28, 0xc3, 0xb8, 0x01, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ]);
+        let result = run_bytes(kernel32_image(BASE, false, &["VirtualAlloc"], &code)).unwrap();
+        assert_eq!(result.stop, ConsoleStop::GuestExit(0));
+        assert_eq!(result.entry, BASE + 0x1000);
     }
 }

@@ -171,10 +171,16 @@ a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
 
 The interpreter and the AArch64 JIT share one AMD64 console loader and
-executor: preferred-base image mapping, TEB/PEB, static TLS, TLS callbacks,
-the entry frame, adjacent stack growth and stop reporting.
+executor: image mapping at the preferred base or a DIR64-relocated base,
+TEB/PEB, static TLS, TLS callbacks, the entry frame, adjacent stack growth
+and stop reporting. A relocatable EXE uses another free base when its
+preferred range cannot be mapped.
 The same executor runs cooperative guest threads for `CreateThread`, waits,
 TLS and process exit. Each thread has its own TEB, stack and static TLS copy.
+After a relocatable EXE rebase, the console layout entry is the loaded entry.
+Builtin thunks also bind `_beginthreadex`, `_endthreadex`, `VirtualQuery`,
+`GetModuleHandleExW`, `DisableThreadLibraryCalls`, vectored handlers,
+condition variables, SRW locks and `InitOnceExecuteOnce`.
 The JIT still rejects import-bearing images with a load error.
 
 Software surfaces stay in the shared `adv-device` store. That store names
@@ -256,7 +262,7 @@ guest or host combinations.
 | --- | --- |
 | Image and address space | Keep i386 parsing and 32-bit wrap semantics. Load an AMD64 image at its preferred base above 4 GiB and at a different base; resolve imports and TLS; distinguish two addresses with equal low words. Section RVAs stay 32-bit; image VAs and PE32+ thunks do not. |
 | CPU and machine | Exercise REX, register aliases, RIP-relative addressing, flags, control flow, integer and FP/SIMD state, `CPUID`, `RDTSC` and precise faults in the interpreter; compare the AArch64 translation path to it, including page changes and arithmetic across 4 GiB. Invalid instructions or missing services cannot count as successful exits. |
-| ABI and process | Observe Windows x64 integer/vector arguments and returns, stack alignment, shadow space, stack arguments, preserved registers and callbacks. Exercise thread-local state, startup, Windows unwind tables, exceptions and thread switches without truncating pointers. |
+| ABI and process | Observe Windows x64 integer/vector arguments and returns, stack alignment, shadow space, stack arguments, preserved registers and callbacks. Exercise thread-local state, startup, Windows unwind tables, exceptions, thread switches, query, vectored handlers, condition variables and SRW locks without truncating pointers. |
 | Wine and device fronts | Start the paired application through the normal CLI with the corresponding Wine PE modules and Unix libraries. Exercise files/registry, threads and waits, window messages, COM calls, drawing, input, audio and media; verify data as well as exit status. Record which Wine distribution was used and whether a test skipped. |
 | Delivery and play | Test architecture selection in the distributed CLI and launcher; check coexistence of the two runtimes without changing existing i386 installations. On each supported host/front end run a reproducible scenario, then use the existing complete-chapter compatibility criterion with authorized content before claiming that title works. |
 

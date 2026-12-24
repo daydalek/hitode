@@ -357,6 +357,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: `TlsGetValue` and `TlsSetValue` MUST use the current thread slots. A wait with a nonzero timeout MUST run other ready guest threads before `WAIT_TIMEOUT`. A mutex owned by one thread MUST stay unsignaled for a different thread, and an unhandled worker exception MUST exit with that code.
 **Verification**: Test
 
+### EXEC-AMD64-58 Relocatable EXE load and 64-bit console addresses
+
+**Rule**: The console loader MUST relocate a relocatable AMD64 executable when its preferred range cannot be used. Relocations MUST finish before imports and TLS resolve, and the PEB and layout entry MUST use that loaded base. An unrebased image MUST fail that load, and equal low 32-bit console addresses MUST stay distinct.
+**Verification**: Test
+
+### EXEC-AMD64-59 Win64 console process query, sync and CRT threads
+
+**Rule**: Builtin console thunks MUST implement `_beginthreadex`, `_endthreadex`, `VirtualQuery`, `GetModuleHandleExW` and `DisableThreadLibraryCalls`. Vectored exception handlers MUST run before frame handlers, and continue handlers MUST run after those frames. Condition variables, SRW locks and `InitOnceExecuteOnce` MUST schedule other ready guest threads while waiting.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

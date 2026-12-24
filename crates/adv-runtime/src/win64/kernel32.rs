@@ -1,6 +1,8 @@
 //! Minimal builtin Win64 `kernel32.dll` host thunks for freestanding AMD64
 //! console executables. Unsupported symbols are rejected at import binding.
 //! Thread, wait and TLS state is per guest thread on this shared host.
+//! Remaining console process thunks bind query, module, exception and
+//! synchronization APIs from `kernel32`, `ntdll` and the CRT.
 
 mod crt;
 mod crt_extra;
@@ -11,6 +13,7 @@ mod crt_sys;
 mod fs;
 mod fs_path;
 mod memory;
+mod process;
 mod sync;
 mod sys;
 
@@ -108,10 +111,12 @@ const HEAP_CHUNK_SIZE: u64 = ALLOC_GRANULARITY;
 pub(super) struct LoadedModule {
     pub(super) name: String,
     pub(super) base: u64,
+    pub(super) size: u64,
     pub(super) entry_va: u64,
     pub(super) exports: Vec<Export>,
     pub(super) ref_count: u32,
     pub(super) pinned: bool,
+    pub(super) thread_calls: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -291,6 +296,28 @@ pub(super) enum Thunk {
     GetThreadId,
     TerminateProcess,
     GetExitCodeProcess,
+    BeginThreadEx,
+    EndThreadEx,
+    VirtualQuery,
+    GetModuleHandleExW,
+    DisableThreadLibraryCalls,
+    AddVectoredExceptionHandler,
+    RemoveVectoredExceptionHandler,
+    AddVectoredContinueHandler,
+    RemoveVectoredContinueHandler,
+    InitializeConditionVariable,
+    SleepConditionVariableCS,
+    SleepConditionVariableSRW,
+    WakeConditionVariable,
+    WakeAllConditionVariable,
+    InitializeSRWLock,
+    AcquireSRWLockExclusive,
+    AcquireSRWLockShared,
+    ReleaseSRWLockExclusive,
+    ReleaseSRWLockShared,
+    TryAcquireSRWLockExclusive,
+    TryAcquireSRWLockShared,
+    InitOnceExecuteOnce,
     CrtMalloc,
     CrtCalloc,
     CrtRealloc,
@@ -663,6 +690,25 @@ pub(super) enum ThunkOutcome {
     EnterCriticalSection {
         cs_ptr: u64,
     },
+    SleepCond {
+        cv: u64,
+        lock: super::lifecycle::CondLock,
+        timeout_ms: u32,
+    },
+    AcquireSrw {
+        lock: u64,
+        exclusive: bool,
+    },
+    InitOnce {
+        once: u64,
+        func: u64,
+        param: u64,
+        context: u64,
+    },
+    WakeCond {
+        cv: u64,
+        all: bool,
+    },
 }
 
 impl Thunk {
@@ -1001,6 +1047,8 @@ impl Thunk {
                 "_difftime64" | "difftime" => Self::CrtDifftime64,
                 "strftime" => Self::CrtStrftime,
                 "wcsftime" => Self::CrtWcsftime,
+                "_beginthreadex" => Self::BeginThreadEx,
+                "_endthreadex" => Self::EndThreadEx,
                 _ => return None,
             });
         }
@@ -1013,6 +1061,23 @@ impl Thunk {
             "RtlDeleteFunctionTable" => Some(Self::RtlDeleteFunctionTable),
             "RtlUnwindEx" => Some(Self::RtlUnwindEx),
             "RtlUnwind" => Some(Self::RtlUnwind),
+            "RtlAddVectoredExceptionHandler" => Some(Self::AddVectoredExceptionHandler),
+            "RtlRemoveVectoredExceptionHandler" => Some(Self::RemoveVectoredExceptionHandler),
+            "RtlAddVectoredContinueHandler" => Some(Self::AddVectoredContinueHandler),
+            "RtlRemoveVectoredContinueHandler" => Some(Self::RemoveVectoredContinueHandler),
+            "RtlInitializeConditionVariable" => Some(Self::InitializeConditionVariable),
+            "RtlSleepConditionVariableCS" => Some(Self::SleepConditionVariableCS),
+            "RtlSleepConditionVariableSRW" => Some(Self::SleepConditionVariableSRW),
+            "RtlWakeConditionVariable" => Some(Self::WakeConditionVariable),
+            "RtlWakeAllConditionVariable" => Some(Self::WakeAllConditionVariable),
+            "RtlInitializeSRWLock" => Some(Self::InitializeSRWLock),
+            "RtlAcquireSRWLockExclusive" => Some(Self::AcquireSRWLockExclusive),
+            "RtlAcquireSRWLockShared" => Some(Self::AcquireSRWLockShared),
+            "RtlReleaseSRWLockExclusive" => Some(Self::ReleaseSRWLockExclusive),
+            "RtlReleaseSRWLockShared" => Some(Self::ReleaseSRWLockShared),
+            "RtlTryAcquireSRWLockExclusive" => Some(Self::TryAcquireSRWLockExclusive),
+            "RtlTryAcquireSRWLockShared" => Some(Self::TryAcquireSRWLockShared),
+            "RtlInitOnceExecuteOnce" | "InitOnceExecuteOnce" => Some(Self::InitOnceExecuteOnce),
             _ => None,
         } {
             return Some(rtl);
@@ -1188,6 +1253,26 @@ impl Thunk {
             "GetThreadId" => Self::GetThreadId,
             "TerminateProcess" => Self::TerminateProcess,
             "GetExitCodeProcess" => Self::GetExitCodeProcess,
+            "VirtualQuery" => Self::VirtualQuery,
+            "GetModuleHandleExW" => Self::GetModuleHandleExW,
+            "DisableThreadLibraryCalls" => Self::DisableThreadLibraryCalls,
+            "AddVectoredExceptionHandler" => Self::AddVectoredExceptionHandler,
+            "RemoveVectoredExceptionHandler" => Self::RemoveVectoredExceptionHandler,
+            "AddVectoredContinueHandler" => Self::AddVectoredContinueHandler,
+            "RemoveVectoredContinueHandler" => Self::RemoveVectoredContinueHandler,
+            "InitializeConditionVariable" => Self::InitializeConditionVariable,
+            "SleepConditionVariableCS" => Self::SleepConditionVariableCS,
+            "SleepConditionVariableSRW" => Self::SleepConditionVariableSRW,
+            "WakeConditionVariable" => Self::WakeConditionVariable,
+            "WakeAllConditionVariable" => Self::WakeAllConditionVariable,
+            "InitializeSRWLock" => Self::InitializeSRWLock,
+            "AcquireSRWLockExclusive" => Self::AcquireSRWLockExclusive,
+            "AcquireSRWLockShared" => Self::AcquireSRWLockShared,
+            "ReleaseSRWLockExclusive" => Self::ReleaseSRWLockExclusive,
+            "ReleaseSRWLockShared" => Self::ReleaseSRWLockShared,
+            "TryAcquireSRWLockExclusive" => Self::TryAcquireSRWLockExclusive,
+            "TryAcquireSRWLockShared" => Self::TryAcquireSRWLockShared,
+            "InitOnceExecuteOnce" => Self::InitOnceExecuteOnce,
             _ => return None,
         })
     }
@@ -1373,6 +1458,31 @@ pub(super) struct Kernel32Host {
     pub(super) pdata: FunctionTableRegistry,
     pub(super) unhandled_filter: u64,
     pub(super) exception_scratch: u64,
+    pub(super) exe_size: u64,
+    pub(super) thunk_base: u64,
+    veh: Vec<VectoredHandler>,
+    next_veh_handle: u64,
+    srw: HashMap<u64, SrwState>,
+    once: HashMap<u64, OnceState>,
+}
+
+#[derive(Clone, Copy)]
+struct VectoredHandler {
+    handle: u64,
+    func: u64,
+    continue_handler: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SrwState {
+    exclusive: u32,
+    shared: u32,
+}
+
+#[derive(Clone, Copy)]
+enum OnceState {
+    Running(u32),
+    Done(u64),
 }
 
 impl Kernel32Host {
@@ -1452,6 +1562,12 @@ impl Kernel32Host {
             pdata,
             unhandled_filter: 0,
             exception_scratch: 0,
+            exe_size: 0,
+            thunk_base: 0,
+            veh: Vec::new(),
+            next_veh_handle: 0x0008_0000,
+            srw: HashMap::new(),
+            once: HashMap::new(),
         }
     }
 
@@ -2111,6 +2227,135 @@ impl Kernel32Host {
                     write_u32(memory, a2, STILL_ACTIVE)?;
                 }
                 1
+            }
+            Thunk::BeginThreadEx => {
+                let initflag = read_u32(memory, old_rsp.wrapping_add(0x28))?;
+                let thread_id_ptr = read_u64(memory, old_rsp.wrapping_add(0x30))?;
+                if a3 == 0 {
+                    self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                    0
+                } else {
+                    state.regs[RSP] = old_rsp.wrapping_add(8);
+                    state.rip = ret_addr;
+                    return Ok(ThunkOutcome::CreateThread {
+                        start: a3,
+                        param: a4,
+                        flags: initflag,
+                        stack_size: a2,
+                        thread_id_ptr,
+                    });
+                }
+            }
+            Thunk::EndThreadEx => {
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::ExitThread(a1 as u32));
+            }
+            Thunk::VirtualQuery => self.virtual_query(memory, a1, a2, a3)?,
+            Thunk::GetModuleHandleExW => self.get_module_handle_ex_w(memory, a1 as u32, a2, a3)?,
+            Thunk::DisableThreadLibraryCalls => self.disable_thread_library_calls(memory, a1)?,
+            Thunk::AddVectoredExceptionHandler => {
+                self.add_vectored_handler(a1 as u32 != 0, a2, false)
+            }
+            Thunk::RemoveVectoredExceptionHandler => {
+                u64::from(self.remove_vectored_handler(a1, false))
+            }
+            Thunk::AddVectoredContinueHandler => {
+                self.add_vectored_handler(a1 as u32 != 0, a2, true)
+            }
+            Thunk::RemoveVectoredContinueHandler => {
+                u64::from(self.remove_vectored_handler(a1, true))
+            }
+            Thunk::InitializeConditionVariable => self.init_sync_object(memory, a1)?,
+            Thunk::SleepConditionVariableCS => {
+                if a1 == 0 || a2 == 0 {
+                    self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                    0
+                } else {
+                    state.regs[RSP] = old_rsp.wrapping_add(8);
+                    state.rip = ret_addr;
+                    return Ok(ThunkOutcome::SleepCond {
+                        cv: a1,
+                        lock: super::lifecycle::CondLock::CriticalSection(a2),
+                        timeout_ms: a3 as u32,
+                    });
+                }
+            }
+            Thunk::SleepConditionVariableSRW => {
+                let flags = read_u32(memory, old_rsp.wrapping_add(0x28))?;
+                if a1 == 0 || a2 == 0 {
+                    self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                    0
+                } else {
+                    state.regs[RSP] = old_rsp.wrapping_add(8);
+                    state.rip = ret_addr;
+                    return Ok(ThunkOutcome::SleepCond {
+                        cv: a1,
+                        lock: super::lifecycle::CondLock::Srw {
+                            lock: a2,
+                            exclusive: flags & 1 == 0,
+                        },
+                        timeout_ms: a3 as u32,
+                    });
+                }
+            }
+            Thunk::WakeConditionVariable | Thunk::WakeAllConditionVariable => {
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::WakeCond {
+                    cv: a1,
+                    all: thunk == Thunk::WakeAllConditionVariable,
+                });
+            }
+            Thunk::InitializeSRWLock => self.init_sync_object(memory, a1)?,
+            Thunk::AcquireSRWLockExclusive => {
+                if a1 == 0 {
+                    self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                    0
+                } else if self.try_acquire_srw(a1, true) {
+                    0
+                } else {
+                    state.regs[RSP] = old_rsp.wrapping_add(8);
+                    state.rip = ret_addr;
+                    return Ok(ThunkOutcome::AcquireSrw {
+                        lock: a1,
+                        exclusive: true,
+                    });
+                }
+            }
+            Thunk::AcquireSRWLockShared => {
+                if a1 == 0 {
+                    self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                    0
+                } else if self.try_acquire_srw(a1, false) {
+                    0
+                } else {
+                    state.regs[RSP] = old_rsp.wrapping_add(8);
+                    state.rip = ret_addr;
+                    return Ok(ThunkOutcome::AcquireSrw {
+                        lock: a1,
+                        exclusive: false,
+                    });
+                }
+            }
+            Thunk::ReleaseSRWLockExclusive => self.release_srw(a1, true),
+            Thunk::ReleaseSRWLockShared => self.release_srw(a1, false),
+            Thunk::TryAcquireSRWLockExclusive => u64::from(self.try_acquire_srw(a1, true)),
+            Thunk::TryAcquireSRWLockShared => u64::from(self.try_acquire_srw(a1, false)),
+            Thunk::InitOnceExecuteOnce => {
+                if a1 == 0 || a2 == 0 {
+                    self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                    0
+                } else {
+                    state.regs[RSP] = old_rsp.wrapping_add(8);
+                    state.rip = ret_addr;
+                    return Ok(ThunkOutcome::InitOnce {
+                        once: a1,
+                        func: a2,
+                        param: a3,
+                        context: a4,
+                    });
+                }
             }
             Thunk::CrtMalloc => self.crt_malloc(memory, a1)?,
             Thunk::CrtCalloc => self.crt_calloc(memory, a1, a2)?,

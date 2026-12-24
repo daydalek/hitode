@@ -227,7 +227,7 @@ impl Kernel32Host {
         Ok(1)
     }
 
-    pub(super) fn leave_critical_section(
+    pub(in super::super) fn leave_critical_section(
         &self,
         memory: &mut GuestAddressSpace,
         cs_ptr: u64,
