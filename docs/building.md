@@ -173,6 +173,13 @@ The same executor runs cooperative guest threads for `CreateThread`, waits,
 TLS and process exit. Each thread has its own TEB, stack and static TLS copy.
 The JIT still rejects import-bearing images with a load error.
 
+Software surfaces stay in the shared `adv-device` store. That store names
+guest pixels with addresses wider than 32 bits. The 32-bit Wine fronts
+convert those addresses and reject values outside a 4 GiB window. The AMD64
+console installs no GDI, DirectDraw, Direct3D, DirectSound, DirectShow or
+input fronts; a later personality would adapt this store instead of adding
+a second device stack.
+
 On supported AArch64 hosts, the import-free headless console accepts an
 explicit `--backend jit` for 8-bit through 64-bit register MOV and immediate MOV,
 64-bit MOV between RBP and RSP, ADD RSP and SUB RSP with a sign-extended immediate, scaled LEA,

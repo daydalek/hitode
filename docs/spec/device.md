@@ -38,6 +38,11 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 **Rule**: Dual copies MUST have disjoint stale regions on the DEV-FRAME-5 cell grid, with empty stale regions for single copies. Access MUST synchronize only stale cells touched by the rectangle. A write MUST mark the other copy stale across its conservative bounds.
 **Verification**: Test
 
+### DEV-FRAME-14 Architecture-width surface addresses
+
+**Rule**: The shared surface store MUST name software pixels with guest addresses wider than 32 bits. A 32-bit guest personality MUST reject a store address that does not fit a 4 GiB window.
+**Verification**: Test
+
 ### DEV-FRAME-6 Full-frame transitions
 
 **Rule**: Writable DirectDraw Unlock MUST damage its locked rectangle, while read-only Unlock MUST NOT publish. Unrestricted locks, palette changes, storage flips, and size/format changes MUST damage the whole surface. Video composition and removal MUST rebuild the full base before unchanged composition.

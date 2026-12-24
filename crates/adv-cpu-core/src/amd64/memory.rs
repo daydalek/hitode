@@ -123,6 +123,11 @@ impl GuestAddressSpace {
         Ok(())
     }
 
+    /// Reject a range that is unmapped or lacks `access` permission.
+    pub fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError> {
+        self.preflight(address, len, access)
+    }
+
     /// Check every destination page before writing any guest bytes.
     pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
         self.preflight(address, bytes.len(), Access::Write)?;
