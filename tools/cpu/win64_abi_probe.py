@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify an AMD64 integer ABI or calculation probe and write its PE32+ fixture."""
+"""Build a checked AMD64 probe, or compare a recorded result for an authored calculation."""
 
 import argparse
 from hashlib import sha256
@@ -28,6 +28,22 @@ JIT_COUNTS = {
 IMAGE_BASE = 0x140000000
 
 
+def fixture_layout(probe: bytes) -> tuple[int, int, int]:
+    """Return the PE optional-header offset, entry RVA and code RVA of our fixture."""
+    try:
+        pe, = struct.unpack_from("<I", probe, 0x3C)
+        optional = pe + 24
+        entry, code_base = struct.unpack_from("<II", probe, optional + 16)
+        magic, = struct.unpack_from("<H", probe, optional)
+        image_base, = struct.unpack_from("<Q", probe, optional + 24)
+    except struct.error:
+        raise SystemExit("truncated AMD64 fixture") from None
+    if (not probe.startswith(b"MZ") or probe[pe:pe + 6] != b"PE\0\0\x64\x86"
+            or magic != 0x20B or image_base != IMAGE_BASE):
+        raise SystemExit("expected an AMD64 PE32+ fixture at the expected image base")
+    return optional, entry, code_base
+
+
 def verify_guest(
     runner: Path, work: Path, entry: int, status: int, *, jit_counts: tuple[int, int] | None = None,
 ) -> None:
@@ -47,9 +63,19 @@ def verify_guest(
         raise SystemExit(
             f"adv-run exited {process.returncode}, expected {status}: {process.stderr.strip()}"
         )
-    if not report_path.is_file():
-        raise SystemExit("adv-run did not create a fresh guest report")
-    report = json.loads(report_path.read_text())
+    check_report(report_path, entry, status, jit_counts=jit_counts)
+
+
+def check_report(
+    path: Path, entry: int, status: int, *, jit_counts: tuple[int, int] | None = None,
+) -> None:
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as error:
+        raise SystemExit(f"cannot read adv-run report: {error}") from None
+    if not isinstance(report, dict):
+        raise SystemExit("adv-run report must be a JSON object")
+    backend = "jit" if jit_counts is not None else "interpreter"
     expected_report = {
         "backend": backend,
         "guest_arch": "amd64",
@@ -67,7 +93,7 @@ def verify_guest(
     if type(instructions) is not int or instructions <= 0:
         raise SystemExit("adv-run did not report retired guest instructions")
     native = f" ({jit_counts[1]} native)" if jit_counts is not None else ""
-    print(f"adv-run verified guest exit {status} after {instructions} instructions{native} at {entry:#x}")
+    print(f"adv-run report matches guest exit {status} after {instructions} instructions{native} at {entry:#x}")
 
 
 def main() -> None:
@@ -83,12 +109,32 @@ def main() -> None:
     parser.add_argument(
         "--adv-run", type=Path, help="also verify the guest with this adv-run executable"
     )
+    parser.add_argument(
+        "--check-result", nargs=4, metavar=("PE", "BUILD_SHA256", "REPORT", "HOST_EXIT"),
+        help="check a transferred calculation fixture and its recorded result without running any code",
+    )
     args = parser.parse_args()
     calculation = args.calculation
     jit_counts = JIT_COUNTS.get(calculation)
     jit_calculation = jit_counts is not None
     native_result = CALCULATIONS[calculation] if calculation else (73 if args.mismatch else 0)
     status = native_result & 0xffffffff
+    if args.check_result is not None:
+        if not calculation or args.output is not None or args.adv_run is not None:
+            parser.error("--check-result needs --calculation and does not build or run a fixture")
+        fixture, digest, report, host_exit = args.check_result
+        try:
+            probe = Path(fixture).read_bytes()
+            code = int(host_exit)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        if sha256(probe).hexdigest() != digest.lower():
+            raise SystemExit("fixture SHA-256 differs from the build")
+        _, entry, _ = fixture_layout(probe)
+        if code != status:
+            raise SystemExit(f"adv-run exited {code}, expected {status}")
+        check_report(Path(report), IMAGE_BASE + entry, status, jit_counts=jit_counts)
+        return
     output = args.output or Path("target") / f"win64_{calculation or 'integer_abi'}.exe"
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("the native oracle requires x86-64 Linux")
@@ -144,15 +190,9 @@ def main() -> None:
             raise SystemExit("PE code differs from the native oracle")
 
         probe = (work / "probe.exe").read_bytes()
-        pe = struct.unpack_from("<I", probe, 0x3C)[0]
-        optional = pe + 24
-        entry, code_base = struct.unpack_from("<II", probe, optional + 16)
+        optional, entry, code_base = fixture_layout(probe)
         if (
-            not probe.startswith(b"MZ")
-            or probe[pe:pe + 6] != b"PE\0\0\x64\x86"
-            or struct.unpack_from("<H", probe, optional)[0] != 0x20B
-            or struct.unpack_from("<Q", probe, optional + 24)[0] != IMAGE_BASE
-            or not code_base <= entry < code_base + len(code)
+            not code_base <= entry < code_base + len(code)
             or ((not calculation or jit_calculation) and entry != code_base)
             or (jit_calculation and any(probe[optional + 112:optional + 240]))
         ):

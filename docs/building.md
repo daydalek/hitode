@@ -73,6 +73,26 @@ guest failure, not a passing probe. Keep the same PE hashes when comparing
 two runner builds, since compiler output can vary by toolchain.
 This optional check does not run in CI.
 
+If the runner lives on another host, transfer the authored PE without rebuilding
+it. Set `BUILD_SHA256` to the digest printed by the builder, not a digest
+calculated from the received file. For `score_sum` on a target with Python 3,
+an existing `adv-run`, and `shasum`:
+
+```sh
+fixture=win64_score_sum.exe
+printf '%s  %s\n' "$BUILD_SHA256" "$fixture" | shasum -a 256 -c - || exit 1
+work=$(mktemp -d) || exit 1
+status=0
+adv-run --headless --backend interpreter --exe "$fixture" --seconds 3 --report "$work/report.json" || status=$?
+python3 tools/cpu/win64_abi_probe.py --calculation score_sum \
+    --check-result "$fixture" "$BUILD_SHA256" "$work/report.json" "$status"
+```
+
+The checker only reads the fixture and recorded result; it does not start a
+process or require the x86 compiler. Use a fresh report directory for every
+run: the report describes the observed entry, exit and instruction count,
+but does not itself identify the fixture by digest.
+
 To collect a native Windows reference for the authored `score_sum` probe,
 copy the `target/win64_score_sum.exe` produced above to a native x64 Windows
 machine, along with the SHA-256 printed by the build. In 64-bit PowerShell,
