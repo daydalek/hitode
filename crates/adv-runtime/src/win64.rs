@@ -1,5 +1,7 @@
 //! Preferred-address image, app-local DLL binding, minimal builtin
 //! `kernel32.dll` thunks and initial stack geometry for an AMD64 guest.
+//! The interpreter and the AArch64 JIT share this loader and executor.
+//! The JIT still refuses imports and TLS callbacks.
 
 mod kernel32;
 #[path = "win64_seh.rs"]
@@ -114,6 +116,22 @@ pub struct ConsoleLayout<'a> {
     pub rsp: u64,
 }
 
+/// Selects the step backend for the shared AMD64 console executor.
+#[derive(Clone, Copy)]
+enum ConsoleEngine {
+    Interpreter,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    Jit,
+}
+
 /// Distinguishes a guest return from exhaustion of a host execution budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleStop {
@@ -147,6 +165,13 @@ pub struct ConsoleResult {
     pub entry: u64,
 }
 
+struct ConsoleRun {
+    result: ConsoleResult,
+    native_instructions: u64,
+    checked_read_instructions: u64,
+    checked_write_instructions: u64,
+}
+
 /// Outcome of the explicitly selected native console, not the interpreter ABI.
 pub struct JitConsoleResult {
     pub outcome: ConsoleResult,
@@ -167,7 +192,19 @@ impl Executable {
         )
     ))]
     pub fn run_jit_console(&self, limit: Duration) -> io::Result<JitConsoleResult> {
-        jit_console::run(self, limit)
+        let run = self.run_console_with_loader(
+            limit,
+            RETIRE_LIMIT,
+            None,
+            |_| Ok(None),
+            ConsoleEngine::Jit,
+        )?;
+        Ok(JitConsoleResult {
+            outcome: run.result,
+            native_instructions: run.native_instructions,
+            checked_read_instructions: run.checked_read_instructions,
+            checked_write_instructions: run.checked_write_instructions,
+        })
     }
 
     #[cfg(not(all(
@@ -226,15 +263,18 @@ impl Executable {
         limit: Duration,
         search_dir: Option<&Path>,
     ) -> io::Result<ConsoleResult> {
-        self.run_console_with_loader(
-            limit,
-            RETIRE_LIMIT,
-            search_dir.map(Path::to_path_buf),
-            |name| match search_dir {
-                Some(dir) => read_app_local_dll(dir, name),
-                None => Ok(None),
-            },
-        )
+        Ok(self
+            .run_console_with_loader(
+                limit,
+                RETIRE_LIMIT,
+                search_dir.map(Path::to_path_buf),
+                |name| match search_dir {
+                    Some(dir) => read_app_local_dll(dir, name),
+                    None => Ok(None),
+                },
+                ConsoleEngine::Interpreter,
+            )?
+            .result)
     }
 
     #[cfg(test)]
@@ -243,7 +283,15 @@ impl Executable {
         limit: Duration,
         retire_limit: u64,
     ) -> io::Result<ConsoleResult> {
-        self.run_console_with_loader(limit, retire_limit, None, |_| Ok(None))
+        Ok(self
+            .run_console_with_loader(
+                limit,
+                retire_limit,
+                None,
+                |_| Ok(None),
+                ConsoleEngine::Interpreter,
+            )?
+            .result)
     }
 
     fn run_console_with_loader(
@@ -252,11 +300,24 @@ impl Executable {
         retire_limit: u64,
         app_dir: Option<PathBuf>,
         mut load_dll: impl FnMut(&str) -> io::Result<Option<Executable>>,
-    ) -> io::Result<ConsoleResult> {
+        engine: ConsoleEngine,
+    ) -> io::Result<ConsoleRun> {
         let started = Instant::now();
         let layout = self.console_layout()?;
         let headers = layout.image.headers();
         validate_loader_directories(headers)?;
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        ))]
+        if matches!(engine, ConsoleEngine::Jit) {
+            jit_console::require_freestanding(&layout.image)?;
+        }
 
         let stack_guard = layout.stack_reserve_low - PAGE;
         let peb_base = stack_guard - PAGE;
@@ -493,11 +554,16 @@ impl Executable {
             pdata,
         );
 
-        let finish = |stop, instructions| {
-            Ok(ConsoleResult {
-                stop,
-                instructions,
-                entry: layout.entry,
+        let finish = |exec: &GuestExec<'_>, stop| {
+            Ok(ConsoleRun {
+                result: ConsoleResult {
+                    stop,
+                    instructions: exec.retired,
+                    entry: layout.entry,
+                },
+                native_instructions: exec.native_instructions,
+                checked_read_instructions: exec.checked_read_instructions,
+                checked_write_instructions: exec.checked_write_instructions,
             })
         };
         let mut exec = GuestExec {
@@ -518,6 +584,23 @@ impl Executable {
             retired: 0,
             exception_depth: 0,
             tsc: adv_cpu::timestamp::Counter::new(),
+            engine,
+            native_instructions: 0,
+            checked_read_instructions: 0,
+            checked_write_instructions: 0,
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                )
+            ))]
+            jit: match engine {
+                ConsoleEngine::Jit => Some(jit_console::new_jit()?),
+                ConsoleEngine::Interpreter => None,
+            },
         };
 
         const DLL_PROCESS_ATTACH: u64 = 1;
@@ -527,7 +610,7 @@ impl Executable {
                 if let CallOutcome::Stopped(stop) =
                     exec.call(cb, [dll_base, DLL_PROCESS_ATTACH, 0])?
                 {
-                    return finish(stop, exec.retired);
+                    return finish(&exec, stop);
                 }
             }
             let entry_rva = dll_images[idx].headers().entry_rva;
@@ -538,18 +621,18 @@ impl Executable {
                         return Err(runtime_error("AMD64 DLL entry point returned FALSE"));
                     }
                     CallOutcome::Returned(_) => {}
-                    CallOutcome::Stopped(stop) => return finish(stop, exec.retired),
+                    CallOutcome::Stopped(stop) => return finish(&exec, stop),
                 }
             }
         }
         for &cb in &exe_tls_callbacks {
             if let CallOutcome::Stopped(stop) = exec.call(cb, [exe_base, DLL_PROCESS_ATTACH, 0])? {
-                return finish(stop, exec.retired);
+                return finish(&exec, stop);
             }
         }
         match exec.call(layout.entry, [0, 0, 0])? {
-            CallOutcome::Returned(val) => finish(ConsoleStop::GuestExit(val as u32), exec.retired),
-            CallOutcome::Stopped(stop) => finish(stop, exec.retired),
+            CallOutcome::Returned(val) => finish(&exec, ConsoleStop::GuestExit(val as u32)),
+            CallOutcome::Stopped(stop) => finish(&exec, stop),
         }
     }
 
@@ -611,6 +694,11 @@ enum DispatchResult {
     Stopped(ConsoleStop),
 }
 
+enum StepError {
+    Guest(ScalarStepError),
+    Host(io::Error),
+}
+
 struct GuestExec<'a> {
     memory: &'a mut GuestAddressSpace,
     thunks: &'a mut ThunkTable,
@@ -629,9 +717,58 @@ struct GuestExec<'a> {
     retired: u64,
     exception_depth: u32,
     tsc: adv_cpu::timestamp::Counter,
+    engine: ConsoleEngine,
+    native_instructions: u64,
+    checked_read_instructions: u64,
+    checked_write_instructions: u64,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    jit: Option<adv_cpu::amd64_jit::RegisterJit>,
 }
 
 impl GuestExec<'_> {
+    fn step_guest(&mut self, state: &mut ScalarState) -> Result<ScalarStep, StepError> {
+        match self.engine {
+            ConsoleEngine::Interpreter => state.step(self.memory).map_err(StepError::Guest),
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                )
+            ))]
+            ConsoleEngine::Jit => {
+                let mut counts = jit_console::NativeCounts {
+                    native_instructions: self.native_instructions,
+                    checked_read_instructions: self.checked_read_instructions,
+                    checked_write_instructions: self.checked_write_instructions,
+                };
+                let step = {
+                    let jit = self.jit.as_mut().ok_or_else(|| {
+                        StepError::Host(unsupported(
+                            "AMD64 JIT memory step ran before the translator started",
+                        ))
+                    })?;
+                    jit_console::step(self.memory, state, jit, &mut counts, self.root_rsp)
+                        .map_err(StepError::Host)?
+                };
+                self.native_instructions = counts.native_instructions;
+                self.checked_read_instructions = counts.checked_read_instructions;
+                self.checked_write_instructions = counts.checked_write_instructions;
+                Ok(step)
+            }
+        }
+    }
+
     fn call(&mut self, entry: u64, args: [u64; 3]) -> io::Result<CallOutcome> {
         self.call_at(entry, [args[0], args[1], args[2], 0], self.root_rsp)
     }
@@ -666,12 +803,13 @@ impl GuestExec<'_> {
             }
             let previous_rsp = state.regs[RSP];
             state.tsc = self.tsc.clone();
-            let step = match state.step(self.memory) {
+            let stepped = self.step_guest(&mut state);
+            let step = match stepped {
                 Ok(step) => {
                     self.tsc = state.tsc.clone();
                     step
                 }
-                Err(err) => {
+                Err(StepError::Guest(err)) => {
                     if let Some((code, params)) = fault_to_exception(&err) {
                         let fault_rip = state.rip;
                         match self.dispatch_exception(&mut state, code, 0, fault_rip, &params)? {
@@ -682,13 +820,39 @@ impl GuestExec<'_> {
                     }
                     return Err(guest_error(err));
                 }
+                Err(StepError::Host(err)) => return Err(err),
             };
             self.retired += 1;
             if state.rip == ROOT_RETURN {
-                if step != ScalarStep::Returned || state.regs[RSP] != frame_rsp + 8 {
-                    return Err(unsupported(
-                        "AMD64 guest did not return from its root entry",
-                    ));
+                let returned = match self.engine {
+                    ConsoleEngine::Interpreter => step == ScalarStep::Returned,
+                    #[cfg(all(
+                        target_arch = "aarch64",
+                        any(
+                            target_os = "linux",
+                            target_os = "android",
+                            target_os = "macos",
+                            target_os = "ios"
+                        )
+                    ))]
+                    ConsoleEngine::Jit => true,
+                };
+                if !returned || state.regs[RSP] != frame_rsp + 8 {
+                    return Err(unsupported(match self.engine {
+                        ConsoleEngine::Interpreter => {
+                            "AMD64 guest did not return from its root entry"
+                        }
+                        #[cfg(all(
+                            target_arch = "aarch64",
+                            any(
+                                target_os = "linux",
+                                target_os = "android",
+                                target_os = "macos",
+                                target_os = "ios"
+                            )
+                        ))]
+                        ConsoleEngine::Jit => "AMD64 JIT did not return from the console entry",
+                    }));
                 }
                 return Ok(CallOutcome::Returned(state.regs[0]));
             }
@@ -808,9 +972,21 @@ impl GuestExec<'_> {
                 }
                 if state.rip == ROOT_RETURN {
                     if state.regs[RSP] != frame_rsp + 8 {
-                        return Err(unsupported(
-                            "AMD64 guest did not return from its root entry",
-                        ));
+                        return Err(unsupported(match self.engine {
+                            ConsoleEngine::Interpreter => {
+                                "AMD64 guest did not return from its root entry"
+                            }
+                            #[cfg(all(
+                                target_arch = "aarch64",
+                                any(
+                                    target_os = "linux",
+                                    target_os = "android",
+                                    target_os = "macos",
+                                    target_os = "ios"
+                                )
+                            ))]
+                            ConsoleEngine::Jit => "AMD64 JIT did not return from the console entry",
+                        }));
                     }
                     return Ok(CallOutcome::Returned(state.regs[0]));
                 }
@@ -2888,6 +3064,56 @@ mod tests {
                 .outcome
                 .stop,
             ConsoleStop::GuestExit(26)
+        );
+    }
+
+    // spec: EXEC-AMD64-18 EXEC-AMD64-22 EXEC-AMD64-26
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_console_reads_the_shared_teb_and_updates_stack_limit() {
+        let mut file = console_image();
+        put(
+            &mut file,
+            0x200,
+            &[
+                0x65, 0x48, 0x8b, 0x04, 0x25, 0x60, 0, 0, 0, // mov rax, gs:[0x60]
+                0x48, 0x8b, 0x40, 0x10, // mov rax, [rax+0x10]
+                0x48, 0xba, 0x00, 0x00, 0x00, 0x40, 0x01, 0, 0, 0, // movabs rdx, BASE
+                0x48, 0x39, 0xd0, // cmp rax, rdx
+                0x74, 0x06, // je +6
+                0xb8, 0x01, 0, 0, 0,    // mov eax, 1
+                0xc3, // ret
+                0x65, 0x48, 0x8b, 0x0c, 0x25, 0x10, 0, 0, 0, // mov rcx, gs:[0x10]
+                0x48, 0x81, 0xec, 0x48, 0x10, 0, 0, // sub rsp, 4168
+                0x65, 0x48, 0x8b, 0x04, 0x25, 0x10, 0, 0, 0, // mov rax, gs:[0x10]
+                0x48, 0x81, 0xc4, 0x48, 0x10, 0, 0, // add rsp, 4168
+                0x48, 0x29, 0xc1, // sub rcx, rax
+                0x48, 0xc1, 0xe9, 0x08, // shr rcx, 8
+                0x48, 0x89, 0xc8, // mov rax, rcx
+                0xc3, // ret
+            ],
+        );
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exe.run_console(Duration::from_secs(1)).unwrap().stop,
+            ConsoleStop::GuestExit(16)
+        );
+        assert_eq!(
+            exe.run_jit_console(Duration::from_secs(1))
+                .unwrap()
+                .outcome
+                .stop,
+            ConsoleStop::GuestExit(16)
         );
     }
 
