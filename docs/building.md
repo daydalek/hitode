@@ -164,6 +164,25 @@ and uses higher registers only as sources. Guest XMM registers start
 at zero, so this checks dispatch and retirement, not vector values.
 The seeded packed CPU test checks full vectors, including high destinations.
 
+Paired compiler probes record interpreter and JIT results for the same
+import-free PE. On x86-64 Linux with Clang and GNU binutils:
+
+```sh
+python3 tools/cpu/win64_compiler_probe.py
+python3 tools/cpu/win64_compiler_probe.py --adv-run path/to/adv-run
+```
+
+The runner cross-compiles the existing C calculations with Clang and
+builds authored RCX and RSP adjustment probes. Interpreter results are
+76, 18, 13, 5741548 and 0 for `score_sum`, `weighted_score`,
+`clip_coordinates`, `stack_frame` and `sse2_abi`. `adjust_rcx` returns
+1. `adjust_rsp56` and `adjust_rsp136` return 56 and 136. An AArch64
+runner or its QEMU wrapper is required for the JIT column. The RCX
+adjustment matches the interpreter. The compiler-generated cases and
+the RSP adjustments stop with an unsupported JIT instruction. The check
+writes `target/win64-compiler-probes/results.json`. This optional check
+does not run in CI.
+
 `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` checks
 build-to-build guest outputs, not agreement with Windows. On a native
 AArch64 host `tools/cpu/arm64-check.sh REF` checks execution results with
