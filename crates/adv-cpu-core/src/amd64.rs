@@ -2,6 +2,9 @@
 //!
 //! Guest memory transfers use the sparse page store. This slice has no
 //! exception delivery, segment-base state, or Windows process ownership.
+//! Wine64 setjmp and `RtlCaptureContext` save the x87 control word,
+//! `FXSAVE` image and segment selectors; those forms restore from the same
+//! AMD64 state.
 use iced_x86::{
     Code, Decoder, DecoderError, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
 };
@@ -19,6 +22,17 @@ pub struct ScalarState {
     pub rflags: u64,
     pub xmm: [[u8; 16]; 16],
     pub mxcsr: u32,
+    /// x87 control word. `FNINIT` restores `0x037F`.
+    pub x87_control: u16,
+    /// x87 status word.
+    pub x87_status: u16,
+    /// Visible selectors. Win64 starts with CS `0x33`, FS `0x53` and `0x2B` elsewhere.
+    pub cs: u16,
+    pub ds: u16,
+    pub es: u16,
+    pub fs: u16,
+    pub gs: u16,
+    pub ss: u16,
     /// Linear base for GS-prefixed memory accesses (Win64 TEB); 0 disables GS.
     pub gs_base: u64,
     /// 1 GHz guest reference counter returned by `RDTSC`.
@@ -55,6 +69,14 @@ impl ScalarState {
             rflags: 2,
             xmm: [[0; 16]; 16],
             mxcsr: 0x1f80,
+            x87_control: 0x037f,
+            x87_status: 0,
+            cs: 0x33,
+            ds: 0x2b,
+            es: 0x2b,
+            fs: 0x53,
+            gs: 0x2b,
+            ss: 0x2b,
             gs_base: 0,
             tsc: crate::timestamp::Counter::new(),
         }
@@ -123,6 +145,27 @@ impl ScalarState {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
         }
+        if matches!(
+            insn.mnemonic(),
+            M::Fnstcw
+                | M::Fstcw
+                | M::Fldcw
+                | M::Fnclex
+                | M::Fclex
+                | M::Fninit
+                | M::Finit
+                | M::Fxsave
+                | M::Fxsave64
+                | M::Fxrstor
+                | M::Fxrstor64
+        ) {
+            return self.execute_x87(insn, space);
+        }
+        if insn.mnemonic() == M::Mov
+            && (is_segment(insn.op0_register()) || is_segment(insn.op1_register()))
+        {
+            return self.execute_sreg_mov(insn, space);
+        }
         if let Some(result) = self.execute_string(insn, space.as_deref_mut()) {
             return result;
         }
@@ -178,7 +221,7 @@ impl ScalarState {
         if matches!(insn.mnemonic(), M::Bt | M::Bts | M::Btr | M::Btc) {
             return self.execute_bit_test(insn, space);
         }
-        if matches!(insn.mnemonic(), M::Bsf | M::Bsr) {
+        if matches!(insn.mnemonic(), M::Bsf | M::Bsr | M::Tzcnt) {
             return self.execute_bit_scan(insn, space.as_deref());
         }
         let dst = self.place(insn, 0)?;
@@ -659,7 +702,21 @@ impl ScalarState {
             return Err(unsupported);
         }
         let src = self.source(insn, 1, space)? & mask(width);
-        if src == 0 {
+        if insn.mnemonic() == Mnemonic::Tzcnt {
+            let idx = if src == 0 {
+                width as u64 * 8
+            } else {
+                u64::from(src.trailing_zeros())
+            };
+            dst.write(self, None, idx, unsupported)?;
+            let mut flags = 0;
+            if src == 0 {
+                flags |= CF | ZF;
+            } else if idx == 0 {
+                flags |= ZF;
+            }
+            self.rflags = flags_with(self.rflags, CF | ZF, flags);
+        } else if src == 0 {
             self.rflags = flags_with(self.rflags, ZF, ZF);
         } else {
             let idx = if insn.mnemonic() == Mnemonic::Bsf {
@@ -1121,6 +1178,124 @@ impl ScalarState {
         Ok(ScalarStep::Advanced)
     }
 
+    fn execute_sreg_mov(
+        &mut self,
+        insn: &Instruction,
+        mut space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        if is_segment(insn.op1_register()) {
+            let value = u64::from(self.selector(insn.op1_register()).ok_or(unsupported)?);
+            let dst = self.place(insn, 0)?;
+            dst.write(self, space.as_deref_mut(), value, unsupported)?;
+        } else if is_segment(insn.op0_register()) {
+            let value = self.source(insn, 1, space.as_deref())? as u16;
+            self.set_selector(insn.op0_register(), value)
+                .ok_or(unsupported)?;
+        } else {
+            return Err(unsupported);
+        }
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn selector(&self, register: Register) -> Option<u16> {
+        Some(match register {
+            Register::CS => self.cs,
+            Register::DS => self.ds,
+            Register::ES => self.es,
+            Register::FS => self.fs,
+            Register::GS => self.gs,
+            Register::SS => self.ss,
+            _ => return None,
+        })
+    }
+
+    fn set_selector(&mut self, register: Register, value: u16) -> Option<()> {
+        match register {
+            Register::CS => self.cs = value,
+            Register::DS => self.ds = value,
+            Register::ES => self.es = value,
+            Register::FS => self.fs = value,
+            Register::GS => self.gs = value,
+            Register::SS => self.ss = value,
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn execute_x87(
+        &mut self,
+        insn: &Instruction,
+        mut space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        use Mnemonic as M;
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        match insn.mnemonic() {
+            M::Fninit | M::Finit => {
+                self.x87_control = 0x037f;
+                self.x87_status = 0;
+            }
+            M::Fnclex | M::Fclex => {
+                self.x87_status &= !0x80ff;
+            }
+            M::Fnstcw | M::Fstcw => {
+                let space = space.as_deref_mut().ok_or(unsupported)?;
+                let addr = self.address(insn, 0, true)?;
+                space
+                    .write(addr, &self.x87_control.to_le_bytes())
+                    .map_err(ScalarStepError::Write)?;
+            }
+            M::Fldcw => {
+                let space = space.as_deref().ok_or(unsupported)?;
+                let addr = self.address(insn, 0, true)?;
+                let mut bytes = [0; 2];
+                space
+                    .read(addr, &mut bytes)
+                    .map_err(ScalarStepError::Read)?;
+                self.x87_control = u16::from_le_bytes(bytes);
+            }
+            M::Fxsave | M::Fxsave64 => {
+                let space = space.as_deref_mut().ok_or(unsupported)?;
+                let addr = self.address(insn, 0, true)?;
+                if addr & 0xf != 0 {
+                    return Err(unsupported);
+                }
+                let mut image = [0u8; 512];
+                image[0..2].copy_from_slice(&self.x87_control.to_le_bytes());
+                image[2..4].copy_from_slice(&self.x87_status.to_le_bytes());
+                image[24..28].copy_from_slice(&self.mxcsr.to_le_bytes());
+                image[28..32].copy_from_slice(&0x0000_ffbfu32.to_le_bytes());
+                for (index, xmm) in self.xmm.iter().enumerate() {
+                    let at = 160 + index * 16;
+                    image[at..at + 16].copy_from_slice(xmm);
+                }
+                space.write(addr, &image).map_err(ScalarStepError::Write)?;
+            }
+            M::Fxrstor | M::Fxrstor64 => {
+                let space = space.as_deref().ok_or(unsupported)?;
+                let addr = self.address(insn, 0, true)?;
+                if addr & 0xf != 0 {
+                    return Err(unsupported);
+                }
+                let mut image = [0u8; 512];
+                space
+                    .read(addr, &mut image)
+                    .map_err(ScalarStepError::Read)?;
+                self.x87_control = u16::from_le_bytes(image[0..2].try_into().unwrap());
+                self.x87_status = u16::from_le_bytes(image[2..4].try_into().unwrap());
+                self.mxcsr = u32::from_le_bytes(image[24..28].try_into().unwrap());
+                for index in 0..16 {
+                    let at = 160 + index * 16;
+                    self.xmm[index].copy_from_slice(&image[at..at + 16]);
+                }
+            }
+            _ => return Err(unsupported),
+        }
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
     fn address(
         &self,
         insn: &Instruction,
@@ -1423,6 +1598,13 @@ fn mask(width: usize) -> u64 {
 fn sign_extend_bits(value: u64, width: usize) -> u64 {
     let shift = 64 - 8 * width;
     (((value << shift) as i64) >> shift) as u64
+}
+
+fn is_segment(register: Register) -> bool {
+    matches!(
+        register,
+        Register::CS | Register::DS | Register::ES | Register::FS | Register::GS | Register::SS
+    )
 }
 
 fn flags_with(previous: u64, defined: u64, result: u64) -> u64 {
@@ -3522,5 +3704,110 @@ mod tests {
             (s.regs[0], s.regs[2]),
             (0xaaaa_bbbb_cccc_dddd, 0xeeee_ffff_0000_1111)
         );
+    }
+
+    // spec: EXEC-AMD64-62
+    #[test]
+    fn x87_control_and_fxsave_round_trip_mxcsr_and_xmm() {
+        let code = 0x1_1234_0000;
+        let data = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: true,
+        };
+        let mut mem = GuestAddressSpace::new(4);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(data, page, rw).unwrap();
+        // fnstcw [rcx]; fldcw [rcx+2]; fnclex; fxsave [rdx]; fninit; fxrstor [rdx]
+        mem.write(
+            code,
+            &[
+                0xd9, 0x39, 0xd9, 0x69, 0x02, 0xdb, 0xe2, 0x0f, 0xae, 0x02, 0xdb, 0xe3, 0x0f, 0xae,
+                0x0a,
+            ],
+        )
+        .unwrap();
+        let mut state = ScalarState::new(code);
+        state.regs[1] = data;
+        state.regs[2] = data + 16;
+        state.xmm[0][0] = 0x5a;
+        state.mxcsr = 0x1f80;
+        state.step(&mut mem).unwrap();
+        let mut stored = [0; 2];
+        mem.read(data, &mut stored).unwrap();
+        assert_eq!(u16::from_le_bytes(stored), 0x037f);
+        mem.write(data + 2, &0x027fu16.to_le_bytes()).unwrap();
+        state.step(&mut mem).unwrap();
+        assert_eq!(state.x87_control, 0x027f);
+        state.x87_status = 0x0001;
+        state.step(&mut mem).unwrap();
+        assert_eq!(state.x87_status, 0);
+        state.step(&mut mem).unwrap();
+        let mut image = [0; 512];
+        mem.read(data + 16, &mut image).unwrap();
+        assert_eq!(u16::from_le_bytes(image[0..2].try_into().unwrap()), 0x027f);
+        assert_eq!(image[160], 0x5a);
+        state.step(&mut mem).unwrap();
+        assert_eq!(state.x87_control, 0x037f);
+        state.xmm[0][0] = 0;
+        state.step(&mut mem).unwrap();
+        assert_eq!(state.x87_control, 0x027f);
+        assert_eq!(state.xmm[0][0], 0x5a);
+    }
+
+    // spec: EXEC-AMD64-63
+    #[test]
+    fn segment_selector_moves_zero_extend_and_keep_win64_defaults() {
+        let code = 0x1_1234_0000;
+        let data = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(code, page, rw).unwrap();
+        mem.map_zeroed(data, page, rw).unwrap();
+        mem.write(
+            code,
+            &[
+                0x8c, 0x09, // mov [rcx], cs
+                0x8c, 0xc8, // mov eax, cs
+                0x66, 0x8c, 0xd8, // mov ax, ds
+                0x8e, 0xd8, // mov ds, ax
+            ],
+        )
+        .unwrap();
+        mem.protect(
+            code,
+            page,
+            Permissions {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        )
+        .unwrap();
+        let mut state = ScalarState::new(code);
+        assert_eq!(
+            (state.cs, state.ds, state.es, state.fs, state.gs, state.ss),
+            (0x33, 0x2b, 0x2b, 0x53, 0x2b, 0x2b)
+        );
+        state.regs[1] = data;
+        state.regs[0] = 0xffff_ffff_ffff_ffff;
+        state.step(&mut mem).unwrap();
+        let mut stored = [0; 2];
+        mem.read(data, &mut stored).unwrap();
+        assert_eq!(u16::from_le_bytes(stored), 0x33);
+        state.step(&mut mem).unwrap();
+        assert_eq!(state.regs[0], 0x33);
+        state.step(&mut mem).unwrap();
+        assert_eq!(state.regs[0] & 0xffff, 0x2b);
+        state.regs[0] = 0x53;
+        state.step(&mut mem).unwrap();
+        assert_eq!(state.ds, 0x53);
     }
 }

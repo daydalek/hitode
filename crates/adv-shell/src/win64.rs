@@ -1,6 +1,9 @@
-//! The CLI boundary for a freestanding AMD64 console image, before Wine setup.
+//! The CLI boundary for an AMD64 image: a Wine64 session when `--wine` names a
+//! Win64 distribution, otherwise the freestanding console.
 use super::Options;
-use adv_runtime::win64::{Amd64Source, ConsoleResult, ConsoleStop, console_failure_reason};
+use adv_runtime::win64::{
+    Amd64Source, ConsoleResult, ConsoleStop, console_failure_reason, dist_ready, run_wine,
+};
 use std::{
     fs::{File, Metadata, OpenOptions},
     io::{self, Seek, Write},
@@ -53,6 +56,23 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
             .write(&report_without_exit(options.win64_jit_requested, "running"))
             .map_err(|e| e.to_string())?;
     }
+    if options.wine.is_some() {
+        let result = run_wine_session(options, path);
+        if let Some(report) = &mut report {
+            match &result {
+                Ok(outcome) => report.write(&wine_report(outcome)),
+                Err(error) => report.write(&report_without_exit(
+                    options.win64_jit_requested,
+                    console_failure_reason(error),
+                )),
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        return match result.map_err(|error| error.to_string()) {
+            Ok(outcome) => Ok(Some(outcome.exit as u8)),
+            Err(error) => Err(error),
+        };
+    }
     let result = run_console(options, source, path.parent());
     if let Some(report) = &mut report {
         match &result {
@@ -75,6 +95,41 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
         ConsoleStop::TimeLimit => Err("AMD64 guest reached the time limit".into()),
         ConsoleStop::InstructionLimit => Err("AMD64 guest reached the instruction limit".into()),
     }
+}
+
+fn wine_report(outcome: &adv_runtime::win64::WineOutcome) -> String {
+    format!(
+        concat!(
+            "{{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
+            "\"personality\":\"wine64\",\"stop_reason\":\"guest_exit\",",
+            "\"guest_exit_code\":{},\"instructions\":{},\"presented\":{}}}\n"
+        ),
+        outcome.exit, outcome.instructions, outcome.presented
+    )
+}
+
+fn run_wine_session(options: &Options, exe: &Path) -> io::Result<adv_runtime::win64::WineOutcome> {
+    let dist = options
+        .wine
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--wine DIST is required"))?;
+    if !dist_ready(dist) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "AMD64 Wine start needs a Wine64 distribution with PE modules and Unix libraries",
+        ));
+    }
+    let prefix = options
+        .wine_prefix
+        .clone()
+        .unwrap_or_else(|| options.data_dir.join("wine64-prefix"));
+    let limit = options
+        .seconds
+        .map(Duration::try_from_secs_f64)
+        .transpose()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?
+        .unwrap_or(Duration::from_secs(30));
+    run_wine(exe, dist, &prefix, limit)
 }
 
 fn completed_report(
@@ -193,6 +248,45 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn wine64_options_are_accepted_for_an_amd64_cli_start() {
+        let options = Options::parse_args(
+            [
+                "fixture.exe",
+                "--wine",
+                "wine64-dist",
+                "--headless",
+                "--seconds",
+                "3",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(options.wine.is_some());
+        assert!(options.win64_unsupported_option.is_none());
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn missing_wine64_distribution_fails_the_amd64_cli_start() {
+        assert!(!dist_ready(Path::new("wine64-missing-dist")));
+        let options = Options::parse_args(
+            ["fixture.exe", "--wine", "wine64-missing-dist", "--headless"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        let error = run_wine_session(&options, Path::new("fixture.exe")).unwrap_err();
+        assert!(
+            error.to_string().contains("Wine64 distribution"),
+            "missing dist must fail the start: {error}"
+        );
+    }
 
     // spec: EXEC-AMD64-26
     #[test]

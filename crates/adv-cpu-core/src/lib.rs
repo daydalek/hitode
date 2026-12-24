@@ -20,11 +20,14 @@ pub mod engine;
 pub mod execution_abi;
 #[doc(hidden)]
 pub mod fault_recipe;
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios"
+#[cfg(all(
+    target_arch = "aarch64",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
 ))]
 pub mod fault_recovery;
 #[doc(hidden)]

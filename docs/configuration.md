@@ -152,6 +152,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_TIER1_CENSUS` | Diagnostic | Off; census of x87 exact-path forms |
 | `ADV_VERIFY_FRAMES` | Diagnostic | Off; `1` executes full D3D9 and D3D11 frames and asynchronously compares pixels outside computed damage with the previous readback |
 | `ADV_WINE_DIST` | Build / Fixture | The Wine installation bundled with the player; required for playable builds; `tools/macos/package_launcher.py` downloads the pinned build when unset. Unset: Wine integration tests skip and pass; set: it must be complete |
+| `ADV_WINE64_DIST` | Fixture | Wine64 installation with `lib/wine/x86_64-windows`, `lib/wine/x86_64-unix` and `bin/wineserver`. Unset: Wine64 session tests skip and are not a pass; set: it must be complete |
 | `ADV_WINE_PROBES` | Fixture | Set by device runners to probes the host built; elsewhere tests build them |
 | `HITODE_ANDROID_ASSET_DIR` | Build | Set by Gradle to the variant's generated assets directory. Unset outside Android packaging |
 | `HITODE_ANDROID_ID_SUFFIX` | Build | Unset: application ID `org.hitode.launcher`; set by `package_launcher.py --side-by-side` |
@@ -184,7 +185,7 @@ host clock. Builds without it omit these hooks.
 | Option | Kind | Default |
 |---|---|---|
 | `--exe` | Feature | Required; also accepted as a positional argument |
-| `--wine` | Feature | Required: the Wine userland installation the game runs on |
+| `--wine` | Feature | Required: the Wine userland installation the game runs on. An AMD64 image starts a Wine64 session when this distribution contains x86_64 PE modules and Unix libraries |
 | `--wine-prefix` | Host path override | One prefix shared by every game, beside the data folder |
 | `--backend` | Diagnostic | `jit` (Tier 0 with the a64 translator); `interpreter` optional. AMD64 headless native execution requires explicit `jit` on supported AArch64 hosts. |
 | `--no-time-skip` | Diagnostic | Absent: startup clock polling and Ctrl time skip allowed when their conditions hold |

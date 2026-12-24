@@ -1,0 +1,1514 @@
+//! Win64 NT syscall and Wine unix-call dispatch for the Wine64 session.
+//!
+//! Wine PE ntdll leaves the guest through `__wine_syscall_dispatcher` and
+//! `__wine_unix_call_dispatcher`. This module serves those calls: memory,
+//! files, sections, registry, threads, `NtContinue`, and the server protocol.
+
+use super::syscalls64::SYSCALLS;
+use super::wine_server::Client;
+use adv_cpu::amd64::{GuestAddressSpace, Permissions, ScalarState};
+use adv_nt::protocol::FIXED_SIZE;
+use adv_pe::Pe64Image;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+const STATUS_SUCCESS: u32 = 0;
+const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
+const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+const STATUS_NO_MORE_ENTRIES: u32 = 0x8000_001a;
+const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
+const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
+const STATUS_PREDEFINED_HANDLE: u32 = 0x4000_0016;
+const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
+const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
+const STATUS_DLL_NOT_FOUND: u32 = 0xc000_0135;
+const STATUS_INVALID_INFO_CLASS: u32 = 0xc000_0003;
+const MEMORY_BASIC_INFORMATION: u32 = 0;
+const MEMORY_WINE_UNIX_FUNCS: u32 = 1000;
+const MEMORY_WINE_UNIX_WOW64_FUNCS: u32 = 1001;
+const NTDLL_UNIXLIB: u64 = 1;
+const PAGE: u64 = 4096;
+const SEC_IMAGE: u32 = 0x0100_0000;
+
+const RCX: usize = 1;
+const RDX: usize = 2;
+const RSP: usize = 4;
+const R8: usize = 8;
+const R9: usize = 9;
+
+pub enum SyscallEffect {
+    Continue,
+    Status(u32),
+    Exit(u32),
+}
+
+pub struct Nt {
+    pub next_alloc: u64,
+    pub peb: u64,
+    pub teb: u64,
+    pub image_path: String,
+    files: HashMap<u64, File>,
+    file_names: HashMap<u64, String>,
+    sections: HashMap<u64, Section>,
+    keys: HashSet<u64>,
+    pub mapped_images: Vec<u64>,
+    mapped_names: HashMap<u64, String>,
+    unix_funcs: HashMap<String, u64>,
+    next_handle: u64,
+    prefix: PathBuf,
+    dist_windows: PathBuf,
+    nls_dir: PathBuf,
+    pub missing: Vec<String>,
+}
+
+struct Section {
+    bytes: Vec<u8>,
+    image: bool,
+    name: String,
+}
+
+impl Nt {
+    pub fn new(prefix: PathBuf, dist_windows: PathBuf) -> Self {
+        let nls_dir = dist_windows
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(|dist| dist.join("share/wine/nls"))
+            .unwrap_or_else(|| dist_windows.join("nls"));
+        Self {
+            next_alloc: 0x0000_0001_0000_0000,
+            peb: 0,
+            teb: 0,
+            image_path: r"\??\C:\windows\system32\app.exe".to_string(),
+            files: HashMap::new(),
+            file_names: HashMap::new(),
+            sections: HashMap::new(),
+            keys: HashSet::new(),
+            mapped_images: Vec::new(),
+            mapped_names: HashMap::new(),
+            unix_funcs: HashMap::new(),
+            next_handle: 0x100,
+            prefix,
+            dist_windows,
+            nls_dir,
+            missing: Vec::new(),
+        }
+    }
+
+    pub fn syscall(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        state: &mut ScalarState,
+        client: Option<&mut Client>,
+    ) -> Result<SyscallEffect, String> {
+        let number = state.regs[0] as usize;
+        let Some(&(name, _)) = SYSCALLS.get(number) else {
+            self.missing.push(format!("syscall {number}"));
+            return Ok(SyscallEffect::Status(STATUS_NOT_IMPLEMENTED));
+        };
+        let args = match syscall_args(memory, state) {
+            Ok(args) => args,
+            Err(_) => return Ok(SyscallEffect::Status(STATUS_ACCESS_VIOLATION)),
+        };
+        let effect = match name {
+            "NtAllocateVirtualMemory" => SyscallEffect::Status(self.allocate(memory, &args)?),
+            "NtFreeVirtualMemory" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtProtectVirtualMemory" => SyscallEffect::Status(self.protect(memory, &args)?),
+            "NtQueryVirtualMemory" => SyscallEffect::Status(self.query_virtual(memory, &args)?),
+            "NtContinue" | "NtContinueEx" => {
+                restore_context(memory, state, args[0])?;
+                SyscallEffect::Continue
+            }
+            "NtTerminateProcess" | "NtTerminateThread" => SyscallEffect::Exit(args[1] as u32),
+            "NtClose" => {
+                self.files.remove(&args[0]);
+                self.file_names.remove(&args[0]);
+                self.sections.remove(&args[0]);
+                if self.keys.remove(&args[0])
+                    && let Some(client) = client
+                {
+                    let _ = client.close_handle(args[0] as u32);
+                }
+                SyscallEffect::Status(STATUS_SUCCESS)
+            }
+            "NtCreateFile" => SyscallEffect::Status(self.create_file(memory, &args, true)?),
+            "NtOpenFile" => SyscallEffect::Status(self.create_file(memory, &args, false)?),
+            "NtReadFile" => SyscallEffect::Status(self.read_file(memory, &args)?),
+            "NtWriteFile" => SyscallEffect::Status(self.write_file(memory, &args)?),
+            "NtQueryInformationFile" => SyscallEffect::Status(self.query_file(memory, &args)?),
+            "NtQueryVolumeInformationFile" => {
+                SyscallEffect::Status(self.query_volume(memory, &args)?)
+            }
+            "NtQueryAttributesFile" | "NtQueryFullAttributesFile" => {
+                SyscallEffect::Status(self.query_attributes(memory, &args)?)
+            }
+            "NtQueryInformationProcess" => {
+                SyscallEffect::Status(self.query_process(memory, &args)?)
+            }
+            "NtQueryInformationThread" | "NtSetInformationThread" => {
+                let _ = self.teb;
+                SyscallEffect::Status(STATUS_SUCCESS)
+            }
+            "NtQuerySystemInformation" => SyscallEffect::Status(self.query_system(memory, &args)?),
+            "NtQuerySystemTime" => SyscallEffect::Status(self.query_time(memory, args[0])?),
+            "NtQueryPerformanceCounter" => {
+                SyscallEffect::Status(self.query_counter(memory, &args)?)
+            }
+            "NtDelayExecution" | "NtYieldExecution" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtCreateEvent" | "NtOpenEvent" | "NtCreateKeyedEvent" | "NtCreateDirectoryObject" => {
+                SyscallEffect::Status(self.dummy_handle(memory, args[0])?)
+            }
+            "NtOpenDirectoryObject" | "NtOpenSection" | "NtQueryDirectoryObject" => {
+                if args[0] != 0 {
+                    let _ = write_u64(memory, args[0], 0);
+                }
+                SyscallEffect::Status(STATUS_OBJECT_NAME_NOT_FOUND)
+            }
+            "NtSetEvent" | "NtResetEvent" | "NtClearEvent" | "NtPulseEvent" => {
+                SyscallEffect::Status(STATUS_SUCCESS)
+            }
+            "NtWaitForSingleObject"
+            | "NtWaitForMultipleObjects"
+            | "NtWaitForKeyedEvent"
+            | "NtReleaseKeyedEvent" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtCreateMutant" | "NtReleaseMutant" | "NtOpenMutant" => {
+                SyscallEffect::Status(STATUS_SUCCESS)
+            }
+            "NtQueryDefaultLocale" | "NtQueryDefaultUILanguage" | "NtQueryInstallUILanguage" => {
+                SyscallEffect::Status(self.query_locale(memory, &args, name)?)
+            }
+            "NtOpenKey" | "NtOpenKeyEx" => {
+                SyscallEffect::Status(self.open_key(memory, &args, client)?)
+            }
+            "NtCreateKey" => SyscallEffect::Status(self.create_key(memory, &args, client)?),
+            "NtQueryValueKey" => SyscallEffect::Status(self.query_value(memory, &args, client)?),
+            "NtEnumerateKey" | "NtEnumerateValueKey" | "NtQueryKey" => {
+                SyscallEffect::Status(STATUS_OBJECT_NAME_NOT_FOUND)
+            }
+            "NtCreateSection" => SyscallEffect::Status(self.create_section(memory, &args)?),
+            "NtMapViewOfSection" | "NtMapViewOfSectionEx" => {
+                SyscallEffect::Status(self.map_view(memory, &args)?)
+            }
+            "NtUnmapViewOfSection" | "NtUnmapViewOfSectionEx" => {
+                SyscallEffect::Status(STATUS_SUCCESS)
+            }
+            "NtQuerySection" => SyscallEffect::Status(self.query_section(memory, &args)?),
+            "NtDuplicateObject" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtRaiseHardError" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtQueryInformationToken"
+            | "NtOpenProcessToken"
+            | "NtOpenThreadToken"
+            | "NtOpenProcessTokenEx"
+            | "NtOpenThreadTokenEx" => {
+                SyscallEffect::Status(self.dummy_handle(memory, args[0].max(args[1]))?)
+            }
+            "NtSetInformationProcess" | "NtFlushInstructionCache" | "NtTestAlert" => {
+                SyscallEffect::Status(STATUS_SUCCESS)
+            }
+            "NtGetContextThread" | "NtSetContextThread" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtInitializeNlsFiles" => SyscallEffect::Status(self.init_nls(memory, &args)?),
+            "NtGetNlsSectionPtr" => SyscallEffect::Status(self.nls_section(memory, &args)?),
+            "NtFsControlFile" => SyscallEffect::Status(STATUS_NOT_IMPLEMENTED),
+            "NtCreateThreadEx" => SyscallEffect::Status(STATUS_NOT_IMPLEMENTED),
+            "NtGetNextThread" => SyscallEffect::Status(STATUS_NO_MORE_ENTRIES),
+            _ => {
+                self.missing.push(name.to_string());
+                SyscallEffect::Status(STATUS_NOT_IMPLEMENTED)
+            }
+        };
+        Ok(effect)
+    }
+
+    pub fn note_unix(&mut self, name: &str, funcs: u64) {
+        self.unix_funcs
+            .insert(name.trim_end_matches(".so").to_ascii_lowercase(), funcs);
+    }
+
+    pub fn note_image(&mut self, base: u64, name: &str) {
+        if !self.mapped_images.contains(&base) {
+            self.mapped_images.push(base);
+        }
+        self.mapped_names.insert(base, name.to_string());
+    }
+
+    pub fn unix_call(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        state: &ScalarState,
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        let handle = state.regs[RCX];
+        let code = state.regs[RDX] as u32;
+        let args = state.regs[R8];
+        if handle != 0 && handle != NTDLL_UNIXLIB && !self.is_ntdll_unix(handle) {
+            return Ok(self.module_unix_call(handle, code));
+        }
+        match code {
+            0 => self.load_so_dll(memory, args),
+            1 => Ok(STATUS_SUCCESS),
+            2 => debug_write(memory, args),
+            3 => server_call(memory, args, client),
+            4 => fd_to_handle(memory, args),
+            5 => handle_to_fd(memory, args),
+            6 => Ok(1),
+            7 => system_time(memory, args),
+            _ => {
+                self.missing.push(format!("unix call {code}"));
+                Ok(STATUS_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn is_ntdll_unix(&self, handle: u64) -> bool {
+        self.unix_funcs.get("ntdll").copied() == Some(handle)
+    }
+
+    fn module_unix_call(&mut self, handle: u64, code: u32) -> u32 {
+        // win32u's only Unix entry registers its syscall table. Drawing stays
+        // on the shared fronts, so a successful init is enough for DllMain.
+        if self.unix_funcs.get("win32u").copied() == Some(handle) && code == 0 {
+            return STATUS_SUCCESS;
+        }
+        if self.unix_funcs.values().any(|&funcs| funcs == handle) {
+            return STATUS_SUCCESS;
+        }
+        self.missing
+            .push(format!("unixlib {handle:#x} call {code}"));
+        STATUS_NOT_IMPLEMENTED
+    }
+
+    fn load_so_dll(&mut self, memory: &mut GuestAddressSpace, args: u64) -> Result<u32, String> {
+        let name = unicode_string(memory, args)?;
+        let stem = dll_stem(&name);
+        let module = read_u64(memory, args + 16).unwrap_or(0);
+        let Some(&funcs) = self.unix_funcs.get(&stem) else {
+            return Ok(STATUS_DLL_NOT_FOUND);
+        };
+        if module != 0 {
+            write_u64(memory, module, funcs)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn allocate(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u32, String> {
+        let base_ptr = args[1];
+        let size_ptr = args[3];
+        let mut size = read_u64(memory, size_ptr)?;
+        if size == 0 {
+            size = PAGE;
+        }
+        size = size.div_ceil(PAGE) * PAGE;
+        let mut base = read_u64(memory, base_ptr)?;
+        if base == 0 {
+            base = self.next_alloc;
+            self.next_alloc += size;
+        }
+        base &= !(PAGE - 1);
+        if memory.page_permissions(base).is_none() {
+            memory
+                .map_zeroed(
+                    base,
+                    size,
+                    Permissions {
+                        read: true,
+                        write: true,
+                        execute: args[5] & 0xf0 != 0,
+                    },
+                )
+                .map_err(|error| format!("NtAllocateVirtualMemory: {error:?}"))?;
+        }
+        write_u64(memory, base_ptr, base)?;
+        write_u64(memory, size_ptr, size)?;
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn protect(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u32, String> {
+        let base = read_u64(memory, args[1])? & !(PAGE - 1);
+        let size = read_u64(memory, args[2])?.div_ceil(PAGE) * PAGE;
+        let prot = args[3] as u32;
+        if memory.page_permissions(base).is_some() {
+            memory
+                .protect(
+                    base,
+                    size.max(PAGE),
+                    Permissions {
+                        read: true,
+                        write: prot & 0xcc != 0 || prot & 0x04 != 0,
+                        execute: prot & 0xf0 != 0,
+                    },
+                )
+                .map_err(|error| format!("NtProtectVirtualMemory: {error:?}"))?;
+        }
+        if args[4] != 0 {
+            write_u32(memory, args[4], 0x04)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn query_virtual(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let class = args[2] as u32;
+        let info = args[3];
+        if class == MEMORY_WINE_UNIX_WOW64_FUNCS {
+            return Ok(STATUS_DLL_NOT_FOUND);
+        }
+        if class == MEMORY_WINE_UNIX_FUNCS {
+            if args[4] != 8 {
+                return Ok(STATUS_INFO_LENGTH_MISMATCH);
+            }
+            let module = args[1];
+            let Some(name) = self.mapped_names.get(&module).cloned() else {
+                return Ok(STATUS_DLL_NOT_FOUND);
+            };
+            let Some(&funcs) = self.unix_funcs.get(&dll_stem(&name)) else {
+                return Ok(STATUS_DLL_NOT_FOUND);
+            };
+            if info != 0 {
+                write_u64(memory, info, funcs)?;
+            }
+            if args[5] != 0 {
+                write_u64(memory, args[5], 8)?;
+            }
+            return Ok(STATUS_SUCCESS);
+        }
+        if class != MEMORY_BASIC_INFORMATION {
+            return Ok(STATUS_INVALID_INFO_CLASS);
+        }
+        let page = args[1] & !(PAGE - 1);
+        if memory.page_permissions(page).is_none() {
+            if info != 0 {
+                write_u64(memory, info, page)?;
+                write_u64(memory, info + 8, 0)?;
+                write_u32(memory, info + 16, 0)?;
+                write_u64(memory, info + 24, PAGE)?;
+                write_u32(memory, info + 32, 0x10000)?;
+                write_u32(memory, info + 36, 0)?;
+                write_u32(memory, info + 40, 0)?;
+            }
+            if args[5] != 0 {
+                write_u64(memory, args[5], 48)?;
+            }
+            return Ok(STATUS_SUCCESS);
+        }
+        let mut allocation = page;
+        while allocation >= PAGE && memory.page_permissions(allocation - PAGE).is_some() {
+            allocation -= PAGE;
+        }
+        let mut end = page + PAGE;
+        while memory.page_permissions(end).is_some() {
+            end += PAGE;
+        }
+        let image = {
+            let mut mz = [0u8; 2];
+            memory.read(allocation, &mut mz).is_ok() && mz == *b"MZ"
+        };
+        if info != 0 {
+            write_u64(memory, info, page)?;
+            write_u64(memory, info + 8, allocation)?;
+            write_u32(memory, info + 16, 0x04)?;
+            write_u64(memory, info + 24, end - page)?;
+            write_u32(memory, info + 32, 0x1000)?;
+            write_u32(memory, info + 36, 0x04)?;
+            write_u32(memory, info + 40, if image { 0x100_0000 } else { 0x20000 })?;
+        }
+        if args[5] != 0 {
+            write_u64(memory, args[5], 48)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn open_key(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        let Some(client) = client else {
+            return Ok(STATUS_NOT_IMPLEMENTED);
+        };
+        let (parent, attributes, name) = object_attributes(memory, args[2])?;
+        let (error, hkey) = client
+            .open_key(parent, args[1] as u32, attributes | 0x40, &name)
+            .map_err(|error| error.to_string())?;
+        if matches!(error, STATUS_SUCCESS | STATUS_PREDEFINED_HANDLE) && hkey != 0 {
+            self.keys.insert(u64::from(hkey));
+            if args[0] != 0 {
+                write_u64(memory, args[0], u64::from(hkey))?;
+            }
+        }
+        Ok(error)
+    }
+
+    fn create_key(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        let Some(client) = client else {
+            return Ok(STATUS_NOT_IMPLEMENTED);
+        };
+        let (parent, attributes, name) = object_attributes(memory, args[2])?;
+        let mut wire = Vec::new();
+        // Wine NtCreateKey opens an existing key and ignores case.
+        for value in [parent, attributes | 0x40 | 0x80, 0, name.len() as u32] {
+            wire.extend_from_slice(&value.to_le_bytes());
+        }
+        wire.extend_from_slice(&name);
+        while wire.len() % 4 != 0 {
+            wire.push(0);
+        }
+        let class = unicode_string_bytes(memory, args[4])?;
+        let (mut error, hkey) = client
+            .create_key(args[1] as u32, args[5] as u32, &wire, &class)
+            .map_err(|error| error.to_string())?;
+        let disposition = if error == STATUS_OBJECT_NAME_EXISTS {
+            error = STATUS_SUCCESS;
+            2
+        } else {
+            1
+        };
+        if error == STATUS_SUCCESS && hkey != 0 {
+            self.keys.insert(u64::from(hkey));
+            if args[0] != 0 {
+                write_u64(memory, args[0], u64::from(hkey))?;
+            }
+            if args[6] != 0 {
+                write_u32(memory, args[6], disposition)?;
+            }
+        }
+        Ok(error)
+    }
+
+    fn query_value(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        let Some(client) = client else {
+            return Ok(STATUS_NOT_IMPLEMENTED);
+        };
+        let name = unicode_string_bytes(memory, args[1])?;
+        let class = args[2] as u32;
+        let length = args[4] as u32;
+        let (minimum, data_at) = match class {
+            2 => (12u32, 12u64),
+            3 => (8, 8),
+            _ => return Ok(STATUS_INVALID_PARAMETER),
+        };
+        let mut data = vec![0; 65536];
+        let (error, kind, total, size) = client
+            .key_value(args[0] as u32, &name, &mut data)
+            .map_err(|error| error.to_string())?;
+        if error != 0 {
+            return Ok(error);
+        }
+        let needed = minimum + total;
+        if args[5] != 0 {
+            write_u32(memory, args[5], needed)?;
+        }
+        if args[3] != 0 && length >= minimum {
+            if class == 2 {
+                write_u32(memory, args[3], 0)?;
+                write_u32(memory, args[3] + 4, kind as u32)?;
+                write_u32(memory, args[3] + 8, total)?;
+            } else {
+                write_u32(memory, args[3], kind as u32)?;
+                write_u32(memory, args[3] + 4, total)?;
+            }
+            let room = length.saturating_sub(minimum) as usize;
+            let copy = size.min(room);
+            if copy != 0 {
+                memory
+                    .write(args[3] + data_at, &data[..copy])
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+        }
+        if length < minimum {
+            Ok(STATUS_BUFFER_TOO_SMALL)
+        } else if length < needed {
+            Ok(STATUS_BUFFER_OVERFLOW)
+        } else {
+            Ok(STATUS_SUCCESS)
+        }
+    }
+
+    fn create_file(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        create_file: bool,
+    ) -> Result<u32, String> {
+        let path = object_name(memory, args[2])?;
+        let host = self.host_path(&path);
+        // Stack slots for ULONG arguments may keep unrelated high bits.
+        let disposition = if create_file { args[7] as u32 } else { 1 };
+        let write = args[1] & (0x4000_0000 | 0x0002 | 0x0004) != 0;
+        let create = create_file && matches!(disposition, 0 | 2 | 3 | 4 | 5);
+        let truncate = create_file && matches!(disposition, 0 | 4 | 5);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(write || create)
+            .create(write || create)
+            .truncate(truncate)
+            .open(&host);
+        match file {
+            Ok(file) => {
+                let handle = self.alloc_handle();
+                self.files.insert(handle, file);
+                self.file_names.insert(handle, path);
+                write_u64(memory, args[0], handle)?;
+                if args[3] != 0 {
+                    write_u64(memory, args[3], 0)?;
+                    write_u64(memory, args[3] + 8, 1)?;
+                }
+                Ok(STATUS_SUCCESS)
+            }
+            Err(_) => Ok(STATUS_OBJECT_NAME_NOT_FOUND),
+        }
+    }
+
+    fn read_file(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let Some(file) = self.files.get_mut(&args[0]) else {
+            return Ok(STATUS_INVALID_HANDLE);
+        };
+        if args[7] != 0 {
+            let offset = read_u64(memory, args[7]).unwrap_or(0);
+            let _ = file.seek(SeekFrom::Start(offset));
+        }
+        let len = args[6] as u32 as usize;
+        if len > 16 * 1024 * 1024 {
+            return Ok(STATUS_INVALID_PARAMETER);
+        }
+        let mut buf = vec![0; len];
+        let n = file.read(&mut buf).map_err(|error| error.to_string())?;
+        memory
+            .write(args[5], &buf[..n])
+            .map_err(|error| format!("{error:?}"))?;
+        if args[4] != 0 {
+            write_u64(memory, args[4], 0)?;
+            write_u64(memory, args[4] + 8, n as u64)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn write_file(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let Some(file) = self.files.get_mut(&args[0]) else {
+            return Ok(STATUS_INVALID_HANDLE);
+        };
+        let len = args[6] as u32 as usize;
+        if len > 16 * 1024 * 1024 {
+            return Ok(STATUS_INVALID_PARAMETER);
+        }
+        let mut buf = vec![0; len];
+        memory
+            .read(args[5], &mut buf)
+            .map_err(|error| format!("{error:?}"))?;
+        let n = file.write(&buf).map_err(|error| error.to_string())?;
+        if args[4] != 0 {
+            write_u64(memory, args[4], 0)?;
+            write_u64(memory, args[4] + 8, n as u64)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn query_file(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let Some(file) = self.files.get(&args[0]) else {
+            return Ok(STATUS_INVALID_HANDLE);
+        };
+        let meta = file.metadata().ok();
+        let size = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
+        let directory = meta.as_ref().map(|meta| meta.is_dir()).unwrap_or(false);
+        let info = args[2];
+        let length = args[3] as usize;
+        let class = args[4];
+        if info != 0 && length != 0 {
+            let zeros = vec![0u8; length.min(1024)];
+            memory
+                .write(info, &zeros)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        let written = match class {
+            4 => {
+                // FILE_BASIC_INFORMATION
+                if info != 0 && length >= 40 {
+                    let stamp = windows_time();
+                    write_u64(memory, info, stamp)?;
+                    write_u64(memory, info + 8, stamp)?;
+                    write_u64(memory, info + 16, stamp)?;
+                    write_u64(memory, info + 24, stamp)?;
+                    write_u32(memory, info + 32, if directory { 0x10 } else { 0x80 })?;
+                }
+                40
+            }
+            5 => {
+                if info != 0 && length >= 24 {
+                    write_u64(memory, info, size)?;
+                    write_u64(memory, info + 8, size)?;
+                    write_u32(memory, info + 16, 1)?;
+                    memory
+                        .write(info + 21, &[u8::from(directory)])
+                        .map_err(|error| format!("{error:?}"))?;
+                }
+                24
+            }
+            9 => {
+                let name = self.file_names.get(&args[0]).cloned().unwrap_or_default();
+                let units: Vec<u16> = name.encode_utf16().collect();
+                let bytes = (units.len() * 2) as u32;
+                if info != 0 && length >= 4 {
+                    write_u32(memory, info, bytes)?;
+                    let room = length.saturating_sub(4) / 2;
+                    for (index, unit) in units.iter().take(room).enumerate() {
+                        memory
+                            .write(info + 4 + (index as u64) * 2, &unit.to_le_bytes())
+                            .map_err(|error| format!("{error:?}"))?;
+                    }
+                }
+                4 + bytes as usize
+            }
+            14 => {
+                if info != 0 && length >= 8 {
+                    write_u64(memory, info, 0)?;
+                }
+                8
+            }
+            18 => {
+                // FILE_ALL_INFORMATION: basic, standard, internal, ea, access, position, mode, alignment, name
+                if info != 0 && length >= 40 {
+                    let stamp = windows_time();
+                    write_u64(memory, info, stamp)?;
+                    write_u64(memory, info + 8, stamp)?;
+                    write_u64(memory, info + 16, stamp)?;
+                    write_u64(memory, info + 24, stamp)?;
+                    write_u32(memory, info + 32, if directory { 0x10 } else { 0x80 })?;
+                }
+                if info != 0 && length >= 64 {
+                    write_u64(memory, info + 40, size)?;
+                    write_u64(memory, info + 48, size)?;
+                    write_u32(memory, info + 56, 1)?;
+                    memory
+                        .write(info + 61, &[u8::from(directory)])
+                        .map_err(|error| format!("{error:?}"))?;
+                }
+                104.min(length)
+            }
+            _ => length.min(24),
+        };
+        if args[1] != 0 {
+            write_u64(memory, args[1], 0)?;
+            write_u64(memory, args[1] + 8, written as u64)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn query_volume(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        if args[2] != 0 && args[3] >= 8 {
+            write_u32(memory, args[2], 7)?;
+            write_u32(memory, args[2] + 4, 0)?;
+        }
+        if args[1] != 0 {
+            write_u64(memory, args[1], 0)?;
+            write_u64(memory, args[1] + 8, 8)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn query_attributes(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let path = object_name(memory, args[0])?;
+        if self.host_path(&path).exists() {
+            Ok(STATUS_SUCCESS)
+        } else {
+            Ok(STATUS_OBJECT_NAME_NOT_FOUND)
+        }
+    }
+
+    fn query_process(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let class = args[1];
+        let info = args[2];
+        let length = args[3];
+        match class {
+            0 => {
+                if info != 0 {
+                    write_u64(memory, info + 8, self.peb)?;
+                    write_u64(memory, info + 16, u64::MAX)?;
+                    write_u64(memory, info + 24, 8)?;
+                    write_u64(memory, info + 32, 1)?;
+                    write_u64(memory, info + 40, 0)?;
+                }
+                if args[4] != 0 {
+                    write_u64(memory, args[4], 48)?;
+                }
+            }
+            7 | 31 => {
+                if info != 0 {
+                    write_u32(memory, info, 0)?;
+                }
+            }
+            27 => {
+                let needed = 16 + (self.image_path.encode_utf16().count() as u64 + 1) * 2;
+                if args[4] != 0 {
+                    write_u64(memory, args[4], needed)?;
+                }
+                if info != 0 && length >= needed {
+                    write_unicode(memory, info, &self.image_path)?;
+                } else if length < needed {
+                    return Ok(STATUS_INFO_LENGTH_MISMATCH);
+                }
+            }
+            37 => {
+                let host = self.host_path(&self.image_path);
+                if let Ok(bytes) = std::fs::read(host)
+                    && let Ok(pe) = Pe64Image::parse(&bytes)
+                {
+                    if info != 0 && length >= 64 {
+                        let image = section_image_info(&bytes, &pe);
+                        memory
+                            .write(info, &image)
+                            .map_err(|error| format!("{error:?}"))?;
+                    }
+                    if args[4] != 0 {
+                        write_u64(memory, args[4], 64)?;
+                    }
+                }
+            }
+            _ => {
+                if info != 0 && length != 0 {
+                    let zeros = vec![0u8; length.min(256) as usize];
+                    memory
+                        .write(info, &zeros)
+                        .map_err(|error| format!("{error:?}"))?;
+                }
+            }
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn query_system(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        if args[0] == 0 && args[1] != 0 {
+            write_u32(memory, args[1], 0)?;
+            write_u32(memory, args[1] + 8, PAGE as u32)?;
+            write_u32(memory, args[1] + 12, 0x10000)?;
+            write_u64(memory, args[1] + 16, 0x10000)?;
+            write_u64(memory, args[1] + 24, 0x7fff_ffff_0000)?;
+            write_u64(memory, args[1] + 32, 1)?;
+            memory
+                .write(args[1] + 40, &[1])
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        if args[3] != 0 {
+            write_u32(memory, args[3], 64)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn query_time(&mut self, memory: &mut GuestAddressSpace, out: u64) -> Result<u32, String> {
+        if out != 0 {
+            write_u64(memory, out, windows_time())?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn query_counter(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        if args[0] != 0 {
+            write_u64(memory, args[0], now)?;
+        }
+        if args[1] != 0 {
+            write_u64(memory, args[1], 1_000_000_000)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn query_locale(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        name: &str,
+    ) -> Result<u32, String> {
+        let out = if name == "NtQueryDefaultLocale" {
+            args[1]
+        } else {
+            args[0]
+        };
+        if out != 0 {
+            if name == "NtQueryDefaultLocale" {
+                write_u32(memory, out, 0x0409)?;
+            } else {
+                memory
+                    .write(out, &0x0409u16.to_le_bytes())
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn create_section(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let file_handle = args[6];
+        let attributes = args[5] as u32;
+        let mut bytes = Vec::new();
+        if file_handle != 0 {
+            let Some(file) = self.files.get_mut(&file_handle) else {
+                return Ok(STATUS_INVALID_HANDLE);
+            };
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| error.to_string())?;
+            file.read_to_end(&mut bytes)
+                .map_err(|error| error.to_string())?;
+        }
+        let handle = self.alloc_handle();
+        let name = self
+            .file_names
+            .get(&file_handle)
+            .cloned()
+            .unwrap_or_default();
+        self.sections.insert(
+            handle,
+            Section {
+                bytes,
+                image: attributes & SEC_IMAGE != 0,
+                name,
+            },
+        );
+        write_u64(memory, args[0], handle)?;
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn map_view(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u32, String> {
+        let Some(section) = self.sections.get(&args[0]) else {
+            return Ok(STATUS_INVALID_HANDLE);
+        };
+        let bytes = section.bytes.clone();
+        let image = section.image;
+        let section_name = section.name.clone();
+        let base_ptr = args[2];
+        let size_ptr = args[6];
+        let mut size = if size_ptr != 0 {
+            read_u64(memory, size_ptr)?
+        } else {
+            0
+        };
+        if image && let Ok(pe) = Pe64Image::parse(&bytes) {
+            size = u64::from(pe.mapped_size());
+            let mut base = if base_ptr != 0 {
+                read_u64(memory, base_ptr)?
+            } else {
+                0
+            };
+            if base == 0 {
+                base = pe.headers().image_base;
+                if memory.page_permissions(base).is_some() && !same_mapped_image(memory, base, &pe)
+                {
+                    base = self.next_alloc;
+                    self.next_alloc += size.div_ceil(PAGE) * PAGE;
+                }
+            }
+            // A second view of an already mapped image must keep snapped imports.
+            if memory.page_permissions(base).is_none() {
+                map_pe_bytes(memory, &pe, base, &bytes)?;
+                if base != pe.headers().image_base {
+                    for fixup in pe
+                        .relocations_for(base)
+                        .map_err(|error| error.to_string())?
+                    {
+                        write_u64(memory, base + u64::from(fixup.rva), fixup.value)?;
+                    }
+                }
+                if !self.mapped_images.contains(&base) {
+                    self.mapped_images.push(base);
+                }
+                if !section_name.is_empty() {
+                    self.mapped_names.insert(base, section_name.clone());
+                }
+            }
+            if base_ptr != 0 {
+                write_u64(memory, base_ptr, base)?;
+            }
+            if size_ptr != 0 {
+                write_u64(memory, size_ptr, size)?;
+            }
+            return Ok(STATUS_SUCCESS);
+        }
+        if size == 0 {
+            size = (bytes.len() as u64).max(PAGE);
+        }
+        size = size.div_ceil(PAGE) * PAGE;
+        let mut base = if base_ptr != 0 {
+            read_u64(memory, base_ptr)?
+        } else {
+            0
+        };
+        if base == 0 {
+            base = self.next_alloc;
+            self.next_alloc += size;
+        }
+        if memory.page_permissions(base).is_none() {
+            memory
+                .map_zeroed(
+                    base,
+                    size,
+                    Permissions {
+                        read: true,
+                        write: true,
+                        execute: false,
+                    },
+                )
+                .map_err(|error| format!("NtMapViewOfSection: {error:?}"))?;
+        }
+        if !bytes.is_empty() {
+            let n = bytes.len().min(size as usize);
+            memory
+                .write(base, &bytes[..n])
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        if base_ptr != 0 {
+            write_u64(memory, base_ptr, base)?;
+        }
+        if size_ptr != 0 {
+            write_u64(memory, size_ptr, size)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn query_section(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let Some(section) = self.sections.get(&args[0]) else {
+            return Ok(STATUS_INVALID_HANDLE);
+        };
+        if args[1] == 1
+            && args[2] != 0
+            && let Ok(pe) = Pe64Image::parse(&section.bytes)
+        {
+            let image = section_image_info(&section.bytes, &pe);
+            memory
+                .write(args[2], &image)
+                .map_err(|error| format!("{error:?}"))?;
+            if args[4] != 0 {
+                write_u64(memory, args[4], image.len() as u64)?;
+            }
+        }
+        let _ = STATUS_INFO_LENGTH_MISMATCH;
+        let _ = STATUS_INVALID_PARAMETER;
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn dummy_handle(&mut self, memory: &mut GuestAddressSpace, out: u64) -> Result<u32, String> {
+        let handle = self.alloc_handle();
+        if out != 0 {
+            write_u64(memory, out, handle)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn alloc_handle(&mut self) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle += 4;
+        handle
+    }
+
+    fn init_nls(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u32, String> {
+        let Ok(bytes) = std::fs::read(self.nls_dir.join("locale.nls")) else {
+            return Ok(STATUS_OBJECT_NAME_NOT_FOUND);
+        };
+        let base = self.map_bytes(memory, &bytes)?;
+        if args[0] != 0 {
+            write_u64(memory, args[0], base)?;
+        }
+        if args[1] != 0 {
+            write_u32(memory, args[1], 0x0409)?;
+        }
+        if args[2] != 0 {
+            write_u64(memory, args[2], bytes.len() as u64)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn nls_section(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let name = match args[0] as u32 {
+            9 => "sortdefault.nls".to_string(),
+            10 => "l_intl.nls".to_string(),
+            11 => format!("c_{:03}.nls", args[1] as u32),
+            12 => match args[1] as u32 {
+                1 => "normnfc.nls".to_string(),
+                2 => "normnfd.nls".to_string(),
+                5 => "normnfkc.nls".to_string(),
+                6 => "normnfkd.nls".to_string(),
+                13 => "normidna.nls".to_string(),
+                _ => return Ok(STATUS_OBJECT_NAME_NOT_FOUND),
+            },
+            _ => return Ok(STATUS_INVALID_PARAMETER),
+        };
+        let path = self.nls_dir.join(&name);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(STATUS_OBJECT_NAME_NOT_FOUND);
+        };
+        let base = self.map_bytes(memory, &bytes)?;
+        if args[3] != 0 {
+            write_u64(memory, args[3], base)?;
+        }
+        if args[4] != 0 {
+            write_u64(memory, args[4], bytes.len() as u64)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn map_bytes(&mut self, memory: &mut GuestAddressSpace, bytes: &[u8]) -> Result<u64, String> {
+        let size = (bytes.len() as u64).div_ceil(PAGE) * PAGE;
+        let base = self.next_alloc;
+        self.next_alloc += size.max(PAGE);
+        memory
+            .map_zeroed(
+                base,
+                size.max(PAGE),
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .map_err(|error| format!("map nls: {error:?}"))?;
+        if !bytes.is_empty() {
+            memory
+                .write(base, bytes)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        Ok(base)
+    }
+
+    fn host_path(&self, guest: &str) -> PathBuf {
+        let lower = guest.replace('/', "\\").to_ascii_lowercase();
+        let trimmed = lower
+            .trim_start_matches("\\??\\")
+            .trim_start_matches("\\\\?\\");
+        if let Some(rest) = trimmed.strip_prefix("c:\\windows\\system32\\") {
+            let dist = self.dist_windows.join(rest);
+            if dist.exists() {
+                return dist;
+            }
+            return self.prefix.join("drive_c/windows/system32").join(rest);
+        }
+        if let Some(rest) = trimmed.strip_prefix("c:\\windows\\syswow64\\") {
+            return self.dist_windows.join(rest);
+        }
+        if let Some(rest) = trimmed.strip_prefix("c:\\") {
+            return self.prefix.join("drive_c").join(rest.replace('\\', "/"));
+        }
+        if let Some(name) = Path::new(trimmed).file_name() {
+            let dist = self.dist_windows.join(name);
+            if dist.exists() {
+                return dist;
+            }
+        }
+        self.prefix.join(trimmed.replace('\\', "/"))
+    }
+}
+
+fn section_image_info(bytes: &[u8], pe: &Pe64Image<'_>) -> [u8; 64] {
+    let headers = pe.headers();
+    let mut info = [0u8; 64];
+    let transfer = headers.image_base + u64::from(headers.entry_rva);
+    info[0..8].copy_from_slice(&transfer.to_le_bytes());
+    info[0x10..0x18].copy_from_slice(&headers.stack_reserve.to_le_bytes());
+    info[0x18..0x20].copy_from_slice(&headers.stack_commit.to_le_bytes());
+    info[0x20..0x24].copy_from_slice(&u32::from(headers.subsystem).to_le_bytes());
+    let opt = headers.nt_headers as usize + 24;
+    let major_os = read_opt_u16(bytes, opt + 40);
+    let minor_os = read_opt_u16(bytes, opt + 42);
+    let major_sub = read_opt_u16(bytes, opt + 48);
+    let minor_sub = read_opt_u16(bytes, opt + 50);
+    let checksum = read_opt_u32(bytes, opt + 64);
+    info[0x24..0x26].copy_from_slice(&minor_sub.to_le_bytes());
+    info[0x26..0x28].copy_from_slice(&major_sub.to_le_bytes());
+    info[0x28..0x2a].copy_from_slice(&major_os.to_le_bytes());
+    info[0x2a..0x2c].copy_from_slice(&minor_os.to_le_bytes());
+    info[0x2c..0x2e].copy_from_slice(&headers.characteristics.to_le_bytes());
+    info[0x2e..0x30].copy_from_slice(&headers.dll_characteristics.to_le_bytes());
+    info[0x30..0x32].copy_from_slice(&0x8664u16.to_le_bytes());
+    info[0x32] = 1;
+    info[0x38..0x3c].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    info[0x3c..0x40].copy_from_slice(&checksum.to_le_bytes());
+    info
+}
+
+fn read_opt_u16(bytes: &[u8], offset: usize) -> u16 {
+    bytes
+        .get(offset..offset + 2)
+        .and_then(|slice| slice.try_into().ok())
+        .map(u16::from_le_bytes)
+        .unwrap_or(0)
+}
+
+fn read_opt_u32(bytes: &[u8], offset: usize) -> u32 {
+    bytes
+        .get(offset..offset + 4)
+        .and_then(|slice| slice.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0)
+}
+
+pub fn map_pe_bytes(
+    memory: &mut GuestAddressSpace,
+    image: &Pe64Image<'_>,
+    base: u64,
+    _file: &[u8],
+) -> Result<(), String> {
+    for region in image.regions() {
+        let address = base + u64::from(region.rva);
+        let size = u64::from(region.virtual_size).div_ceil(PAGE) * PAGE;
+        if size == 0 {
+            continue;
+        }
+        if memory.page_permissions(address).is_none() {
+            memory
+                .map_zeroed(
+                    address,
+                    size,
+                    Permissions {
+                        read: true,
+                        write: true,
+                        execute: true,
+                    },
+                )
+                .map_err(|error| format!("map PE: {error:?}"))?;
+        }
+        if !region.data.is_empty() {
+            memory
+                .write(address, region.data)
+                .map_err(|error| format!("map PE: {error:?}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn syscall_args(memory: &GuestAddressSpace, state: &ScalarState) -> Result<[u64; 8], String> {
+    let mut args = [0u64; 8];
+    args[0] = state.regs[RCX];
+    args[1] = state.regs[RDX];
+    args[2] = state.regs[R8];
+    args[3] = state.regs[R9];
+    for (index, slot) in args.iter_mut().enumerate().skip(4) {
+        *slot = read_u64(memory, state.regs[RSP] + 0x28 + (index as u64 - 4) * 8).unwrap_or(0);
+    }
+    Ok(args)
+}
+
+fn restore_context(
+    memory: &GuestAddressSpace,
+    state: &mut ScalarState,
+    context: u64,
+) -> Result<(), String> {
+    state.regs[0] = read_u64(memory, context + 0x78)?;
+    state.regs[RCX] = read_u64(memory, context + 0x80)?;
+    state.regs[RDX] = read_u64(memory, context + 0x88)?;
+    state.regs[3] = read_u64(memory, context + 0x90)?;
+    state.regs[RSP] = read_u64(memory, context + 0x98)?;
+    state.regs[5] = read_u64(memory, context + 0xa0)?;
+    state.regs[6] = read_u64(memory, context + 0xa8)?;
+    state.regs[7] = read_u64(memory, context + 0xb0)?;
+    for index in 0..8 {
+        state.regs[8 + index] = read_u64(memory, context + 0xb8 + index as u64 * 8)?;
+    }
+    state.rip = read_u64(memory, context + 0xf8)?;
+    state.cs = read_u16(memory, context + 0x38)?;
+    state.ds = read_u16(memory, context + 0x3a)?;
+    state.es = read_u16(memory, context + 0x3c)?;
+    state.fs = read_u16(memory, context + 0x3e)?;
+    state.gs = read_u16(memory, context + 0x40)?;
+    state.ss = read_u16(memory, context + 0x42)?;
+    Ok(())
+}
+
+fn server_call(
+    memory: &mut GuestAddressSpace,
+    request: u64,
+    client: Option<&mut Client>,
+) -> Result<u32, String> {
+    let Some(client) = client else {
+        return Ok(STATUS_NOT_IMPLEMENTED);
+    };
+    let mut fixed = [0u8; FIXED_SIZE];
+    memory
+        .read(request, &mut fixed)
+        .map_err(|error| format!("{error:?}"))?;
+    let count = read_u32(memory, request + 64)?;
+    let reply_ptr = read_u64(memory, request + 72)?;
+    let mut data = Vec::new();
+    for index in 0..count.min(5) {
+        let vector = request + 80 + u64::from(index) * 16;
+        let pointer = read_u64(memory, vector)?;
+        let size = read_u32(memory, vector + 8)? as usize;
+        let mut bytes = vec![0; size];
+        if size != 0 {
+            memory
+                .read(pointer, &mut bytes)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        data.push(bytes);
+    }
+    let reply_size = u32::from_le_bytes(fixed[8..12].try_into().unwrap()) as usize;
+    let mut reply = vec![0; reply_size];
+    let parts: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+    let size = client
+        .call_raw(&mut fixed, &parts, &mut reply)
+        .map_err(|error| error.to_string())?;
+    memory
+        .write(request, &fixed)
+        .map_err(|error| format!("{error:?}"))?;
+    if size != 0 && reply_ptr != 0 {
+        memory
+            .write(reply_ptr, &reply[..size])
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    Ok(u32::from_le_bytes(fixed[..4].try_into().unwrap()))
+}
+
+fn debug_write(memory: &GuestAddressSpace, args: u64) -> Result<u32, String> {
+    let pointer = read_u64(memory, args)?;
+    let length = read_u32(memory, args + 8)? as usize;
+    let mut bytes = vec![0; length.min(4096)];
+    if !bytes.is_empty() {
+        let _ = memory.read(pointer, &mut bytes);
+    }
+    let line = String::from_utf8_lossy(&bytes);
+    eprint!("{line}");
+    Ok(bytes.len() as u32)
+}
+
+fn same_mapped_image(memory: &GuestAddressSpace, base: u64, pe: &Pe64Image<'_>) -> bool {
+    let mut mz = [0u8; 2];
+    if memory.read(base, &mut mz).is_err() || mz != *b"MZ" {
+        return false;
+    }
+    let mut lfanew = [0u8; 4];
+    if memory.read(base + 0x3c, &mut lfanew).is_err() {
+        return false;
+    }
+    let nt = base + u64::from(u32::from_le_bytes(lfanew));
+    let mut stamp = [0u8; 4];
+    let mut size = [0u8; 4];
+    if memory.read(nt + 8, &mut stamp).is_err() || memory.read(nt + 24 + 56, &mut size).is_err() {
+        return false;
+    }
+    u32::from_le_bytes(stamp) == pe.headers().timestamp
+        && u32::from_le_bytes(size) == pe.headers().size_of_image
+}
+
+fn dll_stem(name: &str) -> String {
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    file.trim_end_matches(".dll")
+        .trim_end_matches(".DLL")
+        .trim_end_matches(".so")
+        .to_ascii_lowercase()
+}
+
+fn object_attributes(
+    memory: &GuestAddressSpace,
+    attributes: u64,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if attributes == 0 {
+        return Ok((0, 0x40, Vec::new()));
+    }
+    let parent = read_u64(memory, attributes + 8)? as u32;
+    let name = read_u64(memory, attributes + 16)?;
+    let flags = read_u32(memory, attributes + 24)?;
+    Ok((parent, flags, unicode_string_bytes(memory, name)?))
+}
+
+fn unicode_string_bytes(memory: &GuestAddressSpace, string: u64) -> Result<Vec<u8>, String> {
+    if string == 0 {
+        return Ok(Vec::new());
+    }
+    let length = read_u16(memory, string)? as usize;
+    let buffer = read_u64(memory, string + 8)?;
+    let mut bytes = vec![0; length];
+    if length != 0 {
+        memory
+            .read(buffer, &mut bytes)
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    Ok(bytes)
+}
+
+fn unicode_string(memory: &GuestAddressSpace, string: u64) -> Result<String, String> {
+    if string == 0 {
+        return Ok(String::new());
+    }
+    let length = read_u16(memory, string)? as usize;
+    let buffer = read_u64(memory, string + 8)?;
+    let mut bytes = vec![0; length];
+    if length != 0 {
+        memory
+            .read(buffer, &mut bytes)
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    Ok(String::from_utf16_lossy(&units))
+}
+
+fn fd_to_handle(memory: &mut GuestAddressSpace, args: u64) -> Result<u32, String> {
+    let handle = read_u64(memory, args + 16).unwrap_or(0);
+    if handle != 0 {
+        write_u64(memory, handle, 0x20)?;
+    }
+    Ok(STATUS_SUCCESS)
+}
+
+fn handle_to_fd(memory: &mut GuestAddressSpace, args: u64) -> Result<u32, String> {
+    let unix_fd = read_u64(memory, args + 16).unwrap_or(0);
+    if unix_fd != 0 {
+        write_u32(memory, unix_fd, 1)?;
+    }
+    Ok(STATUS_SUCCESS)
+}
+
+fn system_time(memory: &mut GuestAddressSpace, args: u64) -> Result<u32, String> {
+    if args != 0 {
+        write_u64(memory, args, windows_time())?;
+    }
+    Ok(STATUS_SUCCESS)
+}
+
+fn windows_time() -> u64 {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64 / 100)
+        .unwrap_or(0);
+    unix + 116_444_736_000_000_000
+}
+
+fn object_name(memory: &GuestAddressSpace, attributes: u64) -> Result<String, String> {
+    if attributes == 0 {
+        return Ok(String::new());
+    }
+    let name = read_u64(memory, attributes + 16)?;
+    if name == 0 {
+        return Ok(String::new());
+    }
+    let length = read_u16(memory, name)? as usize;
+    let buffer = read_u64(memory, name + 8)?;
+    let mut bytes = vec![0; length];
+    memory
+        .read(buffer, &mut bytes)
+        .map_err(|error| format!("{error:?}"))?;
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    Ok(String::from_utf16_lossy(&units))
+}
+
+fn write_unicode(memory: &mut GuestAddressSpace, string: u64, text: &str) -> Result<(), String> {
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    units.push(0);
+    let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    memory
+        .write(string + 16, &bytes)
+        .map_err(|error| format!("{error:?}"))?;
+    memory
+        .write(
+            string,
+            &((bytes.len() as u16).saturating_sub(2)).to_le_bytes(),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    memory
+        .write(string + 2, &(bytes.len() as u16).to_le_bytes())
+        .map_err(|error| format!("{error:?}"))?;
+    write_u64(memory, string + 8, string + 16)
+}
+
+fn read_u16(memory: &GuestAddressSpace, address: u64) -> Result<u16, String> {
+    let mut bytes = [0; 2];
+    memory
+        .read(address, &mut bytes)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+fn read_u32(memory: &GuestAddressSpace, address: u64) -> Result<u32, String> {
+    let mut bytes = [0; 4];
+    memory
+        .read(address, &mut bytes)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+fn read_u64(memory: &GuestAddressSpace, address: u64) -> Result<u64, String> {
+    let mut bytes = [0; 8];
+    memory
+        .read(address, &mut bytes)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+fn write_u32(memory: &mut GuestAddressSpace, address: u64, value: u32) -> Result<(), String> {
+    memory
+        .write(address, &value.to_le_bytes())
+        .map_err(|error| format!("{error:?}"))
+}
+fn write_u64(memory: &mut GuestAddressSpace, address: u64, value: u64) -> Result<(), String> {
+    memory
+        .write(address, &value.to_le_bytes())
+        .map_err(|error| format!("{error:?}"))
+}

@@ -189,7 +189,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-24 Packed SSE2 integer, shuffle, mask, shift and float ops
 
-**Rule**: AMD64 packed SSE2 integer arithmetic, comparisons, bitmasks, shuffles, unpacks, shifts, half-lane moves and packed float ops MUST require 16-byte alignment on 128-bit memory operands. Packed float ops MUST honor MXCSR across all lanes and MUST NOT commit destination bytes on unmasked exceptions.
+**Rule**: AMD64 packed SSE2 integer arithmetic, comparisons, bitmasks, shuffles, unpacks, shifts, half-lane moves and packed float ops MUST require 16-byte alignment on 128-bit memory operands. Packed float ops MUST honor MXCSR across all lanes and MUST NOT commit destination bytes on unmasked exceptions. `PEXTRW`, `PINSRW` and `PMINSW` MUST extract, insert and take signed word minima.
 **Verification**: Test
 
 ### EXEC-AMD64-25 Builtin Win64 kernel32 console thunks
@@ -365,6 +365,31 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-59 Win64 console process query, sync and CRT threads
 
 **Rule**: Builtin console thunks MUST implement `_beginthreadex`, `_endthreadex`, `VirtualQuery`, `GetModuleHandleExW` and `DisableThreadLibraryCalls`. Vectored exception handlers MUST run before frame handlers, and continue handlers MUST run after those frames. Condition variables, SRW locks and `InitOnceExecuteOnce` MUST schedule other ready guest threads while waiting.
+**Verification**: Test
+
+### EXEC-AMD64-60 Win64 Wine session start
+
+**Rule**: An AMD64 image MUST start through the normal CLI when `--wine` names a Wine64 distribution with PE modules and Unix libraries. The session MUST map those modules, bind ntdll dispatchers, and run the guest, and a missing distribution MUST fail the start. A skipped Wine64 run MUST NOT count as a pass.
+**Verification**: Test
+
+### EXEC-AMD64-61 Win64 device fronts on the shared store
+
+**Rule**: Win64 GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input fronts MUST draw, mix and read input through the shared surface store and mixer. They MUST NOT add a second device stack.
+**Verification**: Test
+
+### EXEC-AMD64-62 AMD64 x87 control word and FXSAVE
+
+**Rule**: AMD64 `FNSTCW`, `FSTCW`, `FLDCW`, `FNCLEX` and `FNINIT` MUST save, load or reset the x87 control and status words. `FXSAVE` and `FXRSTOR` MUST keep MXCSR and XMM registers in the 512-byte image. `FNINIT` MUST set the control word to `0x037F`.
+**Verification**: Test
+
+### EXEC-AMD64-63 AMD64 segment selector moves
+
+**Rule**: AMD64 `MOV` to or from `CS`, `DS`, `ES`, `FS`, `GS` or `SS` MUST transfer the 16-bit selector. A 32-bit or 64-bit destination MUST zero-extend that selector. Win64 state MUST start with `CS` `0x33`, `FS` `0x53` and `DS`, `ES`, `SS` and `GS` `0x2B`.
+**Verification**: Test
+
+### EXEC-AMD64-64 Wine64 builtin relocation and Unix function tables
+
+**Rule**: A Wine64 session MUST relocate a builtin whose preferred base is occupied by a different image. `NtQueryVirtualMemory` class `MemoryWineUnixFuncs` MUST return that module's Unix function table.
 **Verification**: Test
 
 ## Host calls

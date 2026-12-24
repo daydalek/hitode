@@ -31,6 +31,7 @@ pub(super) enum PackedIntOp {
     SubSatUnsigned,
     CmpEq,
     CmpGt,
+    MinSigned,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +110,8 @@ pub(super) enum Op {
     ByteShift {
         left: bool,
     },
+    ExtractWord,
+    InsertWord,
 }
 
 impl Op {
@@ -437,6 +440,12 @@ impl Op {
                 op: PackedIntOp::SubSatUnsigned,
                 width: 2,
             },
+            Code::Pminsw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MinSigned,
+                width: 2,
+            },
+            Code::Pextrw_r32_xmm_imm8 | Code::Pextrw_r64_xmm_imm8 => Self::ExtractWord,
+            Code::Pinsrw_xmm_r32m16_imm8 | Code::Pinsrw_xmm_r64m16_imm8 => Self::InsertWord,
             Code::Pcmpeqb_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::CmpEq,
                 width: 1,
@@ -726,6 +735,22 @@ impl Op {
                 state.xmm[index] = apply_packed_shift(state.xmm[index], count, kind, width);
                 Ok(())
             }
+            Self::ExtractWord => {
+                let dst = Gpr::decode(insn.op0_register()).ok_or(unsupported)?;
+                let src = xmm(insn.op1_register()).ok_or(unsupported)?;
+                let lane = (insn.immediate8() as usize) & 7;
+                let word =
+                    u16::from_le_bytes(state.xmm[src][lane * 2..lane * 2 + 2].try_into().unwrap());
+                dst.write(&mut state.regs, u64::from(word));
+                Ok(())
+            }
+            Self::InsertWord => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let lane = (insn.immediate8() as usize) & 7;
+                let word = read_insert_word(state, insn, space.as_deref())?;
+                state.xmm[index][lane * 2..lane * 2 + 2].copy_from_slice(&word.to_le_bytes());
+                Ok(())
+            }
             Self::ByteShift { left } => {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
                 let count = usize::from(insn.immediate8()).min(16);
@@ -848,6 +873,7 @@ fn apply_packed_int(lhs: [u8; 16], rhs: [u8; 16], op: PackedIntOp, width: usize)
                     0
                 }
             }
+            (PackedIntOp::MinSigned, 2) => u64::from((a as i16).min(b as i16) as u16),
             _ => unreachable!("classified packed integer op"),
         };
         out[off..off + width].copy_from_slice(&res.to_le_bytes()[..width]);
@@ -1272,6 +1298,29 @@ fn address(
     Ok(at)
 }
 
+fn read_insert_word(
+    state: &ScalarState,
+    insn: &Instruction,
+    space: Option<&GuestAddressSpace>,
+) -> Result<u16, ScalarStepError> {
+    let unsupported = ScalarStepError::Unsupported(insn.code());
+    match insn.op1_kind() {
+        OpKind::Memory => {
+            let mut bytes = [0u8; 2];
+            space
+                .ok_or(unsupported)?
+                .read(address(state, insn, 1, false)?, &mut bytes)
+                .map_err(ScalarStepError::Read)?;
+            Ok(u16::from_le_bytes(bytes))
+        }
+        OpKind::Register => {
+            let gpr = Gpr::decode(insn.op1_register()).ok_or(unsupported)?;
+            Ok(gpr.read(&state.regs) as u16)
+        }
+        _ => Err(unsupported),
+    }
+}
+
 fn read(
     state: &ScalarState,
     insn: &Instruction,
@@ -1622,6 +1671,54 @@ mod tests {
         expected.mxcsr |= 4;
         assert_eq!(s.step(&mut space), Err(ScalarStepError::SimdException));
         assert_eq!(s, expected);
+
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: true,
+                    execute: false,
+                    ..rw
+                },
+            )
+            .unwrap();
+        space
+            .write(
+                code,
+                &[
+                    0x66, 0x0f, 0xc5, 0xc0, 0x05, // pextrw eax, xmm0, 5
+                    0x66, 0x0f, 0xc4, 0xc9, 0x02, // pinsrw xmm1, ecx, 2
+                    0x66, 0x0f, 0xea, 0xc2, // pminsw xmm0, xmm2
+                ],
+            )
+            .unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+        s.rip = code;
+        s.mxcsr = 0x1f80;
+        s.xmm[0] = [0; 16];
+        s.xmm[0][10] = 0x34;
+        s.xmm[0][11] = 0x12;
+        s.step(&mut space).unwrap();
+        assert_eq!(s.regs[0], 0x1234);
+        s.regs[1] = 0xaabb_ccdd;
+        s.xmm[1] = [0xff; 16];
+        s.step(&mut space).unwrap();
+        assert_eq!(&s.xmm[1][4..6], &[0xdd, 0xcc]);
+        s.xmm[0][0..2].copy_from_slice(&(-3_i16).to_le_bytes());
+        s.xmm[2][0..2].copy_from_slice(&4_i16.to_le_bytes());
+        s.step(&mut space).unwrap();
+        assert_eq!(i16::from_le_bytes(s.xmm[0][0..2].try_into().unwrap()), -3);
     }
 
     // spec: EXEC-AMD64-21 EXEC-AMD64-24

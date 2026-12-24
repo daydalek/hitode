@@ -187,10 +187,20 @@ Software surfaces stay in the shared `adv-device` store. That store names
 guest pixels with addresses wider than 32 bits. The 32-bit Wine fronts
 convert those addresses and reject values outside a 4 GiB window. The AMD64
 console installs no GDI, DirectDraw, Direct3D, DirectSound, DirectShow or
-input fronts; a later personality would adapt this store instead of adding
-a second device stack.
+input fronts. A Wine64 session adapts those fronts onto the same store.
 
-On supported AArch64 hosts, the import-free headless console accepts an
+`adv-run --wine DIST` starts an AMD64 image when `DIST` is a Wine64
+distribution. The session relocates a builtin whose preferred base is
+already taken and returns that module's Unix function table. The
+freestanding console path remains `--headless --backend interpreter`
+without `--wine`. Tests that need the Wine64 tree read `ADV_WINE64_DIST`.
+Unset, they print `skipped`; that run is not a pass. A new hashed Win64
+probe records its SHA-256 and does not freeze a Windows exit until those
+exact bytes have one native Windows x64 sample. This host does not run
+Hitode on Windows.
+
+The AMD64 interpreter executes `MOV` to or from `CS`, `DS`, `ES`, `FS`, `GS`
+and `SS`, which Wine64 `RtlCaptureContext` uses. On supported AArch64 hosts, the import-free headless console accepts an
 explicit `--backend jit` for 8-bit through 64-bit register MOV and immediate MOV,
 64-bit MOV between RBP and RSP, ADD RSP and SUB RSP with a sign-extended immediate, scaled LEA,
 register MOVZX, MOVSX and MOVSXD,
@@ -342,6 +352,14 @@ fresh source tree without the i386 media patches and does not fetch inputs.
 The outputs under `NEW_WORK_DIR/components` use Wine's architecture-specific
 paths. This pair is for local loader checks, not a runnable Wine installation
 or a substitute for the i386 distribution.
+
+On the same x86_64 Linux host,
+`tools/wine/build-win64.sh WINE_SOURCE_ARCHIVE NEW_WORK_DIR DIST [JOBS]`
+builds a Wine64 installation. `DIST` receives `lib/wine/x86_64-windows`,
+`lib/wine/x86_64-unix`, `share/wine` and `bin/wineserver`, plus
+`share/hitode/win64-dist.json` hashes. The recipe uses a fresh tree without
+the i386 media patches. The result is the distribution `--wine` and
+`ADV_WINE64_DIST` name. It does not replace the i386 player installation.
 
 Use authored fixtures and license-verified open-source inputs, not proprietary
 DLLs. The pinned Wine archive carries LGPL-2.1-or-later notices in LICENSE and

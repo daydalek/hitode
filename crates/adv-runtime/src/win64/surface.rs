@@ -1,18 +1,16 @@
 //! AMD64 guest-memory adapter for the shared surface store.
 //!
 //! Software drawing, mixing and decoding stay in `adv-device`. This adapter
-//! only names AMD64 guest bytes, including addresses above 4 GiB, so a later
-//! Win64 front can use the same store instead of a second device stack.
-//! The console installs no GDI or DirectX fronts, so nothing in this crate
-//! calls the adapter yet; the tests below exercise it.
+//! names AMD64 guest bytes, including addresses above 4 GiB. The freestanding
+//! console installs no GDI or DirectX fronts. The Wine64 session uses this
+//! adapter so those fronts share the same store.
 
 use adv_cpu::amd64::{Access, GuestAddressSpace};
 use adv_device::surface::{GuestAddr, MemoryOperations, MemoryView};
 use std::borrow::Cow;
 
 /// Borrow AMD64 guest memory for one surface-store operation.
-#[allow(dead_code)]
-pub(crate) fn guest_memory(memory: &mut GuestAddressSpace) -> MemoryView<'_, GuestAddressSpace> {
+pub(super) fn guest_memory(memory: &mut GuestAddressSpace) -> MemoryView<'_, GuestAddressSpace> {
     MemoryView::new(
         memory,
         MemoryOperations {

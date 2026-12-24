@@ -29,6 +29,7 @@ log.workspace = true
 adv-drv = { path = "../adv-drv" }
 adv-nt = { path = "../adv-nt" }
 adv-unix = { path = "../adv-unix" }
+libc = "0.2"
 
 [target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]
 adv-wineserver = { path = "../adv-wineserver" }
