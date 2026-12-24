@@ -224,7 +224,7 @@ fn commit_adjacent_stack_page(
     {
         memory
             .map_zeroed(adjacent, PAGE, writable)
-            .map_err(runtime_error)?;
+            .map_err(map_error)?;
         *committed_low = adjacent;
     }
     Ok(())
