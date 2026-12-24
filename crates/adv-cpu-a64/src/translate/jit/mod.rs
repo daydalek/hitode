@@ -533,7 +533,7 @@ pub(crate) fn lower_unit(
     .lower_form(unit, eip, false);
 }
 
-#[cfg(native)]
+#[cfg(any(native, test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_tier1(
     code: &mut Code,
@@ -559,6 +559,7 @@ pub(crate) fn lower_tier1(
         facts,
         tier1: true,
         arrivals,
+        #[cfg(native)]
         computation_facts: None,
     }
     .lower_form(unit, eip, false);
