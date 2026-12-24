@@ -5,11 +5,15 @@
 //! stack and static TLS, and waits schedule other ready threads.
 //! The JIT still refuses imports. Declined instructions and TLS callbacks
 //! run through the interpreter on the same executor.
+//! Software surfaces use the shared `adv-device` store through an AMD64
+//! guest-memory adapter. GDI, DirectDraw, Direct3D, DirectSound, DirectShow
+//! and input fronts are not installed on this console.
 
 mod kernel32;
 mod lifecycle;
 #[path = "win64_seh.rs"]
 mod seh;
+mod surface;
 
 use adv_cpu::amd64::{
     GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions, ScalarState, ScalarStep,
