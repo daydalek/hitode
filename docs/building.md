@@ -204,6 +204,23 @@ exact bytes have one native Windows x64 sample. This host does not run
 Hitode on Windows. These experimental probes do not establish complete
 guest initialization or game compatibility.
 
+For independent public-API startup checks without game files, build the six
+authored x64 probes with MinGW-w64 and run them with an existing Wine64
+distribution and a built Hitode CLI:
+
+```sh
+python3 tools/wine/win64_startup.py build target/win64-startup
+python3 tools/wine/win64_startup.py run target/win64-startup --wine DIST --adv-run RUNNER
+```
+
+The probes check that both system tick counters and multimedia time advance,
+and exercise mutex, semaphore, waitable timer, and case-insensitive global
+atom behavior. Each case runs in a fresh temporary data directory and prefix.
+A stalled case times out without suppressing the others. Success requires a
+Wine64 guest-exit report of 323 and host status 67. This is an authored
+behavior contract, not a frozen native Windows result. Build and run may
+be done on different hosts using the same six files.
+
 The AMD64 interpreter executes `MOV` to or from `CS`, `DS`, `ES`, `FS`, `GS`
 and `SS`, which Wine64 `RtlCaptureContext` uses.
 
