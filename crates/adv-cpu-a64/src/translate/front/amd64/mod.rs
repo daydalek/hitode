@@ -1,4 +1,6 @@
 //! Decode the bounded AMD64 native console slice.
+#![cfg_attr(not(native), allow(dead_code))]
+pub(crate) mod block;
 use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 #[derive(Clone, Copy)]
