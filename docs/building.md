@@ -140,7 +140,9 @@ python3 tools/cpu/win64_windows_oracle.py --adv-run path/to/adv-run --require-ji
 python3 -m unittest discover -s tools/cpu -p 'test_win64_windows_oracle.py'
 ```
 
-`--build` rebuilds the fixtures and requires the frozen hashes. `--fixtures`
+`--build` rebuilds the fixtures and requires the frozen hashes. The rebuild
+needs the MinGW-w64 `kernel32` import library for the import pair.
+`--output-dir` is resolved from the caller's working directory. `--fixtures`
 accepts a transferred directory instead. With `--adv-run`, the interpreter
 must report each executed guest exit equal to the frozen Windows process
 exit. The JIT must do the same for the import-free images the shared

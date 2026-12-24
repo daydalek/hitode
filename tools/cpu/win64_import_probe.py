@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -20,6 +21,21 @@ CROSS = "x86_64-w64-mingw32-"
 BASE = "0x140000000"
 DLL = "hitodelink.dll"
 EXE = "win64_imports.exe"
+KERNEL32_IMPORT_LIB = Path("/usr/x86_64-w64-mingw32/lib/libkernel32.a")
+
+
+def mingw_kernel32_available() -> bool:
+    """Whether the MinGW-w64 kernel32 import library is present for the PE link."""
+    if KERNEL32_IMPORT_LIB.is_file():
+        return True
+    gcc = shutil.which(CROSS + "gcc")
+    if gcc is None:
+        return False
+    printed = subprocess.run(
+        [gcc, "-print-file-name=libkernel32.a"],
+        stdout=subprocess.PIPE, text=True, timeout=5, check=False,
+    )
+    return Path(printed.stdout.strip()).is_file()
 
 
 def prepare(work: Path) -> None:
@@ -69,6 +85,8 @@ def main() -> None:
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("the native oracle requires x86-64 Linux")
+    if not mingw_kernel32_available():
+        parser.error("the import fixture requires the MinGW-w64 kernel32 import library")
     with tempfile.TemporaryDirectory(prefix="hitode-imports-") as tmp:
         work = Path(tmp)
         prepare(work)

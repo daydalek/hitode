@@ -23,6 +23,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from win64_compiler_probe import runner_command
+from win64_import_probe import mingw_kernel32_available
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -161,6 +162,19 @@ def windows_match(guest_exit: object, windows_exit: int) -> bool:
     return type(guest_exit) is int and guest_exit == windows_exit
 
 
+def backend_ok(report: dict[str, object], host_exit: int, windows_exit: int) -> bool:
+    return (
+        report.get("stop_reason") == "guest_exit"
+        and windows_match(report.get("guest_exit_code"), windows_exit)
+        and host_exit == host_exit_code(windows_exit)
+    )
+
+
+def format_cell(report: dict[str, object], host_exit: int, windows_exit: int) -> str:
+    verdict = "match" if backend_ok(report, host_exit, windows_exit) else "mismatch"
+    return f"{report.get('guest_exit_code')} {verdict}"
+
+
 def judge_backend(
     name: str, backend: str, report: dict[str, object], host_exit: int, windows_exit: int,
 ) -> list[str]:
@@ -232,9 +246,16 @@ def run_backend(
     return report, process.returncode, diagnostic
 
 
+def resolved(path: Path) -> Path:
+    return path.expanduser().resolve()
+
+
 def build_fixtures(output: Path) -> None:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise SystemExit("rebuilding the frozen fixtures requires x86-64 Linux")
+    if not mingw_kernel32_available():
+        raise SystemExit("rebuilding the import fixture requires the MinGW-w64 kernel32 import library")
+    output = resolved(output)
     output.mkdir(parents=True, exist_ok=True)
     abi = output / "abi"
     compiler = output / "compiler"
@@ -303,17 +324,11 @@ def check_hitode(root: Path, runner: Path, require_jit: bool) -> list[str]:
                     item.path, interpreter, interpreter_host, jit, jit_host, item.windows_exit,
                 )
             )
-            interp_cell = (
-                f"{interpreter.get('guest_exit_code')} match"
-                if windows_match(interpreter.get("guest_exit_code"), item.windows_exit)
-                else f"{interpreter.get('guest_exit_code')} mismatch"
-            )
+            interp_cell = format_cell(interpreter, interpreter_host, item.windows_exit)
             if jit is None:
                 jit_cell = "not run"
-            elif windows_match(jit.get("guest_exit_code"), item.windows_exit):
-                jit_cell = f"{jit.get('guest_exit_code')} match"
             else:
-                jit_cell = f"{jit.get('guest_exit_code')} mismatch"
+                jit_cell = format_cell(jit, jit_host if jit_host is not None else -1, item.windows_exit)
             print(f"{item.path:<40} {item.windows_exit:>8} {interp_cell:<16} {jit_cell:<16}")
     return errors
 
@@ -343,13 +358,14 @@ def main() -> None:
     if args.fixtures is not None and args.build:
         parser.error("use either --fixtures or --build")
     if args.fixtures is not None:
-        root = args.fixtures
+        root = resolved(args.fixtures)
     else:
-        if not args.build and not (args.output_dir / FIXTURES[0].path).is_file():
+        output_dir = resolved(args.output_dir)
+        if not args.build and not (output_dir / FIXTURES[0].path).is_file():
             args.build = True
         if args.build:
-            build_fixtures(args.output_dir)
-        root = args.output_dir
+            build_fixtures(output_dir)
+        root = output_dir
     verify_hashes(root)
     print(f"Frozen native Windows oracle: {WINDOWS_BUILD}")
     print(f"Verified {len(FIXTURES)} fixture hashes under {root}")

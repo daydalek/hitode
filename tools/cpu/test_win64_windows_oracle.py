@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 
+import win64_import_probe as imports
 import win64_windows_oracle as oracle
 
 
@@ -88,6 +89,12 @@ class Judgment(unittest.TestCase):
         )
         self.assertTrue(truncated)
 
+    def test_table_verdict_uses_the_same_judgment_as_the_command(self):
+        report = {"stop_reason": "guest_exit", "guest_exit_code": 47}
+        self.assertEqual(oracle.format_cell(report, 47, 47), "47 match")
+        self.assertEqual(oracle.format_cell(report, 1, 47), "47 mismatch")
+        self.assertTrue(oracle.judge_backend("imports/win64_imports.exe", "jit", report, 1, 47))
+
 
 class Build(unittest.TestCase):
     @classmethod
@@ -96,8 +103,12 @@ class Build(unittest.TestCase):
                 or not all(shutil.which(tool) for tool in (
                     "gcc", "clang", "as", "ld", "objcopy",
                     "x86_64-w64-mingw32-as", "x86_64-w64-mingw32-ld",
-                ))):
-            raise unittest.SkipTest("rebuilding the frozen fixtures requires x86-64 Linux tools")
+                ))
+                or not imports.mingw_kernel32_available()):
+            raise unittest.SkipTest(
+                "rebuilding the frozen fixtures requires x86-64 Linux tools "
+                "and the MinGW-w64 kernel32 import library"
+            )
         if "i386pep" not in subprocess.check_output(["ld", "-V"], text=True):
             raise unittest.SkipTest("linker lacks i386pep")
 
@@ -110,6 +121,17 @@ class Build(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             self.assertIn("Verified 18 fixture hashes", result.stdout)
             oracle.verify_hashes(Path(tmp))
+
+    def test_relative_output_dir_is_resolved_from_the_caller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--build", "--output-dir", "out"],
+                cwd=work, text=True, capture_output=True, timeout=90,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            oracle.verify_hashes(work / "out")
+            self.assertFalse((oracle.ROOT / "out").exists())
 
 
 class Cli(unittest.TestCase):

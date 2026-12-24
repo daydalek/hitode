@@ -219,8 +219,9 @@ not run in CI.
 
 # Windows x64 app-local import probe
 
-On x86-64 Linux with GCC, host GNU binutils and the `x86_64-w64-mingw32`
-GNU assembler and linker, run `python3 tools/cpu/win64_import_probe.py`.
+On x86-64 Linux with GCC, host GNU binutils, the `x86_64-w64-mingw32`
+GNU assembler and linker, and the MinGW-w64 `kernel32` import library,
+run `python3 tools/cpu/win64_import_probe.py`.
 This runs the native `ms_abi` version, checks the three real PE IAT calls and
 prints SHA-256 for `target/win64-imports/win64_imports.exe` and `hitodelink.dll`.
 Both PE images prefer `0x140000000`. The DLL has no entry point or runtime
@@ -247,6 +248,8 @@ python3 -m unittest discover -s tools/cpu -p 'test_win64_windows_oracle.py'
 ```
 
 `--build` rebuilds the fixtures on x86-64 Linux and requires the frozen
-hashes. `--fixtures` checks a transferred directory. The import pair is
+hashes. That rebuild needs the same MinGW-w64 `kernel32` import library as
+the import probe. `--output-dir` is resolved from the caller's working
+directory. `--fixtures` checks a transferred directory. The import pair is
 included: `win64_imports.exe` ends with `ExitProcess` and must sit beside
 `hitodelink.dll`. This optional check does not run in CI.
