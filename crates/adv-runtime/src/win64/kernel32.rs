@@ -1,5 +1,6 @@
 //! Minimal builtin Win64 `kernel32.dll` host thunks for freestanding AMD64
 //! console executables. Unsupported symbols are rejected at import binding.
+//! Thread, wait and TLS state is per guest thread on this shared host.
 
 mod crt;
 mod crt_extra;
@@ -51,7 +52,9 @@ const FIRST_EVENT_HANDLE: u64 = 0x0003_0000;
 const FIRST_MAPPING_HANDLE: u64 = 0x0004_0000;
 const FIRST_MUTEX_HANDLE: u64 = 0x0005_0000;
 const FIRST_SEMAPHORE_HANDLE: u64 = 0x0006_0000;
+const FIRST_THREAD_HANDLE: u64 = 0x0007_0000;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const STILL_ACTIVE: u32 = 259;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
@@ -81,7 +84,6 @@ const FILE_ATTRIBUTE_ARCHIVE: u64 = 0x20;
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 const VOLUME_SERIAL: u32 = 0x4854_4431;
 const WAIT_OBJECT_0: u64 = 0;
-const WAIT_TIMEOUT: u64 = 0x102;
 const WAIT_FAILED: u64 = u32::MAX as u64;
 const ERROR_LOCK_VIOLATION: u32 = 33;
 const ERROR_NOT_LOCKED: u32 = 158;
@@ -277,6 +279,18 @@ pub(super) enum Thunk {
     SetUnhandledExceptionFilter,
     UnhandledExceptionFilter,
     RaiseException,
+    CreateThread,
+    CreateRemoteThread,
+    ExitThread,
+    TerminateThread,
+    GetExitCodeThread,
+    SuspendThread,
+    ResumeThread,
+    SwitchToThread,
+    OpenThread,
+    GetThreadId,
+    TerminateProcess,
+    GetExitCodeProcess,
     CrtMalloc,
     CrtCalloc,
     CrtRealloc,
@@ -628,6 +642,26 @@ pub(super) enum ThunkOutcome {
         nmemb: u64,
         size: u64,
         compar: u64,
+    },
+    CreateThread {
+        start: u64,
+        param: u64,
+        flags: u32,
+        stack_size: u64,
+        thread_id_ptr: u64,
+    },
+    ExitThread(u32),
+    Wait {
+        handles: Vec<u64>,
+        wait_all: bool,
+        timeout_ms: u32,
+    },
+    Sleep {
+        milliseconds: u32,
+    },
+    SwitchToThread,
+    EnterCriticalSection {
+        cs_ptr: u64,
     },
 }
 
@@ -1142,6 +1176,18 @@ impl Thunk {
             "SetUnhandledExceptionFilter" => Self::SetUnhandledExceptionFilter,
             "UnhandledExceptionFilter" => Self::UnhandledExceptionFilter,
             "RaiseException" => Self::RaiseException,
+            "CreateThread" => Self::CreateThread,
+            "CreateRemoteThread" => Self::CreateRemoteThread,
+            "ExitThread" => Self::ExitThread,
+            "TerminateThread" => Self::TerminateThread,
+            "GetExitCodeThread" => Self::GetExitCodeThread,
+            "SuspendThread" => Self::SuspendThread,
+            "ResumeThread" => Self::ResumeThread,
+            "SwitchToThread" => Self::SwitchToThread,
+            "OpenThread" => Self::OpenThread,
+            "GetThreadId" => Self::GetThreadId,
+            "TerminateProcess" => Self::TerminateProcess,
+            "GetExitCodeProcess" => Self::GetExitCodeProcess,
             _ => return None,
         })
     }
@@ -1242,7 +1288,17 @@ struct MappedView {
 #[derive(Clone)]
 struct MutexState {
     lock_count: u32,
+    owner: u32,
     name: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct ThreadRec {
+    pub(super) id: u32,
+    pub(super) handle: u64,
+    pub(super) exited: bool,
+    pub(super) exit_code: u32,
+    pub(super) suspend: u32,
 }
 
 #[derive(Clone)]
@@ -1261,7 +1317,8 @@ struct FileLock {
 
 pub(super) struct Kernel32Host {
     pub(super) exe_base: u64,
-    teb_base: u64,
+    pub(super) teb_base: u64,
+    pub(super) current_thread_id: u32,
     pub(super) module_limit: u64,
     app_dir: Option<PathBuf>,
     cwd: Vec<String>,
@@ -1278,6 +1335,13 @@ pub(super) struct Kernel32Host {
     next_mutex_handle: u64,
     semaphores: HashMap<u64, SemaphoreState>,
     next_semaphore_handle: u64,
+    threads: Vec<ThreadRec>,
+    next_thread_id: u32,
+    next_thread_handle: u64,
+    tls_allocated: [bool; 64],
+    thread_tls: HashMap<u32, [u64; 64]>,
+    fls_callbacks: [Option<u64>; 128],
+    thread_fls: HashMap<u32, [u64; 128]>,
     env_vars: HashMap<String, String>,
     file_locks: Vec<FileLock>,
     console_modes: [u32; 3],
@@ -1290,8 +1354,6 @@ pub(super) struct Kernel32Host {
     heap_allocs: HashMap<u64, u64>,
     heap_cursor: u64,
     heap_end: u64,
-    tls_slots: [Option<u64>; 64],
-    fls_slots: [Option<FlsSlot>; 128],
     std_handles: [u64; 3],
     crt_strings_page: u64,
     crt_state_page: u64,
@@ -1313,12 +1375,6 @@ pub(super) struct Kernel32Host {
     pub(super) exception_scratch: u64,
 }
 
-#[derive(Clone, Copy)]
-struct FlsSlot {
-    value: u64,
-    callback: u64,
-}
-
 impl Kernel32Host {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -1335,6 +1391,7 @@ impl Kernel32Host {
         Self {
             exe_base,
             teb_base,
+            current_thread_id: 1,
             module_limit,
             app_dir,
             cwd: Vec::new(),
@@ -1351,6 +1408,19 @@ impl Kernel32Host {
             next_mutex_handle: FIRST_MUTEX_HANDLE,
             semaphores: HashMap::new(),
             next_semaphore_handle: FIRST_SEMAPHORE_HANDLE,
+            threads: vec![ThreadRec {
+                id: 1,
+                handle: u64::MAX - 1,
+                exited: false,
+                exit_code: STILL_ACTIVE,
+                suspend: 0,
+            }],
+            next_thread_id: 2,
+            next_thread_handle: FIRST_THREAD_HANDLE,
+            tls_allocated: [false; 64],
+            thread_tls: HashMap::from([(1, [0; 64])]),
+            fls_callbacks: [None; 128],
+            thread_fls: HashMap::from([(1, [0; 128])]),
             env_vars: sys::default_env_vars(),
             file_locks: Vec::new(),
             console_modes: [0x0007, 0x0003, 0x0003],
@@ -1363,8 +1433,6 @@ impl Kernel32Host {
             heap_allocs: HashMap::new(),
             heap_cursor: 0,
             heap_end: 0,
-            tls_slots: [None; 64],
-            fls_slots: [None; 128],
             std_handles: [HANDLE_STDIN, HANDLE_STDOUT, HANDLE_STDERR],
             crt_strings_page: 0,
             crt_state_page: 0,
@@ -1418,7 +1486,7 @@ impl Kernel32Host {
         let ret_val = match thunk {
             Thunk::ExitProcess => unreachable!(),
             Thunk::GetCurrentProcessId => 1,
-            Thunk::GetCurrentThreadId => 1,
+            Thunk::GetCurrentThreadId => u64::from(self.current_thread_id),
             Thunk::GetCurrentProcess => u64::MAX,
             Thunk::GetCurrentThread => u64::MAX - 1,
             Thunk::GetLastError => u64::from(read_u32(memory, self.teb_base + 0x68)?),
@@ -1515,10 +1583,11 @@ impl Kernel32Host {
                 self.init_critical_section(memory, a1, a2 as u32)?
             }
             Thunk::EnterCriticalSection => {
-                self.enter_critical_section(memory, a1)?;
-                0
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::EnterCriticalSection { cs_ptr: a1 });
             }
-            Thunk::TryEnterCriticalSection => self.enter_critical_section(memory, a1)?,
+            Thunk::TryEnterCriticalSection => self.try_enter_critical_section(memory, a1)?,
             Thunk::LeaveCriticalSection => {
                 self.leave_critical_section(memory, a1)?;
                 0
@@ -1594,6 +1663,7 @@ impl Kernel32Host {
                     || self.mappings.remove(&a1).is_some()
                     || self.mutexes.remove(&a1).is_some()
                     || self.semaphores.remove(&a1).is_some()
+                    || self.threads.iter().any(|thread| thread.handle == a1)
                 {
                     1
                 } else {
@@ -1708,10 +1778,26 @@ impl Kernel32Host {
             Thunk::CreateEventW => self.create_event(memory, a2 != 0, a3 != 0, a4, true)?,
             Thunk::SetEvent => self.set_event(memory, a1, true)?,
             Thunk::ResetEvent => self.set_event(memory, a1, false)?,
-            Thunk::WaitForSingleObject => self.wait_for_single_object(memory, a1)?,
+            Thunk::WaitForSingleObject => {
+                if !self.is_waitable_handle(a1) {
+                    self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                    WAIT_FAILED
+                } else {
+                    state.regs[RSP] = old_rsp.wrapping_add(8);
+                    state.rip = ret_addr;
+                    return Ok(ThunkOutcome::Wait {
+                        handles: vec![a1],
+                        wait_all: false,
+                        timeout_ms: a2 as u32,
+                    });
+                }
+            }
             Thunk::Sleep => {
-                self.sleep_offset_ms = self.sleep_offset_ms.saturating_add(u64::from(a1 as u32));
-                0
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::Sleep {
+                    milliseconds: a1 as u32,
+                });
             }
             Thunk::GetSystemTime | Thunk::GetLocalTime => self.get_system_time(memory, a1)?,
             Thunk::CreateFileMappingA => {
@@ -1743,7 +1829,18 @@ impl Kernel32Host {
             }
             Thunk::ReleaseSemaphore => self.release_semaphore(memory, a1, a2 as i32, a3)?,
             Thunk::WaitForMultipleObjects => {
-                self.wait_for_multiple_objects(memory, a1 as u32, a2, a3 != 0)?
+                match self.collect_wait_handles(memory, a1 as u32, a2)? {
+                    Some(handles) => {
+                        state.regs[RSP] = old_rsp.wrapping_add(8);
+                        state.rip = ret_addr;
+                        return Ok(ThunkOutcome::Wait {
+                            handles,
+                            wait_all: a3 != 0,
+                            timeout_ms: read_u32(memory, old_rsp.wrapping_add(0x28))?,
+                        });
+                    }
+                    None => WAIT_FAILED,
+                }
             }
             Thunk::GetSystemInfo | Thunk::GetNativeSystemInfo => {
                 self.get_system_info(memory, a1)?
@@ -1953,6 +2050,67 @@ impl Kernel32Host {
                     address: ret_addr,
                     params,
                 });
+            }
+            Thunk::CreateThread | Thunk::CreateRemoteThread => {
+                let (start, param, flags, stack_size, thread_id_ptr) =
+                    if thunk == Thunk::CreateRemoteThread {
+                        let start = a4;
+                        let param = read_u64(memory, old_rsp.wrapping_add(0x28))?;
+                        let flags = read_u32(memory, old_rsp.wrapping_add(0x30))?;
+                        let thread_id_ptr = read_u64(memory, old_rsp.wrapping_add(0x38))?;
+                        (start, param, flags, a3, thread_id_ptr)
+                    } else {
+                        let flags = read_u32(memory, old_rsp.wrapping_add(0x28))?;
+                        let thread_id_ptr = read_u64(memory, old_rsp.wrapping_add(0x30))?;
+                        (a3, a4, flags, a2, thread_id_ptr)
+                    };
+                if thunk == Thunk::CreateRemoteThread && a1 != u64::MAX && a1 != 1 {
+                    self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                    0
+                } else if start == 0 {
+                    self.set_last_error(memory, ERROR_INVALID_PARAMETER)?;
+                    0
+                } else {
+                    state.regs[RSP] = old_rsp.wrapping_add(8);
+                    state.rip = ret_addr;
+                    return Ok(ThunkOutcome::CreateThread {
+                        start,
+                        param,
+                        flags,
+                        stack_size,
+                        thread_id_ptr,
+                    });
+                }
+            }
+            Thunk::ExitThread => {
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::ExitThread(a1 as u32));
+            }
+            Thunk::TerminateThread => self.terminate_thread(memory, a1, a2 as u32)?,
+            Thunk::GetExitCodeThread => self.get_exit_code_thread(memory, a1, a2)?,
+            Thunk::SuspendThread => self.suspend_thread(memory, a1)?,
+            Thunk::ResumeThread => self.resume_thread(memory, a1)?,
+            Thunk::SwitchToThread => {
+                state.regs[RSP] = old_rsp.wrapping_add(8);
+                state.rip = ret_addr;
+                return Ok(ThunkOutcome::SwitchToThread);
+            }
+            Thunk::OpenThread => self.open_thread(memory, a3 as u32)?,
+            Thunk::GetThreadId => self.get_thread_id(memory, a1)?,
+            Thunk::TerminateProcess => {
+                if a1 != u64::MAX && a1 != 1 {
+                    self.set_last_error(memory, ERROR_INVALID_HANDLE)?;
+                    0
+                } else {
+                    return Ok(ThunkOutcome::Exit(a2 as u32));
+                }
+            }
+            Thunk::GetExitCodeProcess => {
+                if a2 != 0 {
+                    write_u32(memory, a2, STILL_ACTIVE)?;
+                }
+                1
             }
             Thunk::CrtMalloc => self.crt_malloc(memory, a1)?,
             Thunk::CrtCalloc => self.crt_calloc(memory, a1, a2)?,

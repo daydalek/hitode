@@ -224,7 +224,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-31 Win64 CRT startup, environment and synchronization thunks
 
-**Rule**: Builtin `kernel32.dll` thunks MUST expose command-line, environment, startup-info, module-filename, pointer-encoding and time queries for Win64 CRT startup. Critical-section thunks MUST track lock and recursion counts in `RTL_CRITICAL_SECTION`. `FlsAlloc`, `FlsGetValue`, `FlsSetValue` and `FlsFree` MUST manage FLS slots and invoke non-null callbacks with non-null values on free.
+**Rule**: Builtin `kernel32.dll` thunks MUST expose command-line, environment, startup-info, module-filename, pointer-encoding and time queries for Win64 CRT startup. Critical-section thunks MUST track lock, owner and recursion counts in `RTL_CRITICAL_SECTION`. `FlsAlloc`, `FlsGetValue`, `FlsSetValue` and `FlsFree` MUST manage FLS slots and invoke non-null callbacks with non-null values on free.
 **Verification**: Test
 
 ### EXEC-AMD64-32 Win64 console I/O and character-encoding thunks
@@ -345,6 +345,16 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-55 Console failure diagnostics
 
 **Rule**: A console failure report MUST name `unsupported_instruction`, `memory_fault` or `load_failure` when that cause applies. A budget stop MUST keep `time_limit` or `instruction_limit`. A failed start MUST NOT use `guest_exit`.
+**Verification**: Test
+
+### EXEC-AMD64-56 Win64 thread create, wait and process exit
+
+**Rule**: Builtin `kernel32.dll` thunks MUST implement thread create, wait, suspend, resume, identity and process-exit APIs. `CreateThread` MUST give the new thread its own TEB, and `CREATE_SUSPENDED` MUST keep it from running until `ResumeThread`. Returning from the primary entry MUST end the process, while primary `ExitThread` MUST keep other live threads running.
+**Verification**: Test
+
+### EXEC-AMD64-57 Win64 per-thread TLS and scheduled waits
+
+**Rule**: `TlsGetValue` and `TlsSetValue` MUST use the current thread slots. A wait with a nonzero timeout MUST run other ready guest threads before `WAIT_TIMEOUT`. A mutex owned by one thread MUST stay unsignaled for a different thread, and an unhandled worker exception MUST exit with that code.
 **Verification**: Test
 
 ## Host calls
