@@ -86,8 +86,11 @@ static DWORD check(void) {
     ATOM a = GlobalAddAtomW(name);
     if (!a) return 2;
     name[0] = L'h';
-    DWORD code = (a >= 0xC000 && GlobalFindAtomW(name) == a) ? PASS : 3;
-    if (GlobalDeleteAtom(a) || GlobalFindAtomW(name)) return 4;
+    ATOM second = GlobalAddAtomW(name);
+    DWORD code = (a >= 0xC000 && second == a && GlobalFindAtomW(name) == a) ? PASS : 3;
+    if (second && GlobalDeleteAtom(second)) code = 4;
+    if (GlobalFindAtomW(name) != a) code = 5;
+    if (GlobalDeleteAtom(a) || GlobalFindAtomW(name)) code = 6;
     return code;
 }
 #else

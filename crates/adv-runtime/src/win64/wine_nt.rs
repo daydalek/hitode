@@ -4,6 +4,8 @@
 //! `__wine_unix_call_dispatcher`. This module serves those calls: memory,
 //! files, sections, registry, threads, `NtContinue`, and the server protocol.
 
+mod atom;
+
 use super::syscalls64::SYSCALLS;
 use super::wine_server::Client;
 use adv_cpu::amd64::{GuestAddressSpace, Permissions, ScalarState};
@@ -157,6 +159,25 @@ impl Nt {
                 SyscallEffect::Status(STATUS_SUCCESS)
             }
             "NtQuerySystemInformation" => SyscallEffect::Status(self.query_system(memory, &args)?),
+            "NtAddAtom" | "NtFindAtom" => {
+                let add = name == "NtAddAtom";
+                SyscallEffect::Status(atom::lookup(
+                    memory,
+                    args[0],
+                    args[1] as u32,
+                    args[2],
+                    |name| match client {
+                        Some(c) => c.lookup_atom(name, add).map_err(|error| error.to_string()),
+                        None => Ok((STATUS_NOT_IMPLEMENTED, 0)),
+                    },
+                )?)
+            }
+            "NtDeleteAtom" => {
+                SyscallEffect::Status(atom::delete(args[0] as u16, |value| match client {
+                    Some(c) => c.delete_atom(value).map_err(|error| error.to_string()),
+                    None => Ok(STATUS_NOT_IMPLEMENTED),
+                })?)
+            }
             "NtQuerySystemTime" => SyscallEffect::Status(self.query_time(memory, args[0])?),
             "NtQueryPerformanceCounter" => {
                 SyscallEffect::Status(self.query_counter(memory, &args)?)

@@ -237,6 +237,28 @@ impl Client {
         Ok(size)
     }
 
+    // Keep global strings in the prefix's Wine server. Other clients, including
+    // the Wine user libraries, see the same IDs, case folding and refcounts.
+    pub(super) fn lookup_atom(&mut self, name: &[u8], add: bool) -> io::Result<(u32, u32)> {
+        use adv_nt::protocol::{AddAtomRequest, FindAtomRequest};
+        if add {
+            let reply = self.call(&mut AddAtomRequest::default(), &[name], &mut [])?;
+            Ok((reply.header.error, reply.atom))
+        } else {
+            let reply = self.call(&mut FindAtomRequest::default(), &[name], &mut [])?;
+            Ok((reply.header.error, reply.atom))
+        }
+    }
+
+    pub(super) fn delete_atom(&mut self, atom: u16) -> io::Result<u32> {
+        use adv_nt::protocol::DeleteAtomRequest;
+        let mut request = DeleteAtomRequest {
+            atom: u32::from(atom),
+            ..Default::default()
+        };
+        Ok(self.call(&mut request, &[], &mut [])?.header.error)
+    }
+
     fn call<R: Request>(
         &mut self,
         request: &mut R,

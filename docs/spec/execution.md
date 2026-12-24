@@ -402,6 +402,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: While a Wine64 session executes, the shared tick counts MUST reflect elapsed monotonic session time in milliseconds. The low 32-bit count MUST wrap without resetting the 64-bit count, and interrupt time MUST use 100 ns units. Waiting or polling MUST NOT freeze the published clock indefinitely.
 **Verification**: Test
 
+### EXEC-AMD64-67 Wine64 global atoms
+
+**Rule**: Wine64 global string atom calls MUST use the Wine server's shared table. They MUST preserve counted UTF-16 names, case-insensitive identity, reference counts and server errors. An invalid result buffer MUST NOT acquire an atom reference.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
