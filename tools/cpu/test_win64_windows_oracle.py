@@ -1,0 +1,126 @@
+"""Checks for the frozen native Windows AMD64 exit oracle."""
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import win64_windows_oracle as oracle
+
+
+TOOL = Path(__file__).with_name("win64_windows_oracle.py")
+
+
+class FrozenTable(unittest.TestCase):
+    def test_import_pair_and_windows_exits_are_frozen(self):
+        imports = oracle.FIXTURE_BY_PATH["imports/win64_imports.exe"]
+        dll = oracle.FIXTURE_BY_PATH["imports/hitodelink.dll"]
+        self.assertEqual(imports.windows_exit, 47)
+        self.assertEqual(
+            imports.sha256,
+            "d060ff0415890618e3345b5c800086e3b62ffad3dc14fc71e6469723e20bfc15",
+        )
+        self.assertEqual(imports.companion, "imports/hitodelink.dll")
+        self.assertIsNone(dll.windows_exit)
+        self.assertEqual(
+            dll.sha256,
+            "bec51281740cbb2699c754bc379fb0f702ff2782e3899f276949875e39edc1db",
+        )
+        self.assertEqual(
+            oracle.FIXTURE_BY_PATH["compiler/win64_stack_frame.exe"].windows_exit, 5741548,
+        )
+        self.assertEqual(len(oracle.FIXTURES), 18)
+
+    def test_gcc_calculation_images_are_frozen_without_a_hitode_claim(self):
+        score = oracle.FIXTURE_BY_PATH["abi/win64_score_sum.exe"]
+        self.assertEqual(score.windows_exit, 76)
+        self.assertFalse(score.interpreter)
+        self.assertFalse(score.jit)
+        clang = oracle.FIXTURE_BY_PATH["compiler/win64_score_sum.exe"]
+        self.assertTrue(clang.interpreter)
+        self.assertTrue(clang.jit)
+
+
+class Judgment(unittest.TestCase):
+    def test_guest_exit_must_equal_the_frozen_windows_exit(self):
+        errors = oracle.judge_backend(
+            "imports/win64_imports.exe",
+            "interpreter",
+            {"stop_reason": "guest_exit", "guest_exit_code": 0},
+            0,
+            47,
+        )
+        self.assertTrue(any("frozen Windows exit 47" in error for error in errors))
+
+    def test_matching_interpreter_and_jit_is_not_a_windows_match(self):
+        report = {"stop_reason": "guest_exit", "guest_exit_code": 76}
+        errors = oracle.judge_pair(
+            "compiler/win64_score_sum.exe", report, 76, report, 76, 13,
+        )
+        self.assertTrue(any("not the frozen Windows exit 13" in error for error in errors))
+        matched = oracle.judge_pair(
+            "compiler/win64_score_sum.exe",
+            {"stop_reason": "guest_exit", "guest_exit_code": 76},
+            76,
+            {"stop_reason": "guest_exit", "guest_exit_code": 76},
+            76,
+            76,
+        )
+        self.assertEqual(matched, [])
+
+    def test_stack_frame_compares_the_full_windows_process_exit(self):
+        errors = oracle.judge_backend(
+            "compiler/win64_stack_frame.exe",
+            "interpreter",
+            {"stop_reason": "guest_exit", "guest_exit_code": 5741548},
+            236,
+            5741548,
+        )
+        self.assertEqual(errors, [])
+        truncated = oracle.judge_backend(
+            "compiler/win64_stack_frame.exe",
+            "interpreter",
+            {"stop_reason": "guest_exit", "guest_exit_code": 236},
+            236,
+            5741548,
+        )
+        self.assertTrue(truncated)
+
+
+class Build(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if (platform.system() != "Linux" or platform.machine() != "x86_64"
+                or not all(shutil.which(tool) for tool in (
+                    "gcc", "clang", "as", "ld", "objcopy",
+                    "x86_64-w64-mingw32-as", "x86_64-w64-mingw32-ld",
+                ))):
+            raise unittest.SkipTest("rebuilding the frozen fixtures requires x86-64 Linux tools")
+        if "i386pep" not in subprocess.check_output(["ld", "-V"], text=True):
+            raise unittest.SkipTest("linker lacks i386pep")
+
+    def test_rebuild_matches_the_frozen_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--build", "--output-dir", tmp],
+                text=True, capture_output=True, timeout=90,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("Verified 18 fixture hashes", result.stdout)
+            oracle.verify_hashes(Path(tmp))
+
+
+class Cli(unittest.TestCase):
+    def test_require_jit_without_a_runner_is_rejected(self):
+        result = subprocess.run(
+            [sys.executable, str(TOOL), "--require-jit"],
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--require-jit needs --adv-run", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

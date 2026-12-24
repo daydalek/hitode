@@ -43,7 +43,7 @@ def prepare(work: Path) -> None:
     run(
         CROSS + "ld", "--subsystem", "console", "--strip-all", "--no-insert-timestamp",
         "--image-base", BASE, "--entry", "hitode_win64_link_entry", "entry.obj",
-        "linked.a", "-o", EXE,
+        "linked.a", "-lkernel32", "-o", EXE,
     )
     imports = run("objdump", "-p", EXE)
     exports = run("objdump", "-p", DLL)
@@ -52,12 +52,15 @@ def prepare(work: Path) -> None:
         raise SystemExit("the two AMD64 images must overlap at their preferred base")
     if not re.search(r"AddressOfEntryPoint\s+0+\b", exports) or "DIR64" not in exports:
         raise SystemExit("the DLL must have no initializer and contain a real base fixup")
+    # GNU objdump 2.42 prints one <none> on an ordinal import; older dumps print two.
     if imports.count(f"DLL Name: {DLL}") != 1 or not re.search(
-        r"\b7\s+<none>\s+<none>", imports,
+        r"\b0*7\s+<none>(?:\s+<none>)?", imports,
     ) or "hitode_by_name" not in imports:
         raise SystemExit("expected one app-local DLL with name and ordinal imports")
-    if "hitode_by_ordinal" in exports or len(re.findall(r"\bcall\s+\*.+\(%rip\)", text)) != 2:
-        raise SystemExit("expected an unnamed ordinal and two real IAT calls")
+    if "DLL Name: KERNEL32.dll" not in imports or "ExitProcess" not in imports:
+        raise SystemExit("expected a kernel32 ExitProcess import")
+    if "hitode_by_ordinal" in exports or len(re.findall(r"\bcall\s+\*.+\(%rip\)", text)) != 3:
+        raise SystemExit("expected an unnamed ordinal and three real IAT calls")
 
 
 def main() -> None:
