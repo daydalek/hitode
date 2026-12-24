@@ -192,6 +192,29 @@ supported host. Run the full suite on a device with
 `tools/android/run-cpu-tests.ps1 -AllTests -NoFailFast` and judge each log with
 `acceptance.py --strict` against the usual baseline.
 
+# Windows x64 paired compiler probes
+
+On x86-64 Linux with Clang and GNU binutils, build the authored compiler
+probes and, when a runner is available, compare interpreter and JIT:
+
+```sh
+python3 tools/cpu/win64_compiler_probe.py
+python3 tools/cpu/win64_compiler_probe.py --adv-run path/to/adv-run
+python3 -m unittest discover -s tools/cpu -p 'test_win64_compiler_probe.py'
+```
+
+Clang cross-compiles the existing C calculations to Windows x64 objects.
+Authored assembly covers an RCX adjustment that both backends execute and
+RSP adjustments that the interpreter executes. Interpreter exits are 76,
+18, 13, 5741548, 0, 1, 56 and 136 for `score_sum`, `weighted_score`,
+`clip_coordinates`, `stack_frame`, `sse2_abi`, `adjust_rcx`,
+`adjust_rsp56` and `adjust_rsp136`. The JIT column needs an AArch64
+`adv-run` or a QEMU wrapper. The RCX case must match the interpreter.
+The other cases record an unsupported JIT instruction as the baseline
+for later stack-frame and SIMD work. Generated PE files and
+`results.json` stay under `target/win64-compiler-probes`. This optional
+check does not run in CI.
+
 # Windows x64 app-local import probe
 
 On x86-64 Linux with GCC, host GNU binutils and the `x86_64-w64-mingw32`
