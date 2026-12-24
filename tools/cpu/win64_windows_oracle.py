@@ -85,6 +85,11 @@ FIXTURES = (
         88, True, True,
     ),
     Fixture(
+        "isa/win64_isa_flags.exe",
+        "11a34e89f4bf66cdd5c83f43d26264a135716ee0d2131a30cfab4affec92f1b6",
+        8106, True, True,
+    ),
+    Fixture(
         "compiler/win64_score_sum.exe",
         "49d2ba04656887194793020d1533869a95ada2eb52fdb4c689e3630ab2cfa841",
         76, True, True,
@@ -260,7 +265,8 @@ def build_fixtures(output: Path) -> None:
     abi = output / "abi"
     compiler = output / "compiler"
     imports = output / "imports"
-    for directory in (abi, compiler, imports):
+    isa = output / "isa"
+    for directory in (abi, compiler, imports, isa):
         directory.mkdir(parents=True, exist_ok=True)
 
     def run_tool(*command: str) -> None:
@@ -281,6 +287,31 @@ def build_fixtures(output: Path) -> None:
         )
     run_tool(python, str(TOOL_DIR / "win64_compiler_probe.py"), "--output-dir", str(compiler))
     run_tool(python, str(TOOL_DIR / "win64_import_probe.py"), "--output", str(imports))
+    build_isa_flags(isa / "win64_isa_flags.exe")
+
+
+def build_isa_flags(output: Path) -> None:
+    """Assemble the import-free flag/shift/SIMD probe with the JIT fixture layout."""
+    source = TOOL_DIR / "win64_isa_flags.S"
+    image_base = 0x140000000
+    with tempfile.TemporaryDirectory(prefix="hitode-isa-") as tmp:
+        work = Path(tmp)
+
+        def run_tool(*command: str) -> None:
+            subprocess.run(command, cwd=work, check=True, timeout=60)
+
+        run_tool("as", "--64", str(source), "-o", "probe.o")
+        run_tool("objcopy", "--only-section=.text", "-O", "pe-x86-64", "probe.o", "probe.obj")
+        # GNU ld's default PE layout emits an empty import directory.
+        (work / "index.ld").write_text(
+            f"SECTIONS {{ .text {image_base + 0x1000:#x} : {{ *(.text) }} }}\n"
+        )
+        run_tool(
+            "ld", "-m", "i386pep", "--subsystem", "console", "--strip-all",
+            "--no-insert-timestamp", "--image-base", hex(image_base),
+            "--entry", "entry", "-T", "index.ld", "probe.obj", "-o", "probe.exe",
+        )
+        output.write_bytes((work / "probe.exe").read_bytes())
 
 
 def copy_for_run(root: Path, item: Fixture, work: Path) -> Path:

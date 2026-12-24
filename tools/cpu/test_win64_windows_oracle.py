@@ -32,13 +32,27 @@ class FrozenTable(unittest.TestCase):
         self.assertEqual(
             oracle.FIXTURE_BY_PATH["compiler/win64_stack_frame.exe"].windows_exit, 5741548,
         )
-        self.assertEqual(len(oracle.FIXTURES), 18)
+        self.assertEqual(len(oracle.FIXTURES), 19)
+        flags = oracle.FIXTURE_BY_PATH["isa/win64_isa_flags.exe"]
+        self.assertEqual(flags.windows_exit, 8106)
+        self.assertEqual(
+            flags.sha256,
+            "11a34e89f4bf66cdd5c83f43d26264a135716ee0d2131a30cfab4affec92f1b6",
+        )
+        self.assertTrue(flags.interpreter)
+        self.assertTrue(flags.jit)
 
     def test_gcc_calculation_images_run_on_the_interpreter(self):
-        score = oracle.FIXTURE_BY_PATH["abi/win64_score_sum.exe"]
-        self.assertEqual(score.windows_exit, 76)
-        self.assertTrue(score.interpreter)
-        self.assertFalse(score.jit)
+        expected = {
+            "abi/win64_score_sum.exe": 76,
+            "abi/win64_weighted_score.exe": 18,
+            "abi/win64_clip_coordinates.exe": 13,
+        }
+        for path, windows_exit in expected.items():
+            image = oracle.FIXTURE_BY_PATH[path]
+            self.assertEqual(image.windows_exit, windows_exit)
+            self.assertTrue(image.interpreter)
+            self.assertFalse(image.jit)
         clang = oracle.FIXTURE_BY_PATH["compiler/win64_score_sum.exe"]
         self.assertTrue(clang.interpreter)
         self.assertTrue(clang.jit)
@@ -119,7 +133,7 @@ class Build(unittest.TestCase):
                 text=True, capture_output=True, timeout=90,
             )
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            self.assertIn("Verified 18 fixture hashes", result.stdout)
+            self.assertIn("Verified 19 fixture hashes", result.stdout)
             oracle.verify_hashes(Path(tmp))
 
     def test_relative_output_dir_is_resolved_from_the_caller(self):
