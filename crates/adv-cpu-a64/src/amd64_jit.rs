@@ -3073,6 +3073,16 @@ mod tests {
             assert_eq!(jit.cache.word(entry + 4), encode::ret(Reg::LR));
         }
         assert_eq!(jit.cache.used(), 2 * 8);
+        for bytes in [&[0x48, 0x89, 0xe5][..], &[0x48, 0x89, 0xec]] {
+            let mut state = ScalarState::new(0x1_2345_0000);
+            state.regs[4] = 0x0000_7fff_ffff_f000;
+            state.regs[5] = 0x0000_7fff_ffff_e000;
+            state.rflags = 0xed7;
+            let mut reference = state.clone();
+            reference.step_scalar(bytes).unwrap();
+            assert!(jit.step(&mut state, bytes).unwrap());
+            assert_eq!(state, reference);
+        }
     }
 
     // spec: A64-ISA-27
@@ -3241,6 +3251,30 @@ mod tests {
         assert_eq!(state, reference);
         assert_eq!((state.regs[9], state.rflags), (0, 0x46));
         assert_eq!(jit.cache.used(), 2 * 4);
+    }
+
+    // spec: A64-ISA-9 A64-ISA-10
+    #[test]
+    fn native_rsp_immediate_adjustments_match_the_scalar_step() {
+        let mut jit = RegisterJit::new().unwrap();
+        for bytes in [
+            &[0x48, 0x83, 0xec, 56][..],           // sub rsp, 56
+            &[0x48, 0x81, 0xec, 0x88, 0, 0, 0],    // sub rsp, 136
+            &[0x48, 0x81, 0xec, 0x00, 0x10, 0, 0], // sub rsp, 4096
+            &[0x48, 0x83, 0xc4, 56],               // add rsp, 56
+            &[0x48, 0x81, 0xc4, 0x88, 0, 0, 0],    // add rsp, 136
+            &[0x48, 0x81, 0xc4, 0x00, 0x10, 0, 0], // add rsp, 4096
+        ] {
+            let mut state = ScalarState::new(0x1_2345_0000);
+            state.regs = std::array::from_fn(|i| 0x1234_5678_9abc_de00 + i as u64);
+            state.regs[RSP] = 0x0000_7fff_ffff_f000;
+            state.rflags = 0xed7;
+            state.xmm[0] = [0x5a; 16];
+            let mut reference = state.clone();
+            reference.step_scalar(bytes).unwrap();
+            assert!(jit.step(&mut state, bytes).unwrap(), "{bytes:02x?}");
+            assert_eq!(state, reference, "{bytes:02x?}");
+        }
     }
 
     // spec: A64-ISA-11
@@ -5078,10 +5112,14 @@ mod tests {
             &[0x67, 0x48, 0x8d, 0x04, 0x48],           // lea rax, [eax + ecx*2]
             &[0x48, 0x03, 0xc1],                       // alternate encoding of add rax, rcx
             &[0x48, 0x01, 0xcc],                       // add rsp, rcx
+            &[0x48, 0x83, 0xd4, 1],                    // adc rsp, 1
+            &[0x48, 0xff, 0xc4],                       // inc rsp
             &[0x48, 0x01, 0xe0],                       // add rax, rsp
             &[0x66, 0x48, 0x01, 0xc8],                 // redundant prefix on add rax, rcx
             &[0x48, 0x2b, 0xc1],                       // alternate encoding of sub rax, rcx
             &[0x48, 0x29, 0xcc],                       // sub rsp, rcx
+            &[0x48, 0x83, 0xdc, 1],                    // sbb rsp, 1
+            &[0x48, 0xff, 0xcc],                       // dec rsp
             &[0x48, 0x29, 0xe0],                       // sub rax, rsp
             &[0x66, 0x48, 0x29, 0xc8],                 // redundant prefix on sub rax, rcx
             &[0x48, 0x3b, 0xc1],                       // alternate encoding of cmp rax, rcx

@@ -22,8 +22,10 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
     require_freestanding(&layout.image)?;
     let image_base = layout.image.headers().image_base;
     let stack_size = layout.stack.end - layout.stack.start;
-    let max_pages = (u64::from(layout.image.mapped_size()) + stack_size) / PAGE;
+    let stack_reserve = layout.stack.end - layout.stack_reserve_low;
+    let max_pages = (u64::from(layout.image.mapped_size()) + stack_reserve) / PAGE;
     let mut memory = GuestAddressSpace::new(max_pages as usize);
+    let mut committed_low = layout.stack.start;
     let writable = Permissions {
         read: true,
         write: true,
@@ -71,6 +73,7 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
             ));
         }
 
+        let previous_rsp = state.regs[4];
         let step = memory
             .with_executable_bytes(state.rip, |bytes| {
                 // This is the only interpreter step; it cannot run before a native leaf.
@@ -140,6 +143,15 @@ pub(super) fn run(executable: &Executable, limit: Duration) -> io::Result<JitCon
                 ));
             }
         }
+        commit_adjacent_stack_page(
+            &mut memory,
+            previous_rsp,
+            state.regs[4],
+            &mut committed_low,
+            layout.stack.end,
+            layout.stack_reserve_low,
+            writable,
+        )?;
     }
     Ok(finish(
         ConsoleStop::InstructionLimit,
@@ -192,6 +204,30 @@ fn write_guest(
         .write(address, &value.to_le_bytes()[..width])
         .map_err(ScalarStepError::Write)
         .map_err(guest_error)
+}
+
+fn commit_adjacent_stack_page(
+    memory: &mut GuestAddressSpace,
+    previous_rsp: u64,
+    rsp: u64,
+    committed_low: &mut u64,
+    stack_end: u64,
+    stack_reserve_low: u64,
+    writable: Permissions,
+) -> io::Result<()> {
+    // spec: EXEC-AMD64-18
+    if rsp < *committed_low
+        && (*committed_low..stack_end).contains(&previous_rsp)
+        && let Some(adjacent) = committed_low.checked_sub(PAGE)
+        && rsp >= adjacent
+        && adjacent >= stack_reserve_low
+    {
+        memory
+            .map_zeroed(adjacent, PAGE, writable)
+            .map_err(runtime_error)?;
+        *committed_low = adjacent;
+    }
+    Ok(())
 }
 
 fn require_freestanding(image: &Pe64Image<'_>) -> io::Result<()> {
