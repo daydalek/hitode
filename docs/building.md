@@ -208,7 +208,9 @@ The single UI queue retrieves messages posted to its windows or to the
 current thread. An empty PeekMessage leaves the output untouched. A
 GetMessage with no matching message needs a blocking host event pump,
 which this front does not yet implement. Physical input delivery and
-window-procedure dispatch are not validated by this queue test.
+window-procedure dispatch are not validated by this queue test. The current process
+starts DPI-unaware; a supported Wine DPI context may be set once and queried
+again. This is awareness state, not monitor scaling or a physical DPI measurement.
 
 For independent public-API startup checks without game files, build the six
 authored x64 probes with MinGW-w64 and run them with an existing Wine64

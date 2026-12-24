@@ -181,6 +181,7 @@ pub struct Fronts {
     keys: [u8; 256],
     posted: VecDeque<PostedMessage>,
     message_clock: Instant,
+    process_dpi_context: Option<u32>,
     audio: Vec<u8>,
     last_graph: u64,
     presented: u64,
@@ -275,11 +276,46 @@ impl Fronts {
             keys: [0; 256],
             posted: VecDeque::new(),
             message_clock: Instant::now(),
+            process_dpi_context: None,
             audio: Vec::new(),
             last_graph: 0,
             presented: 0,
             thunks,
         })
+    }
+
+    // Wine's public user32 wrapper converts DPI_AWARENESS_CONTEXT pseudo-handles
+    // into these versioned NtUser values. The synthetic desktop currently reports 96 DPI.
+    const DPI_UNAWARE: u32 = (96 << 8) | (1 << 4);
+    const DPI_SYSTEM: u32 = Self::DPI_UNAWARE | 1;
+    const DPI_MONITOR: u32 = (1 << 4) | 2;
+    const DPI_MONITOR_V2: u32 = (2 << 4) | 2;
+    const DPI_GDI_SCALED: u32 = Self::DPI_UNAWARE | 0x4000_0000;
+
+    pub fn set_process_dpi(&mut self, context: u32) -> bool {
+        let base = context & !0x8000_0000; // optional process-context tag
+        if self.process_dpi_context.is_some()
+            || !matches!(
+                base,
+                Self::DPI_UNAWARE
+                    | Self::DPI_SYSTEM
+                    | Self::DPI_MONITOR
+                    | Self::DPI_MONITOR_V2
+                    | Self::DPI_GDI_SCALED
+            )
+        {
+            return false;
+        }
+        self.process_dpi_context = Some(context);
+        true
+    }
+
+    pub fn process_dpi(&self, process: u64) -> u32 {
+        if process == 0 || process == u64::MAX {
+            self.process_dpi_context.unwrap_or(Self::DPI_UNAWARE)
+        } else {
+            Self::DPI_UNAWARE
+        }
     }
 
     pub fn presented(&self) -> u64 {
@@ -1480,6 +1516,26 @@ mod tests {
         let mut args = [0u64; 8];
         args[..values.len()].copy_from_slice(values);
         args
+    }
+
+    // spec: EXEC-AMD64-65
+    #[test]
+    fn process_dpi_uses_the_wine_context_encoding_and_is_set_once() {
+        let (_, mut a) = fronts();
+        let (_, mut b) = fronts();
+        assert_eq!(a.process_dpi(0), 0x6010);
+        // User32's public -2 is not the encoding accepted by NtUser.
+        assert!(!a.set_process_dpi((-2i32) as u32));
+        assert!(!a.set_process_dpi(0x7211));
+        assert_eq!(a.process_dpi(u64::MAX), 0x6010);
+        assert!(a.set_process_dpi(0x6011));
+        assert!(!a.set_process_dpi(0x6011));
+        assert!(!a.set_process_dpi(0x22));
+        assert_eq!(a.process_dpi(u64::MAX), 0x6011);
+        assert_eq!(a.process_dpi(123), 0x6010);
+        assert_eq!(b.process_dpi(0), 0x6010);
+        assert!(b.set_process_dpi(0x22));
+        assert_eq!(b.process_dpi(0), 0x22);
     }
 
     // spec: EXEC-AMD64-61

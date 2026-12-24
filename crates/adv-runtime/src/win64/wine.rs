@@ -614,6 +614,12 @@ impl Session {
             .ok_or_else(|| "Win64 fronts are not installed".to_string())?;
         let call = match name {
             "NtUserGetSystemDpiForProcess" => return Ok(96),
+            "NtUserSetProcessDpiAwarenessContext" => {
+                return Ok(u64::from(fronts.set_process_dpi(args[0] as u32)));
+            }
+            "NtUserGetProcessDpiAwarenessContext" => {
+                return Ok(u64::from(fronts.process_dpi(args[0])));
+            }
             "NtUserInitializeClientPfnArrays" | "NtUserInitialize" => return Ok(0),
             "NtGdiOpenDCW" | "NtGdiCreateCompatibleDC" => FrontCall::GdiCreateCompatibleDc,
             "NtUserCallNoParam" => {
