@@ -8,7 +8,8 @@ use adv_cpu::amd64::GuestAddressSpace;
 use adv_device::AudioControl;
 use adv_device::mixer::PcmBlock;
 use adv_device::surface::{
-    Blt, BltError, BltFailure, BltSurface, MemoryClass, PixelFormat, Rect, Snapshot, SurfaceStore,
+    Access, Blt, BltError, BltFailure, BltSurface, MemoryClass, PixelFormat, Rect, Snapshot,
+    SurfaceStore,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
@@ -51,6 +52,7 @@ pub enum FrontCall {
     DdRelease,
     DdCreateSurface,
     DdSetCooperative,
+    DdGetSurfaceDesc,
     DdLock,
     DdUnlock,
     DdBlt,
@@ -125,6 +127,7 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DdRelease,
     FrontCall::DdCreateSurface,
     FrontCall::DdSetCooperative,
+    FrontCall::DdGetSurfaceDesc,
     FrontCall::DdLock,
     FrontCall::DdUnlock,
     FrontCall::DdBlt,
@@ -581,7 +584,8 @@ impl Fronts {
             FrontCall::DdSetCooperative => Ok(0),
             FrontCall::DdCreateSurface => self.dd_create_surface(memory, args),
             FrontCall::DdLock => self.dd_lock(memory, args),
-            FrontCall::DdUnlock => Ok(0),
+            FrontCall::DdUnlock => self.dd_unlock(memory, args),
+            FrontCall::DdGetSurfaceDesc => self.dd_get_desc(memory, args),
             FrontCall::DdBlt => self.dd_blt(memory, args),
             FrontCall::D3dCreateDevice => self.create_d3d_device(memory, args),
             FrontCall::DevQuery => {
@@ -854,20 +858,138 @@ impl Fronts {
         Ok(0)
     }
 
-    fn dd_lock(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
-        let object = args[0];
-        let surface = read_u64(memory, object + 8)? as u32;
-        let desc = args[2];
-        if desc != 0
-            && let Some(view) = self.store.get(surface)
-        {
-            let pixels = view.pixels;
-            let pitch = view.pitch;
-            memory
-                .write(desc + 16, &pitch.to_le_bytes())
-                .map_err(|error| format!("{error:?}"))?;
-            write_u64(memory, desc + 0x28, pixels)?;
+    fn dd_surface_id(&self, memory: &GuestAddressSpace, object: u64) -> Option<u32> {
+        if object == 0 {
+            return None;
         }
+        let id = u32::try_from(read_u64(memory, object.checked_add(8)?).ok()?).ok()?;
+        self.store.get(id).map(|_| id)
+    }
+
+    fn dd_region(&self, memory: &GuestAddressSpace, id: u32, at: u64) -> Option<Rect> {
+        let bounds = self.store.get(id)?.rect();
+        if at == 0 {
+            return Some(bounds);
+        }
+        let [l, t, r, b] = rect_words(memory, at).ok()?;
+        if l < 0 || t < 0 || r <= l || b <= t || r as u32 > bounds.w || b as u32 > bounds.h {
+            return None;
+        }
+        Some(Rect {
+            x: l as u32,
+            y: t as u32,
+            w: (r - l) as u32,
+            h: (b - t) as u32,
+        })
+    }
+
+    fn dd_write_desc(
+        &self,
+        memory: &mut GuestAddressSpace,
+        id: u32,
+        out: u64,
+        pixels: u64,
+    ) -> Result<u64, String> {
+        let Ok(len @ (120 | 136)) = read_i32(memory, out) else {
+            return Ok(0x8007_0057);
+        };
+        let view = &self.store[id];
+        // Existing software surfaces are system-memory RGB offscreen targets.
+        // Both x64 SDK structures share these offsets; the v2 suffix is zero.
+        let (r, g, b) = view.format.masks();
+        let fields = [
+            (0, len as u32),
+            (4, 0x100f),
+            (8, view.height),
+            (12, view.width),
+            (16, view.pitch),
+            (80, 32),
+            (84, 0x40),
+            (92, view.format.bytes() * 8),
+            (96, r),
+            (100, g),
+            (104, b),
+            (112, 0x840),
+        ];
+        let mut desc = [0u8; 136];
+        for (off, val) in fields {
+            desc[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        desc[40..48].copy_from_slice(&pixels.to_le_bytes());
+        if memory.write(out, &desc[..len as usize]).is_err() {
+            return Ok(0x8007_0057);
+        }
+        Ok(0)
+    }
+
+    fn dd_get_desc(&self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
+        let Some(id) = self.dd_surface_id(memory, args[0]) else {
+            return Ok(0x8007_0057);
+        };
+        if args[1] == 0 {
+            return Ok(0x8007_0057);
+        }
+        self.dd_write_desc(memory, id, args[1], 0)
+    }
+
+    fn dd_lock(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
+        let Some(id) = self.dd_surface_id(memory, args[0]) else {
+            return Ok(0x8007_0057);
+        };
+        let flags = args[3] as u32;
+        if args[2] == 0 || !matches!(read_i32(memory, args[2]), Ok(120 | 136)) || args[4] != 0 {
+            return Ok(0x8007_0057);
+        }
+        if flags & !(0x31 | 0x800 | 0x2000 | 0x4000) != 0 {
+            return Ok(0x8000_4001);
+        }
+        if self.store[id].locked.is_some() {
+            return Ok(0x8876_01ae);
+        }
+        let Some(rect) = self.dd_region(memory, id, args[1]) else {
+            return Ok(0x8007_0057);
+        };
+        let readonly = flags & 0x10 != 0;
+        let access = if readonly {
+            Access::Read
+        } else {
+            Access::Write
+        };
+        let pixels = self
+            .store
+            .cpu_access(id, rect, access, &mut guest_memory(memory))?
+            .row(rect.x, rect.y);
+        let hr = self.dd_write_desc(memory, id, args[2], pixels)?;
+        if hr == 0 {
+            self.store.get_mut(id).unwrap().locked = Some((rect, readonly));
+            self.store.stats.locks += 1;
+        }
+        Ok(hr)
+    }
+
+    fn dd_unlock(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(id) = self.dd_surface_id(memory, args[0]) else {
+            return Ok(0x8007_0057);
+        };
+        let Some((rect, readonly)) = self.store[id].locked else {
+            return Ok(0x8876_0248);
+        };
+        if args[1] != 0
+            && args[1] != self.store[id].row(rect.x, rect.y)
+            && self.dd_region(memory, id, args[1]) != Some(rect)
+        {
+            return Ok(0x8007_0057);
+        }
+        let s = self.store.get_mut(id).unwrap();
+        s.locked = None;
+        if !readonly {
+            s.version += 1;
+        }
+        self.store.stats.unlocks += 1;
         Ok(0)
     }
 
@@ -898,39 +1020,23 @@ impl Fronts {
         for (i, t) in targets.iter_mut().enumerate().take(n) {
             let obj = args[2 * i];
             let rect = args[2 * i + 1];
-            if obj == 0 {
-                return Ok(INVALID);
-            }
-            let Some(tag) = obj.checked_add(8) else {
+            let Some(id) = self.dd_surface_id(memory, obj) else {
                 return Ok(INVALID);
             };
-            let Ok(id) = u32::try_from(read_u64(memory, tag)?) else {
-                return Ok(INVALID);
-            };
-            let Some(view) = self.store.get(id) else {
-                return Ok(INVALID);
-            };
-            let bounds = view.rect();
-            let r = if rect == 0 {
-                bounds
-            } else {
-                let [l, t, r, b] = rect_words(memory, rect)?;
-                if l < 0 || t < 0 || r <= l || b <= t || r as u32 > bounds.w || b as u32 > bounds.h
-                {
-                    return Ok(INVALID_RECT);
-                }
-                Rect {
-                    x: l as u32,
-                    y: t as u32,
-                    w: (r - l) as u32,
-                    h: (b - t) as u32,
-                }
+            let Some(r) = self.dd_region(memory, id, rect) else {
+                return Ok(INVALID_RECT);
             };
             *t = BltSurface {
                 id,
                 rect: r,
                 memory: MemoryClass::System,
             };
+        }
+        if targets[..n]
+            .iter()
+            .any(|t| self.store[t.id].locked.is_some())
+        {
+            return Ok(0x8876_01ae); // DDERR_SURFACEBUSY
         }
         let op = if flags & COLOR_FILL != 0 {
             Blt::Fill(u32::from_le_bytes(fx[104..108].try_into().unwrap()))
@@ -1302,7 +1408,7 @@ const DDS_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::DdGetSurfaceDesc,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::DdLock,
@@ -1887,6 +1993,118 @@ mod tests {
         assert_eq!(read_i32(&m, last).unwrap() as u32, 0xff39a517);
     }
 
+    // spec: DEV-FRAME-16
+    #[test]
+    fn win64_ddraw_lock_addresses_rect_and_rejects_busy_operations() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let desc = 0x2100;
+        let out = 0x2200;
+        let rectp = 0x2300;
+        let words = |m: &mut GuestAddressSpace, addr: u64, ls: &[u32]| {
+            for (i, n) in ls.iter().enumerate() {
+                m.write(addr + i as u64 * 4, &n.to_le_bytes()).unwrap();
+            }
+        };
+        words(&mut m, desc, &[120, 0x1007, 4, 7]);
+        assert_eq!(
+            f.dispatch(FrontCall::DdCreateSurface, &mut m, &args(&[0, desc, out]))
+                .unwrap(),
+            0
+        );
+        let object = read_u64(&m, out).unwrap();
+        let id = f.dd_surface_id(&m, object).unwrap();
+        let surface = f.store[id].pixels;
+        let pitch = u64::from(f.store[id].pitch);
+        assert_eq!(DDS_VTBL[22], FrontCall::DdGetSurfaceDesc);
+        words(&mut m, desc, &[136]);
+        m.write(desc + 136, &[0xa5; 4]).unwrap();
+        assert_eq!(
+            f.dispatch(DDS_VTBL[22], &mut m, &args(&[object, desc]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(read_u64(&m, desc + 40).unwrap(), 0);
+        for (off, n) in [
+            (0, 136),
+            (8, 4),
+            (12, 7),
+            (16, pitch as u32),
+            (80, 32),
+            (92, 32),
+            (136, 0xa5a5a5a5),
+        ] {
+            assert_eq!(read_i32(&m, desc + off).unwrap() as u32, n);
+        }
+        words(&mut m, rectp, &[2, 1, 5, 3]);
+        assert_eq!(
+            f.dispatch(DDS_VTBL[25], &mut m, &args(&[object, rectp, desc, 1, 0]))
+                .unwrap(),
+            0
+        );
+        let pixels = read_u64(&m, desc + 40).unwrap();
+        assert_eq!(pixels, surface + pitch + 8);
+        words(&mut m, pixels, &[0xff123456]);
+        words(&mut m, pixels + pitch + 8, &[0xff56789a]);
+        assert_eq!(
+            f.dispatch(DDS_VTBL[25], &mut m, &args(&[object, 0, desc, 1, 0]))
+                .unwrap(),
+            0x8876_01ae
+        );
+        assert_eq!(
+            f.dispatch(DDS_VTBL[5], &mut m, &args(&[object, 0, object, 0, 0, 0]))
+                .unwrap(),
+            0x8876_01ae
+        );
+        assert_ne!(
+            f.dispatch(DDS_VTBL[32], &mut m, &args(&[object, rectp + 12]))
+                .unwrap(),
+            0
+        );
+        assert!(f.store[id].locked.is_some());
+        let before = f.store[id].version;
+        assert_eq!(
+            f.dispatch(DDS_VTBL[32], &mut m, &args(&[object, pixels]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(f.store[id].version, before + 1);
+        assert_eq!(
+            f.dispatch(DDS_VTBL[32], &mut m, &args(&[object, 0]))
+                .unwrap(),
+            0x8876_0248
+        );
+        assert_eq!(read_i32(&m, surface + pitch + 4).unwrap(), 0);
+        assert_eq!(
+            read_i32(&m, surface + pitch + 8).unwrap() as u32,
+            0xff123456
+        );
+        assert_eq!(
+            read_i32(&m, surface + 2 * pitch + 16).unwrap() as u32,
+            0xff56789a
+        );
+        assert_eq!(
+            f.dispatch(DDS_VTBL[25], &mut m, &args(&[object, rectp, desc, 0x10, 0]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DDS_VTBL[32], &mut m, &args(&[object, rectp]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(f.store[id].version, before + 1);
+    }
+
     // spec: DEV-FRAME-15 DEV-FRAME-16
     #[test]
     fn win64_directdraw_blt_uses_source_region_and_fill_color() {
@@ -2045,6 +2263,7 @@ mod tests {
             .unwrap();
         memory.read(0x2110, &mut ptr).unwrap();
         let surface_obj = u64::from_le_bytes(ptr);
+        memory.write(0x2200, &120u32.to_le_bytes()).unwrap();
         fronts
             .dispatch(
                 FrontCall::DdLock,

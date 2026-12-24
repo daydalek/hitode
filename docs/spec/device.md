@@ -50,7 +50,7 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 
 ### DEV-FRAME-16 Win64 DirectDraw software copies
 
-**Rule**: A Win64 DirectDraw software Blt MUST copy the requested source region or fill the destination region with the supplied color. Unsupported effects MUST NOT replace the operation with a fixed color or report a successful copy.
+**Rule**: A Win64 DirectDraw software Blt MUST copy the requested source region or fill the destination region with the supplied color. Unsupported effects MUST NOT replace the operation with a fixed color or report a successful copy. A subrectangle lock MUST expose its first pixel and row pitch, excluding Blt until Unlock.
 **Verification**: Test
 
 ### DEV-FRAME-6 Full-frame transitions

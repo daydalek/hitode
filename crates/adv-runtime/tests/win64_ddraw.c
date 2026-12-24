@@ -7,6 +7,10 @@
 #define COBJMACROS
 #include <windows.h>
 #include <ddraw.h>
+#include <stddef.h>
+
+_Static_assert(sizeof(DDSURFACEDESC) == 120 && sizeof(DDSURFACEDESC2) == 136, "x64 descriptor sizes");
+_Static_assert(offsetof(DDSURFACEDESC, lpSurface) == 40 && offsetof(DDSURFACEDESC, ddpfPixelFormat) == 80, "x64 descriptor fields");
 
 static void offscreen(DDSURFACEDESC *desc, DWORD w, DWORD h) {
     ZeroMemory(desc, sizeof(*desc));
@@ -26,7 +30,7 @@ static void offscreen(DDSURFACEDESC *desc, DWORD w, DWORD h) {
 int main(void) {
     IDirectDraw *dd = 0;
     IDirectDrawSurface *surface = 0, *dest = 0;
-    RECT src_rect = {0, 0, 1, 1}, dst_rect = {5, 4, 6, 5};
+    RECT src_rect = {3, 2, 4, 3}, dst_rect = {5, 4, 6, 5};
     DDSURFACEDESC desc;
     HANDLE file;
     DWORD written = 0;
@@ -39,7 +43,7 @@ int main(void) {
     }
     ZeroMemory(&desc, sizeof(desc));
     desc.dwSize = sizeof(desc);
-    if (IDirectDrawSurface_Lock(surface, 0, &desc, DDLOCK_WAIT, 0) || !desc.lpSurface) {
+    if (IDirectDrawSurface_Lock(surface, &src_rect, &desc, DDLOCK_WAIT, 0) || !desc.lpSurface) {
         return 4;
     }
     ((DWORD *)desc.lpSurface)[0] = 0xff39a572;
@@ -47,6 +51,12 @@ int main(void) {
     offscreen(&desc, 9, 7);
     if (IDirectDraw_CreateSurface(dd, &desc, &dest, 0) || !dest) {
         return 5;
+    }
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (IDirectDrawSurface_GetSurfaceDesc(dest, &desc) || desc.dwWidth != 9 ||
+        desc.dwHeight != 7 || desc.lpSurface) {
+        return 9;
     }
     if (IDirectDrawSurface_Blt(dest, &dst_rect, surface, &src_rect, DDBLT_WAIT, 0)) {
         return 6;
