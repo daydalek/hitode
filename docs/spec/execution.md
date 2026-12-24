@@ -397,6 +397,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: A Wine64 session MUST serve win32k system calls through the shared GDI, user and input fronts. `NtUserGetSystemDpiForProcess` MUST return 96. `NtUserInitializeClientPfnArrays` MUST succeed.
 **Verification**: Test
 
+### EXEC-AMD64-66 Wine64 elapsed clocks
+
+**Rule**: While a Wine64 session executes, the shared tick counts MUST reflect elapsed monotonic session time in milliseconds. The low 32-bit count MUST wrap without resetting the 64-bit count, and interrupt time MUST use 100 ns units. Waiting or polling MUST NOT freeze the published clock indefinitely.
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

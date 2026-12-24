@@ -4,6 +4,8 @@
 //! and decoding stay in the shared `adv-device` store. Win32k system calls
 //! from guest `win32u` use those same fronts.
 
+mod clock;
+
 use super::win32k64::WIN32K;
 use super::wine_fronts::{FRONT_CALLS, FrontCall, Fronts};
 use super::wine_nt::{Nt, SyscallEffect, map_pe_bytes};
@@ -497,8 +499,10 @@ impl Session {
         state: &mut ScalarState,
         mut client: Option<&mut Client>,
     ) -> io::Result<u32> {
+        let mut shared_clock = clock::SharedClock::default();
         loop {
-            if self.started.elapsed() >= self.limit {
+            let elapsed = self.started.elapsed();
+            if elapsed >= self.limit {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -507,6 +511,7 @@ impl Session {
                     ),
                 ));
             }
+            shared_clock.refresh(&mut self.memory, elapsed)?;
             self.patch_loaded_fronts().map_err(|error| {
                 io::Error::other(format!(
                     "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
