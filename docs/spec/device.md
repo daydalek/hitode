@@ -55,7 +55,7 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 
 ### DEV-FRAME-17 Win64 D3D9 software surface transfers
 
-**Rule**: A software device MUST copy matching 32-bit RGB system-surface pixels into its default backbuffer at the requested destination point. Readback MUST preserve the complete target without scaling or format conversion. Locked or incompatible surfaces MUST NOT produce a successful transfer.
+**Rule**: UpdateSurface MUST copy matching system-memory RGB pixels into a default-pool surface at the specified point. Point stretching MUST change only the destination rectangle. Incompatible or locked surfaces MUST fail, and readback MUST preserve the full target without scaling or format conversion.
 **Verification**: Test
 
 ### DEV-FRAME-6 Full-frame transitions

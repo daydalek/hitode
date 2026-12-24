@@ -10,15 +10,16 @@
 #include <d3d9.h>
 
 static int upload_and_read_pixels(IDirect3DDevice9 *dev) {
-    IDirect3DSurface9 *back = NULL, *src = NULL, *readback = NULL;
+    IDirect3DSurface9 *back = NULL, *src = NULL, *readback = NULL, *scene = NULL;
     D3DSURFACE_DESC desc;
     D3DLOCKED_RECT lr;
     RECT from = {1, 0, 3, 1};
     POINT at = {4, 2};
+    RECT scaled = {2, 3, 6, 5};
     int ok = 0;
     if (FAILED(IDirect3DDevice9_GetBackBuffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back)) ||
         FAILED(IDirect3DSurface9_GetDesc(back, &desc))) goto done;
-    if (desc.Width < 7 || desc.Height < 3 ||
+    if (desc.Width < 7 || desc.Height < 5 ||
         FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(dev, 3, 1,
             desc.Format, D3DPOOL_SYSTEMMEM, &src, NULL)) ||
         FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(dev, desc.Width,
@@ -37,7 +38,24 @@ static int upload_and_read_pixels(IDirect3DDevice9 *dev) {
              (row[5] & 0xffffff) == 0x864b23 && (row[6] & 0xffffff) == 0x0000aa;
     }
     if (FAILED(IDirect3DSurface9_UnlockRect(readback))) ok = 0;
+    if (!ok) goto done;
+    ok = 0;
+    if (FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(dev, 3, 1,
+            desc.Format, D3DPOOL_DEFAULT, &scene, NULL)) ||
+        FAILED(IDirect3DDevice9_UpdateSurface(dev, src, NULL, scene, NULL)) ||
+        FAILED(IDirect3DDevice9_ColorFill(dev, back, NULL, 0xffa1a2a3)) ||
+        FAILED(IDirect3DDevice9_StretchRect(dev, scene, &from, back, &scaled, D3DTEXF_POINT)) ||
+        FAILED(IDirect3DDevice9_GetRenderTargetData(dev, back, readback)) ||
+        FAILED(IDirect3DSurface9_LockRect(readback, &lr, NULL, D3DLOCK_READONLY))) goto done;
+    {
+        const DWORD *row = (const DWORD *)((const BYTE *)lr.pBits + 4 * lr.Pitch);
+        ok = (row[1] & 0xffffff) == 0xa1a2a3 && (row[2] & 0xffffff) == 0x13ac57 &&
+             (row[3] & 0xffffff) == 0x13ac57 && (row[4] & 0xffffff) == 0x864b23 &&
+             (row[5] & 0xffffff) == 0x864b23 && (row[6] & 0xffffff) == 0xa1a2a3;
+    }
+    if (FAILED(IDirect3DSurface9_UnlockRect(readback))) ok = 0;
 done:
+    if (scene) IDirect3DSurface9_Release(scene);
     if (readback) IDirect3DSurface9_Release(readback);
     if (src) IDirect3DSurface9_Release(src);
     if (back) IDirect3DSurface9_Release(back);

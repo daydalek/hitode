@@ -7,6 +7,7 @@ pub(super) struct Resource {
     id: u32,
     format: u32,
     implicit: bool,
+    pool: u32,
     refs: u32,
 }
 
@@ -31,6 +32,11 @@ pub(super) const VTABLE: &[FrontCall] = &[
 ];
 
 impl Fronts {
+    pub(super) fn has_default_surface(&self, device: u64) -> bool {
+        self.d3d_surfaces
+            .values()
+            .any(|r| r.device == device && r.pool == 0)
+    }
     pub(super) fn d3d_surface_call(
         &mut self,
         call: FrontCall,
@@ -41,6 +47,7 @@ impl Fronts {
         match call {
             DevGetBackBuffer | DevCreateOffscreen => self.surface_object(call, m, a),
             DevUpdateSurface | DevReadback => self.copy_d3d_surface(call, m, a),
+            DevStretchRect | DevColorFill => self.draw_d3d_surface(call, m, a),
             _ => {
                 let Some(resource) = self.d3d_surfaces.get_mut(&a[0]) else {
                     return Ok(D3DERR_INVALIDCALL);
@@ -110,7 +117,7 @@ impl Fronts {
                             resource.format,
                             1,
                             u32::from(resource.implicit),
-                            if resource.implicit { 0 } else { 2 },
+                            resource.pool,
                             0,
                             0,
                             s.width,
@@ -195,7 +202,7 @@ impl Fronts {
         } else {
             let (w, h, format) = (a[1] as u32, a[2] as u32, a[3] as u32);
             if !matches!(format, 21 | 22)
-                || a[4] as u32 != 2
+                || !matches!(a[4] as u32, 0 | 2)
                 || a[6] != 0
                 || adv_device::surface::size(w, h).is_err()
             {
@@ -231,6 +238,7 @@ impl Fronts {
                 id,
                 format,
                 implicit,
+                pool: if implicit { 0 } else { a[4] as u32 },
                 refs: 1,
             },
         );
@@ -239,6 +247,65 @@ impl Fronts {
             d.backbuffer_object = Some(obj);
         }
         d.refs = d.refs.saturating_add(1);
+        Ok(0)
+    }
+
+    fn draw_d3d_surface(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let fill = call == FrontCall::DevColorFill;
+        let dest = if fill { a[1] } else { a[3] };
+        let Some(dst) = self.d3d_surfaces.get(&dest) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if dst.device != a[0] || dst.pool != 0 || self.store[dst.id].locked.is_some() {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let Some(dr) = self.surface_region(m, dst.id, if fill { a[2] } else { a[4] }) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if fill {
+            self.store
+                .fill_raw(dst.id, dr, a[3] as u32, &mut guest_memory(m))?;
+        } else {
+            let Some(src) = self.d3d_surfaces.get(&a[1]) else {
+                return Ok(D3DERR_INVALIDCALL);
+            };
+            // Software support: same-format, distinct default-pool targets. Do not
+            // silently substitute point for a requested linear filter.
+            if src.device != a[0]
+                || src.pool != 0
+                || src.format != dst.format
+                || src.id == dst.id
+                || (src.implicit && !dst.implicit)
+                || a[5] > 1
+                || self.store[src.id].locked.is_some()
+            {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            let Some(sr) = self.surface_region(m, src.id, a[2]) else {
+                return Ok(D3DERR_INVALIDCALL);
+            };
+            self.store.blit(
+                src.id,
+                sr,
+                dst.id,
+                adv_device::surface::BlitRect {
+                    x: i64::from(dr.x),
+                    y: i64::from(dr.y),
+                    w: dr.w,
+                    h: dr.h,
+                },
+                adv_device::surface::BlitOptions {
+                    sampling: adv_device::surface::Sampling::PixelCentre,
+                    ..Default::default()
+                },
+                &mut guest_memory(m),
+            )?;
+        }
         Ok(0)
     }
 
@@ -256,8 +323,8 @@ impl Fronts {
         };
         if src.device != a[0]
             || dst.device != a[0]
-            || src.implicit != readback
-            || dst.implicit == readback
+            || (readback && (!src.implicit || dst.pool != 2))
+            || (!readback && (src.pool != 2 || dst.pool != 0))
             || src.format != dst.format
             || self.store[src.id].locked.is_some()
             || self.store[dst.id].locked.is_some()

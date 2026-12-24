@@ -71,6 +71,8 @@ pub enum FrontCall {
     DevRelease,
     DevGetBackBuffer,
     DevCreateOffscreen,
+    DevStretchRect,
+    DevColorFill,
     DevUpdateSurface,
     DevReadback,
     SurfQuery,
@@ -170,6 +172,8 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DevRelease,
     FrontCall::DevGetBackBuffer,
     FrontCall::DevCreateOffscreen,
+    FrontCall::DevStretchRect,
+    FrontCall::DevColorFill,
     FrontCall::DevUpdateSurface,
     FrontCall::DevReadback,
     FrontCall::SurfQuery,
@@ -672,6 +676,8 @@ impl Fronts {
             FrontCall::DevRelease => Ok(self.release_device(args[0])),
             FrontCall::DevGetBackBuffer
             | FrontCall::DevCreateOffscreen
+            | FrontCall::DevStretchRect
+            | FrontCall::DevColorFill
             | FrontCall::DevUpdateSurface
             | FrontCall::DevReadback
             | FrontCall::SurfQuery
@@ -1218,12 +1224,13 @@ impl Fronts {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u64, String> {
+        // A referenced default-pool surface must be released before Reset.
+        if self.has_default_surface(args[0]) {
+            return Ok(D3DERR_INVALIDCALL);
+        }
         let Some(d) = self.d3d_devices.get_mut(&args[0]) else {
             return Ok(D3DERR_INVALIDCALL);
         };
-        if d.backbuffer_object.is_some() {
-            return Ok(D3DERR_INVALIDCALL);
-        }
         let focus = d.focus;
         // Drop the previous implicit chain first: resizing may need the same surface arena.
         if let Some(old) = d.backbuffer.take() {
@@ -1525,8 +1532,8 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::DevReadback,
     FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::DevStretchRect,
+    FrontCall::DevColorFill,
     FrontCall::DevCreateOffscreen,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
@@ -2459,6 +2466,70 @@ mod tests {
             }
         }
         assert_eq!(f.dispatch(vt[14], &mut m, &args(&[readback])).unwrap(), 0);
+        assert_eq!(
+            f.dispatch(DEV_VTBL[36], &mut m, &args(&[device, 3, 2, 22, 0, out, 0]))
+                .unwrap(),
+            0
+        );
+        let scene = read_u64(&m, out).unwrap();
+        assert_eq!(
+            f.dispatch(DEV_VTBL[30], &mut m, &args(&[device, src, 0, scene, 0]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[35], &mut m, &args(&[device, back, 0, 0xff102030]))
+                .unwrap(),
+            0
+        );
+        words(&mut m, dst_pt, &[2, 1, 6, 5]); // reuse as RECT for StretchRect
+        assert_eq!(
+            f.dispatch(
+                DEV_VTBL[34],
+                &mut m,
+                &args(&[device, scene, src_rect, back, dst_pt, 1])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[34], &mut m, &args(&[device, scene, 0, back, 0, 2]))
+                .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[32], &mut m, &args(&[device, back, readback]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(vt[13], &mut m, &args(&[readback, locked, 0, 0x10]))
+                .unwrap(),
+            0
+        );
+        let ptr = read_u64(&m, locked + 8).unwrap();
+        for y in 0..5 {
+            for x in 0..8 {
+                let exp = match (x, y) {
+                    (2 | 3, 1 | 2) => 0xff003344,
+                    (4 | 5, 1 | 2) => 0xff005566,
+                    (2 | 3, 3 | 4) => 0xff0099aa,
+                    (4 | 5, 3 | 4) => 0xff00bbcc,
+                    _ => 0xff102030u32,
+                };
+                assert_eq!(
+                    read_i32(&m, ptr + y * stride + x * 4).unwrap() as u32,
+                    exp,
+                    "scaled ({x},{y})"
+                );
+            }
+        }
+        assert_eq!(f.dispatch(vt[14], &mut m, &args(&[readback])).unwrap(), 0);
+        assert_eq!(
+            f.dispatch(DEV_VTBL[17], &mut m, &args(&[device])).unwrap(),
+            0
+        );
+        assert_eq!(f.dispatch(vt[2], &mut m, &args(&[scene])).unwrap(), 0);
         assert_eq!(f.dispatch(vt[2], &mut m, &args(&[back])).unwrap(), 0);
         assert_eq!(
             f.dispatch(DEV_VTBL[16], &mut m, &args(&[device, pp]))
