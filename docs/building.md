@@ -122,9 +122,11 @@ Record the actual Windows build, digest and exit value. A Linux oracle result
 is not a Windows run. Even a matching native result verifies this calculation,
 not Wine startup or title compatibility.
 
-The freestanding AMD64 console report distinguishes `time_limit` and
-`instruction_limit`. Each reports the instructions already retired, with
-`guest_exit_code` set to `null` and a nonzero host process status.
+The freestanding AMD64 console report distinguishes `time_limit`,
+`instruction_limit`, `unsupported_instruction`, `memory_fault` and
+`load_failure`. Each of those stops reports `guest_exit_code` as `null`
+and a nonzero host process status. Limit reports keep the instructions
+already retired.
 The standalone stack can commit one adjacent page of its PE reserve after
 a completed downward stack-pointer move. It does not retry access faults
 or emulate Windows guard-page exceptions.
@@ -146,7 +148,8 @@ register PUSH or POP, immediate PUSH, LEAVE, direct, register or memory CALL,
 RET or RET imm16, and prefix-free `CPUID` and `RDTSC`.
 A GS dereference declines while `gs_base` is clear, and LEA ignores the GS base.
 A checked root return finishes execution. Unsupported instructions fail rather
-than falling back. `instructions` counts all retired guest instructions;
+than falling back. An image with TLS callbacks fails with a load error, because
+this path does not run those callbacks and must not report `guest_exit`. `instructions` counts all retired guest instructions;
 `native_instructions` counts native register, vector, control, `CPUID` and `RDTSC` steps. Memory transfers use native
 address calculation followed by a checked guest access. Completed reads and writes appear
 separately as `checked_read_instructions` and `checked_write_instructions` when nonzero.

@@ -861,7 +861,6 @@ impl RegisterJit {
             }
             Some(
                 DecodedStep::Memory(_)
-                | DecodedStep::TransferQword { .. }
                 | DecodedStep::StackQword { .. }
                 | DecodedStep::CallRelative { .. }
                 | DecodedStep::CallRegister { .. }
@@ -873,10 +872,6 @@ impl RegisterJit {
             | None => return Ok(StepOutcome::Declined),
         };
         let value = match op.operand {
-            RegisterOperand::ScaledAddress { base, index, shift } => {
-                let address = self.add_entry(shift)?;
-                Some(self.call_leaf(address, state.regs[base], state.regs[index]))
-            }
             RegisterOperand::Lea { address, wide } => {
                 // spec: A64-ISA-7
                 let value = self.effective_address(state, &address, false, None)?;
@@ -1007,7 +1002,7 @@ impl RegisterJit {
             RegisterOperand::Shift {
                 op: shift,
                 count,
-                dword,
+                dword: _,
             } if op.width < 4 => {
                 let raw = match count {
                     ShiftCount::One => 1,
@@ -6081,9 +6076,11 @@ mod tests {
                 }
             }
             let target = code + 0x40;
-            let dest_first = if matches!(bytes, [0xa4 | 0xa5 | 0xaa | 0xab]
-                | [0x48 | 0x65 | 0x66 | 0xf3, 0xa4 | 0xa5 | 0xaa | 0xab])
-            {
+            let dest_first = if matches!(
+                bytes,
+                [0xa4 | 0xa5 | 0xaa | 0xab]
+                    | [0x48 | 0x65 | 0x66 | 0xf3, 0xa4 | 0xa5 | 0xaa | 0xab]
+            ) {
                 0xa5
             } else {
                 1
