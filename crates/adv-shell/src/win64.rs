@@ -5740,4 +5740,323 @@ mod tests {
         assert_eq!(run(&cb_options).unwrap(), Some(42));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn emit_call_iat_at(code: &mut Vec<u8>, index: usize, rva: u32) {
+        let iat_rva = 0x2100i32 + (index as i32) * 8;
+        let next_rip = rva as i32 + 6;
+        let disp = iat_rva - next_rip;
+        code.extend_from_slice(&[0xff, 0x15]);
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    fn run_kernel32_guest(label: &str, symbols: &[&str], code: &[u8]) -> u8 {
+        assert!(code.len() <= 0x200);
+        let dir = temp_dir(label);
+        let exe_path = dir.join("lifecycle.exe");
+        std::fs::write(&exe_path, kernel32_exe(symbols, code)).unwrap();
+        let mut options = Options::new(exe_path, dir.clone());
+        options.headless = true;
+        options.jit = false;
+        let status = run(&options).unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        status
+    }
+
+    // spec: EXEC-AMD64-56
+    #[test]
+    fn create_thread_wait_and_exit_code_reach_the_primary_thread() {
+        let symbols = [
+            "CreateThread",
+            "WaitForSingleObject",
+            "GetExitCodeThread",
+            "GetCurrentThreadId",
+            "CloseHandle",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x48]); // sub rsp, 0x48
+        code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2]); // rcx=0, rdx=0
+        emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x10c0); // lea r8, worker
+        code.extend_from_slice(&[0x41, 0xb9, 42, 0, 0, 0]); // mov r9d, 42
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // flags=0
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // tid=0
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x30]); // save handle
+        code.extend_from_slice(&[0x48, 0x89, 0xc1, 0xba, 0xff, 0xff, 0xff, 0xff]);
+        emit_call_iat(&mut code, 1); // WaitForSingleObject(thread, INFINITE)
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x38]);
+        emit_call_iat(&mut code, 2); // GetExitCodeThread
+        code.extend_from_slice(&[0x8b, 0x5c, 0x24, 0x38]); // mov ebx, exit
+        emit_call_iat(&mut code, 3); // GetCurrentThreadId
+        code.extend_from_slice(&[0x83, 0xf8, 0x01, 0x75, 0x03, 0x83, 0xc3, 0]); // keep ebx
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]);
+        emit_call_iat(&mut code, 4); // CloseHandle
+        code.extend_from_slice(&[0x89, 0xd8, 0x48, 0x83, 0xc4, 0x48, 0xc3]);
+        code.resize(0xc0, 0x90);
+        // worker at RVA 0x10c0: return the parameter in RCX.
+        code.extend_from_slice(&[0x89, 0xc8, 0xc3]); // mov eax, ecx; ret
+        assert_eq!(run_kernel32_guest("create-thread", &symbols, &code), 42);
+    }
+
+    // spec: EXEC-AMD64-56 EXEC-AMD64-57
+    #[test]
+    fn worker_thread_id_and_tls_slots_are_private() {
+        let symbols = [
+            "TlsAlloc",
+            "TlsSetValue",
+            "TlsGetValue",
+            "CreateThread",
+            "WaitForSingleObject",
+            "GetExitCodeThread",
+            "GetCurrentThreadId",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x48]);
+        emit_call_iat(&mut code, 0); // TlsAlloc
+        code.extend_from_slice(&[0x89, 0x44, 0x24, 0x20]); // slot
+        code.extend_from_slice(&[0x89, 0xc1, 0xba, 11, 0, 0, 0]);
+        emit_call_iat(&mut code, 1); // TlsSetValue(slot, 11)
+        code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2]);
+        emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x10c0);
+        code.extend_from_slice(&[0x44, 0x8b, 0x4c, 0x24, 0x20]); // r9d = slot
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 3);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38]);
+        code.extend_from_slice(&[0x48, 0x89, 0xc1, 0xba, 0xff, 0xff, 0xff, 0xff]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x8b, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 2); // main TlsGetValue still 11
+        code.extend_from_slice(&[0x89, 0xc3]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x3c]);
+        emit_call_iat(&mut code, 5); // worker exit
+        code.extend_from_slice(&[0x03, 0x5c, 0x24, 0x3c]); // 11 + worker
+        code.extend_from_slice(&[0x89, 0xd8, 0x48, 0x83, 0xc4, 0x48, 0xc3]);
+        code.resize(0xc0, 0x90);
+        // worker: fail with 99 if this is thread 1 or the TLS slot is already set.
+        let worker_rva = 0x10c0u32;
+        let mut worker = Vec::new();
+        worker.extend_from_slice(&[0x48, 0x83, 0xec, 0x28, 0x89, 0x4c, 0x24, 0x20]);
+        let mut at = worker_rva + worker.len() as u32;
+        emit_call_iat_at(&mut worker, 6, at);
+        worker.extend_from_slice(&[0x83, 0xf8, 0x01]); // cmp eax, 1
+        let jne_id = worker.len();
+        worker.extend_from_slice(&[0x75, 0x00]);
+        worker.extend_from_slice(&[0xb8, 99, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        worker[jne_id + 1] = (worker.len() - (jne_id + 2)) as u8;
+        worker.extend_from_slice(&[0x8b, 0x4c, 0x24, 0x20]);
+        at = worker_rva + worker.len() as u32;
+        emit_call_iat_at(&mut worker, 2, at);
+        worker.extend_from_slice(&[0x85, 0xc0]);
+        let jz_tls = worker.len();
+        worker.extend_from_slice(&[0x74, 0x00]);
+        worker.extend_from_slice(&[0xb8, 99, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        worker[jz_tls + 1] = (worker.len() - (jz_tls + 2)) as u8;
+        worker.extend_from_slice(&[0x8b, 0x4c, 0x24, 0x20, 0xba, 22, 0, 0, 0]);
+        at = worker_rva + worker.len() as u32;
+        emit_call_iat_at(&mut worker, 1, at);
+        worker.extend_from_slice(&[0xb8, 24, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        code.extend_from_slice(&worker);
+        let status = run_kernel32_guest("thread-tls", &symbols, &code);
+        assert_eq!(status, 35); // 11 + 24
+    }
+
+    // spec: EXEC-AMD64-56 EXEC-AMD64-57
+    #[test]
+    fn event_mutex_and_critical_section_schedule_waiting_threads() {
+        let symbols = [
+            "CreateEventA",
+            "SetEvent",
+            "CreateMutexA",
+            "ReleaseMutex",
+            "CreateThread",
+            "WaitForSingleObject",
+            "SwitchToThread",
+            "InitializeCriticalSection",
+            "EnterCriticalSection",
+            "TryEnterCriticalSection",
+            "LeaveCriticalSection",
+            "HeapAlloc",
+            "GetProcessHeap",
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x58, 0x31, 0xdb]);
+        // Event: worker sets it, main waits INFINITE.
+        code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9]);
+        emit_call_iat(&mut code, 0);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // event
+        code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2]);
+        emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x1180);
+        code.extend_from_slice(&[0x4c, 0x8b, 0x4c, 0x24, 0x20]); // param = event
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20, 0xba, 0xff, 0xff, 0xff, 0xff]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38, 0xba, 0xff, 0xff, 0xff, 0xff]);
+        emit_call_iat(&mut code, 5);
+
+        // Mutex owned by main: worker wait stays blocked until ReleaseMutex.
+        code.extend_from_slice(&[0x31, 0xc9, 0xba, 1, 0, 0, 0, 0x45, 0x31, 0xc0]);
+        emit_call_iat(&mut code, 2);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+        code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2]);
+        emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x11a0);
+        code.extend_from_slice(&[0x4c, 0x8b, 0x4c, 0x24, 0x20]);
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38]);
+        emit_call_iat(&mut code, 6); // SwitchToThread
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38, 0x31, 0xd2]);
+        emit_call_iat(&mut code, 5); // timeout 0 still running
+        code.extend_from_slice(&[0x3d, 0x02, 0x01, 0x00, 0x00, 0x75, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+        emit_call_iat(&mut code, 3); // ReleaseMutex
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38, 0xba, 0xff, 0xff, 0xff, 0xff]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+
+        // CS owned by main: worker TryEnter fails, then succeeds after Leave.
+        emit_call_iat(&mut code, 12);
+        code.extend_from_slice(&[0x48, 0x89, 0xc1, 0x31, 0xd2, 0x41, 0xb8, 40, 0, 0, 0]);
+        emit_call_iat(&mut code, 11);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]);
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]);
+        emit_call_iat(&mut code, 7);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 8);
+        code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2]);
+        emit_lea_reg_rva(&mut code, 0x4c, 0x05, 0x11c0);
+        code.extend_from_slice(&[0x4c, 0x8b, 0x4c, 0x24, 0x40]);
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        emit_call_iat(&mut code, 4);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x38]);
+        emit_call_iat(&mut code, 6);
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x40]);
+        emit_call_iat(&mut code, 10); // Leave
+        code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x38, 0xba, 0xff, 0xff, 0xff, 0xff]);
+        emit_call_iat(&mut code, 5);
+        code.extend_from_slice(&[0x85, 0xc0, 0x75, 0x03, 0x83, 0xc3, 10]);
+        code.extend_from_slice(&[0x89, 0xd8, 0x48, 0x83, 0xc4, 0x58, 0xc3]);
+        assert!(code.len() <= 0x180);
+        code.resize(0x180, 0x90);
+        // 0x1180 worker SetEvent(rcx)
+        let mut w1 = Vec::new();
+        w1.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]);
+        let w1_at = 0x1180 + w1.len() as u32;
+        emit_call_iat_at(&mut w1, 1, w1_at);
+        w1.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        code.extend_from_slice(&w1);
+        code.resize(0x1a0, 0x90);
+        // 0x11a0 worker WaitForSingleObject(mutex, INFINITE)
+        let mut w2 = Vec::new();
+        w2.extend_from_slice(&[0x48, 0x83, 0xec, 0x28, 0xba, 0xff, 0xff, 0xff, 0xff]);
+        let w2_at = 0x11a0 + w2.len() as u32;
+        emit_call_iat_at(&mut w2, 5, w2_at);
+        w2.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        code.extend_from_slice(&w2);
+        code.resize(0x1c0, 0x90);
+        // 0x11c0 worker TryEnterCriticalSection(rcx)
+        let mut w3 = Vec::new();
+        w3.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]);
+        let w3_at = 0x11c0 + w3.len() as u32;
+        emit_call_iat_at(&mut w3, 9, w3_at);
+        w3.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        code.extend_from_slice(&w3);
+        assert_eq!(run_kernel32_guest("sync-schedule", &symbols, &code), 40);
+    }
+
+    // spec: EXEC-AMD64-56
+    #[test]
+    fn suspended_exit_terminate_and_process_exit_cover_lifecycle() {
+        let symbols = [
+            "CreateThread",
+            "WaitForSingleObject",
+            "ResumeThread",
+            "ExitThread",
+            "TerminateProcess",
+            "GetCurrentProcess",
+            "RaiseException",
+            "GetExitCodeThread",
+        ];
+        // Suspended worker does not run until ResumeThread.
+        let mut suspended = Vec::new();
+        suspended.extend_from_slice(&[0x48, 0x83, 0xec, 0x48, 0x31, 0xc9, 0x31, 0xd2]);
+        emit_lea_reg_rva(&mut suspended, 0x4c, 0x05, 0x10c0);
+        suspended.extend_from_slice(&[0x45, 0x31, 0xc9]);
+        suspended.extend_from_slice(&[0xc7, 0x44, 0x24, 0x20, 4, 0, 0, 0]); // CREATE_SUSPENDED
+        suspended.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        emit_call_iat(&mut suspended, 0);
+        suspended.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x30]);
+        suspended.extend_from_slice(&[0x48, 0x89, 0xc1, 0x31, 0xd2]);
+        emit_call_iat(&mut suspended, 1); // timeout 0
+        suspended.extend_from_slice(&[0x3d, 0x02, 0x01, 0x00, 0x00, 0x0f, 0x94, 0xc3]); // sete bl
+        suspended.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]);
+        emit_call_iat(&mut suspended, 2);
+        suspended.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30, 0xba, 0xff, 0xff, 0xff, 0xff]);
+        emit_call_iat(&mut suspended, 1);
+        suspended.extend_from_slice(&[0x80, 0xc3, 41, 0x0f, 0xb6, 0xc3]); // 41+1 if timeout observed
+        suspended.extend_from_slice(&[0x48, 0x83, 0xc4, 0x48, 0xc3]);
+        suspended.resize(0xc0, 0x90);
+        suspended.extend_from_slice(&[0xb8, 7, 0, 0, 0, 0xc3]);
+        assert_eq!(
+            run_kernel32_guest("suspend-thread", &symbols, &suspended),
+            42
+        );
+
+        // Primary ExitThread keeps the worker running; the worker then raises.
+        let mut primary_exit = Vec::new();
+        primary_exit.extend_from_slice(&[0x48, 0x83, 0xec, 0x48, 0x31, 0xc9, 0x31, 0xd2]);
+        emit_lea_reg_rva(&mut primary_exit, 0x4c, 0x05, 0x10c0);
+        primary_exit.extend_from_slice(&[0x45, 0x31, 0xc9]);
+        primary_exit.extend_from_slice(&[0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        primary_exit.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        emit_call_iat(&mut primary_exit, 0);
+        primary_exit.extend_from_slice(&[0xb9, 19, 0, 0, 0]);
+        emit_call_iat(&mut primary_exit, 3); // ExitThread(19)
+        primary_exit.resize(0xc0, 0x90);
+        primary_exit.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]);
+        primary_exit.extend_from_slice(&[0xb9, 0x78, 0x56, 0x34, 0x12, 0x31, 0xd2]);
+        primary_exit.extend_from_slice(&[0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9]);
+        emit_call_iat_at(&mut primary_exit, 6, 0x10c0 + 17);
+        primary_exit.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        assert_eq!(
+            run_kernel32_guest("primary-exit-thread", &symbols, &primary_exit),
+            0x78
+        );
+
+        let mut terminate = Vec::new();
+        terminate.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]);
+        emit_call_iat(&mut terminate, 5); // GetCurrentProcess
+        terminate.extend_from_slice(&[0x48, 0x89, 0xc1, 0xba, 44, 0, 0, 0]);
+        emit_call_iat(&mut terminate, 4);
+        terminate.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        assert_eq!(
+            run_kernel32_guest("terminate-process", &symbols, &terminate),
+            44
+        );
+
+        let mut seh = Vec::new();
+        seh.extend_from_slice(&[0x48, 0x83, 0xec, 0x48, 0x31, 0xc9, 0x31, 0xd2]);
+        emit_lea_reg_rva(&mut seh, 0x4c, 0x05, 0x10c0);
+        seh.extend_from_slice(&[0x45, 0x31, 0xc9]);
+        seh.extend_from_slice(&[0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        seh.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        emit_call_iat(&mut seh, 0);
+        seh.extend_from_slice(&[0x48, 0x89, 0xc1, 0xba, 0xff, 0xff, 0xff, 0xff]);
+        emit_call_iat(&mut seh, 1);
+        seh.extend_from_slice(&[0xb8, 1, 0, 0, 0, 0x48, 0x83, 0xc4, 0x48, 0xc3]);
+        seh.resize(0xc0, 0x90);
+        seh.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]);
+        seh.extend_from_slice(&[0xb9, 0x78, 0x56, 0x34, 0x12, 0x31, 0xd2]);
+        seh.extend_from_slice(&[0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9]);
+        emit_call_iat_at(&mut seh, 6, 0x10c0 + 17);
+        seh.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        assert_eq!(run_kernel32_guest("worker-seh", &symbols, &seh), 0x78);
+    }
 }

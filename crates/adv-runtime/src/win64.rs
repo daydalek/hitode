@@ -1,10 +1,13 @@
 //! Preferred-address image, app-local DLL binding, minimal builtin
 //! `kernel32.dll` thunks and initial stack geometry for an AMD64 guest.
 //! The interpreter and the AArch64 JIT share this loader and executor.
+//! Cooperative threads reuse that executor: each thread has its own TEB,
+//! stack and static TLS, and waits schedule other ready threads.
 //! The JIT still refuses imports. Declined instructions and TLS callbacks
 //! run through the interpreter on the same executor.
 
 mod kernel32;
+mod lifecycle;
 #[path = "win64_seh.rs"]
 mod seh;
 
@@ -416,7 +419,8 @@ impl Executable {
             .map(|image| image.exports().map_err(invalid_pe))
             .collect::<io::Result<_>>()?;
 
-        let mut memory = GuestAddressSpace::new(((IMAGE_LIMIT + STACK_LIMIT) / PAGE) as usize);
+        let mut memory =
+            GuestAddressSpace::new(((IMAGE_LIMIT + STACK_LIMIT + (2 << 20)) / PAGE) as usize);
         let map_write = Permissions {
             read: true,
             write: true,
@@ -462,6 +466,7 @@ impl Executable {
         let init_order = dll_init_order(&dll_images, &by_name)?;
         let mut tls_array_base = 0u64;
         let mut tls_slot_count = 0u32;
+        let mut tls_templates = Vec::new();
         let mut dll_tls_callbacks: Vec<Vec<u64>> = vec![Vec::new(); dll_images.len()];
         for &idx in &init_order {
             dll_tls_callbacks[idx] = setup_module_tls(
@@ -473,6 +478,7 @@ impl Executable {
                 &mut total_image_bytes,
                 &mut tls_array_base,
                 &mut tls_slot_count,
+                &mut tls_templates,
             )?;
         }
         let exe_tls_callbacks = setup_module_tls(
@@ -484,6 +490,7 @@ impl Executable {
             &mut total_image_bytes,
             &mut tls_array_base,
             &mut tls_slot_count,
+            &mut tls_templates,
         )?;
 
         protect_image(&mut memory, &layout.image, exe_base)?;
@@ -543,6 +550,14 @@ impl Executable {
                 pinned: true,
             });
         }
+        let attach_modules: Vec<lifecycle::ThreadAttachModule> = init_order
+            .iter()
+            .map(|&idx| lifecycle::ThreadAttachModule {
+                base: dll_bases[idx],
+                entry: loaded_modules[idx].entry_va,
+                tls_callbacks: dll_tls_callbacks[idx].clone(),
+            })
+            .collect();
         let mut k32 = Kernel32Host::new(
             exe_base,
             teb_base,
@@ -584,6 +599,24 @@ impl Executable {
             retire_limit,
             retired: 0,
             exception_depth: 0,
+            current: 0,
+            drive_depth: 0,
+            threads: vec![lifecycle::GuestThread::primary(
+                teb_base,
+                tls_array_base,
+                layout.stack.end,
+                layout.stack_reserve_low,
+                layout.stack.start,
+                layout.rsp,
+            )],
+            tls_templates,
+            attach_modules,
+            exe_tls_callbacks: exe_tls_callbacks.clone(),
+            exe_base,
+            peb_base,
+            slice_retired: 0,
+            yield_on_quantum: false,
+            pending_stop: None,
             tsc: adv_cpu::timestamp::Counter::new(),
             engine,
             native_instructions: 0,
@@ -623,6 +656,10 @@ impl Executable {
                     }
                     CallOutcome::Returned(_) => {}
                     CallOutcome::Stopped(stop) => return finish(&exec, stop),
+                    CallOutcome::ThreadExit(code) => {
+                        return finish(&exec, ConsoleStop::GuestExit(code));
+                    }
+                    CallOutcome::Yield => {}
                 }
             }
         }
@@ -634,6 +671,22 @@ impl Executable {
         match exec.call(layout.entry, [0, 0, 0])? {
             CallOutcome::Returned(val) => finish(&exec, ConsoleStop::GuestExit(val as u32)),
             CallOutcome::Stopped(stop) => finish(&exec, stop),
+            CallOutcome::ThreadExit(code) => {
+                exec.complete_thread_exit(code)?;
+                loop {
+                    if exec.k32.live_thread_count() == 0 {
+                        return finish(&exec, ConsoleStop::GuestExit(code));
+                    }
+                    let live_before = exec.k32.live_thread_count();
+                    if let Some(stop) = exec.run_ready_others()? {
+                        return finish(&exec, stop);
+                    }
+                    if exec.k32.live_thread_count() == live_before && !exec.has_other_ready() {
+                        return finish(&exec, ConsoleStop::GuestExit(code));
+                    }
+                }
+            }
+            CallOutcome::Yield => finish(&exec, ConsoleStop::GuestExit(0)),
         }
     }
 
@@ -687,6 +740,8 @@ fn is_executable_rva(image: &Pe64Image<'_>, rva: u32) -> bool {
 enum CallOutcome {
     Returned(u64),
     Stopped(ConsoleStop),
+    ThreadExit(u32),
+    Yield,
 }
 
 enum DispatchResult {
@@ -717,6 +772,17 @@ struct GuestExec<'a> {
     retire_limit: u64,
     retired: u64,
     exception_depth: u32,
+    current: usize,
+    drive_depth: u32,
+    threads: Vec<lifecycle::GuestThread>,
+    tls_templates: Vec<lifecycle::StaticTlsTemplate>,
+    attach_modules: Vec<lifecycle::ThreadAttachModule>,
+    exe_tls_callbacks: Vec<u64>,
+    exe_base: u64,
+    peb_base: u64,
+    slice_retired: u64,
+    yield_on_quantum: bool,
+    pending_stop: Option<ConsoleStop>,
     tsc: adv_cpu::timestamp::Counter,
     engine: ConsoleEngine,
     native_instructions: u64,
@@ -785,11 +851,6 @@ impl GuestExec<'_> {
         const RSP: usize = 4;
         const R8: usize = 8;
         const R9: usize = 9;
-        let map_write = Permissions {
-            read: true,
-            write: true,
-            execute: false,
-        };
         self.ensure_stack_committed(frame_rsp)?;
         self.memory
             .write(frame_rsp, &ROOT_RETURN.to_le_bytes())
@@ -802,6 +863,23 @@ impl GuestExec<'_> {
         state.regs[R9] = args[3];
         state.gs_base = self.teb_base;
         state.tsc = self.tsc.clone();
+        self.drive(&mut state, frame_rsp)
+    }
+
+    fn drive(&mut self, state: &mut ScalarState, frame_rsp: u64) -> io::Result<CallOutcome> {
+        self.drive_depth = self.drive_depth.saturating_add(1);
+        let result = self.drive_loop(state, frame_rsp);
+        self.drive_depth = self.drive_depth.saturating_sub(1);
+        result
+    }
+
+    fn drive_loop(&mut self, state: &mut ScalarState, frame_rsp: u64) -> io::Result<CallOutcome> {
+        const RSP: usize = 4;
+        let map_write = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
 
         while self.retired < self.retire_limit {
             if self.started.elapsed() >= self.limit {
@@ -809,7 +887,7 @@ impl GuestExec<'_> {
             }
             let previous_rsp = state.regs[RSP];
             state.tsc = self.tsc.clone();
-            let stepped = self.step_guest(&mut state);
+            let stepped = self.step_guest(state);
             let step = match stepped {
                 Ok(step) => {
                     self.tsc = state.tsc.clone();
@@ -818,7 +896,7 @@ impl GuestExec<'_> {
                 Err(StepError::Guest(err)) => {
                     if let Some((code, params)) = fault_to_exception(&err) {
                         let fault_rip = state.rip;
-                        match self.dispatch_exception(&mut state, code, 0, fault_rip, &params)? {
+                        match self.dispatch_exception(state, code, 0, fault_rip, &params)? {
                             DispatchResult::Handled => continue,
                             DispatchResult::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
                             DispatchResult::Unhandled => {}
@@ -829,6 +907,9 @@ impl GuestExec<'_> {
                 Err(StepError::Host(err)) => return Err(err),
             };
             self.retired += 1;
+            if let Some(stop) = self.maybe_yield(state, frame_rsp)? {
+                return Ok(stop);
+            }
             if state.rip == ROOT_RETURN {
                 let returned = match self.engine {
                     ConsoleEngine::Interpreter => step == ScalarStep::Returned,
@@ -863,11 +944,13 @@ impl GuestExec<'_> {
                 return Ok(CallOutcome::Returned(state.regs[0]));
             }
             if let Some(thunk) = self.thunks.lookup(state.rip) {
-                match self
-                    .k32
-                    .dispatch(thunk, &mut state, self.memory, self.thunks)?
-                {
-                    ThunkOutcome::Continue => {}
+                match self.k32.dispatch(thunk, state, self.memory, self.thunks)? {
+                    ThunkOutcome::Continue => {
+                        let id = self.threads[self.current].id;
+                        if self.k32.thread_is_exited(id) && !self.threads[self.current].exited {
+                            return self.exit_current_thread(self.k32.thread_exit_code(id));
+                        }
+                    }
                     ThunkOutcome::Exit(exit_code) => {
                         return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(exit_code)));
                     }
@@ -876,15 +959,13 @@ impl GuestExec<'_> {
                         flags,
                         address,
                         params,
-                    } => {
-                        match self.dispatch_exception(&mut state, code, flags, address, &params)? {
-                            DispatchResult::Handled => {}
-                            DispatchResult::Unhandled => {
-                                return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(code)));
-                            }
-                            DispatchResult::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
+                    } => match self.dispatch_exception(state, code, flags, address, &params)? {
+                        DispatchResult::Handled => {}
+                        DispatchResult::Unhandled => {
+                            return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(code)));
                         }
-                    }
+                        DispatchResult::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
+                    },
                     ThunkOutcome::UnwindEx {
                         target_frame,
                         target_ip,
@@ -893,7 +974,7 @@ impl GuestExec<'_> {
                         context_record,
                     } => {
                         if let Some(stop) = self.unwind_ex(
-                            &mut state,
+                            state,
                             target_frame,
                             target_ip,
                             exception_record,
@@ -904,12 +985,12 @@ impl GuestExec<'_> {
                         }
                     }
                     ThunkOutcome::LoadLibrary { name, flags } => {
-                        if let Some(stop) = self.load_library(&mut state, &name, flags)? {
+                        if let Some(stop) = self.load_library(state, &name, flags)? {
                             return Ok(CallOutcome::Stopped(stop));
                         }
                     }
                     ThunkOutcome::FreeLibrary { handle } => {
-                        if let Some(stop) = self.free_library(&mut state, handle)? {
+                        if let Some(stop) = self.free_library(state, handle)? {
                             return Ok(CallOutcome::Stopped(stop));
                         }
                     }
@@ -936,6 +1017,10 @@ impl GuestExec<'_> {
                                 CallOutcome::Stopped(stop) => {
                                     return Ok(CallOutcome::Stopped(stop));
                                 }
+                                CallOutcome::ThreadExit(code) => {
+                                    return Ok(CallOutcome::ThreadExit(code));
+                                }
+                                CallOutcome::Yield => {}
                                 CallOutcome::Returned(val) => {
                                     if stop_on_nonzero && (val as i32) != 0 {
                                         final_ret = u64::from(val as u32);
@@ -973,6 +1058,61 @@ impl GuestExec<'_> {
                         match self.run_bsearch(key, base, nmemb, size, compar, sub_rsp)? {
                             Ok(found) => state.regs[0] = found,
                             Err(stop) => return Ok(CallOutcome::Stopped(stop)),
+                        }
+                    }
+                    ThunkOutcome::CreateThread {
+                        start,
+                        param,
+                        flags,
+                        stack_size,
+                        thread_id_ptr,
+                    } => {
+                        state.regs[0] = self.create_guest_thread(
+                            start,
+                            param,
+                            flags,
+                            stack_size,
+                            thread_id_ptr,
+                        )?;
+                    }
+                    ThunkOutcome::ExitThread(code) => {
+                        return self.exit_current_thread(code);
+                    }
+                    ThunkOutcome::Wait {
+                        handles,
+                        wait_all,
+                        timeout_ms,
+                    } => {
+                        match self
+                            .wait_for_handles(state, frame_rsp, &handles, wait_all, timeout_ms)?
+                        {
+                            Some(result) => state.regs[0] = result,
+                            None => return Ok(CallOutcome::Yield),
+                        }
+                        if let Some(stop) = self.take_process_stop() {
+                            return Ok(CallOutcome::Stopped(stop));
+                        }
+                    }
+                    ThunkOutcome::Sleep { milliseconds } => {
+                        self.k32.add_sleep(milliseconds);
+                        if let Some(stop) = self.run_ready_others()? {
+                            return Ok(CallOutcome::Stopped(stop));
+                        }
+                        state.regs[0] = 0;
+                    }
+                    ThunkOutcome::SwitchToThread => {
+                        let switched = self.has_other_ready();
+                        if let Some(stop) = self.run_ready_others()? {
+                            return Ok(CallOutcome::Stopped(stop));
+                        }
+                        state.regs[0] = u64::from(switched);
+                    }
+                    ThunkOutcome::EnterCriticalSection { cs_ptr } => {
+                        if !self.enter_critical_section_wait(state, frame_rsp, cs_ptr)? {
+                            return Ok(CallOutcome::Yield);
+                        }
+                        if let Some(stop) = self.take_process_stop() {
+                            return Ok(CallOutcome::Stopped(stop));
                         }
                     }
                 }
@@ -1137,6 +1277,10 @@ impl GuestExec<'_> {
                         sub_rsp,
                     )? {
                         CallOutcome::Stopped(stop) => return Ok(DispatchResult::Stopped(stop)),
+                        CallOutcome::ThreadExit(code) => {
+                            return Ok(DispatchResult::Stopped(ConsoleStop::GuestExit(code)));
+                        }
+                        CallOutcome::Yield => {}
                         CallOutcome::Returned(disp) => match disp as u32 {
                             0 => {
                                 seh::read_context(self.memory, live_ctx_va, state)?;
@@ -1174,6 +1318,10 @@ impl GuestExec<'_> {
                 .map_err(runtime_error)?;
             match self.call_at(self.k32.unhandled_filter, [exc_ptrs_va, 0, 0, 0], sub_rsp)? {
                 CallOutcome::Stopped(stop) => return Ok(DispatchResult::Stopped(stop)),
+                CallOutcome::ThreadExit(code) => {
+                    return Ok(DispatchResult::Stopped(ConsoleStop::GuestExit(code)));
+                }
+                CallOutcome::Yield => {}
                 CallOutcome::Returned(val) if val as i32 == -1 => {
                     seh::read_context(self.memory, live_ctx_va, state)?;
                     return Ok(DispatchResult::Handled);
@@ -1501,8 +1649,10 @@ impl GuestExec<'_> {
                 &mut self.k32.total_mapped,
                 &mut self.tls_array_base,
                 &mut self.tls_slot_count,
+                &mut self.tls_templates,
             )?;
         }
+        self.republish_static_tls()?;
         if prev_tls_array == 0 && self.tls_array_base != 0 {
             self.memory
                 .write(self.teb_base + 0x58, &self.tls_array_base.to_le_bytes())
@@ -1535,6 +1685,11 @@ impl GuestExec<'_> {
                 ref_count: 1,
                 pinned: false,
             });
+            self.attach_modules.push(lifecycle::ThreadAttachModule {
+                base,
+                entry: entry_va,
+                tls_callbacks: tls_callbacks[i].clone(),
+            });
         }
 
         let sub_rsp = ((state.regs[RSP].saturating_sub(0x40)) & !0xf).wrapping_sub(8);
@@ -1549,6 +1704,10 @@ impl GuestExec<'_> {
             }
             if entry_va != 0 {
                 match self.call_at(entry_va, [base, DLL_PROCESS_ATTACH, 0, 0], sub_rsp)? {
+                    CallOutcome::ThreadExit(code) => {
+                        return Ok(Some(ConsoleStop::GuestExit(code)));
+                    }
+                    CallOutcome::Yield => {}
                     CallOutcome::Returned(val) if val as u32 == 0 => {
                         self.k32.modules.retain(|m| m.base != base);
                         self.k32
@@ -1659,6 +1818,7 @@ impl GuestExec<'_> {
                     CallOutcome::Stopped(stop) => return Ok(Some(stop)),
                     CallOutcome::Returned(v) if (v as i32) > 0 => largest = left,
                     CallOutcome::Returned(_) => {}
+                    CallOutcome::ThreadExit(_) | CallOutcome::Yield => {}
                 }
                 let right = left + 1;
                 if right < n {
@@ -1668,6 +1828,7 @@ impl GuestExec<'_> {
                         CallOutcome::Stopped(stop) => return Ok(Some(stop)),
                         CallOutcome::Returned(v) if (v as i32) > 0 => largest = right,
                         CallOutcome::Returned(_) => {}
+                        CallOutcome::ThreadExit(_) | CallOutcome::Yield => {}
                     }
                 }
                 if largest == root {
@@ -1693,6 +1854,7 @@ impl GuestExec<'_> {
                     CallOutcome::Stopped(stop) => return Ok(Some(stop)),
                     CallOutcome::Returned(v) if (v as i32) > 0 => largest = left,
                     CallOutcome::Returned(_) => {}
+                    CallOutcome::ThreadExit(_) | CallOutcome::Yield => {}
                 }
                 let right = left + 1;
                 if right < end {
@@ -1702,6 +1864,7 @@ impl GuestExec<'_> {
                         CallOutcome::Stopped(stop) => return Ok(Some(stop)),
                         CallOutcome::Returned(v) if (v as i32) > 0 => largest = right,
                         CallOutcome::Returned(_) => {}
+                        CallOutcome::ThreadExit(_) | CallOutcome::Yield => {}
                     }
                 }
                 if largest == root {
@@ -1733,6 +1896,7 @@ impl GuestExec<'_> {
             let elem = base.wrapping_add(mid.wrapping_mul(size));
             match self.call_at(compar, [key, elem, 0, 0], sub_rsp)? {
                 CallOutcome::Stopped(stop) => return Ok(Err(stop)),
+                CallOutcome::ThreadExit(_) | CallOutcome::Yield => return Ok(Ok(0)),
                 CallOutcome::Returned(v) => {
                     let cmp = v as i32;
                     if cmp < 0 {
@@ -1746,6 +1910,490 @@ impl GuestExec<'_> {
             }
         }
         Ok(Ok(0))
+    }
+
+    fn take_process_stop(&mut self) -> Option<ConsoleStop> {
+        self.pending_stop.take()
+    }
+
+    fn thread_live(&self, index: usize) -> bool {
+        let thread = &self.threads[index];
+        !thread.exited
+            && !self.k32.thread_is_exited(thread.id)
+            && self.k32.thread_suspend_count(thread.id) == 0
+    }
+
+    fn thread_runnable(&self, index: usize) -> bool {
+        let thread = &self.threads[index];
+        self.thread_live(index) && !thread.waiting && (!thread.started || thread.saved.is_some())
+    }
+
+    fn has_other_ready(&self) -> bool {
+        self.threads
+            .iter()
+            .enumerate()
+            .any(|(index, _)| index != self.current && self.thread_runnable(index))
+    }
+
+    fn has_other_progress(&self) -> bool {
+        self.threads.iter().enumerate().any(|(index, thread)| {
+            index != self.current
+                && self.thread_live(index)
+                && (self.thread_runnable(index) || thread.waiting)
+        })
+    }
+
+    fn save_current_bounds(&mut self) {
+        if let Some(thread) = self.threads.get_mut(self.current) {
+            thread.teb_base = self.teb_base;
+            thread.tls_array_base = self.tls_array_base;
+            thread.stack_end = self.stack_end;
+            thread.stack_reserve_low = self.stack_reserve_low;
+            thread.committed_low = self.committed_low;
+            thread.root_rsp = self.root_rsp;
+            thread.exception_depth = self.exception_depth;
+        }
+    }
+
+    fn activate(&mut self, index: usize) -> io::Result<()> {
+        self.save_current_bounds();
+        let thread = self
+            .threads
+            .get(index)
+            .ok_or_else(|| runtime_error("AMD64 thread index is invalid"))?;
+        self.current = index;
+        self.teb_base = thread.teb_base;
+        self.tls_array_base = thread.tls_array_base;
+        self.stack_end = thread.stack_end;
+        self.stack_reserve_low = thread.stack_reserve_low;
+        self.committed_low = thread.committed_low;
+        self.root_rsp = thread.root_rsp;
+        self.exception_depth = thread.exception_depth;
+        self.k32.teb_base = thread.teb_base;
+        self.k32.current_thread_id = thread.id;
+        Ok(())
+    }
+
+    fn maybe_yield(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+    ) -> io::Result<Option<CallOutcome>> {
+        self.slice_retired = self.slice_retired.saturating_add(1);
+        if self.slice_retired < lifecycle::QUANTUM {
+            return Ok(None);
+        }
+        self.slice_retired = 0;
+        if !self.has_other_progress() {
+            return Ok(None);
+        }
+        if self.yield_on_quantum && self.drive_depth == 1 {
+            self.save_resume(state, frame_rsp);
+            return Ok(Some(CallOutcome::Yield));
+        }
+        if self.drive_depth > 1 {
+            return Ok(None);
+        }
+        if let Some(stop) = self.run_ready_others()? {
+            return Ok(Some(CallOutcome::Stopped(stop)));
+        }
+        state.gs_base = self.teb_base;
+        Ok(None)
+    }
+
+    fn save_resume(&mut self, state: &ScalarState, frame_rsp: u64) {
+        self.threads[self.current].saved = Some(state.clone());
+        self.threads[self.current].saved_frame_rsp = frame_rsp;
+    }
+
+    fn run_ready_others(&mut self) -> io::Result<Option<ConsoleStop>> {
+        if !self.has_other_progress() {
+            return Ok(None);
+        }
+        let origin = self.current;
+        let previous_yield = self.yield_on_quantum;
+        self.yield_on_quantum = true;
+        let count = self.threads.len();
+        for offset in 1..=count {
+            let index = (origin + offset) % count;
+            if index == origin {
+                continue;
+            }
+            if self.k32.thread_is_exited(self.threads[index].id) {
+                self.threads[index].exited = true;
+                self.threads[index].saved = None;
+                self.threads[index].waiting = false;
+                self.threads[index].wait = None;
+                continue;
+            }
+            if !(self.thread_runnable(index)
+                || self.thread_live(index) && self.threads[index].waiting)
+            {
+                continue;
+            }
+            self.activate(index)?;
+            let outcome = self.resume_thread()?;
+            match outcome {
+                CallOutcome::Stopped(stop) => {
+                    self.pending_stop = Some(stop);
+                    self.yield_on_quantum = previous_yield;
+                    let _ = self.activate(origin);
+                    return Ok(Some(stop));
+                }
+                CallOutcome::ThreadExit(code) => {
+                    self.complete_thread_exit(code)?;
+                }
+                CallOutcome::Returned(value) => {
+                    self.complete_thread_exit(value as u32)?;
+                }
+                CallOutcome::Yield => {}
+            }
+        }
+        self.yield_on_quantum = previous_yield;
+        self.activate(origin)?;
+        Ok(self.pending_stop)
+    }
+
+    fn resume_thread(&mut self) -> io::Result<CallOutcome> {
+        if !self.threads[self.current].started {
+            return self.start_worker();
+        }
+        if self.threads[self.current].waiting {
+            return self.retry_wait();
+        }
+        if self.threads[self.current].saved.is_some() {
+            return self.resume_saved();
+        }
+        Ok(CallOutcome::Yield)
+    }
+
+    fn retry_wait(&mut self) -> io::Result<CallOutcome> {
+        let wait = self.threads[self.current].wait.clone();
+        match wait {
+            Some(lifecycle::ThreadWait::Handles { handles, wait_all }) => {
+                if let Some(result) = self.k32.try_wait_handles(&handles, wait_all) {
+                    self.threads[self.current].waiting = false;
+                    self.threads[self.current].wait = None;
+                    let mut state = self.threads[self.current]
+                        .saved
+                        .take()
+                        .ok_or_else(|| runtime_error("AMD64 wait resumed without saved state"))?;
+                    state.regs[0] = result;
+                    state.gs_base = self.teb_base;
+                    let frame_rsp = self.threads[self.current].saved_frame_rsp;
+                    self.drive(&mut state, frame_rsp)
+                } else {
+                    Ok(CallOutcome::Yield)
+                }
+            }
+            Some(lifecycle::ThreadWait::CriticalSection { cs_ptr }) => {
+                if !self.k32.critical_section_busy(self.memory, cs_ptr)? {
+                    self.k32.enter_critical_section(self.memory, cs_ptr)?;
+                    self.threads[self.current].waiting = false;
+                    self.threads[self.current].wait = None;
+                    self.resume_saved()
+                } else {
+                    Ok(CallOutcome::Yield)
+                }
+            }
+            None => {
+                self.threads[self.current].waiting = false;
+                self.resume_saved()
+            }
+        }
+    }
+
+    fn start_worker(&mut self) -> io::Result<CallOutcome> {
+        self.threads[self.current].started = true;
+        const DLL_THREAD_ATTACH: u64 = lifecycle::DLL_THREAD_ATTACH;
+        let modules = self.attach_modules.clone();
+        for module in modules {
+            for callback in module.tls_callbacks {
+                match self.call(callback, [module.base, DLL_THREAD_ATTACH, 0])? {
+                    CallOutcome::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
+                    CallOutcome::ThreadExit(code) => return Ok(CallOutcome::ThreadExit(code)),
+                    CallOutcome::Returned(_) => {}
+                    CallOutcome::Yield => return Ok(CallOutcome::Yield),
+                }
+            }
+            if module.entry != 0 {
+                match self.call(module.entry, [module.base, DLL_THREAD_ATTACH, 0])? {
+                    CallOutcome::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
+                    CallOutcome::ThreadExit(code) => return Ok(CallOutcome::ThreadExit(code)),
+                    CallOutcome::Returned(_) => {}
+                    CallOutcome::Yield => return Ok(CallOutcome::Yield),
+                }
+            }
+        }
+        for &callback in &self.exe_tls_callbacks.clone() {
+            match self.call(callback, [self.exe_base, DLL_THREAD_ATTACH, 0])? {
+                CallOutcome::Stopped(stop) => return Ok(CallOutcome::Stopped(stop)),
+                CallOutcome::ThreadExit(code) => return Ok(CallOutcome::ThreadExit(code)),
+                CallOutcome::Returned(_) => {}
+                CallOutcome::Yield => return Ok(CallOutcome::Yield),
+            }
+        }
+        let start = self.threads[self.current].start;
+        let param = self.threads[self.current].param;
+        self.call(start, [param, 0, 0])
+    }
+
+    fn resume_saved(&mut self) -> io::Result<CallOutcome> {
+        let mut state = self.threads[self.current]
+            .saved
+            .take()
+            .ok_or_else(|| runtime_error("AMD64 thread resumed without saved state"))?;
+        state.gs_base = self.teb_base;
+        let frame_rsp = self.threads[self.current].saved_frame_rsp;
+        self.drive(&mut state, frame_rsp)
+    }
+
+    fn complete_thread_exit(&mut self, code: u32) -> io::Result<()> {
+        let id = self.threads[self.current].id;
+        self.threads[self.current].exited = true;
+        self.threads[self.current].saved = None;
+        self.threads[self.current].waiting = false;
+        self.threads[self.current].wait = None;
+        self.k32.mark_thread_exited(id, code);
+        const DLL_THREAD_DETACH: u64 = lifecycle::DLL_THREAD_DETACH;
+        for module in self.attach_modules.clone() {
+            if module.entry != 0 {
+                let _ = self.call(module.entry, [module.base, DLL_THREAD_DETACH, 0])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn exit_current_thread(&mut self, code: u32) -> io::Result<CallOutcome> {
+        let live = self.threads.iter().filter(|thread| !thread.exited).count();
+        if live <= 1 {
+            return Ok(CallOutcome::Stopped(ConsoleStop::GuestExit(code)));
+        }
+        Ok(CallOutcome::ThreadExit(code))
+    }
+
+    fn wait_for_handles(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+        handles: &[u64],
+        wait_all: bool,
+        timeout_ms: u32,
+    ) -> io::Result<Option<u64>> {
+        loop {
+            if let Some(result) = self.k32.try_wait_handles(handles, wait_all) {
+                return Ok(Some(result));
+            }
+            if timeout_ms == 0 {
+                return Ok(Some(0x102));
+            }
+            if self.yield_on_quantum {
+                self.save_resume(state, frame_rsp);
+                self.threads[self.current].waiting = true;
+                self.threads[self.current].wait = Some(lifecycle::ThreadWait::Handles {
+                    handles: handles.to_vec(),
+                    wait_all,
+                });
+                return Ok(None);
+            }
+            if !self.has_other_progress() {
+                return Ok(Some(0x102));
+            }
+            if let Some(stop) = self.run_ready_others()? {
+                self.pending_stop = Some(stop);
+                return Ok(Some(0x102));
+            }
+            state.gs_base = self.teb_base;
+        }
+    }
+
+    fn enter_critical_section_wait(
+        &mut self,
+        state: &mut ScalarState,
+        frame_rsp: u64,
+        cs_ptr: u64,
+    ) -> io::Result<bool> {
+        loop {
+            if !self.k32.critical_section_busy(self.memory, cs_ptr)? {
+                self.k32.enter_critical_section(self.memory, cs_ptr)?;
+                return Ok(true);
+            }
+            if self.yield_on_quantum {
+                self.save_resume(state, frame_rsp);
+                self.threads[self.current].waiting = true;
+                self.threads[self.current].wait =
+                    Some(lifecycle::ThreadWait::CriticalSection { cs_ptr });
+                return Ok(false);
+            }
+            if !self.has_other_progress() {
+                self.k32.enter_critical_section(self.memory, cs_ptr)?;
+                return Ok(true);
+            }
+            if let Some(stop) = self.run_ready_others()? {
+                self.pending_stop = Some(stop);
+                return Ok(true);
+            }
+            state.gs_base = self.teb_base;
+        }
+    }
+
+    fn create_guest_thread(
+        &mut self,
+        start: u64,
+        param: u64,
+        flags: u32,
+        stack_size: u64,
+        thread_id_ptr: u64,
+    ) -> io::Result<u64> {
+        if self.threads.len() >= lifecycle::MAX_THREADS {
+            self.k32
+                .set_last_error(self.memory, kernel32::ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+        let commit = stack_size
+            .max(lifecycle::THREAD_STACK_COMMIT)
+            .checked_next_multiple_of(PAGE)
+            .unwrap_or(lifecycle::THREAD_STACK_COMMIT);
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let Some(stack_base) = self
+            .k32
+            .alloc_pages(self.memory, ALLOC_GRANULARITY, commit, rw)?
+        else {
+            self.k32
+                .set_last_error(self.memory, kernel32::ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        };
+        let Some(teb_base) = self
+            .k32
+            .alloc_pages(self.memory, ALLOC_GRANULARITY, PAGE, rw)?
+        else {
+            return Ok(0);
+        };
+        let tls_array_base = if self.tls_slot_count == 0 {
+            0
+        } else {
+            self.clone_static_tls()?
+        };
+        let (id, handle) = self.k32.alloc_thread_ids();
+        let stack_end = stack_base + commit;
+        let root_rsp = (stack_end - 8) & !0xf;
+        let root_rsp = root_rsp - 8;
+        init_thread_teb(
+            self.memory,
+            teb_base,
+            self.peb_base,
+            self.exe_base,
+            stack_end,
+            stack_base,
+            tls_array_base,
+        )?;
+        self.memory
+            .write(teb_base + 0x48, &u64::from(id).to_le_bytes())
+            .map_err(runtime_error)?;
+        let suspend = u32::from(flags & lifecycle::CREATE_SUSPENDED != 0);
+        self.k32.register_thread(id, handle, suspend);
+        self.threads.push(lifecycle::GuestThread {
+            id,
+            teb_base,
+            tls_array_base,
+            stack_end,
+            stack_reserve_low: stack_base,
+            committed_low: stack_base,
+            root_rsp,
+            start,
+            param,
+            saved: None,
+            saved_frame_rsp: root_rsp,
+            started: false,
+            exited: false,
+            waiting: false,
+            wait: None,
+            exception_depth: 0,
+        });
+        if thread_id_ptr != 0 {
+            self.memory
+                .write(thread_id_ptr, &id.to_le_bytes())
+                .map_err(runtime_error)?;
+        }
+        self.k32.set_last_error(self.memory, 0)?;
+        Ok(handle)
+    }
+
+    fn clone_static_tls(&mut self) -> io::Result<u64> {
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let array = self
+            .k32
+            .alloc_pages(self.memory, ALLOC_GRANULARITY, PAGE, rw)?
+            .ok_or_else(|| runtime_error("AMD64 thread TLS array allocation failed"))?;
+        for template in self.tls_templates.clone() {
+            let block = self
+                .k32
+                .alloc_pages(self.memory, ALLOC_GRANULARITY, template.block_size, rw)?
+                .ok_or_else(|| runtime_error("AMD64 thread TLS block allocation failed"))?;
+            self.memory
+                .write(block, &template.bytes)
+                .map_err(runtime_error)?;
+            self.memory
+                .write(array + u64::from(template.slot) * 8, &block.to_le_bytes())
+                .map_err(runtime_error)?;
+        }
+        Ok(array)
+    }
+
+    fn republish_static_tls(&mut self) -> io::Result<()> {
+        if self.tls_templates.is_empty() {
+            return Ok(());
+        }
+        let templates = self.tls_templates.clone();
+        for index in 0..self.threads.len() {
+            if index == self.current {
+                continue;
+            }
+            let array = self.threads[index].tls_array_base;
+            if array == 0 {
+                continue;
+            }
+            for template in &templates {
+                let mut slot = [0u8; 8];
+                if self
+                    .memory
+                    .read(array + u64::from(template.slot) * 8, &mut slot)
+                    .is_ok()
+                    && u64::from_le_bytes(slot) != 0
+                {
+                    continue;
+                }
+                let rw = Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                };
+                let Some(block) = self.k32.alloc_pages(
+                    self.memory,
+                    ALLOC_GRANULARITY,
+                    template.block_size,
+                    rw,
+                )?
+                else {
+                    continue;
+                };
+                self.memory
+                    .write(block, &template.bytes)
+                    .map_err(runtime_error)?;
+                self.memory
+                    .write(array + u64::from(template.slot) * 8, &block.to_le_bytes())
+                    .map_err(runtime_error)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1821,6 +2469,7 @@ fn setup_module_tls(
     total_image_bytes: &mut u64,
     tls_array_base: &mut u64,
     tls_slot_count: &mut u32,
+    tls_templates: &mut Vec<lifecycle::StaticTlsTemplate>,
 ) -> io::Result<Vec<u64>> {
     let Some(tls) = image.tls().map_err(invalid_pe)? else {
         return Ok(Vec::new());
@@ -1873,10 +2522,13 @@ fn setup_module_tls(
         .map_err(runtime_error)?;
     occupied.push(block_base..block_base + block_size);
 
+    let mut template = vec![0u8; block_size as usize];
     if raw_len > 0 {
-        let mut template = vec![0u8; raw_len as usize];
         memory
-            .read(tls.raw_start_va.wrapping_add(delta), &mut template)
+            .read(
+                tls.raw_start_va.wrapping_add(delta),
+                &mut template[..raw_len as usize],
+            )
             .map_err(runtime_error)?;
         memory.write(block_base, &template).map_err(runtime_error)?;
     }
@@ -1886,6 +2538,11 @@ fn setup_module_tls(
             &block_base.to_le_bytes(),
         )
         .map_err(runtime_error)?;
+    tls_templates.push(lifecycle::StaticTlsTemplate {
+        slot,
+        bytes: template,
+        block_size,
+    });
 
     let callbacks = image.tls_callbacks(&tls).map_err(invalid_pe)?;
     Ok(callbacks
@@ -2164,6 +2821,29 @@ fn register_module_pdata(
 }
 
 fn init_teb_peb(
+    memory: &mut GuestAddressSpace,
+    teb_base: u64,
+    peb_base: u64,
+    image_base: u64,
+    stack_base: u64,
+    stack_limit: u64,
+    tls_array_base: u64,
+) -> io::Result<()> {
+    init_thread_teb(
+        memory,
+        teb_base,
+        peb_base,
+        image_base,
+        stack_base,
+        stack_limit,
+        tls_array_base,
+    )?;
+    memory
+        .write(teb_base + 0x48, &1u64.to_le_bytes())
+        .map_err(runtime_error)
+}
+
+fn init_thread_teb(
     memory: &mut GuestAddressSpace,
     teb_base: u64,
     peb_base: u64,
