@@ -37,6 +37,16 @@ int main(void) {
         IDirect3DDevice9_Present(device, 0, 0, 0, 0)) {
         return 7;
     }
+    ZeroMemory(&pp, sizeof(pp));
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferWidth = 79;
+    pp.BackBufferHeight = 41;
+    if (IDirect3DDevice9_Reset(device, &pp) ||
+        IDirect3DDevice9_Clear(device, 0, 0, D3DCLEAR_TARGET, 0xff39a572, 1.0f, 0) ||
+        IDirect3DDevice9_Present(device, 0, 0, 0, 0)) {
+        return 8;
+    }
     IDirect3DDevice9_Release(device);
     IDirect3D9_Release(d3d);
     file = CreateFileA("wine64-d3d9.txt", GENERIC_WRITE, 0, 0, CREATE_ALWAYS,

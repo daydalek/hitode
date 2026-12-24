@@ -45,7 +45,7 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 
 ### DEV-FRAME-15 Win64 fronts use the shared store
 
-**Rule**: A Win64 personality MUST adapt GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input onto the shared surface store. Software pixels those fronts publish MUST keep 64-bit guest addresses. Win64 software D3D9 devices MUST retain a correctly sized color backbuffer across Clear and Present, with color clears clipped to the active viewport.
+**Rule**: A Win64 personality MUST adapt GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input onto the shared surface store. Software pixels those fronts publish MUST keep 64-bit guest addresses. Software D3D9 devices MUST retain correctly sized backbuffers, clip clears to the viewport and rebuild both on windowed Reset.
 **Verification**: Test
 
 ### DEV-FRAME-16 Win64 DirectDraw software copies
