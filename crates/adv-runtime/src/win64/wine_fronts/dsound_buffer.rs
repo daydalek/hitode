@@ -3,6 +3,7 @@
 //! retained by the audio callback.
 use super::*;
 use adv_device::{RingState, ring::RingConfig};
+use adv_dx::dsound::format::{Format, mixable_sample};
 use adv_sync::shared::SharedReadView;
 use std::sync::{
     Arc,
@@ -28,9 +29,7 @@ pub(super) struct Buffer {
     refs: u32,
     flags: u32,
     len: u32,
-    channels: u16,
-    bits: u16,
-    rate: u32,
+    format: Format,
     frequency: u32,
     volume: i32,
     pan: i32,
@@ -45,7 +44,7 @@ pub(super) struct Buffer {
 }
 impl Buffer {
     fn align(&self) -> u32 {
-        u32::from(self.channels) * u32::from(self.bits) / 8
+        self.format.align()
     }
     fn cursors(&self, now: u64) -> (u32, u32) {
         if !self.playing {
@@ -102,18 +101,18 @@ impl Fronts {
         let mut f = [0; 16];
         m.read(fmt, &mut f).map_err(|e| format!("{e:?}"))?;
         let word = |i: usize| u16::from_le_bytes(f[i..i + 2].try_into().unwrap());
-        let rate = u32::from_le_bytes(f[4..8].try_into().unwrap());
-        let channels = word(2);
-        let bits = word(14);
-        if word(0) != 1 || !matches!(bits, 8 | 16) || !matches!(channels, 1 | 2) {
+        let (tag, channels, bits) = (word(0), word(2), word(14));
+        if !matches!(tag, 1 | 3) || !matches!(channels, 1 | 2) || !mixable_sample(tag == 3, bits) {
             return Ok(UNSUPPORTED);
         }
-        let align = channels * (bits / 8);
-        let avg = u32::from_le_bytes(f[8..12].try_into().unwrap());
-        if !(100..=200000).contains(&rate) || word(12) != align || avg != rate * u32::from(align) {
+        let Ok(format) = Format::from_wave(&f) else {
+            return Ok(INVALID);
+        };
+        let rate = format.rate;
+        if u32::from_le_bytes(f[8..12].try_into().unwrap()) != rate * format.align() {
             return Ok(INVALID);
         }
-        let len = len.next_multiple_of(u32::from(align));
+        let len = len.next_multiple_of(format.align());
         let storage = match self.store.alloc(len, &mut guest_memory(m)) {
             Ok(p) => p,
             Err(e) if e == "surface arena exhausted" => return Ok(NOMEM),
@@ -144,7 +143,7 @@ impl Fronts {
                     bytes: len,
                     channels,
                     bits,
-                    float: false,
+                    float: format.float,
                     frequency: rate,
                     output_rate: self.audio_out.output_rate(),
                     notifications: Vec::new(),
@@ -170,9 +169,7 @@ impl Fronts {
                 refs: 1,
                 flags,
                 len,
-                channels,
-                bits,
-                rate,
+                format,
                 frequency: rate,
                 volume: 0,
                 pan: 0,
@@ -399,18 +396,12 @@ impl Fronts {
                 if a[1] == 0 && a[3] == 0 {
                     return Ok(INVALID);
                 }
-                let mut f = [0u8; 18];
-                f[0..2].copy_from_slice(&1u16.to_le_bytes());
-                f[2..4].copy_from_slice(&b.channels.to_le_bytes());
-                f[4..8].copy_from_slice(&b.rate.to_le_bytes());
-                f[8..12].copy_from_slice(&(b.rate * b.align()).to_le_bytes());
-                f[12..14].copy_from_slice(&(b.align() as u16).to_le_bytes());
-                f[14..16].copy_from_slice(&b.bits.to_le_bytes());
+                let f = b.format.bytes();
                 if a[3] != 0 {
-                    put32(m, a[3], 18)?;
+                    put32(m, a[3], f.len() as u32)?;
                 }
                 if a[1] != 0 {
-                    if (a[2] as u32) < 18 {
+                    if (a[2] as u32) < f.len() as u32 {
                         return Ok(INVALID);
                     }
                     m.write(a[1], &f).map_err(|e| format!("{e:?}"))?;
@@ -445,7 +436,7 @@ impl Fronts {
                         )?;
                     }
                     DsBufFrequency => {
-                        let hz = if raw == 0 { b.rate } else { raw };
+                        let hz = if raw == 0 { b.format.rate } else { raw };
                         if !(100..=200000).contains(&hz) {
                             return Ok(INVALID);
                         }
@@ -474,6 +465,111 @@ impl Fronts {
                 Ok(0)
             }
             _ => Ok(UNSUPPORTED),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adv_cpu::amd64::Permissions;
+
+    // spec: DEV-AUDIO-13
+    #[test]
+    fn wide_classic_formats_round_trip_and_mix_their_numeric_samples() {
+        for (tag, bits, frame) in [
+            (1u16, 24u16, vec![0, 0, 0x40, 0, 0, 0xe0]),
+            (
+                1,
+                32,
+                [0x4000_0000i32, -0x2000_0000]
+                    .map(i32::to_le_bytes)
+                    .concat(),
+            ),
+            (3, 32, [0.5f32, -0.25].map(f32::to_le_bytes).concat()),
+        ] {
+            let mut m = GuestAddressSpace::new(8192);
+            let thunks = FRONT_CALLS
+                .iter()
+                .enumerate()
+                .map(|(i, call)| (*call, 0x1000 + 8 * i as u64))
+                .collect();
+            let mut f = Fronts::new(&mut m, 0x1_0000_0000, 1 << 20, thunks).unwrap();
+            m.map_zeroed(
+                0x2000,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+            f.audio_out = AudioControl::new(false);
+            let (desc, fmt, out, data, count) = (0x2100, 0x2140, 0x2180, 0x21a0, 0x21c0);
+            let block = bits / 4; // stereo
+            let len = u32::from(block) * 256;
+            for (i, v) in [40u32, 0, len, 0].iter().enumerate() {
+                put32(&mut m, desc + 4 * i as u64, *v).unwrap();
+            }
+            write_u64(&mut m, desc + 16, fmt).unwrap();
+            let mut wave = [0u8; 18];
+            wave[0..2].copy_from_slice(&tag.to_le_bytes());
+            wave[2..4].copy_from_slice(&2u16.to_le_bytes());
+            wave[4..8].copy_from_slice(&44_100u32.to_le_bytes());
+            wave[8..12].copy_from_slice(&(44_100u32 * u32::from(block)).to_le_bytes());
+            wave[12..14].copy_from_slice(&block.to_le_bytes());
+            wave[14..16].copy_from_slice(&bits.to_le_bytes());
+            m.write(fmt, &wave).unwrap();
+            assert_eq!(
+                f.dispatch(DS_VTBL[3], &mut m, &[0, desc, out, 0, 0, 0, 0, 0])
+                    .unwrap(),
+                0
+            );
+            let id = read_u64(&m, out).unwrap();
+            assert_eq!(
+                f.dispatch(
+                    DSBUF_VTBL[5],
+                    &mut m,
+                    &[id, fmt + 32, 18, count, 0, 0, 0, 0]
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(read_i32(&m, count).unwrap(), 18);
+            let mut returned = [0u8; 18];
+            m.read(fmt + 32, &mut returned).unwrap();
+            assert_eq!(returned, wave);
+            assert_eq!(
+                f.dispatch(DSBUF_VTBL[11], &mut m, &[id, 0, 0, data, count, 0, 0, 2])
+                    .unwrap(),
+                0
+            );
+            let ptr = read_u64(&m, data).unwrap();
+            m.write(ptr, &frame.repeat(256)).unwrap();
+            assert_eq!(
+                f.dispatch(
+                    DSBUF_VTBL[19],
+                    &mut m,
+                    &[id, ptr, len.into(), 0, 0, 0, 0, 0]
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                f.dispatch(DSBUF_VTBL[12], &mut m, &[id, 0, 0, 1, 0, 0, 0, 0])
+                    .unwrap(),
+                0
+            );
+            let mut reader = f.audio_out.stream().device_reader(44_100, 2).unwrap();
+            let mut samples = [0f32; 512];
+            reader.read(&mut samples, 0);
+            assert!(
+                samples
+                    .chunks_exact(2)
+                    .any(|v| (v[0] - 0.5).abs() < 0.001 && (v[1] + 0.25).abs() < 0.001),
+                "format {tag}/{bits} must reach the shared ring as the requested encoding"
+            );
         }
     }
 }

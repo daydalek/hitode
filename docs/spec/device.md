@@ -253,7 +253,7 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 
 ### DEV-AUDIO-13 Win64 secondary PCM buffers
 
-**Rule**: A Win64 software PCM buffer MUST commit unlocked sample bytes to its own shared mixer ring and retain its rate and channel layout. Looping, stopping and seeking MUST operate on that same voice.
+**Rule**: A Win64 software PCM buffer MUST commit unlocked sample bytes to its own shared mixer ring and retain its rate and channel layout. Looping, stopping and seeking MUST operate on that same voice. Classic mono/stereo PCM (8/16/24/32-bit integer or 32-bit IEEE float) MUST retain its encoding in format queries and in the mixed output.
 **Verification**: Test
 
 ### DEV-AUDIO-5 Owned PCM timing
