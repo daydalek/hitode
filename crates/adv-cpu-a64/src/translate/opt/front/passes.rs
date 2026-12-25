@@ -1293,6 +1293,18 @@ fn dead(func: &mut Func) {
             _ => {}
         }
     }
+    if is_amd64 {
+        for &rec in func.amd64_fault_records.values() {
+            for v in func.amd64_records[rec.0 as usize].uses() {
+                live[v.0 as usize] = true;
+            }
+        }
+        if let Some(rec) = func.amd64_backedge_record {
+            for v in func.amd64_records[rec.0 as usize].uses() {
+                live[v.0 as usize] = true;
+            }
+        }
+    }
     loop {
         let mut changed = false;
         for block in &func.blocks {

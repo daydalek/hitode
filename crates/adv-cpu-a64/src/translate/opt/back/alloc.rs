@@ -235,9 +235,18 @@ fn allocate_with(
                 }
             }
             if op.can_fail() {
-                let record = match op {
-                    Op::FrameDisjoint { record, .. } => *record,
-                    _ => region,
+                let record = if is_amd64 {
+                    match op {
+                        Op::Load { pc, .. } | Op::Store { pc, .. } | Op::Aligned { pc, .. } => {
+                            func.amd64_fault_records.get(pc).copied().unwrap_or(region)
+                        }
+                        _ => region,
+                    }
+                } else {
+                    match op {
+                        Op::FrameDisjoint { record, .. } => *record,
+                        _ => region,
+                    }
                 };
                 if is_amd64 {
                     for v in func.amd64_records[record.0 as usize].uses() {
@@ -261,6 +270,14 @@ fn allocate_with(
         for target in data.end.targets() {
             for &v in &target.args {
                 read(v, position, true, false);
+            }
+            if is_amd64
+                && target.charge > 0
+                && let Some(rec) = func.amd64_backedge_record
+            {
+                for v in func.amd64_records[rec.0 as usize].uses() {
+                    read(v, position, false, false);
+                }
             }
         }
         match data.end {

@@ -903,6 +903,10 @@ pub(crate) struct Func {
     pub records: Vec<IrRecord>,
     /// Recovery and exit records for `GuestMode::Amd64` (empty for `X86`).
     pub amd64_records: Vec<super::recovery::Amd64IrRecord>,
+    /// Per-instruction pre-fault records for `GuestMode::Amd64` keyed by `inst_idx`.
+    pub amd64_fault_records: BTreeMap<u32, RecordId>,
+    /// Exact post-iteration record at `entry_rip` for AMD64 self-loop budget exits.
+    pub amd64_backedge_record: Option<RecordId>,
     /// The sources of block 0's parameters, in order.
     pub entry: Vec<Source>,
     /// The head at trace index 0 when the form returns at its head: charged
