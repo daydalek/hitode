@@ -1353,7 +1353,7 @@ impl Session {
     fn win32k(&mut self, state: &ScalarState) -> Result<u64, String> {
         let number = state.regs[0] as usize;
         let Some(&(name, _)) = WIN32K.get(number - 0x1000) else {
-            self.nt.missing.push(format!("syscall {number}"));
+            self.nt.note_missing(format!("syscall {number}"));
             return Ok(0);
         };
         let args = win64_args(&self.memory, state);
@@ -1462,7 +1462,7 @@ impl Session {
             "NtUserPostQuitMessage" => FrontCall::UserPostQuitMessage,
             "NtUserTranslateMessage" => return Ok(0),
             _ => {
-                self.nt.missing.push(name.to_string());
+                self.nt.note_missing(name);
                 return Ok(0);
             }
         };

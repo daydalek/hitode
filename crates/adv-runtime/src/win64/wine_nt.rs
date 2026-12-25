@@ -146,6 +146,13 @@ impl Nt {
         std::mem::take(&mut self.pending_pdata)
     }
 
+    pub fn note_missing(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        if !self.missing.contains(&name) {
+            self.missing.push(name);
+        }
+    }
+
     pub(super) fn set_game_root(&mut self, root: PathBuf) {
         self.game_root = Some(root);
     }
@@ -315,7 +322,7 @@ impl Nt {
     ) -> Result<SyscallEffect, String> {
         let number = state.regs[0] as usize;
         let Some(&(name, _)) = SYSCALLS.get(number) else {
-            self.missing.push(format!("syscall {number}"));
+            self.note_missing(format!("syscall {number}"));
             return Ok(SyscallEffect::Status(STATUS_NOT_IMPLEMENTED));
         };
         if name == "NtQueryDirectoryFile" {
@@ -625,7 +632,7 @@ impl Nt {
                 out_handle: args[5],
             }),
             _ => {
-                self.missing.push(name.to_string());
+                self.note_missing(name);
                 SyscallEffect::Status(STATUS_NOT_IMPLEMENTED)
             }
         };
@@ -666,7 +673,7 @@ impl Nt {
             6 => Ok(1),
             7 => system_time(memory, args),
             _ => {
-                self.missing.push(format!("unix call {code}"));
+                self.note_missing(format!("unix call {code}"));
                 Ok(STATUS_NOT_IMPLEMENTED)
             }
         }
@@ -685,8 +692,7 @@ impl Nt {
         if self.unix_funcs.values().any(|&funcs| funcs == handle) {
             return STATUS_SUCCESS;
         }
-        self.missing
-            .push(format!("unixlib {handle:#x} call {code}"));
+        self.note_missing(format!("unixlib {handle:#x} call {code}"));
         STATUS_NOT_IMPLEMENTED
     }
 
