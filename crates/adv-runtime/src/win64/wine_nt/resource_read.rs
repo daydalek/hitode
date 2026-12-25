@@ -24,7 +24,7 @@ pub(super) fn read(
     let scope = nt.file_scopes.get(&handle);
     // This suffix check limits the rollout to resource API behavior. It is
     // not a security test of the contents. Scope and access checks are separate.
-    if !info.resource_read_mode()
+    if !info.resource_data_mode()
         || !info.name().is_some_and(resource_name)
         || scope == Some(&Scope::Distribution)
     {
@@ -133,6 +133,10 @@ pub(super) fn read(
 }
 
 fn resource_name(name: &str) -> bool {
+    scoped_data_name(name, &["arc", "dat", "ini", "txt", "g00"])
+}
+
+pub(super) fn scoped_data_name(name: &str, suffixes: &[&str]) -> bool {
     let Some(relative) = name.strip_prefix('\\') else {
         // Skip the legacy prefix-relative (non-drive) namespace.
         return false;
@@ -146,20 +150,20 @@ fn resource_name(name: &str) -> bool {
     }
     let leaf = components.next_back().unwrap_or(first);
     leaf.rsplit_once('.').is_some_and(|(_, extension)| {
-        ["arc", "dat", "ini", "txt", "g00"]
+        suffixes
             .iter()
             .any(|supported| extension.eq_ignore_ascii_case(supported))
     })
 }
 
-fn range(address: u64, length: usize) -> Result<Range<u64>, u32> {
+pub(super) fn range(address: u64, length: usize) -> Result<Range<u64>, u32> {
     let end = address
         .checked_add(length as u64)
         .ok_or(status::ACCESS_VIOLATION)?;
     Ok(address..end)
 }
 
-fn overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
+pub(super) fn overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
     !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
 }
 

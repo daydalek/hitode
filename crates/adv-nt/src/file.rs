@@ -47,7 +47,7 @@ pub struct Files {
 const FILE_SYNCHRONOUS_IO: u32 = 0x30;
 const FD_TYPE_FILE: i32 = 1;
 pub const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
-const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
+pub const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
 
 /// NtWriteFile(handle, event, apc, apc_context, *io, *buffer, length,
 /// *offset, *key), synchronous writes only.
@@ -193,9 +193,13 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     }
 }
 
-/// Wine's errno_to_status for host file operations.
 fn write_error() -> status::Status {
-    match std::io::Error::last_os_error().raw_os_error() {
+    host_file_error(&std::io::Error::last_os_error())
+}
+
+/// Wine's errno_to_status for host file operations.
+pub fn host_file_error(error: &std::io::Error) -> status::Status {
+    match error.raw_os_error() {
         Some(libc::EAGAIN) => 0xc000_0043, // STATUS_SHARING_VIOLATION
         Some(libc::EBADF) => status::INVALID_HANDLE,
         Some(libc::EBUSY) => 0x8000_0011,  // STATUS_DEVICE_BUSY

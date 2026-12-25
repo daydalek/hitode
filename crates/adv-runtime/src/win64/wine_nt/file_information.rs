@@ -53,7 +53,15 @@ impl OpenInformation {
         self.desired_access & 0x8000_0001 != 0 // GENERIC_READ or FILE_READ_DATA
     }
 
-    pub(super) fn resource_read_mode(&self) -> bool {
+    pub(super) fn write_data_access(&self) -> bool {
+        self.desired_access & 0x4000_0002 != 0 // GENERIC_WRITE or FILE_WRITE_DATA
+    }
+
+    pub(super) fn append_only_access(&self) -> bool {
+        self.desired_access & 0x4 != 0 && !self.write_data_access()
+    }
+
+    pub(super) fn resource_data_mode(&self) -> bool {
         // Do not route code-capable or unknown-access opens here.
         self.desired_access & 0x3200_0020 == 0 && self.buffered_synchronous()
     }
@@ -1421,5 +1429,201 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn resource_writes_update_only_requested_bytes_and_own_cursor() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Save.SAV");
+        fs::write(&path, b"0123456789").unwrap();
+        let handle = f.open(r"C:\resources\save.sav", READ | 0x4000_0000, 0);
+        let independent = f.open(r"C:\resources\save.sav", READ, 0);
+        let offset = 0x2360;
+        let data = 0x3100;
+        f.memory.write(data, b"XYUVQ!").unwrap();
+        f.memory
+            .protect(
+                0x3000,
+                4096,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+
+        for (explicit, source, count, contents, cursor) in [
+            (Some(2i64), data, 2, &b"01XY456789"[..], 4),
+            (None, data + 2, 2, &b"01XYUV6789"[..], 6),
+            (
+                Some(adv_nt::file::FILE_USE_FILE_POINTER_POSITION),
+                data + 4,
+                1,
+                &b"01XYUVQ789"[..],
+                7,
+            ),
+            (Some(10), data + 5, 1, &b"01XYUVQ789!"[..], 11),
+            (Some(5), 0, 0, &b"01XYUVQ789!"[..], 5),
+        ] {
+            let offset_pointer = explicit.map_or(0, |value| {
+                f.memory.write(offset, &value.to_le_bytes()).unwrap();
+                offset
+            });
+            f.memory.write(IO, &[0xab; 16]).unwrap();
+            assert_eq!(
+                f.call(
+                    "NtWriteFile",
+                    &[
+                        handle,
+                        0,
+                        0,
+                        0,
+                        IO,
+                        source,
+                        0xabcd_0000_0000_0000 | count,
+                        offset_pointer,
+                        0
+                    ]
+                ),
+                status::SUCCESS
+            );
+            assert_eq!(f.word(IO), status::SUCCESS);
+            assert_eq!(f.qword(IO + 8), count);
+            assert_eq!(f.get::<6>(data), *b"XYUVQ!");
+            assert_eq!(fs::read(&path).unwrap(), contents);
+            assert_eq!(f.query(handle, 8, POSITION), status::SUCCESS);
+            assert_eq!(f.qword(RESULT), cursor);
+        }
+        assert_eq!(f.query(independent, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 0);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn rejected_resource_writes_leave_file_cursor_and_guest_memory_unchanged() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Config.ini");
+        fs::write(&path, b"012345").unwrap();
+        let handle = f.open(r"C:\resources\config.ini", READ | 0x4000_0000, 0);
+        let read_only = f.open(r"C:\resources\config.ini", READ, 0);
+        let append_only = f.open(r"C:\resources\config.ini", 4, 0);
+        let unscoped = f.open(r"C:\resources\config.ini", 2, 0);
+        f.nt.file_scopes.remove(&unscoped);
+        let data = 0x2300;
+        let offset = 0x2360;
+        assert_eq!(f.seek(handle, 3), status::SUCCESS);
+        f.memory.write(data, b"ABCD").unwrap();
+        f.memory.write(offset, &0i64.to_le_bytes()).unwrap();
+        f.memory.write(IO, &[0x7e; 16]).unwrap();
+        f.memory.write(0x2ffc, &[0xbc; 4]).unwrap();
+        f.memory.write(0x3ffc, &[0xca; 4]).unwrap();
+        f.memory
+            .protect(
+                0x3000,
+                4096,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        let base = [handle, 0, 0, 0, IO, data, 4, offset, 0];
+
+        for (slot, value, expected) in [
+            (0, read_only, ACCESS_DENIED),
+            (0, append_only, status::NOT_IMPLEMENTED),
+            (0, unscoped, ACCESS_DENIED),
+            (1, 1, status::NOT_IMPLEMENTED),
+            (2, 1, status::NOT_IMPLEMENTED),
+            (3, 1, status::NOT_IMPLEMENTED),
+            (4, 0, status::ACCESS_VIOLATION),
+            (4, 0x2ffc, status::ACCESS_VIOLATION),
+            (4, 0x3ffc, status::ACCESS_VIOLATION),
+            (5, 0, status::ACCESS_VIOLATION),
+            (5, 0x3ffd, status::ACCESS_VIOLATION),
+            (5, IO + 2, status::INVALID_PARAMETER),
+            (6, (16 << 20) + 1, status::INVALID_PARAMETER),
+            (7, 0x3ffc, status::ACCESS_VIOLATION),
+            (7, IO + 4, status::INVALID_PARAMETER),
+            (8, 1, status::NOT_IMPLEMENTED),
+        ] {
+            let mut args = base;
+            args[slot] = value;
+            assert_eq!(f.call("NtWriteFile", &args), expected);
+            assert_eq!(fs::read(&path).unwrap(), b"012345");
+            assert_eq!(
+                f.nt.files
+                    .get_mut(&handle)
+                    .unwrap()
+                    .stream_position()
+                    .unwrap(),
+                3
+            );
+            assert_eq!(f.get::<16>(IO), [0x7e; 16]);
+            assert_eq!(f.get::<4>(data), *b"ABCD");
+            assert_eq!(f.get::<4>(0x2ffc), [0xbc; 4]);
+            assert_eq!(f.get::<4>(0x3ffc), [0xca; 4]);
+        }
+        for (value, expected) in [
+            (-1i64, status::NOT_IMPLEMENTED),
+            (-3, status::INVALID_PARAMETER),
+            (7, status::INVALID_PARAMETER),
+            (i64::MAX, status::INVALID_PARAMETER),
+        ] {
+            f.memory.write(offset, &value.to_le_bytes()).unwrap();
+            assert_eq!(f.call("NtWriteFile", &base), expected);
+            assert_eq!(f.get::<8>(offset), value.to_le_bytes());
+            assert_eq!(f.get::<16>(IO), [0x7e; 16]);
+            assert_eq!(fs::read(&path).unwrap(), b"012345");
+            assert_eq!(
+                f.nt.files
+                    .get_mut(&handle)
+                    .unwrap()
+                    .stream_position()
+                    .unwrap(),
+                3
+            );
+        }
+
+        assert_eq!(f.call("NtClose", &[handle]), status::SUCCESS);
+        assert_eq!(f.call("NtWriteFile", &base), status::INVALID_HANDLE);
+        assert_eq!(f.get::<16>(IO), [0x7e; 16]);
+        assert_eq!(fs::read(&path).unwrap(), b"012345");
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn resource_write_host_error_restores_the_provisional_seek_when_fd_remains_live() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Config.log");
+        fs::write(&path, b"012345").unwrap();
+        let handle = f.open(r"C:\resources\config.log", 2, 0);
+        // Inject a live read-only descriptor for the same fixture file to make
+        // the host write fail after a validated explicit seek.
+        let mut descriptor = File::open(&path).unwrap();
+        descriptor.seek(SeekFrom::Start(4)).unwrap();
+        f.nt.files.insert(handle, descriptor);
+        let data = 0x2300;
+        let offset = 0x2360;
+        f.memory.write(data, b"ABCD").unwrap();
+        f.memory.write(offset, &1i64.to_le_bytes()).unwrap();
+        f.memory.write(IO, &[0xa9; 16]).unwrap();
+        assert_eq!(
+            f.call("NtWriteFile", &[handle, 0, 0, 0, IO, data, 4, offset, 0]),
+            status::INVALID_HANDLE
+        );
+        assert_eq!(
+            f.nt.files
+                .get_mut(&handle)
+                .unwrap()
+                .stream_position()
+                .unwrap(),
+            4
+        );
+        assert_eq!(f.get::<16>(IO), [0xa9; 16]);
+        assert_eq!(fs::read(path).unwrap(), b"012345");
     }
 }

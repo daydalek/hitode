@@ -9,6 +9,7 @@ mod data_reservations;
 mod file_information;
 mod mapped_files;
 mod resource_read;
+mod resource_write;
 mod scoped_directory;
 mod scoped_paths;
 mod sync_objects;
@@ -195,7 +196,10 @@ impl Nt {
                 Some(status) => SyscallEffect::Status(status),
                 None => SyscallEffect::Status(self.read_file(memory, &args)?),
             },
-            "NtWriteFile" => SyscallEffect::Status(self.write_file(memory, &args)?),
+            "NtWriteFile" => match resource_write::write(self, memory, &args, state.regs[RSP]) {
+                Some(status) => SyscallEffect::Status(status),
+                None => SyscallEffect::Status(self.write_file(memory, &args)?),
+            },
             "NtQueryInformationFile" => {
                 SyscallEffect::Status(file_information::query(self, memory, &args))
             }

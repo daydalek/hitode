@@ -411,6 +411,7 @@ Named attribute queries MUST use the same scoped resolution and return the compl
 Volume queries MUST use a scoped file or directory handle. Device and file-system attribute queries MUST reflect the virtual disk and its enforced read-only scope. They MUST NOT expose host labels, serial numbers or capacity.
 Setting the file position MUST require an authorized buffered synchronous regular-file handle with data access. Invalid offsets or buffers MUST leave the cursor and outputs untouched. A seek MUST NOT alter file contents or extent.
 Buffered synchronous resource reads MUST validate inputs and outputs before advancing the file cursor. They MUST return the actual byte count or EOF. This subset covers .arc, .dat, .ini, .txt and .g00 resources in the non-system C: namespace. Execution-capable opens, distribution handles and other modes retain the existing path.
+Buffered synchronous writes to non-system C: .ini, .log, .sav and .dat files MUST validate access, offset, payload and status output before seeking or writing. They MUST report the actual written count. Append-only handles, atomic append requests and writes creating holes are outside this subset.
 **Verification**: Test
 
 ### EXEC-AMD64-69 Win64 server synchronization objects
