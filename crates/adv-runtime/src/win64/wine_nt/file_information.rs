@@ -14,9 +14,10 @@ use adv_nt::{
 };
 use rustix::fs::{StatVfsMountFlags, fstatvfs};
 use std::{
-    fs::File,
+    fs::{File, FileTimes, Permissions},
     io::{Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const ACCESS_DENIED: u32 = 0xc000_0022;
@@ -83,6 +84,11 @@ impl OpenInformation {
         self.desired_access & 0x1001_0000 != 0
     }
 
+    pub(super) fn write_attributes_access(&self) -> bool {
+        // FILE_WRITE_ATTRIBUTES or a generic right that includes it.
+        self.desired_access & 0x5000_0100 != 0
+    }
+
     pub(super) fn resource_data_mode(&self) -> bool {
         // Do not route code-capable or unknown-access opens here.
         self.desired_access & 0x3200_0020 == 0 && self.buffered_synchronous()
@@ -121,6 +127,7 @@ pub(super) fn set(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) 
     let [handle, io, buffer, length, class, ..] = *args;
     let (length, class) = (length as u32, class as u32);
     match class {
+        BASIC => set_basic(nt, memory, handle, io, buffer, length),
         POSITION | END_OF_FILE => set_size(nt, memory, handle, io, buffer, length, class),
         RENAME => set_rename(nt, memory, handle, io, buffer, length),
         DISPOSITION | DISPOSITION_EXTENDED => set_disposition(
@@ -134,6 +141,119 @@ pub(super) fn set(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) 
         ),
         _ => status::NOT_IMPLEMENTED,
     }
+}
+
+fn filetime_system_time(ticks: i64) -> Result<Option<SystemTime>, u32> {
+    if ticks == 0 || ticks == -1 {
+        return Ok(None);
+    }
+    if ticks < 0 {
+        return Err(status::INVALID_PARAMETER);
+    }
+    const EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+    let nanos = (i128::from(ticks) - EPOCH_TICKS)
+        .checked_mul(100)
+        .and_then(|value| i64::try_from(value).ok())
+        .ok_or(status::INVALID_PARAMETER)?;
+    let time = if nanos >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_nanos(nanos as u64))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_nanos(nanos.unsigned_abs()))
+    };
+    time.map(Some).ok_or(status::INVALID_PARAMETER)
+}
+
+fn set_basic(
+    nt: &mut Nt,
+    memory: &mut GuestAddressSpace,
+    handle: u64,
+    io: u64,
+    buffer: u64,
+    length: u32,
+) -> u32 {
+    const SIZE: usize = 40;
+    const SUPPORTED_ATTRIBUTES: u32 = 0x1 | 0x20 | 0x80;
+    let result = (|| {
+        if (length as usize) < SIZE {
+            return Err(status::INVALID_PARAMETER_3);
+        }
+        if io == 0 || buffer == 0 {
+            return Err(status::ACCESS_VIOLATION);
+        }
+        let io_end = io.checked_add(16).ok_or(status::ACCESS_VIOLATION)?;
+        let buffer_end = buffer
+            .checked_add(SIZE as u64)
+            .ok_or(status::ACCESS_VIOLATION)?;
+        if buffer < io_end && io < buffer_end {
+            return Err(status::INVALID_PARAMETER);
+        }
+        memory
+            .check(io, 16, Access::Write)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let mut raw = [0u8; SIZE];
+        memory
+            .read(buffer, &mut raw)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let creation = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let access = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let write = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let change = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+        let attributes = u32::from_le_bytes(raw[32..36].try_into().unwrap());
+        if !matches!(creation, 0 | -1) || !matches!(change, 0 | -1) {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        if attributes & !SUPPORTED_ATTRIBUTES != 0 {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        let access_time = filetime_system_time(access)?;
+        let write_time = filetime_system_time(write)?;
+
+        let info = nt
+            .file_information
+            .get(&handle)
+            .ok_or(status::INVALID_HANDLE)?;
+        if nt.file_scopes.get(&handle) != Some(&scoped_paths::Scope::Prefix) {
+            return Err(ACCESS_DENIED);
+        }
+        if !resource_write::save_data(info) {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        if !info.write_attributes_access() {
+            return Err(ACCESS_DENIED);
+        }
+        let file = nt.files.get(&handle).ok_or(status::INVALID_HANDLE)?;
+        let metadata = file.metadata().map_err(|_| status::INVALID_HANDLE)?;
+        if !metadata.is_file() {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+
+        let mut times = FileTimes::new();
+        let mut change_times = false;
+        if let Some(time) = access_time {
+            times = times.set_accessed(time);
+            change_times = true;
+        }
+        if let Some(time) = write_time {
+            times = times.set_modified(time);
+            change_times = true;
+        }
+        let mode = metadata.permissions().mode();
+        let next_mode = if attributes & 0x1 != 0 {
+            mode & !0o222
+        } else {
+            mode | 0o200
+        };
+        if change_times {
+            file.set_times(times)
+                .map_err(|error| host_file_error(&error))?;
+        }
+        if next_mode != mode {
+            file.set_permissions(Permissions::from_mode(next_mode))
+                .map_err(|error| host_file_error(&error))?;
+        }
+        write_io_status(memory, io, status::SUCCESS, 0)
+    })();
+    result.map_or_else(|status| status, |()| status::SUCCESS)
 }
 
 fn set_size(
@@ -827,6 +947,29 @@ mod tests {
             )
         }
 
+        fn basic(
+            &mut self,
+            handle: u64,
+            creation: i64,
+            access: i64,
+            write: i64,
+            change: i64,
+            attributes: u32,
+        ) -> u32 {
+            let input = 0x2500;
+            let mut bytes = [0u8; 40];
+            bytes[0..8].copy_from_slice(&creation.to_le_bytes());
+            bytes[8..16].copy_from_slice(&access.to_le_bytes());
+            bytes[16..24].copy_from_slice(&write.to_le_bytes());
+            bytes[24..32].copy_from_slice(&change.to_le_bytes());
+            bytes[32..36].copy_from_slice(&attributes.to_le_bytes());
+            self.memory.write(input, &bytes).unwrap();
+            self.call(
+                "NtSetInformationFile",
+                &[handle, IO, input, 40, u64::from(BASIC)],
+            )
+        }
+
         fn disposition(&mut self, handle: u64, extended: bool, value: u32) -> u32 {
             let input = 0x2360;
             if extended {
@@ -920,6 +1063,10 @@ mod tests {
                 .collect();
             String::from_utf16(&units).unwrap()
         }
+    }
+
+    fn filetime(seconds: i64, nanoseconds: i64) -> i64 {
+        116_444_736_000_000_000 + seconds * 10_000_000 + nanoseconds / 100
     }
 
     impl Drop for Fixture {
@@ -1618,7 +1765,7 @@ mod tests {
             ),
             status::INVALID_PARAMETER_3
         );
-        for class in [4, 11, 21] {
+        for class in [11, 21, 30] {
             assert_eq!(
                 f.call("NtSetInformationFile", &[file, IO, input, 8, class]),
                 status::NOT_IMPLEMENTED
@@ -2552,6 +2699,172 @@ mod tests {
             b"keep"
         );
         assert_eq!(fs::read(outside.join("Keep.sav")).unwrap(), b"decoy");
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn basic_information_updates_supported_timestamps_and_attributes() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Save.sav");
+        fs::write(&path, b"save").unwrap();
+        let handle = f.open(r"C:\resources\save.sav", READ | 0x100, 0);
+        let access = filetime(1_700_000_000, 0);
+        let write = filetime(1_700_000_100, 0);
+        f.memory.write(IO, &[0xa9; 16]).unwrap();
+        assert_eq!(f.basic(handle, 0, access, write, -1, 0), status::SUCCESS);
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.atime(), 1_700_000_000);
+        assert_eq!(meta.mtime(), 1_700_000_100);
+        assert!(meta.permissions().mode() & 0o200 != 0);
+
+        f.memory.write(IO, &[0xba; 16]).unwrap();
+        assert_eq!(f.basic(handle, 0, 0, 0, 0, 1), status::SUCCESS);
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o222, 0);
+        assert_eq!(f.query(handle, 40, BASIC), status::SUCCESS);
+        assert!(f.word(RESULT + 32) & 0x1 != 0);
+        assert!(f.word(RESULT + 32) & 0x20 != 0);
+
+        assert_eq!(f.basic(handle, -1, -1, -1, -1, 0x80), status::SUCCESS);
+        let meta = fs::metadata(&path).unwrap();
+        assert!(meta.permissions().mode() & 0o200 != 0);
+        assert_eq!(
+            f.basic(handle, 0, filetime(1_700_000_200, 0), -1, 0, 0),
+            status::SUCCESS
+        );
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.atime(), 1_700_000_200);
+        assert_eq!(meta.mtime(), 1_700_000_100);
+        assert_eq!(fs::read(&path).unwrap(), b"save");
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn basic_information_rejects_unsupported_access_attributes_and_memory() {
+        let mut f = Fixture::new();
+        let config = f.dir.join("Config.ini");
+        let asset = f.dir.join("Asset.arc");
+        fs::write(&config, b"config").unwrap();
+        fs::write(&asset, b"asset").unwrap();
+        let access = READ | 0x4000_0000;
+        let readable = f.open(r"C:\resources\config.ini", READ, 0);
+        let data_only = f.open(r"C:\resources\config.ini", 2, 0);
+        let append_only = f.open(r"C:\resources\config.ini", 4, 0);
+        let unscoped = f.open(r"C:\resources\config.ini", access, 0);
+        f.nt.file_scopes.remove(&unscoped);
+        let distribution = f.open(r"C:\resources\config.ini", access, 0);
+        f.nt.file_scopes
+            .insert(distribution, scoped_paths::Scope::Distribution);
+        let no_buffering = f.open_with_options(r"C:\resources\config.ini", access, 0, 0x28);
+        let asynchronous = f.create_open_existing(r"C:\resources\config.ini", 0);
+        let unsupported = f.open(r"C:\resources\asset.arc", access, 0);
+        fs::create_dir(f.dir.join("Store.sav")).unwrap();
+        let directory = f.open(r"C:\resources\store.sav", READ | 0x100, 0);
+        let closed = f.open(r"C:\resources\config.ini", access, 0);
+        assert_eq!(f.call("NtClose", &[closed]), status::SUCCESS);
+        let valid = f.open(r"C:\resources\config.ini", access, 0);
+
+        let start = fs::metadata(&config).unwrap();
+        let first = filetime(1_700_000_000, 0);
+        let second = filetime(1_700_000_100, 0);
+        f.memory.write(IO, &[0xfe; 16]).unwrap();
+        for (handle, creation, access_time, write_time, change, attributes, expected) in [
+            (readable, 0, first, second, 0, 0, ACCESS_DENIED),
+            (data_only, 0, first, second, 0, 0, ACCESS_DENIED),
+            (append_only, 0, first, second, 0, 0, ACCESS_DENIED),
+            (unscoped, 0, first, second, 0, 0, ACCESS_DENIED),
+            (distribution, 0, first, second, 0, 0, ACCESS_DENIED),
+            (
+                no_buffering,
+                0,
+                first,
+                second,
+                0,
+                0,
+                status::NOT_IMPLEMENTED,
+            ),
+            (
+                asynchronous,
+                0,
+                first,
+                second,
+                0,
+                0,
+                status::NOT_IMPLEMENTED,
+            ),
+            (unsupported, 0, first, second, 0, 0, status::NOT_IMPLEMENTED),
+            (directory, 0, first, second, 0, 0, status::NOT_IMPLEMENTED),
+            (closed, 0, first, second, 0, 0, status::INVALID_HANDLE),
+            (0, 0, first, second, 0, 0, status::INVALID_HANDLE),
+            (valid, first, 0, 0, 0, 0, status::NOT_IMPLEMENTED),
+            (valid, 0, 0, 0, first, 0, status::NOT_IMPLEMENTED),
+            (valid, 0, 0, 0, 0, 0x2, status::NOT_IMPLEMENTED),
+            (valid, 0, 0, 0, 0, 0x4, status::NOT_IMPLEMENTED),
+            (valid, 0, -5, 0, 0, 0, status::INVALID_PARAMETER),
+            (valid, 0, i64::MAX, 0, 0, 0, status::INVALID_PARAMETER),
+        ] {
+            assert_eq!(
+                f.basic(
+                    handle,
+                    creation,
+                    access_time,
+                    write_time,
+                    change,
+                    attributes
+                ),
+                expected
+            );
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+            let meta = fs::metadata(&config).unwrap();
+            assert_eq!(meta.mtime(), start.mtime());
+            assert_eq!(meta.permissions().mode(), start.permissions().mode());
+            assert_eq!(meta.len(), 6);
+        }
+
+        let input = 0x2500;
+        f.memory.write(input, &[0u8; 40]).unwrap();
+        for (io, buffer, length) in [
+            (0, input, 40u64),
+            (IO, 0, 40),
+            (0x3ffc, input, 40),
+            (IO, 0x3ffc, 40),
+            (IO, u64::MAX - 4, 40),
+            (IO, input, 39),
+        ] {
+            let expected = if length < 40 {
+                status::INVALID_PARAMETER_3
+            } else {
+                status::ACCESS_VIOLATION
+            };
+            assert_eq!(
+                f.call(
+                    "NtSetInformationFile",
+                    &[valid, io, buffer, length, u64::from(BASIC)]
+                ),
+                expected
+            );
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+            let meta = fs::metadata(&config).unwrap();
+            assert_eq!(meta.mtime(), start.mtime());
+            assert_eq!(meta.permissions().mode(), start.permissions().mode());
+        }
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[valid, IO, IO + 8, 40, u64::from(BASIC)]
+            ),
+            status::INVALID_PARAMETER
+        );
+        assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+        let meta = fs::metadata(&config).unwrap();
+        assert_eq!(meta.mtime(), start.mtime());
+        assert_eq!(meta.permissions().mode(), start.permissions().mode());
+        assert_eq!(f.call("NtClose", &[valid]), status::SUCCESS);
+        assert_eq!(f.basic(valid, 0, first, 0, 0, 0), status::INVALID_HANDLE);
+        assert_eq!(fs::read(&config).unwrap(), b"config");
+        assert_eq!(fs::read(&asset).unwrap(), b"asset");
     }
 
     // spec: EXEC-AMD64-70
