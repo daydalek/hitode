@@ -48,7 +48,6 @@ pub fn dist_ready(dist: &Path) -> bool {
     dist.join("lib/wine/x86_64-windows/ntdll.dll").is_file()
         && dist.join("lib/wine/x86_64-unix/ntdll.so").is_file()
         && dist.join("lib/wine/x86_64-unix/win32u.so").is_file()
-        && dist.join("bin/wineserver").is_file()
 }
 
 pub fn run_wine(
@@ -67,7 +66,7 @@ pub fn run_wine(
     populate_system32(prefix, &windows)?;
     copy_exe(prefix, exe)?;
     let server = ServerProcess::start(dist, prefix)?;
-    let mut client = Some(Client::connect(&server.socket_dir)?);
+    let mut client = Some(Client::connect(server.shared(), &server.socket_dir)?);
 
     let exe_bytes = fs::read(exe)?;
     let exe_image = Pe64Image::parse(&exe_bytes).map_err(invalid_pe)?;
@@ -1250,9 +1249,8 @@ impl Session {
                 } else if dst_process == 0 && close_source && dst_handle_ptr == 0 {
                     if threads::is_current_process(src_handle)
                         || threads::is_current_thread(src_handle)
+                        || threads.close_handle(src_handle)
                     {
-                        threads::STATUS_SUCCESS
-                    } else if threads.close_handle(src_handle) {
                         threads::STATUS_SUCCESS
                     } else {
                         let mut client = threads.current_mut().client.take();
@@ -1688,7 +1686,6 @@ impl Session {
         };
         match effect {
             SyscallEffect::Continue => Ok(DispatchStep::Continue),
-            SyscallEffect::Exit(code) => Ok(DispatchStep::Exit(code)),
             SyscallEffect::Yield => {
                 threads.current_mut().state.regs[0] = u64::from(threads::STATUS_SUCCESS);
                 advance_after_syscall(&self.memory, &mut threads.current_mut().state);
@@ -3330,8 +3327,10 @@ mod tests {
             let mut raw = vec![0u8; len];
             session.memory.read(ptr, &mut raw).unwrap();
             let units: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             String::from_utf16(&units).unwrap()
         };

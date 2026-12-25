@@ -59,6 +59,7 @@ const RW: Permissions = Permissions {
 };
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub(super) struct QueuedApc {
     pub routine: u64,
     pub arg1: u64,
@@ -75,6 +76,7 @@ pub(super) struct PendingWait {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub(super) enum ThreadStatus {
     Ready,
     Sleeping {
@@ -108,7 +110,9 @@ pub(super) struct ThreadSlot {
     pub server_handle: Option<u32>,
     pub state: ScalarState,
     pub teb: u64,
+    #[allow(dead_code)]
     pub stack_base: u64,
+    #[allow(dead_code)]
     pub stack_limit: u64,
     pub start_address: u64,
     pub suspend_count: u32,
@@ -174,6 +178,7 @@ pub(in crate::win64) enum ThreadOp {
         len: u32,
         ret_len_ptr: u64,
     },
+    #[allow(dead_code)]
     SetInfo {
         handle: u64,
         class: u32,

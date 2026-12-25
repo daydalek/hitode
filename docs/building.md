@@ -248,9 +248,11 @@ Basic timer queries report server state and remaining time for unset timers
 and absolute deadlines. Relative deadlines require the server's monotonic
 clock basis and are not supported by this query path.
 The server-only synchronization contract can be run with a distribution that
-contains the matching `bin/wineserver`; it is deliberately ignored in the
-ordinary test suite and must be selected explicitly. Startup errors preserve
-bounded server diagnostics instead of only reporting an absent socket.
+contains the matching PE modules and Unix libraries; the server runs
+in-process, so no host `bin/wineserver` binary is required. It is deliberately
+ignored in the ordinary test suite and must be selected explicitly. Startup
+errors preserve bounded server diagnostics instead of only reporting an
+absent socket.
 
 ```sh
 ADV_WINE64_DIST=DIST cargo test -p adv-runtime --lib live_server_mutex_semaphore_timer_contract -- --ignored
@@ -447,17 +449,20 @@ The outputs under `NEW_WORK_DIR/components` use Wine's architecture-specific
 paths. This pair is for local loader checks, not a runnable Wine installation
 or a substitute for the i386 distribution.
 
-On the same x86_64 Linux host,
+On an x86_64 Linux host,
 `tools/wine/build-win64.sh WINE_SOURCE_ARCHIVE NEW_WORK_DIR DIST [JOBS]`
 builds a Wine64 installation into an empty `DIST`. The recipe uses a fresh
 tree without the i386 media patches. `DIST` receives `lib/wine/x86_64-windows`,
-`lib/wine/x86_64-unix`, installed `share/wine` data when present, and the
-Linux x86_64 `bin/wineserver`. The result is the distribution `--wine` and
+`lib/wine/x86_64-unix`, installed `share/wine` data when present, and, when
+the build produces one, the Linux x86_64 `bin/wineserver`. The runtime server
+runs in-process, so the external binary is inventory-only and is not required
+to start a session. The result is the distribution `--wine` and
 `ADV_WINE64_DIST` name. It does not replace the i386 player installation.
 
 Before reporting success, the recipe checks for the AMD64 PE32+ `ntdll`,
-`kernel32`, `kernelbase` and `win32u` modules, ELF64 `ntdll.so` and
-`win32u.so`, and the executable ELF64 server. It writes the versioned
+`kernel32`, `kernelbase` and `win32u` modules and ELF64 `ntdll.so` and
+`win32u.so`; when an external server is present it must also be an executable
+ELF64 program. It writes the versioned
 `share/hitode/win64-dist.json` manifest with the Wine source pin, guest
 architecture, server host, and a sorted inventory of SHA-256 digests and
 byte counts for the module directories, installed Wine data, and server.

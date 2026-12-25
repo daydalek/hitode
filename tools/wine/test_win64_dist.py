@@ -42,10 +42,7 @@ class Win64Distribution(unittest.TestCase):
         for name in reversed(sorted(REQUIRED)):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            if name == SERVER:
-                path.write_bytes(elf_header(kind=2))
-                path.chmod(0o755)
-            elif name.startswith(UNIX):
+            if name.startswith(UNIX):
                 path.write_bytes(elf_header())
             else:
                 path.write_bytes(pe_header())
@@ -80,7 +77,7 @@ class Win64Distribution(unittest.TestCase):
         self.assertEqual(record["wine"], pin["directory"].removeprefix("wine-"))
         self.assertEqual(record["source_archive_sha256"], pin["sha256"])
         self.assertEqual(record["guest_arch"], "x86_64")
-        self.assertEqual(record["wineserver_host"], "linux-x86_64")
+        self.assertEqual(record["wineserver_host"], "in-process")
         files = record["files"]
         self.assertEqual(
             [item["path"] for item in files],
@@ -95,9 +92,9 @@ class Win64Distribution(unittest.TestCase):
         self.assertEqual(self.manifest.read_bytes(), first)
         self.ok("verify")
 
-    def test_verify_rejects_tampering_including_wineserver_and_data(self):
+    def test_verify_rejects_tampering_including_data(self):
         self.ok("create")
-        for path in (self.data, self.root / SERVER, self.root / WINDOWS / "ntdll.dll"):
+        for path in (self.data, self.root / WINDOWS / "ntdll.dll"):
             with self.subTest(path=path.name):
                 original = path.read_bytes()
                 path.write_bytes(original + b"changed")
@@ -128,7 +125,6 @@ class Win64Distribution(unittest.TestCase):
             (f"{WINDOWS}/ntdll.dll", b"MZ", "AMD64 PE32+"),
             (f"{UNIX}/ntdll.so", elf_header(machine=183), "x86_64 ELF64"),
             (f"{UNIX}/win32u.so", elf_header(kind=2), "shared object"),
-            (SERVER, elf_header(machine=183), "x86_64 ELF64"),
         ):
             with self.subTest(name=name, message=message):
                 path = self.root / name
@@ -137,7 +133,18 @@ class Win64Distribution(unittest.TestCase):
                 self.rejects("create", message)
                 self.assertFalse(self.manifest.exists())
                 path.write_bytes(original)
+
+    def test_external_server_when_present_is_checked(self):
         server = self.root / SERVER
+        server.parent.mkdir(parents=True, exist_ok=True)
+        server.write_bytes(elf_header(machine=183))
+        self.rejects("create", "x86_64 ELF64")
+        self.assertFalse(self.manifest.exists())
+        server.write_bytes(elf_header(kind=2))
+        server.chmod(0o755)
+        self.ok("create")
+        record = json.loads(self.manifest.read_text())
+        self.assertEqual(record["wineserver_host"], "linux-x86_64")
         server.chmod(0o644)
         self.rejects("create", "missing executable bit")
 

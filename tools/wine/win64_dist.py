@@ -26,7 +26,6 @@ REQUIRED = {
     f"{WINDOWS}/win32u.dll",
     f"{UNIX}/ntdll.so",
     f"{UNIX}/win32u.so",
-    SERVER,
 }
 
 
@@ -116,11 +115,11 @@ def inventory(root: Path) -> dict:
                 file_row(path, root, windows=name == WINDOWS, unix=name == UNIX)
                 for path in regular_files(root, folder)
             )
-    directory(root, "bin")
-    try:
-        files.append(file_row(root / SERVER, root, server=True))
-    except FileNotFoundError:
-        raise ValueError(f"missing required distribution file: {SERVER}") from None
+    if (root / "bin").exists():
+        directory(root, "bin")
+    server_path = root / SERVER
+    if server_path.exists():
+        files.append(file_row(server_path, root, server=True))
     missing = REQUIRED - {row["path"] for row in files}
     if missing:
         raise ValueError(f"missing required distribution file: {', '.join(sorted(missing))}")
@@ -129,7 +128,7 @@ def inventory(root: Path) -> dict:
         "artifact": "hitode-wine64",
         "wine": version,
         "guest_arch": "x86_64",
-        "wineserver_host": "linux-x86_64",
+        "wineserver_host": "in-process" if not server_path.exists() else "linux-x86_64",
         "source_archive_sha256": pin["sha256"],
         "files": sorted(files, key=lambda row: row["path"]),
     }

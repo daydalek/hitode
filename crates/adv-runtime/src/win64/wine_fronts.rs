@@ -1433,6 +1433,7 @@ impl Fronts {
         1
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_window_pos(
         &mut self,
         memory: &mut GuestAddressSpace,

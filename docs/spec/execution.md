@@ -374,7 +374,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-71 Local Wine64 package manifest
 
-**Rule**: A Wine64 package check MUST require the core AMD64 PE32+ modules, x86_64 ELF64 shared objects, and a Linux x86_64 wineserver with an executable bit. A generated manifest MUST record the source pin and a sorted inventory of covered files, with each file's length and SHA-256. Verification MUST reject an inventory mismatch, missing required files, wrong architecture headers, and links in covered paths without executing the contents.
+**Rule**: A Wine64 package check MUST require the core AMD64 PE32+ modules and x86_64 ELF64 shared objects. An external wineserver binary, when present, MUST be an executable Linux x86_64 ELF64 program. The runtime server MUST run in-process, MUST NOT require that binary, and verification MUST reject inventory, header and link mismatches without executing contents.
 **Verification**: Test
 
 ### EXEC-AMD64-61 Win64 device fronts on the shared store

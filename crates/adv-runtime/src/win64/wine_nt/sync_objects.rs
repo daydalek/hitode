@@ -65,9 +65,6 @@ impl Objects {
     pub(super) fn is_local_event(&self, handle: u64) -> bool {
         self.canonical_local_event(handle).is_some()
     }
-    pub(super) fn contains(&self, handle: u64) -> bool {
-        self.entries.contains_key(&handle) || self.is_local_event(handle)
-    }
     fn canonical_local_event(&self, handle: u64) -> Option<u64> {
         let root = if let Some(&target) = self.local_event_aliases.get(&handle) {
             target
@@ -935,7 +932,7 @@ mod tests {
     // counts its absence as a live synchronization result.
     // spec: EXEC-AMD64-69
     #[test]
-    #[ignore = "requires ADV_WINE64_DIST with the matching Wine server"]
+    #[ignore = "requires ADV_WINE64_DIST with matching PE and Unix libraries"]
     fn live_server_mutex_semaphore_timer_contract() {
         use crate::win64::wine_server::ServerProcess;
         let dist = std::path::PathBuf::from(
@@ -957,7 +954,8 @@ mod tests {
         }
         let _cleanup = Cleanup(prefix.clone());
         let server = ServerProcess::start(&dist, &prefix).expect("start isolated Wine server");
-        let mut client = Client::connect(&server.socket_dir).expect("connect matching Wine server");
+        let mut client = Client::connect(server.shared(), &server.socket_dir)
+            .expect("connect matching Wine server");
         let mut m = GuestAddressSpace::new(16);
         let rw = Permissions {
             read: true,

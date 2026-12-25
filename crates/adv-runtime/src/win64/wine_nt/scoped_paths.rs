@@ -342,6 +342,7 @@ fn dist_file(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn open(prefix: &Path, dist: &Path, guest: &str, spec: OpenSpec) -> Result<Opened, u32> {
     open_with_game(prefix, dist, None, guest, spec)
 }

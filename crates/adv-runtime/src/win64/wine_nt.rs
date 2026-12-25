@@ -33,7 +33,6 @@ const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
 const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
 const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
-const STATUS_NO_MORE_ENTRIES: u32 = 0x8000_001a;
 const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
 const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
 const STATUS_PREDEFINED_HANDLE: u32 = 0x4000_0016;
@@ -58,7 +57,6 @@ const R9: usize = 9;
 pub enum SyscallEffect {
     Continue,
     Status(u32),
-    Exit(u32),
     Yield,
     Sleep {
         until: std::time::Instant,

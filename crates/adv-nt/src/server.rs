@@ -1048,6 +1048,110 @@ impl Connection {
         let _ = self.request(progress, time, &mut request, &[], &mut [])?;
         Ok(())
     }
+
+    /// Sends a raw request on a standalone connection.
+    pub fn call_raw(
+        &mut self,
+        progress: &mut dyn Progress,
+        time: Time,
+        fixed: &mut [u8; FIXED_SIZE],
+        data: &[&[u8]],
+        reply_data: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.channel
+            .call_raw(progress, time, fixed, data, reply_data)
+    }
+
+    /// A cloned master socket for registering more threads of this process.
+    pub fn try_clone_socket(&self) -> io::Result<UnixStream> {
+        self.socket.try_clone()
+    }
+
+    /// The server id of this connection's first thread channel owner is not
+    /// tracked here; callers that register threads pass their own tid.
+    pub fn prepare_thread(&mut self, tid: u32) -> Result<StandaloneNewThread, Error> {
+        let (server_request, request) = pipe()?;
+        let (reply, reply_write) = pipe()?;
+        let (wait, wait_write) = pipe()?;
+        for fd in [&request, &reply, &wait] {
+            set_nonblocking(fd)?;
+        }
+        let server_request_fd = send_thread_pipe(&self.socket, tid, server_request)
+            .map_err(|status| Error::Io(io::Error::other(format!("server status {status:?}"))))?;
+        Ok(StandaloneNewThread {
+            channel: Channel {
+                request,
+                reply,
+                wait,
+            },
+            server_request: server_request_fd,
+            reply_write,
+            wait_write,
+        })
+    }
+}
+
+/// Pipes for a thread being registered on a standalone [`Connection`].
+pub struct StandaloneNewThread {
+    channel: Channel,
+    server_request: RawFd,
+    reply_write: PipeFd,
+    wait_write: PipeFd,
+}
+
+impl StandaloneNewThread {
+    /// The descriptor `new_thread` takes as `request_fd`.
+    pub fn request_fd(&self) -> i32 {
+        self.server_request
+    }
+
+    /// Registers the thread on its own channel and returns its connection
+    /// and whether the server holds it suspended.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init(
+        self,
+        socket: UnixStream,
+        progress: &mut dyn Progress,
+        time: Time,
+        tid: u32,
+        unix_tid: i32,
+        teb: u64,
+        entry: u64,
+    ) -> Result<(Connection, bool), Error> {
+        let StandaloneNewThread {
+            mut channel,
+            reply_write,
+            wait_write,
+            ..
+        } = self;
+        let reply_fd = send_thread_pipe(&socket, tid, reply_write)
+            .map_err(|status| Error::Io(io::Error::other(format!("server status {status:?}"))))?;
+        let wait_fd = send_thread_pipe(&socket, tid, wait_write)
+            .map_err(|status| Error::Io(io::Error::other(format!("server status {status:?}"))))?;
+        let mut init = InitThreadRequest {
+            unix_tid,
+            reply_fd,
+            wait_fd,
+            teb,
+            entry,
+            ..Default::default()
+        };
+        let (answer, _) = channel.call(progress, time, &mut init, &[], &mut [])?;
+        if answer.header.error != 0 {
+            return Err(Error::Io(io::Error::other(format!(
+                "init_thread failed with status {:#x}",
+                answer.header.error
+            ))));
+        }
+        Ok((
+            Connection {
+                socket,
+                channel,
+                inproc_device: None,
+            },
+            answer.suspend != 0,
+        ))
+    }
 }
 
 impl Channel {
