@@ -1851,6 +1851,11 @@ impl Fronts {
             .and_then(|()| {
                 d3d9_swapchain::effective_parameters(&entire, width, height, color_format, hwnd)
             });
+        // Never silently downgrade an explicit lockable request to an
+        // ordinary backbuffer when its configuration is outside our subset.
+        if d3d9_swapchain::lockable(&entire) && present_parameters.is_none() {
+            return Ok(D3DERR_INVALIDCALL);
+        }
         let backbuffer = self.store.create(
             width,
             height,
@@ -2135,6 +2140,9 @@ impl Fronts {
         let Some(surface) = device.backbuffer else {
             return Ok(D3DERR_DEVICELOST);
         };
+        if self.store[surface].locked.is_some() {
+            return Ok(D3DERR_INVALIDCALL);
+        }
         let viewport = if device.scissor_enabled {
             device.viewport.clipped(device.scissor)
         } else {
@@ -2193,6 +2201,9 @@ impl Fronts {
         let Some(surface) = device.backbuffer else {
             return Ok(D3DERR_DEVICELOST);
         };
+        if self.store[surface].locked.is_some() {
+            return Ok(D3DERR_INVALIDCALL);
+        }
         let present = if device.copy_swap {
             let Some(window) = self.windows.get(&device.hwnd) else {
                 return Ok(D3DERR_INVALIDCALL);

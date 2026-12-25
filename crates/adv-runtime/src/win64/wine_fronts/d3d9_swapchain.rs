@@ -24,6 +24,11 @@ const VTABLE: &[FrontCall] = &[
     FrontCall::ChainGetPresentParameters,
 ];
 
+pub(super) const LOCKABLE_BACKBUFFER: u32 = 1;
+pub(super) fn lockable(parameters: &[u8; 64]) -> bool {
+    u32::from_le_bytes(parameters[52..56].try_into().unwrap()) & LOCKABLE_BACKBUFFER != 0
+}
+
 pub(super) fn effective_parameters(
     input: &[u8; 64],
     width: u32,
@@ -38,7 +43,7 @@ pub(super) fn effective_parameters(
         || word(20) != 0
         || !matches!(word(24), 1 | 3)
         || word(44) != 0
-        || word(52) != 0
+        || word(52) & !LOCKABLE_BACKBUFFER != 0
         || word(56) != 0
         || !matches!(word(60), 0 | 0x8000_0000)
     {
@@ -52,6 +57,7 @@ pub(super) fn effective_parameters(
         (12, 1),
         (24, word(24)),
         (40, 1),
+        (52, word(52)),
         (60, word(60)),
     ] {
         out[i..i + 4].copy_from_slice(&v.to_le_bytes());
