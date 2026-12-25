@@ -2,7 +2,8 @@
 //! Win64 distribution, otherwise the freestanding console.
 use super::Options;
 use adv_runtime::win64::{
-    Amd64Source, ConsoleResult, ConsoleStop, console_failure_reason, dist_ready, run_wine,
+    Amd64Source, ConsoleResult, ConsoleStop, JitConsoleResult, console_failure_reason, dist_ready,
+    run_wine,
 };
 use std::{
     fs::{File, Metadata, OpenOptions},
@@ -93,12 +94,7 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     let result = run_console(options, source, path.parent());
     if let Some(report) = &mut report {
         match &result {
-            Ok((outcome, native, checked_read, checked_write)) => report.write(&completed_report(
-                *outcome,
-                *native,
-                *checked_read,
-                *checked_write,
-            )),
+            Ok((outcome, native)) => report.write(&completed_report(*outcome, native.as_ref())),
             Err(error) => report.write(&report_without_exit(
                 options.win64_jit_requested,
                 console_failure_reason(error),
@@ -149,44 +145,50 @@ fn run_wine_session(options: &Options, exe: &Path) -> io::Result<adv_runtime::wi
     run_wine(exe, dist, &prefix, limit)
 }
 
-fn completed_report(
-    outcome: ConsoleResult,
-    native: Option<u64>,
-    checked_read: u64,
-    checked_write: u64,
-) -> String {
+/// Preformatted numeric telemetry from a completed console JIT call. Only
+/// allocate it when a CLI report was requested.
+struct JitReportFields(String);
+
+impl From<&JitConsoleResult> for JitReportFields {
+    fn from(result: &JitConsoleResult) -> Self {
+        let mut fields = format!(",\"native_instructions\":{}", result.native_instructions);
+        if result.checked_read_instructions != 0 {
+            fields.push_str(&format!(
+                ",\"checked_read_instructions\":{}",
+                result.checked_read_instructions
+            ));
+        }
+        if result.checked_write_instructions != 0 {
+            fields.push_str(&format!(
+                ",\"checked_write_instructions\":{}",
+                result.checked_write_instructions
+            ));
+        }
+        fields.push_str(",\"jit_stats\":{");
+        fields.push_str(&result.stats.json_fields());
+        fields.push('}');
+        Self(fields)
+    }
+}
+
+fn completed_report(outcome: ConsoleResult, native: Option<&JitReportFields>) -> String {
     let (reason, exit) = match outcome.stop {
         ConsoleStop::GuestExit(code) => ("guest_exit", code.to_string()),
         ConsoleStop::TimeLimit => ("time_limit", "null".into()),
         ConsoleStop::InstructionLimit => ("instruction_limit", "null".into()),
     };
-    let native_field = native
-        .map(|count| format!(",\"native_instructions\":{count}"))
-        .unwrap_or_default();
-    let checked_read_field = if checked_read == 0 {
-        String::new()
-    } else {
-        format!(",\"checked_read_instructions\":{checked_read}")
-    };
-    let checked_write_field = if checked_write == 0 {
-        String::new()
-    } else {
-        format!(",\"checked_write_instructions\":{checked_write}")
-    };
     format!(
         concat!(
             "{{\"backend\":\"{}\",\"guest_arch\":\"amd64\",",
             "\"stop_reason\":\"{}\",\"guest_exit_code\":{},",
-            "\"guest_entry\":{},\"instructions\":{}{}{}{}}}\n"
+            "\"guest_entry\":{},\"instructions\":{}{}}}\n"
         ),
         backend(native.is_some()),
         reason,
         exit,
         outcome.entry,
         outcome.instructions,
-        native_field,
-        checked_read_field,
-        checked_write_field
+        native.map_or("", |fields| fields.0.as_str()),
     )
 }
 
@@ -194,7 +196,7 @@ fn run_console(
     options: &Options,
     source: Amd64Source,
     search_dir: Option<&Path>,
-) -> io::Result<(ConsoleResult, Option<u64>, u64, u64)> {
+) -> io::Result<(ConsoleResult, Option<JitReportFields>)> {
     if let Some(option) = &options.win64_unsupported_option {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -222,15 +224,14 @@ fn run_console(
     let image = source.snapshot()?;
     if options.win64_jit_requested {
         let result = image.run_jit_console_with_retire_limit(limit, retire_limit, search_dir)?;
-        return Ok((
-            result.outcome,
-            Some(result.native_instructions),
-            result.checked_read_instructions,
-            result.checked_write_instructions,
-        ));
+        let native = options
+            .report
+            .as_ref()
+            .map(|_| JitReportFields::from(&result));
+        return Ok((result.outcome, native));
     }
     let outcome = image.run_console_with_retire_limit(limit, retire_limit, search_dir)?;
-    Ok((outcome, None, 0, 0))
+    Ok((outcome, None))
 }
 
 struct Report(File);
@@ -383,39 +384,93 @@ mod tests {
             entry: 16,
         };
         assert_eq!(
-            completed_report(outcome, None, 0, 0),
+            completed_report(outcome, None),
             concat!(
                 "{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
                 "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
                 "\"guest_entry\":16,\"instructions\":4}\n"
             )
         );
-        assert_eq!(
-            completed_report(outcome, Some(3), 0, 0),
-            concat!(
-                "{\"backend\":\"jit\",\"guest_arch\":\"amd64\",",
-                "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
-                "\"guest_entry\":16,\"instructions\":4,\"native_instructions\":3}\n"
-            )
-        );
-        assert_eq!(
-            completed_report(outcome, Some(2), 1, 0),
-            concat!(
-                "{\"backend\":\"jit\",\"guest_arch\":\"amd64\",",
-                "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
-                "\"guest_entry\":16,\"instructions\":4,\"native_instructions\":2,",
-                "\"checked_read_instructions\":1}\n"
-            )
-        );
-        assert_eq!(
-            completed_report(outcome, Some(1), 1, 1),
-            concat!(
-                "{\"backend\":\"jit\",\"guest_arch\":\"amd64\",",
-                "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
-                "\"guest_entry\":16,\"instructions\":4,\"native_instructions\":1,",
-                "\"checked_read_instructions\":1,\"checked_write_instructions\":1}\n"
-            )
-        );
+        let mut result = JitConsoleResult {
+            outcome,
+            native_instructions: 3,
+            checked_read_instructions: 0,
+            checked_write_instructions: 0,
+            stats: Default::default(),
+        };
+        result.stats.guest_instructions = 4;
+        result.stats.compiled_blocks = 2;
+        result.stats.optimized_blocks = 1;
+        result.stats.fallback_count = 2;
+        result.stats.interpreter_instructions = 1;
+        let stats = result.stats.json_fields();
+        for (native, read, write, checked) in [
+            (3, 0, 0, ""),
+            (2, 1, 0, ",\"checked_read_instructions\":1"),
+            (
+                1,
+                1,
+                1,
+                ",\"checked_read_instructions\":1,\"checked_write_instructions\":1",
+            ),
+        ] {
+            result.native_instructions = native;
+            result.checked_read_instructions = read;
+            result.checked_write_instructions = write;
+            let report = completed_report(outcome, Some(&JitReportFields::from(&result)));
+            assert_eq!(
+                report,
+                format!(
+                    concat!(
+                        "{{\"backend\":\"jit\",\"guest_arch\":\"amd64\",",
+                        "\"stop_reason\":\"guest_exit\",\"guest_exit_code\":78,",
+                        "\"guest_entry\":16,\"instructions\":4,\"native_instructions\":{}{},",
+                        "\"jit_stats\":{{{}}}}}\n"
+                    ),
+                    native, checked, stats,
+                )
+            );
+            assert!(report.contains("\"optimized_blocks\":1"));
+            assert!(report.contains("\"fallback_count\":2"));
+            assert!(report.contains("\"interpreter_instructions\":1"));
+        }
+    }
+
+    // spec: EXEC-AMD64-26 EXEC-AMD64-60
+    #[test]
+    fn zero_native_telemetry_is_not_invented_for_wine_or_an_unstarted_console() {
+        let wine = wine_report(&adv_runtime::win64::WineOutcome {
+            exit: 7,
+            instructions: 4,
+            dist: PathBuf::new(),
+            presented: 2,
+            missing: Vec::new(),
+        });
+        assert!(wine.contains("\"backend\":\"interpreter\""));
+        assert!(wine.contains("\"personality\":\"wine64\""));
+        for report in [wine, report_without_exit(true, "unsupported_host")] {
+            assert!(!report.contains("jit_stats") && !report.contains("native_instructions"));
+        }
+
+        let outcome = ConsoleResult {
+            stop: ConsoleStop::InstructionLimit,
+            instructions: 4,
+            entry: 16,
+        };
+        let mut jit = JitConsoleResult {
+            outcome,
+            native_instructions: 0,
+            checked_read_instructions: 0,
+            checked_write_instructions: 0,
+            stats: Default::default(),
+        };
+        jit.stats.interpreter_instructions = 4;
+        jit.stats.fallback_count = 1;
+        let report = completed_report(outcome, Some(&JitReportFields::from(&jit)));
+        assert!(report.contains("\"native_instructions\":0"));
+        assert!(report.contains("\"optimized_blocks\":0"));
+        assert!(report.contains("\"fallback_count\":1"));
+        assert!(report.contains("\"guest_exit_code\":null"));
     }
 
     const BASE: u64 = 0x140000000;
@@ -677,8 +732,6 @@ mod tests {
                         entry: 16,
                     },
                     None,
-                    0,
-                    0,
                 ),
                 format!(
                     concat!(

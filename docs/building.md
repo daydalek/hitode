@@ -309,6 +309,12 @@ instruction that the interpreter also rejects still stops as
 `native_instructions` counts native register, vector, control, `CPUID` and `RDTSC` steps. Memory transfers use native
 address calculation followed by a checked guest access. Completed reads and writes appear
 separately as `checked_read_instructions` and `checked_write_instructions` when nonzero.
+Console JIT reports also include a `jit_stats` object with the runtime's existing
+counters. `optimized_blocks` counts blocks compiled or promoted at the optimized
+tier, not instructions retired there. `fallback_count` counts fallback events;
+`interpreter_instructions` is a separate instruction count. These counters describe
+that console run, not a native-only pass or a performance measurement of a game.
+Interpreter, Wine64 and rejected-start reports do not include `jit_stats`.
 The interpreter and default routing remain unchanged.
 
 `python3 tools/cpu/win64_abi_probe.py --calculation jit_index` builds the
