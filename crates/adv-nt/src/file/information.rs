@@ -28,8 +28,8 @@ const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 const FILE_PIPE_INFORMATION: u32 = 23;
 const FILE_PIPE_LOCAL_INFORMATION: u32 = 24;
 const FILE_MAILSLOT_QUERY_INFORMATION: u32 = 26;
-const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
-const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35;
+pub const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
+pub const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35;
 const FILE_ID_INFORMATION: u32 = 59;
 const FILE_STAT_INFORMATION: u32 = 68;
 const FILE_DISPOSITION_INFORMATION_EX: u32 = 64;
@@ -297,8 +297,7 @@ fn query_in(
                 bytes[48..52].copy_from_slice(&basic[32..36]);
             }
             FILE_ATTRIBUTE_TAG_INFORMATION => {
-                bytes[..4].copy_from_slice(&basic[32..36]);
-                bytes[4..8].copy_from_slice(&reparse_tag.to_le_bytes());
+                bytes.copy_from_slice(&attribute_tag_information(attributes, reparse_tag));
             }
             FILE_STAT_INFORMATION => {
                 bytes[..8].copy_from_slice(&metadata.ino().to_le_bytes());

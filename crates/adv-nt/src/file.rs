@@ -9,7 +9,7 @@ mod socket;
 pub(crate) mod state;
 pub mod volume;
 
-pub use information::{query, set};
+pub use information::{FILE_ATTRIBUTE_TAG_INFORMATION, FILE_NETWORK_OPEN_INFORMATION, query, set};
 pub use io::{
     cancel, cancel_ex, cancel_sync, complete_async, create_mailslot, create_named_pipe,
     device_control, flush, flush_ex, lock, notify_change, read, read_scatter, sync_descriptor,
@@ -633,6 +633,14 @@ pub fn network_open_information(basic: &[u8; 40], allocated: u64, size: u64) -> 
     bytes
 }
 
+/// Encode FILE_ATTRIBUTE_TAG_INFORMATION from the Windows attributes and tag.
+fn attribute_tag_information(attributes: u32, reparse_tag: u32) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&attributes.to_le_bytes());
+    bytes[4..].copy_from_slice(&reparse_tag.to_le_bytes());
+    bytes
+}
+
 /// The host file the OBJECT_ATTRIBUTES at `attributes` name, with its own
 /// and its target's metadata.
 fn named_file(
@@ -688,7 +696,7 @@ fn probe(
 /// Ordinary FILE_BASIC_INFORMATION derived only from an open descriptor's metadata.
 /// Path-only attributes and reparse information are deliberately not inferred.
 pub fn descriptor_basic_information(metadata: &std::fs::Metadata) -> [u8; 40] {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     let ticks = |seconds: i64, nanoseconds: i64| {
         let seconds = i128::from(seconds) + i128::from(SECONDS_1601_TO_1970);
         i64::try_from(seconds * 10_000_000 + i128::from(nanoseconds) / 100).unwrap_or(0)
@@ -707,6 +715,17 @@ pub fn descriptor_basic_information(metadata: &std::fs::Metadata) -> [u8; 40] {
         write,
         ticks(metadata.ctime(), metadata.ctime_nsec()),
     ];
+    let attributes = descriptor_attributes(metadata);
+    let mut bytes = [0u8; 40];
+    for (index, time) in times.into_iter().enumerate() {
+        bytes[8 * index..8 * index + 8].copy_from_slice(&time.to_le_bytes());
+    }
+    bytes[32..36].copy_from_slice(&attributes.to_le_bytes());
+    bytes
+}
+
+fn descriptor_attributes(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
     let mut attributes = if metadata.is_dir() {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
@@ -715,12 +734,28 @@ pub fn descriptor_basic_information(metadata: &std::fs::Metadata) -> [u8; 40] {
     if metadata.permissions().mode() & 0o222 == 0 {
         attributes |= FILE_ATTRIBUTE_READONLY;
     }
-    let mut bytes = [0u8; 40];
-    for (index, time) in times.into_iter().enumerate() {
-        bytes[8 * index..8 * index + 8].copy_from_slice(&time.to_le_bytes());
+    attributes
+}
+
+fn descriptor_data_sizes(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.is_dir() {
+        // No regular data stream or EOF is reported for a directory.
+        (0, 0)
+    } else {
+        (metadata.blocks().saturating_mul(512), metadata.size())
     }
-    bytes[32..36].copy_from_slice(&attributes.to_le_bytes());
-    bytes
+}
+
+/// FILE_NETWORK_OPEN_INFORMATION for an existing ordinary file or directory.
+pub fn descriptor_network_open_information(metadata: &std::fs::Metadata) -> [u8; 56] {
+    let (allocated, size) = descriptor_data_sizes(metadata);
+    network_open_information(&descriptor_basic_information(metadata), allocated, size)
+}
+
+/// FILE_ATTRIBUTE_TAG_INFORMATION for a descriptor known not to be a reparse point.
+pub fn descriptor_attribute_tag_information(metadata: &std::fs::Metadata) -> [u8; 8] {
+    attribute_tag_information(descriptor_attributes(metadata), 0)
 }
 
 /// Ordinary FILE_STANDARD_INFORMATION; no volume-specific storage estimate or
@@ -734,10 +769,9 @@ pub fn descriptor_standard_information(metadata: &std::fs::Metadata) -> [u8; 24]
     } else {
         metadata.nlink() as u32
     };
-    if !directory {
-        bytes[..8].copy_from_slice(&metadata.blocks().saturating_mul(512).to_le_bytes());
-        bytes[8..16].copy_from_slice(&metadata.size().to_le_bytes());
-    }
+    let (allocated, size) = descriptor_data_sizes(metadata);
+    bytes[..8].copy_from_slice(&allocated.to_le_bytes());
+    bytes[8..16].copy_from_slice(&size.to_le_bytes());
     bytes[16..20].copy_from_slice(&links.to_le_bytes());
     bytes[21] = u8::from(directory);
     bytes

@@ -4,8 +4,10 @@ use super::{Nt, scoped_paths};
 use adv_cpu::amd64::{Access, GuestAddressSpace};
 use adv_nt::{
     file::{
-        FILE_CASE_PRESERVED_NAMES, FILE_DEVICE_DISK_FILE_SYSTEM, FILE_FS_ATTRIBUTE_INFORMATION,
-        FILE_FS_DEVICE_INFORMATION, descriptor_basic_information, descriptor_standard_information,
+        FILE_ATTRIBUTE_TAG_INFORMATION, FILE_CASE_PRESERVED_NAMES, FILE_DEVICE_DISK_FILE_SYSTEM,
+        FILE_FS_ATTRIBUTE_INFORMATION, FILE_FS_DEVICE_INFORMATION, FILE_NETWORK_OPEN_INFORMATION,
+        descriptor_attribute_tag_information, descriptor_basic_information,
+        descriptor_network_open_information, descriptor_standard_information,
         network_open_information, volume_attribute_information, volume_device_information,
     },
     status,
@@ -47,6 +49,11 @@ impl OpenInformation {
     fn data_access(&self) -> bool {
         // FILE_READ_DATA or FILE_WRITE_DATA, including their generic masks.
         self.desired_access & 0xd000_0003 != 0
+    }
+
+    fn read_attributes_access(&self) -> bool {
+        // FILE_READ_ATTRIBUTES or a generic right that includes it.
+        self.desired_access & 0xb000_0080 != 0
     }
 
     pub(super) fn read_data_access(&self) -> bool {
@@ -347,25 +354,33 @@ fn information(
     let minimum = match class {
         BASIC => 40,
         STANDARD => 24,
-        NAME | POSITION => 8,
-        // Access, I/O mode and the other combined fields are not implemented.
+        NAME | POSITION | FILE_ATTRIBUTE_TAG_INFORMATION => 8,
+        FILE_NETWORK_OPEN_INFORMATION => 56,
+        // Requested access and options cannot stand in for the effective
+        // access and mode, and this namespace has no virtual file IDs.
         ALL => return Err(status::NOT_IMPLEMENTED),
         _ => return Err(status::INVALID_INFO_CLASS),
     };
     if length < minimum {
         return Err(status::INFO_LENGTH_MISMATCH);
     }
+    if matches!(
+        class,
+        BASIC | FILE_NETWORK_OPEN_INFORMATION | FILE_ATTRIBUTE_TAG_INFORMATION
+    ) && !info.read_attributes_access()
+    {
+        return Err(ACCESS_DENIED);
+    }
     let metadata = file.metadata().map_err(|_| status::INVALID_HANDLE)?;
     if !metadata.is_file() && !metadata.is_dir() {
         return Err(status::INVALID_HANDLE);
     }
     let bytes = match class {
-        BASIC => {
-            // FILE_READ_ATTRIBUTES or a generic right that includes it.
-            if info.desired_access & 0xb000_0080 == 0 {
-                return Err(ACCESS_DENIED);
-            }
-            descriptor_basic_information(&metadata).to_vec()
+        BASIC => descriptor_basic_information(&metadata).to_vec(),
+        FILE_NETWORK_OPEN_INFORMATION => descriptor_network_open_information(&metadata).to_vec(),
+        FILE_ATTRIBUTE_TAG_INFORMATION => {
+            // The scoped opener admits only ordinary files and directories.
+            descriptor_attribute_tag_information(&metadata).to_vec()
         }
         STANDARD => descriptor_standard_information(&metadata).to_vec(),
         POSITION => {
@@ -416,6 +431,10 @@ mod tests {
     const RESULT: u64 = 0x2200;
     const STACK: u64 = 0x2400;
     const READ: u64 = 0x8000_0000;
+
+    const READ_ATTRIBUTES: u64 = 0x80;
+    const NETWORK: u32 = FILE_NETWORK_OPEN_INFORMATION;
+    const TAG: u32 = FILE_ATTRIBUTE_TAG_INFORMATION;
 
     struct Fixture {
         root: PathBuf,
@@ -719,6 +738,146 @@ mod tests {
         assert_eq!(f.qword(IO + 8), 8);
         assert_eq!(f.call("NtClose", &[handle]), status::SUCCESS);
         assert_eq!(f.query(handle, 24, STANDARD), status::INVALID_HANDLE);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn descriptor_metadata_network_open_and_tag_are_truthful() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Config.dat");
+        fs::write(&path, b"authored config").unwrap();
+        let modified = SystemTime::UNIX_EPOCH + Duration::new(1_234_567_123, 1200);
+        File::open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let file = f.open(r"C:\resources\config.dat", READ_ATTRIBUTES, 0);
+        let dir = f.open(r"C:\resources", READ, 0);
+        let allocation = f.nt.files[&file].metadata().unwrap().blocks() * 512;
+
+        for (handle, attributes, allocated, size) in
+            [(file, 0x21, allocation, 15), (dir, 0x10, 0, 0)]
+        {
+            assert_eq!(f.query(handle, 40, BASIC), status::SUCCESS);
+            let ticks = f.get::<32>(RESULT);
+            assert_eq!(f.word(RESULT + 32), attributes);
+            f.memory.write(RESULT, &[0x9d; 64]).unwrap();
+            assert_eq!(f.query(handle, 64, NETWORK), status::SUCCESS);
+            assert_eq!(f.get::<32>(RESULT), ticks);
+            assert_eq!(f.qword(RESULT + 32), allocated);
+            assert_eq!(f.qword(RESULT + 40), size);
+            assert_eq!(f.word(RESULT + 48), attributes);
+            assert_eq!(f.word(RESULT + 52), 0);
+            assert_eq!(f.word(IO), status::SUCCESS);
+            assert_eq!(f.qword(IO + 8), 56);
+            assert_eq!(f.get::<8>(RESULT + 56), [0x9d; 8]);
+
+            f.memory.write(RESULT, &[0x9d; 16]).unwrap();
+            assert_eq!(f.query(handle, 16, TAG), status::SUCCESS);
+            assert_eq!(f.word(RESULT), attributes);
+            assert_eq!(f.word(RESULT + 4), 0);
+            assert_eq!(f.qword(IO + 8), 8);
+            assert_eq!(f.get::<8>(RESULT + 8), [0x9d; 8]);
+        }
+        assert_eq!(f.query(file, 56, NETWORK), status::SUCCESS);
+        assert_eq!(
+            f.qword(RESULT + 16),
+            116_444_736_000_000_000 + 1_234_567_123u64 * 10_000_000 + 12
+        );
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn descriptor_metadata_does_not_reopen_a_replaced_path_or_move_cursor() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Save.dat");
+        fs::write(&path, b"opened data").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let file = f.open(r"C:\resources\save.dat", READ, 0);
+        assert_eq!(f.seek(file, 3), status::SUCCESS);
+
+        let outside = f.root.join("other.dat");
+        fs::write(&outside, b"outside scope fixture").unwrap();
+        fs::rename(&path, f.dir.join("Moved.dat")).unwrap();
+        symlink(&outside, &path).unwrap();
+        f.set_attributes(r"C:\resources\save.dat", 0);
+        assert_eq!(
+            f.call("NtOpenFile", &[0x2080, READ, 0x2000, IO, 0, 0x20]),
+            ACCESS_DENIED
+        );
+
+        assert_eq!(f.query(file, 56, NETWORK), status::SUCCESS);
+        assert_eq!(f.qword(RESULT + 40), 11);
+        assert_eq!(f.word(RESULT + 48), 0x21);
+        assert_eq!(f.query(file, 8, TAG), status::SUCCESS);
+        assert_eq!(f.word(RESULT), 0x21);
+        assert_eq!(f.word(RESULT + 4), 0);
+        assert_eq!(f.query(file, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 3);
+        assert_eq!(fs::read(&outside).unwrap(), b"outside scope fixture");
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn descriptor_metadata_requires_scope_attributes_access_and_complete_buffers() {
+        let mut f = Fixture::new();
+        fs::write(f.dir.join("Config.dat"), b"data").unwrap();
+        let file = f.open(r"C:\resources\config.dat", READ, 0);
+        let data_only = f.open(r"C:\resources\config.dat", 1, 0);
+        let write_only_request = f.open(r"C:\resources\config.dat", 0x4000_0000, 0);
+        let unscoped = f.open(r"C:\resources\config.dat", READ, 0);
+        f.nt.file_scopes.remove(&unscoped);
+        let closed = f.open(r"C:\resources\config.dat", READ, 0);
+        assert_eq!(f.call("NtClose", &[closed]), status::SUCCESS);
+
+        f.memory.write(RESULT, &[0xaa; 64]).unwrap();
+        f.memory.write(0x2ffc, &[0xdb; 56]).unwrap();
+        f.memory
+            .protect(
+                0x3000,
+                4096,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        for (class, size) in [(NETWORK, 56), (TAG, 8)] {
+            for (handle, length, expected) in [
+                (file, size - 1, status::INFO_LENGTH_MISMATCH),
+                (data_only, size, ACCESS_DENIED),
+                (write_only_request, size, ACCESS_DENIED),
+                (unscoped, size, ACCESS_DENIED),
+                (closed, size, status::INVALID_HANDLE),
+                (0, size, status::INVALID_HANDLE),
+            ] {
+                assert_eq!(f.query(handle, length, class), expected);
+                assert_eq!(f.word(IO), expected);
+                assert_eq!(f.qword(IO + 8), 0);
+                assert_eq!(f.get::<64>(RESULT), [0xaa; 64]);
+            }
+            f.memory.write(IO, &[0xbc; 16]).unwrap();
+            for (io, buffer, status) in [
+                (IO, 0, status::ACCESS_VIOLATION),
+                (IO, 0x2ffc, status::ACCESS_VIOLATION),
+                (IO, 0x3000, status::ACCESS_VIOLATION),
+                (0x2ffc, RESULT, status::ACCESS_VIOLATION),
+                (IO, IO + 8, status::INVALID_PARAMETER),
+            ] {
+                assert_eq!(
+                    f.call(
+                        "NtQueryInformationFile",
+                        &[file, io, buffer, u64::from(size), u64::from(class)],
+                    ),
+                    status
+                );
+                assert_eq!(f.get::<16>(IO), [0xbc; 16]);
+                assert_eq!(f.get::<64>(RESULT), [0xaa; 64]);
+                assert_eq!(f.get::<56>(0x2ffc), [0xdb; 56]);
+            }
+        }
     }
 
     // spec: EXEC-AMD64-70
