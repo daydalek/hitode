@@ -22,6 +22,37 @@ pub(super) enum Scope {
 pub(super) struct Opened {
     pub file: File,
     pub scope: Scope,
+    /// Guest namespace spelling captured during the descriptor walk, never a host path.
+    pub name: Option<String>,
+}
+
+struct Resolved {
+    file: File,
+    components: Vec<String>,
+}
+
+impl Resolved {
+    fn opened(self, scope: Scope, prefix: &str, omit: usize) -> Opened {
+        let suffix = self.components[omit..].join("\\");
+        Opened {
+            file: self.file,
+            scope,
+            name: join_names(Some(prefix), Some(&suffix)),
+        }
+    }
+}
+
+/// Join an already captured guest parent name and a resolved child name.
+pub(super) fn join_names(parent: Option<&str>, child: Option<&str>) -> Option<String> {
+    let (parent, child) = (parent?, child?);
+    let separator = if parent.is_empty() || child.is_empty() || parent.ends_with('\\') {
+        ""
+    } else {
+        "\\"
+    };
+    let name = [parent, separator, child].concat();
+    // A long chain of rooted opens cannot accumulate unbounded display names.
+    (name.encode_utf16().take(32_768).count() < 32_768).then_some(name)
 }
 
 #[derive(Clone, Copy)]
@@ -143,7 +174,12 @@ fn entry(dir: &OwnedFd, name: &str) -> Result<Option<OsString>, u32> {
     }
 }
 
-fn open_under(root: &Path, parts: &[&str], trailing: bool, spec: OpenSpec) -> Result<File, u32> {
+fn open_under(
+    root: &Path,
+    parts: &[&str],
+    trailing: bool,
+    spec: OpenSpec,
+) -> Result<Resolved, u32> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let directory = fs::open(root, flags, Mode::empty()).map_err(io_status)?;
     open_at_directory(directory, parts, trailing, spec)
@@ -154,13 +190,17 @@ fn open_at_directory(
     parts: &[&str],
     trailing: bool,
     spec: OpenSpec,
-) -> Result<File, u32> {
+) -> Result<Resolved, u32> {
+    let mut components = Vec::with_capacity(parts.len());
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let Some((leaf, parents)) = parts.split_last() else {
         if spec.mutation() {
             return Err(ACCESS_DENIED);
         }
-        return Ok(File::from(directory));
+        return Ok(Resolved {
+            file: File::from(directory),
+            components,
+        });
     };
     for component in parents {
         let name = entry(&directory, component)?.ok_or(status::OBJECT_PATH_NOT_FOUND)?;
@@ -171,6 +211,10 @@ fn open_at_directory(
             Mode::empty(),
         )
         .map_err(io_status)?;
+        components.push(
+            name.into_string()
+                .map_err(|_| status::OBJECT_NAME_INVALID)?,
+        );
     }
     let existing = entry(&directory, leaf)?;
     let name = match existing {
@@ -207,25 +251,36 @@ fn open_at_directory(
     if spec.truncate {
         file.set_len(0).map_err(|_| ACCESS_DENIED)?;
     }
-    Ok(file)
+    components.push(
+        name.into_string()
+            .map_err(|_| status::OBJECT_NAME_INVALID)?,
+    );
+    Ok(Resolved { file, components })
 }
 
-fn checked_distribution(found: File, spec: OpenSpec) -> Result<Opened, u32> {
+fn checked_distribution(found: Opened, spec: OpenSpec) -> Result<Opened, u32> {
     if spec.exclusive {
         return Err(NAME_COLLISION);
     }
     if spec.write || spec.truncate {
         return Err(ACCESS_DENIED);
     }
-    Ok(Opened {
-        file: found,
-        scope: Scope::Distribution,
-    })
+    Ok(found)
 }
 
-fn dist_file(root: &Path, parts: &[&str], trailing: bool, spec: OpenSpec) -> Result<Opened, u32> {
+fn dist_file(
+    root: &Path,
+    parts: &[&str],
+    trailing: bool,
+    spec: OpenSpec,
+    prefix: &str,
+) -> Result<Opened, u32> {
     checked_distribution(
-        open_under(root, parts, trailing, OpenSpec::read_only())?,
+        open_under(root, parts, trailing, OpenSpec::read_only())?.opened(
+            Scope::Distribution,
+            prefix,
+            0,
+        ),
         spec,
     )
 }
@@ -236,35 +291,30 @@ pub(super) fn open(prefix: &Path, dist: &Path, guest: &str, spec: OpenSpec) -> R
     if drive {
         if parts.len() > 2 && parts[0].eq_ignore_ascii_case("windows") {
             if parts[1].eq_ignore_ascii_case("system32") {
-                match dist_file(dist, &parts[2..], trailing, spec) {
+                match dist_file(dist, &parts[2..], trailing, spec, r"\windows\system32") {
                     Ok(file) => return Ok(file),
                     Err(code) if missing(code) => {}
                     Err(code) => return Err(code),
                 }
             } else if parts[1].eq_ignore_ascii_case("syswow64") {
-                return dist_file(dist, &parts[2..], trailing, spec);
+                return dist_file(dist, &parts[2..], trailing, spec, r"\windows\syswow64");
             }
         }
         let mut scoped = vec!["drive_c"];
         scoped.extend(parts);
-        open_under(prefix, &scoped, trailing, spec).map(|file| Opened {
-            file,
-            scope: Scope::Prefix,
-        })
+        open_under(prefix, &scoped, trailing, spec)
+            .map(|opened| opened.opened(Scope::Prefix, "\\", 1))
     } else {
         // Keep the existing prefix-relative namespace and bare DLL lookup;
         // a game working directory is a separate, not yet installed mapping.
         if parts.len() == 1 && !trailing {
-            match dist_file(dist, &parts, false, spec) {
+            match dist_file(dist, &parts, false, spec, r"\windows\system32") {
                 Ok(file) => return Ok(file),
                 Err(code) if missing(code) => {}
                 Err(code) => return Err(code),
             }
         }
-        open_under(prefix, &parts, trailing, spec).map(|file| Opened {
-            file,
-            scope: Scope::Prefix,
-        })
+        open_under(prefix, &parts, trailing, spec).map(|opened| opened.opened(Scope::Prefix, "", 0))
     }
 }
 
@@ -292,10 +342,10 @@ pub(super) fn open_relative(
     let fd: OwnedFd = root.try_clone().map_err(|_| status::INVALID_HANDLE)?.into();
     match scope {
         Scope::Prefix => {
-            open_at_directory(fd, &parts, trailing, spec).map(|file| Opened { file, scope })
+            open_at_directory(fd, &parts, trailing, spec).map(|opened| opened.opened(scope, "", 0))
         }
         Scope::Distribution => checked_distribution(
-            open_at_directory(fd, &parts, trailing, OpenSpec::read_only())?,
+            open_at_directory(fd, &parts, trailing, OpenSpec::read_only())?.opened(scope, "", 0),
             spec,
         ),
     }

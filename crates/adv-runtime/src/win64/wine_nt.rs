@@ -6,6 +6,7 @@
 
 mod atom;
 mod data_reservations;
+mod file_information;
 mod mapped_files;
 mod scoped_directory;
 mod scoped_paths;
@@ -64,6 +65,7 @@ pub struct Nt {
     files: HashMap<u64, File>,
     file_scopes: HashMap<u64, scoped_paths::Scope>,
     file_names: HashMap<u64, String>,
+    file_information: HashMap<u64, file_information::OpenInformation>,
     directory_scans: scoped_directory::Scans,
     sections: HashMap<u64, Section>,
     keys: HashSet<u64>,
@@ -103,6 +105,7 @@ impl Nt {
             files: HashMap::new(),
             file_scopes: HashMap::new(),
             file_names: HashMap::new(),
+            file_information: HashMap::new(),
             directory_scans: scoped_directory::Scans::default(),
             sections: HashMap::new(),
             keys: HashSet::new(),
@@ -164,6 +167,7 @@ impl Nt {
                 self.files.remove(&args[0]);
                 self.file_scopes.remove(&args[0]);
                 self.file_names.remove(&args[0]);
+                self.file_information.remove(&args[0]);
                 self.directory_scans.forget(args[0]);
                 self.sections.remove(&args[0]);
                 if self.keys.remove(&args[0])
@@ -177,7 +181,9 @@ impl Nt {
             "NtOpenFile" => SyscallEffect::Status(self.create_file(memory, &args, false)?),
             "NtReadFile" => SyscallEffect::Status(self.read_file(memory, &args)?),
             "NtWriteFile" => SyscallEffect::Status(self.write_file(memory, &args)?),
-            "NtQueryInformationFile" => SyscallEffect::Status(self.query_file(memory, &args)?),
+            "NtQueryInformationFile" => {
+                SyscallEffect::Status(file_information::query(self, memory, &args))
+            }
             "NtQueryVolumeInformationFile" => {
                 SyscallEffect::Status(self.query_volume(memory, &args)?)
             }
@@ -731,7 +737,13 @@ impl Nt {
         }
         let file = self.files.get(&root).ok_or(STATUS_INVALID_HANDLE)?;
         let scope = *self.file_scopes.get(&root).ok_or(STATUS_INVALID_HANDLE)?;
-        scoped_paths::open_relative(file, scope, path, spec)
+        let mut opened = scoped_paths::open_relative(file, scope, path, spec)?;
+        let parent = self
+            .file_information
+            .get(&root)
+            .and_then(|info| info.name());
+        opened.name = scoped_paths::join_names(parent, opened.name.as_deref());
+        Ok(opened)
     }
 
     fn create_file(
@@ -757,6 +769,10 @@ impl Nt {
                 self.files.insert(handle, opened.file);
                 self.file_scopes.insert(handle, opened.scope);
                 self.file_names.insert(handle, path);
+                self.file_information.insert(
+                    handle,
+                    file_information::OpenInformation::new(opened.name, args[1] as u32),
+                );
                 write_u64(memory, args[0], handle)?;
                 if args[3] != 0 {
                     write_u64(memory, args[3], 0)?;
@@ -816,100 +832,6 @@ impl Nt {
         if args[4] != 0 {
             write_u64(memory, args[4], 0)?;
             write_u64(memory, args[4] + 8, n as u64)?;
-        }
-        Ok(STATUS_SUCCESS)
-    }
-
-    fn query_file(
-        &mut self,
-        memory: &mut GuestAddressSpace,
-        args: &[u64; 8],
-    ) -> Result<u32, String> {
-        let Some(file) = self.files.get(&args[0]) else {
-            return Ok(STATUS_INVALID_HANDLE);
-        };
-        let meta = file.metadata().ok();
-        let size = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
-        let directory = meta.as_ref().map(|meta| meta.is_dir()).unwrap_or(false);
-        let info = args[2];
-        let length = args[3] as usize;
-        let class = args[4];
-        if info != 0 && length != 0 {
-            let zeros = vec![0u8; length.min(1024)];
-            memory
-                .write(info, &zeros)
-                .map_err(|error| format!("{error:?}"))?;
-        }
-        let written = match class {
-            4 => {
-                // FILE_BASIC_INFORMATION
-                if info != 0 && length >= 40 {
-                    let stamp = windows_time();
-                    write_u64(memory, info, stamp)?;
-                    write_u64(memory, info + 8, stamp)?;
-                    write_u64(memory, info + 16, stamp)?;
-                    write_u64(memory, info + 24, stamp)?;
-                    write_u32(memory, info + 32, if directory { 0x10 } else { 0x80 })?;
-                }
-                40
-            }
-            5 => {
-                if info != 0 && length >= 24 {
-                    write_u64(memory, info, size)?;
-                    write_u64(memory, info + 8, size)?;
-                    write_u32(memory, info + 16, 1)?;
-                    memory
-                        .write(info + 21, &[u8::from(directory)])
-                        .map_err(|error| format!("{error:?}"))?;
-                }
-                24
-            }
-            9 => {
-                let name = self.file_names.get(&args[0]).cloned().unwrap_or_default();
-                let units: Vec<u16> = name.encode_utf16().collect();
-                let bytes = (units.len() * 2) as u32;
-                if info != 0 && length >= 4 {
-                    write_u32(memory, info, bytes)?;
-                    let room = length.saturating_sub(4) / 2;
-                    for (index, unit) in units.iter().take(room).enumerate() {
-                        memory
-                            .write(info + 4 + (index as u64) * 2, &unit.to_le_bytes())
-                            .map_err(|error| format!("{error:?}"))?;
-                    }
-                }
-                4 + bytes as usize
-            }
-            14 => {
-                if info != 0 && length >= 8 {
-                    write_u64(memory, info, 0)?;
-                }
-                8
-            }
-            18 => {
-                // FILE_ALL_INFORMATION: basic, standard, internal, ea, access, position, mode, alignment, name
-                if info != 0 && length >= 40 {
-                    let stamp = windows_time();
-                    write_u64(memory, info, stamp)?;
-                    write_u64(memory, info + 8, stamp)?;
-                    write_u64(memory, info + 16, stamp)?;
-                    write_u64(memory, info + 24, stamp)?;
-                    write_u32(memory, info + 32, if directory { 0x10 } else { 0x80 })?;
-                }
-                if info != 0 && length >= 64 {
-                    write_u64(memory, info + 40, size)?;
-                    write_u64(memory, info + 48, size)?;
-                    write_u32(memory, info + 56, 1)?;
-                    memory
-                        .write(info + 61, &[u8::from(directory)])
-                        .map_err(|error| format!("{error:?}"))?;
-                }
-                104.min(length)
-            }
-            _ => length.min(24),
-        };
-        if args[1] != 0 {
-            write_u64(memory, args[1], 0)?;
-            write_u64(memory, args[1] + 8, written as u64)?;
         }
         Ok(STATUS_SUCCESS)
     }

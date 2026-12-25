@@ -406,6 +406,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 **Rule**: Wine64 MUST retain case-sensitive host spelling while matching Windows file names within the existing prefix and read-only distribution. Guest path components MUST NOT follow symbolic links or traverse outside the selected roots, including on relative opens through an existing directory handle. Unmapped drives and ambiguous case matches MUST fail rather than address unrelated host files.
 Synchronous directory queries MUST return bounded, filtered records from the same scoped descriptor. They MUST require listing access and preserve the cursor on failed output validation. Restart MUST rewind the listing while retaining the first mask. Only ordinary children are listed; dot entries, links and 8.3 aliases are excluded. Async callbacks and extended enumeration flags are unsupported.
+Basic and standard file information MUST come from the descriptor, not a new path lookup. Position information MUST report the live regular-file cursor. Name information MUST preserve the scoped name captured at open. Status blocks MUST report the actual bytes returned. Unsupported classes MUST NOT report success.
 **Verification**: Test
 
 ### EXEC-AMD64-69 Win64 server synchronization objects

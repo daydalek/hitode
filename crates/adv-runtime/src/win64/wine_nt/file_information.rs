@@ -1,0 +1,428 @@
+//! File metadata for existing scoped descriptors. Queries neither reopen host
+//! paths nor inspect a handle outside the file table created by scoped opens.
+use super::Nt;
+use adv_cpu::amd64::{Access, GuestAddressSpace};
+use adv_nt::{
+    file::{descriptor_basic_information, descriptor_standard_information},
+    status,
+};
+use std::{fs::File, io::Seek};
+
+const ACCESS_DENIED: u32 = 0xc000_0022;
+const BUFFER_OVERFLOW: u32 = 0x8000_0005;
+
+const BASIC: u32 = 4;
+const STANDARD: u32 = 5;
+const NAME: u32 = 9;
+const POSITION: u32 = 14;
+const ALL: u32 = 18;
+
+pub(super) struct OpenInformation {
+    name: Option<String>,
+    desired_access: u32,
+}
+
+impl OpenInformation {
+    pub(super) fn new(name: Option<String>, desired_access: u32) -> Self {
+        Self {
+            name,
+            desired_access,
+        }
+    }
+
+    pub(super) fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+pub(super) fn query(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> u32 {
+    let [handle, io, buffer, length, class, ..] = *args;
+    let (length, class) = (length as u32 as usize, class as u32);
+    if io == 0 || buffer == 0 || memory.check(io, 16, Access::Write).is_err() {
+        return status::ACCESS_VIOLATION;
+    }
+    let (Some(io_end), Some(buffer_end)) = (io.checked_add(16), buffer.checked_add(length as u64))
+    else {
+        return status::ACCESS_VIOLATION;
+    };
+    if buffer < io_end && io < buffer_end {
+        return status::INVALID_PARAMETER;
+    }
+    let result = (|| {
+        let info = nt
+            .file_information
+            .get(&handle)
+            .ok_or(status::INVALID_HANDLE)?;
+        let file = nt.files.get_mut(&handle).ok_or(status::INVALID_HANDLE)?;
+        if !nt.file_scopes.contains_key(&handle) {
+            return Err(ACCESS_DENIED);
+        }
+        information(file, info, length, class)
+    })();
+    let (code, bytes) = result.unwrap_or_else(|status| (status, Vec::new()));
+
+    // A bad data destination cannot leave a successful or partial IO_STATUS_BLOCK.
+    if !bytes.is_empty() && memory.write(buffer, &bytes).is_err() {
+        return status::ACCESS_VIOLATION;
+    }
+    let mut iosb = [0u8; 16];
+    iosb[..4].copy_from_slice(&code.to_le_bytes());
+    iosb[8..].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+    if memory.write(io, &iosb).is_err() {
+        return status::ACCESS_VIOLATION;
+    }
+    code
+}
+
+fn information(
+    file: &mut File,
+    info: &OpenInformation,
+    length: usize,
+    class: u32,
+) -> Result<(u32, Vec<u8>), u32> {
+    let minimum = match class {
+        BASIC => 40,
+        STANDARD => 24,
+        NAME | POSITION => 8,
+        // Access, I/O mode and the other combined fields are not implemented.
+        ALL => return Err(status::NOT_IMPLEMENTED),
+        _ => return Err(status::INVALID_INFO_CLASS),
+    };
+    if length < minimum {
+        return Err(status::INFO_LENGTH_MISMATCH);
+    }
+    let metadata = file.metadata().map_err(|_| status::INVALID_HANDLE)?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(status::INVALID_HANDLE);
+    }
+    let bytes = match class {
+        BASIC => {
+            // FILE_READ_ATTRIBUTES or a generic right that includes it.
+            if info.desired_access & 0xb000_0080 == 0 {
+                return Err(ACCESS_DENIED);
+            }
+            descriptor_basic_information(&metadata).to_vec()
+        }
+        STANDARD => descriptor_standard_information(&metadata).to_vec(),
+        POSITION => {
+            // The scoped file service has synchronous file cursors, not
+            // directory-stream positions or Windows asynchronous I/O modes.
+            if metadata.is_dir() {
+                return Err(status::NOT_IMPLEMENTED);
+            }
+            if info.desired_access & 0xd000_0003 == 0 {
+                return Err(ACCESS_DENIED);
+            }
+            file.stream_position()
+                .map_err(|_| status::INVALID_PARAMETER)?
+                .to_le_bytes()
+                .to_vec()
+        }
+        NAME => {
+            let name = info.name().ok_or(status::NOT_IMPLEMENTED)?;
+            let bytes: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let actual_len = bytes.len().min((length - 4) & !1);
+            let mut out = (bytes.len() as u32).to_le_bytes().to_vec();
+            out.extend_from_slice(&bytes[..actual_len]);
+            let code = if actual_len < bytes.len() {
+                BUFFER_OVERFLOW
+            } else {
+                status::SUCCESS
+            };
+            return Ok((code, out));
+        }
+        _ => unreachable!(),
+    };
+    Ok((status::SUCCESS, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Permissions, R8, R9, RCX, RDX, RSP, SYSCALLS, SyscallEffect};
+    use super::*;
+    use adv_cpu::amd64::ScalarState;
+    use std::{
+        fs::{self, FileTimes},
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+        path::PathBuf,
+        time::{Duration, SystemTime},
+    };
+
+    const IO: u64 = 0x2100;
+    const RESULT: u64 = 0x2200;
+    const STACK: u64 = 0x2400;
+    const READ: u64 = 0x8000_0000;
+
+    struct Fixture {
+        root: PathBuf,
+        dir: PathBuf,
+        dist: PathBuf,
+        nt: Nt,
+        memory: GuestAddressSpace,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let unique = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "hitode-file-information-{}-{unique}",
+                std::process::id()
+            ));
+            let prefix = root.join("prefix");
+            let dist = root.join("dist");
+            let dir = prefix.join("drive_c/ResOurces");
+            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(&dist).unwrap();
+            let nt = Nt::new(prefix, dist.clone());
+            let mut memory = GuestAddressSpace::new(4);
+            memory
+                .map_zeroed(
+                    0x2000,
+                    8192,
+                    Permissions {
+                        read: true,
+                        write: true,
+                        execute: false,
+                    },
+                )
+                .unwrap();
+            Self {
+                root,
+                dir,
+                dist,
+                nt,
+                memory,
+            }
+        }
+
+        fn get<const N: usize>(&self, address: u64) -> [u8; N] {
+            let mut bytes = [0; N];
+            self.memory.read(address, &mut bytes).unwrap();
+            bytes
+        }
+
+        fn word(&self, address: u64) -> u32 {
+            u32::from_le_bytes(self.get(address))
+        }
+
+        fn qword(&self, address: u64) -> u64 {
+            u64::from_le_bytes(self.get(address))
+        }
+
+        fn call(&mut self, name: &str, args: &[u64]) -> u32 {
+            let mut state = ScalarState::new(0);
+            state.regs[0] = SYSCALLS.iter().position(|entry| entry.0 == name).unwrap() as u64;
+            state.regs[RSP] = STACK;
+            for (index, arg) in args.iter().copied().enumerate() {
+                match [RCX, RDX, R8, R9].get(index) {
+                    Some(&reg) => state.regs[reg] = arg,
+                    None => self
+                        .memory
+                        .write(STACK + 0x28 + ((index - 4) as u64) * 8, &arg.to_le_bytes())
+                        .unwrap(),
+                }
+            }
+            let SyscallEffect::Status(result) =
+                self.nt.syscall(&mut self.memory, &mut state, None).unwrap()
+            else {
+                panic!("expected NTSTATUS");
+            };
+            result
+        }
+
+        fn open(&mut self, name: &str, access: u64, root: u64) -> u64 {
+            let bytes: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let length = (bytes.len() as u16).to_le_bytes();
+            self.memory.write(0x2008, &root.to_le_bytes()).unwrap();
+            self.memory.write(0x2010, &0x2040u64.to_le_bytes()).unwrap();
+            self.memory.write(0x2040, &length).unwrap();
+            self.memory.write(0x2042, &length).unwrap();
+            self.memory.write(0x2048, &0x2060u64.to_le_bytes()).unwrap();
+            self.memory.write(0x2060, &bytes).unwrap();
+            assert_eq!(
+                self.call("NtOpenFile", &[0x2080, access, 0x2000, IO, 0, 0x20]),
+                status::SUCCESS
+            );
+            self.qword(0x2080)
+        }
+
+        fn query(&mut self, handle: u64, length: u32, class: u32) -> u32 {
+            let high = 0xaabb_ccdd_0000_0000;
+            self.call(
+                "NtQueryInformationFile",
+                &[
+                    handle,
+                    IO,
+                    RESULT,
+                    high | u64::from(length),
+                    high | u64::from(class),
+                ],
+            )
+        }
+
+        fn name(&self) -> String {
+            let mut bytes = vec![0; self.word(RESULT) as usize];
+            self.memory.read(RESULT + 4, &mut bytes).unwrap();
+            let units: Vec<_> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect();
+            String::from_utf16(&units).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn actual_metadata_and_regular_file_cursor_are_returned() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Movie.ARC");
+        fs::write(&path, b"resource").unwrap();
+        let modified = SystemTime::UNIX_EPOCH + Duration::new(1_234_567_890, 200);
+        let accessed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234_567_899);
+        File::open(&path)
+            .unwrap()
+            .set_times(
+                FileTimes::new()
+                    .set_modified(modified)
+                    .set_accessed(accessed),
+            )
+            .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::hard_link(&path, f.dir.join("Alias.ARC")).unwrap();
+        let handle = f.open(r"C:\resources\movie.arc", READ, 0);
+        let other = f.open(r"C:\resources\movie.arc", READ, 0);
+        // The opened descriptor, not a second lookup of its pathname, is the
+        // query's source of truth (also on layered host filesystems).
+        let host = f.nt.files[&handle].metadata().unwrap();
+        f.memory.write(RESULT + 40, &[0x7e; 4]).unwrap();
+        assert_eq!(f.query(handle, 128, BASIC), status::SUCCESS);
+        let ticks = |seconds: u64, nanos: u64| {
+            116_444_736_000_000_000u64 + seconds * 10_000_000 + nanos / 100
+        };
+        assert_eq!(
+            f.qword(RESULT + 8),
+            ticks(host.atime() as u64, host.atime_nsec() as u64)
+        );
+        assert_eq!(
+            f.qword(RESULT + 16),
+            ticks(host.mtime() as u64, host.mtime_nsec() as u64)
+        );
+        assert_eq!(host.mtime(), 1_234_567_890);
+        assert_eq!(f.word(RESULT + 32), 0x21); // read-only archive
+        assert_eq!(f.qword(IO + 8), 40);
+        assert_eq!(f.get::<4>(RESULT + 40), [0x7e; 4]);
+
+        assert_eq!(f.query(handle, 24, STANDARD), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), host.blocks() * 512);
+        assert_eq!(f.qword(RESULT + 8), 8);
+        assert_eq!(f.word(RESULT + 16), 2);
+        assert_eq!(f.get::<2>(RESULT + 20), [0, 0]);
+        assert_eq!(f.qword(IO + 8), 24);
+
+        assert_eq!(f.query(handle, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 0);
+        assert_eq!(
+            f.call("NtReadFile", &[handle, 0, 0, 0, IO, RESULT, 3, 0]),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<3>(RESULT), *b"res");
+        assert_eq!(f.query(handle, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 3);
+        assert_eq!(f.qword(IO + 8), 8);
+        assert_eq!(f.query(other, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 0);
+
+        let dir = f.open(r"C:\resources", READ, 0);
+        assert_eq!(f.query(dir, 24, STANDARD), status::SUCCESS);
+        assert_eq!(f.get::<16>(RESULT), [0; 16]);
+        assert_eq!(f.get::<2>(RESULT + 20), [0, 1]);
+        assert_eq!(f.query(dir, 8, POSITION), status::NOT_IMPLEMENTED);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn the_name_is_captured_in_the_guest_namespace_not_reopened() {
+        let mut f = Fixture::new();
+        fs::write(f.dir.join("Mixé.ARC"), b"authorized").unwrap();
+        fs::create_dir_all(f.dist.join("Pack")).unwrap();
+        fs::write(f.dist.join("Pack/Builtin.DAT"), b"distribution").unwrap();
+        let dir = f.open(r"\??\c:\resources\", READ, 0);
+        let file = f.open("mIXÉ.arc", 1, dir);
+        let c_root = f.open(r"C:\", READ, 0);
+        let dist = f.open(r"C:\WINDOWS\SYSTEM32\pack", READ, 0);
+        let builtin = f.open("builtin.dat", 1, dist);
+
+        assert_eq!(f.query(c_root, 64, NAME), status::SUCCESS);
+        assert_eq!(f.name(), r"\");
+        assert_eq!(f.query(builtin, 128, NAME), status::SUCCESS);
+        assert_eq!(f.name(), r"\windows\system32\Pack\Builtin.DAT");
+
+        let outside = f.root.join("Outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("Mixé.ARC"), b"unrelated replacement").unwrap();
+        fs::rename(&f.dir, f.dir.with_file_name("Renamed")).unwrap();
+        symlink(&outside, &f.dir).unwrap();
+        assert_eq!(f.query(file, 128, NAME), status::SUCCESS);
+        assert_eq!(f.name(), r"\ResOurces\Mixé.ARC");
+        assert_eq!(f.query(file, 24, STANDARD), status::SUCCESS);
+        assert_eq!(f.qword(RESULT + 8), 10);
+        assert_eq!(f.query(file, 40, BASIC), ACCESS_DENIED);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn file_information_bounds_iosb_and_unsupported_classes() {
+        let mut f = Fixture::new();
+        fs::write(f.dir.join("Name.ARC"), b"").unwrap();
+        let handle = f.open(r"C:\resources\name.arc", READ, 0);
+        f.memory.write(RESULT, &[0xa5; 64]).unwrap();
+        for (class, len, expected) in [
+            (BASIC, 39, status::INFO_LENGTH_MISMATCH),
+            (STANDARD, 23, status::INFO_LENGTH_MISMATCH),
+            (POSITION, 7, status::INFO_LENGTH_MISMATCH),
+            (NAME, 7, status::INFO_LENGTH_MISMATCH),
+            (ALL, 128, status::NOT_IMPLEMENTED),
+            (0xffff, 128, status::INVALID_INFO_CLASS),
+        ] {
+            assert_eq!(f.query(handle, len, class), expected);
+            assert_eq!(f.word(IO), expected);
+            assert_eq!(f.qword(IO + 8), 0);
+            assert_eq!(f.get::<64>(RESULT), [0xa5; 64]);
+        }
+
+        f.memory.write(IO, &[0x3e; 16]).unwrap();
+        f.memory.write(0x3ffc, &[0xcd; 4]).unwrap();
+        for (io, buffer) in [(IO, 0x3ffc), (0x3ffc, RESULT), (0, RESULT), (IO, 0)] {
+            assert_eq!(
+                f.call(
+                    "NtQueryInformationFile",
+                    &[handle, io, buffer, 8, u64::from(POSITION)]
+                ),
+                status::ACCESS_VIOLATION
+            );
+            assert_eq!(f.get::<16>(IO), [0x3e; 16]);
+            assert_eq!(f.get::<4>(0x3ffc), [0xcd; 4]);
+            assert_eq!(f.get::<64>(RESULT), [0xa5; 64]);
+        }
+
+        assert_eq!(f.query(handle, 9, NAME), BUFFER_OVERFLOW);
+        assert_eq!(f.word(RESULT), 38); // full counted UTF-16 name
+        assert_eq!(f.get::<6>(RESULT + 4), [b'\\', 0, b'R', 0, 0xa5, 0xa5]);
+        assert_eq!(f.word(IO), BUFFER_OVERFLOW);
+        assert_eq!(f.qword(IO + 8), 8);
+        assert_eq!(f.call("NtClose", &[handle]), status::SUCCESS);
+        assert_eq!(f.query(handle, 24, STANDARD), status::INVALID_HANDLE);
+    }
+}

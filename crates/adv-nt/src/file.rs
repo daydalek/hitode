@@ -664,16 +664,13 @@ fn probe(
     Ok((host, link, metadata))
 }
 
-/// FILE_BASIC_INFORMATION: creation, access, write and change times, then
-/// the attributes.
-pub(crate) fn basic_information(
-    host: &std::path::Path,
-    link: &std::fs::Metadata,
-    metadata: &std::fs::Metadata,
-) -> [u8; 40] {
+/// Ordinary FILE_BASIC_INFORMATION derived only from an open descriptor's metadata.
+/// Path-only attributes and reparse information are deliberately not inferred.
+pub fn descriptor_basic_information(metadata: &std::fs::Metadata) -> [u8; 40] {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let ticks = |seconds: i64, nanoseconds: i64| {
-        (seconds + SECONDS_1601_TO_1970) * 10_000_000 + nanoseconds / 100
+        let seconds = i128::from(seconds) + i128::from(SECONDS_1601_TO_1970);
+        i64::try_from(seconds * 10_000_000 + i128::from(nanoseconds) / 100).unwrap_or(0)
     };
     let write = ticks(metadata.mtime(), metadata.mtime_nsec());
     let creation = metadata
@@ -689,7 +686,6 @@ pub(crate) fn basic_information(
         write,
         ticks(metadata.ctime(), metadata.ctime_nsec()),
     ];
-
     let mut attributes = if metadata.is_dir() {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
@@ -698,6 +694,41 @@ pub(crate) fn basic_information(
     if metadata.permissions().mode() & 0o222 == 0 {
         attributes |= FILE_ATTRIBUTE_READONLY;
     }
+    let mut bytes = [0u8; 40];
+    for (index, time) in times.into_iter().enumerate() {
+        bytes[8 * index..8 * index + 8].copy_from_slice(&time.to_le_bytes());
+    }
+    bytes[32..36].copy_from_slice(&attributes.to_le_bytes());
+    bytes
+}
+
+/// Ordinary FILE_STANDARD_INFORMATION; no volume-specific storage estimate or
+/// pending deletion is inferred from a Unix fd.
+pub fn descriptor_standard_information(metadata: &std::fs::Metadata) -> [u8; 24] {
+    use std::os::unix::fs::MetadataExt;
+    let mut bytes = [0; 24];
+    let directory = metadata.is_dir();
+    let links = if directory {
+        1
+    } else {
+        metadata.nlink() as u32
+    };
+    if !directory {
+        bytes[..8].copy_from_slice(&metadata.blocks().saturating_mul(512).to_le_bytes());
+        bytes[8..16].copy_from_slice(&metadata.size().to_le_bytes());
+    }
+    bytes[16..20].copy_from_slice(&links.to_le_bytes());
+    bytes[21] = u8::from(directory);
+    bytes
+}
+
+pub(crate) fn basic_information(
+    host: &std::path::Path,
+    link: &std::fs::Metadata,
+    metadata: &std::fs::Metadata,
+) -> [u8; 40] {
+    let mut bytes = descriptor_basic_information(metadata);
+    let mut attributes = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
     // A link to a directory is a reparse point.
     if link.file_type().is_symlink() && metadata.is_dir() {
         attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
@@ -709,11 +740,6 @@ pub(crate) fn basic_information(
         .is_some_and(|name| name.as_bytes().starts_with(b".") && name != "." && name != "..")
     {
         attributes |= FILE_ATTRIBUTE_HIDDEN;
-    }
-
-    let mut bytes = [0u8; 40];
-    for (index, time) in times.into_iter().enumerate() {
-        bytes[8 * index..8 * index + 8].copy_from_slice(&time.to_le_bytes());
     }
     bytes[32..36].copy_from_slice(&attributes.to_le_bytes());
     bytes
