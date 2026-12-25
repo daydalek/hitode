@@ -176,7 +176,7 @@ fn can_lower(block: &Amd64Block) -> bool {
                 {
                     return false;
                 }
-                let bits = u8::from(width_bytes(dst.width)) * 8;
+                let bits = width_bytes(dst.width) * 8;
                 let mask = if dst.width == OperandWidth::Bits64 {
                     63
                 } else {
@@ -752,7 +752,7 @@ impl<'a> Lowerer<'a> {
         let bytes = width_bytes(w);
         let lhs = self.coerce_to_width(lhs, w);
         let rhs = self.coerce_to_width(rhs, w);
-        let res = match op {
+        match op {
             Amd64Alu::Add => {
                 let r = self.push(Op::Int(IntOp::Add, lhs, rhs));
                 self.set_flags(FlagKind::Add, bytes, lhs, rhs);
@@ -808,8 +808,7 @@ impl<'a> Lowerer<'a> {
                 self.set_flags(FlagKind::Logic, bytes, r, r);
                 r
             }
-        };
-        res
+        }
     }
 
     fn lower_shift(
@@ -1433,13 +1432,7 @@ impl<'a> Lowerer<'a> {
                         b: vs,
                     })
                 };
-                let res = if scalar && !is_sqrt {
-                    if double {
-                        self.push(Op::Vec(VecOp::Insert64(false, false), vd, computed))
-                    } else {
-                        self.push(Op::Vec(VecOp::MoveLow32, vd, computed))
-                    }
-                } else if scalar && is_sqrt {
+                let res = if scalar {
                     if double {
                         self.push(Op::Vec(VecOp::Insert64(false, false), vd, computed))
                     } else {

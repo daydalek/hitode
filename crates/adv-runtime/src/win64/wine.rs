@@ -4,6 +4,8 @@
 //! and decoding stay in the shared `adv-device` store. Win32k system calls
 //! from guest `win32u` use those same fronts.
 
+mod clock;
+
 use super::win32k64::WIN32K;
 use super::wine_fronts::{FRONT_CALLS, FrontCall, Fronts};
 use super::wine_nt::{Nt, SyscallEffect, map_pe_bytes};
@@ -102,13 +104,21 @@ pub fn run_wine(
         )
         .map_err(map_error)?;
 
+    let mut nt = Nt::new(prefix.to_path_buf(), dist.join("lib/wine/x86_64-windows"));
+    if let Some(root) = exe
+        .canonicalize()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+    {
+        nt.set_game_root(root);
+    }
     let mut session = Session {
         memory,
         thunks: Thunks::new(thunk_base),
         modules: HashMap::new(),
         windows,
         unix: dist.join("lib/wine/x86_64-unix"),
-        nt: Nt::new(prefix.to_path_buf(), dist.join("lib/wine/x86_64-windows")),
+        nt,
         fronts: None,
         front_thunks: HashMap::new(),
         syscall_thunk: 0,
@@ -497,8 +507,10 @@ impl Session {
         state: &mut ScalarState,
         mut client: Option<&mut Client>,
     ) -> io::Result<u32> {
+        let mut shared_clock = clock::SharedClock::default();
         loop {
-            if self.started.elapsed() >= self.limit {
+            let elapsed = self.started.elapsed();
+            if elapsed >= self.limit {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -507,6 +519,7 @@ impl Session {
                     ),
                 ));
             }
+            shared_clock.refresh(&mut self.memory, elapsed)?;
             self.patch_loaded_fronts().map_err(|error| {
                 io::Error::other(format!(
                     "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
@@ -609,6 +622,12 @@ impl Session {
             .ok_or_else(|| "Win64 fronts are not installed".to_string())?;
         let call = match name {
             "NtUserGetSystemDpiForProcess" => return Ok(96),
+            "NtUserSetProcessDpiAwarenessContext" => {
+                return Ok(u64::from(fronts.set_process_dpi(args[0] as u32)));
+            }
+            "NtUserGetProcessDpiAwarenessContext" => {
+                return Ok(u64::from(fronts.process_dpi(args[0])));
+            }
             "NtUserInitializeClientPfnArrays" | "NtUserInitialize" => return Ok(0),
             "NtGdiOpenDCW" | "NtGdiCreateCompatibleDC" => FrontCall::GdiCreateCompatibleDc,
             "NtUserCallNoParam" => {

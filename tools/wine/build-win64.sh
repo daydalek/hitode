@@ -17,8 +17,7 @@ if [ "$(uname -s):$(uname -m)" != Linux:x86_64 ]; then
     echo "this Wine64 build needs x86_64 Linux" >&2
     exit 1
 fi
-for tool in gcc make flex bison python3 x86_64-w64-mingw32-gcc \
-    x86_64-w64-mingw32-objdump; do
+for tool in gcc make flex bison python3 x86_64-w64-mingw32-gcc; do
     command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 
@@ -35,6 +34,10 @@ root=$(cd "$2" && pwd)
 dist=$3
 mkdir -p "$dist"
 dist=$(cd "$dist" && pwd)
+if [ -n "$(find "$dist" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    echo "DIST must be empty for a fresh Wine64 build" >&2
+    exit 1
+fi
 mkdir "$root/source" "$root/build"
 tar -xJf "$1" -C "$root/source"
 cd "$root/build"
@@ -68,31 +71,4 @@ if [ -x "$root/install/usr/local/bin/wineserver" ]; then
     cp "$root/install/usr/local/bin/wineserver" "$dist/bin/wineserver"
 fi
 
-test -f "$windows/ntdll.dll"
-test -f "$unix/ntdll.so"
-test -f "$unix/win32u.so"
-x86_64-w64-mingw32-objdump -f "$windows/ntdll.dll" | grep 'file format pei-x86-64' >/dev/null
-python3 - "$dist" <<'PY'
-import hashlib, json, os, sys
-dist = sys.argv[1]
-rows = []
-for folder in ("lib/wine/x86_64-windows", "lib/wine/x86_64-unix"):
-    root = os.path.join(dist, folder)
-    for name in sorted(os.listdir(root)):
-        path = os.path.join(root, name)
-        if not os.path.isfile(path):
-            continue
-        digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
-        rows.append({"path": f"{folder}/{name}", "sha256": digest, "bytes": os.path.getsize(path)})
-record = {
-    "wine": "11.0",
-    "arch": "x86_64",
-    "modules": rows,
-}
-out = os.path.join(dist, "share/hitode")
-os.makedirs(out, exist_ok=True)
-with open(os.path.join(out, "win64-dist.json"), "w", encoding="utf-8") as fh:
-    json.dump(record, fh, indent=2)
-    fh.write("\n")
-print(f"Wine64 distribution: {dist} ({len(rows)} modules)")
-PY
+python3 "$tools/win64_dist.py" create "$dist"

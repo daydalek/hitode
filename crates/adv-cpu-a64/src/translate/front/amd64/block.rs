@@ -586,7 +586,6 @@ pub(crate) enum Amd64Terminator {
 #[derive(Clone, Debug)]
 pub(crate) struct Amd64Inst {
     pub rip: u64,
-    pub len: u8,
     pub next_rip: u64,
     pub op: Amd64Op,
     pub accounting: InstAccounting,
@@ -730,7 +729,6 @@ impl Amd64BlockBuilder {
 
             insts.push(Amd64Inst {
                 rip,
-                len: len as u8,
                 next_rip,
                 op,
                 accounting,

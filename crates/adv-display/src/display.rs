@@ -2635,6 +2635,7 @@ mod tests {
                 canvas: (64, 48),
                 base: BaseKind::Software { indexed: false },
                 damage: Region::whole((64, 48)),
+                base_video: None,
                 video: Default::default(),
                 cursor_regions: Default::default(),
                 windows: Default::default(),

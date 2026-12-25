@@ -372,9 +372,14 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: An AMD64 image MUST start through the normal CLI when `--wine` names a Wine64 distribution with PE modules and Unix libraries. The session MUST map those modules, bind ntdll dispatchers, and run the guest, and a missing distribution MUST fail the start. A skipped Wine64 run MUST NOT count as a pass.
 **Verification**: Test
 
+### EXEC-AMD64-71 Local Wine64 package manifest
+
+**Rule**: A Wine64 package check MUST require the core AMD64 PE32+ modules, x86_64 ELF64 shared objects, and a Linux x86_64 wineserver with an executable bit. A generated manifest MUST record the source pin and a sorted inventory of covered files, with each file's length and SHA-256. Verification MUST reject an inventory mismatch, missing required files, wrong architecture headers, and links in covered paths without executing the contents.
+**Verification**: Test
+
 ### EXEC-AMD64-61 Win64 device fronts on the shared store
 
-**Rule**: Win64 GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input fronts MUST draw, mix and read input through the shared surface store and mixer. They MUST NOT add a second device stack.
+**Rule**: Win64 GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input fronts MUST draw, mix and read input through the shared surface store and mixer. They MUST NOT add a second device stack. A bitmap selected into a memory DC MUST receive its drawing operations, and ordinary pixel copies MUST preserve the source-to-destination offset when clipped.
 **Verification**: Test
 
 ### EXEC-AMD64-62 AMD64 x87 control word and FXSAVE
@@ -397,7 +402,48 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: A Wine64 session MUST serve win32k system calls through the shared GDI, user and input fronts. `NtUserGetSystemDpiForProcess` MUST return 96. `NtUserInitializeClientPfnArrays` MUST succeed.
 **Verification**: Test
 
-### EXEC-AMD64-66 Continuous AMD64 block JIT and shared SSA tier
+### EXEC-AMD64-66 Wine64 elapsed clocks
+
+**Rule**: While a Wine64 session executes, the shared tick counts MUST reflect elapsed monotonic session time in milliseconds. The low 32-bit count MUST wrap without resetting the 64-bit count, and interrupt time MUST use 100 ns units. Waiting or polling MUST NOT freeze the published clock indefinitely.
+**Verification**: Test
+
+### EXEC-AMD64-70 Win64 scoped file name lookup
+
+**Rule**: Wine64 MUST retain case-sensitive host spelling while matching Windows file names within the existing prefix and read-only distribution. Guest path components MUST NOT follow symbolic links or traverse outside the selected roots, including on relative opens through an existing directory handle. Unmapped drives and ambiguous case matches MUST fail rather than address unrelated host files.
+Synchronous directory queries MUST return bounded, filtered records from the same scoped descriptor. They MUST require listing access and preserve the cursor on failed output validation. Restart MUST rewind the listing while retaining the first mask. Only ordinary children are listed; dot entries, links and 8.3 aliases are excluded. Async callbacks and extended enumeration flags are unsupported.
+Basic and standard file information MUST come from the descriptor, not a new path lookup. Position information MUST report the live regular-file cursor. Name information MUST preserve the scoped name captured at open. Status blocks MUST report the actual bytes returned. Unsupported classes MUST NOT report success.
+Network-open and attribute-tag queries on existing scoped handles MUST require read-attributes access. Their fixed records MUST use descriptor metadata. Ordinary files and directories have no reparse tag.
+Named attribute queries MUST use the same scoped resolution and return the complete fixed record from descriptor metadata. They MUST validate output before opening a path.
+Volume queries MUST use a scoped file or directory handle. Device and file-system attribute queries MUST reflect the virtual disk and its enforced read-only scope. They MUST NOT expose host labels, serial numbers or capacity.
+Setting the file position MUST require an authorized buffered synchronous regular-file handle with data access. Invalid offsets or buffers MUST leave the cursor and outputs untouched. A seek MUST NOT alter file contents or extent.
+Buffered synchronous resource reads MUST validate inputs and outputs before advancing the file cursor. They MUST return the actual byte count or EOF. This subset covers .arc, .dat, .ini, .txt and .g00 resources in the non-system C: namespace. Execution-capable opens, distribution handles and other modes retain the existing path.
+Buffered synchronous writes to non-system C: .ini, .log, .sav and .dat files MUST validate access, offset, payload and status output before seeking or writing. They MUST report the actual written count. Append-only handles, atomic append requests and writes creating holes are outside this subset.
+Explicit flushes in this save-data subset MUST check write or append access and the status block before syncing the existing regular-file descriptor. They MUST return the host sync result without changing the cursor or contents. Extended flushes are unsupported.
+End-of-file updates to non-system C: .ini, .log, .sav and .dat files MUST validate write access, size and status output before trimming. End-of-file updates MUST NOT move the cursor, change other handles or extend a file. Other set information classes MUST NOT report success.
+Deleting a non-system C: .ini, .log, .sav or .dat file MUST resolve through the scoped prefix or an existing directory handle without following links. Deletion MUST NOT remove distribution files, directories or links, and MUST NOT change anything on a failed request. Other deletion targets MUST NOT report success.
+Renaming a non-system C: .ini, .log, .sav or .dat file MUST validate source access, identity and complete input before moving. Renaming MUST NOT move distribution files, directories, links or unsupported targets, and MUST report a collision unless replacing is allowed. Other rename flags MUST NOT report success.
+Delete-on-close requests through set information MUST validate delete access, scope, suffix and a sole open handle. A create option requesting delete-on-close MUST require delete access and a prefix regular file without the directory option. Closing a marked handle MUST remove only the still-identical captured file or empty directory and MUST NOT remove a replaced path. Unsupported disposition flags MUST NOT report success.
+Basic-information updates on non-system C: .ini, .log, .sav and .dat files MUST validate write-attributes access, scope, supported attributes and timestamps before changing the descriptor. Updates MUST apply only access and write timestamps and the read-only attribute, and MUST NOT report creation or change timestamp updates. Unsupported attributes and timestamps MUST NOT change the file.
+Directory creation MUST resolve within the scoped prefix or an existing directory handle without following links. Directory creation MUST create an absent path only when the directory option and create disposition request it, and MUST reject existing files and exclusive conflicts. Directory handles MUST report directory metadata without changing read-only scopes.
+An unmapped C: read request MAY fall back to the executable's directory as a read-only game root when the prefix has no entry. The game root MUST NOT serve Windows system paths, writes, renames, deletions or attribute changes. Entry handles rooted in the game root MUST remain read-only.
+**Verification**: Test
+
+### EXEC-AMD64-69 Win64 server synchronization objects
+
+**Rule**: Wine64 mutexes, semaphores and timers MUST retain real server object identity and report the server status for supported waits. A non-alertable immediate wait MUST NOT invent a signal for an unsignaled object. Unsupported synchronization, including timer queries with an unknown clock basis, MUST NOT report success.
+**Verification**: Test
+
+### EXEC-AMD64-68 Win64 private data reservations
+
+**Rule**: A null-base Wine64 read-write data reservation MUST occupy a disjoint range and consume no backing pages until commit. Overlapping commits MUST preserve bytes and roll back newly committed pages on failure. Release and decommit MUST free only owned pages, with decommit keeping the reservation and subsequent recommit returning zeroed bytes.
+**Verification**: Test
+
+### EXEC-AMD64-67 Wine64 global atoms
+
+**Rule**: Wine64 global string atom calls MUST use the Wine server's shared table. They MUST preserve counted UTF-16 names, case-insensitive identity, reference counts and server errors. An invalid result buffer MUST NOT acquire an atom reference.
+**Verification**: Test
+
+### EXEC-AMD64-72 Continuous AMD64 block JIT and shared SSA tier
 
 **Rule**: AMD64 JIT MUST run validated blocks natively and promote hot blocks via `translate::opt`. Writes, permission changes, and `FreeLibrary` MUST invalidate affected blocks. Instruction budgets and per-instruction fallback MUST preserve `EXEC-AMD64-26`, `ScalarState`, and `RegisterJit`.
 **Verification**: Test — `adv-cpu-a64 --test amd64_differential`, `adv-runtime --lib -- win64::tests::jit_`

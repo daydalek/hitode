@@ -45,7 +45,17 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 
 ### DEV-FRAME-15 Win64 fronts use the shared store
 
-**Rule**: A Win64 personality MUST adapt GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input onto the shared surface store. Software pixels those fronts publish MUST keep 64-bit guest addresses.
+**Rule**: A Win64 personality MUST adapt GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input onto the shared surface store. Software pixels those fronts publish MUST keep 64-bit guest addresses. Software D3D9 devices MUST retain correctly sized backbuffers, clip clears to the viewport and rebuild both on windowed Reset.
+**Verification**: Test
+
+### DEV-FRAME-16 Win64 DirectDraw software copies
+
+**Rule**: A Win64 DirectDraw software Blt MUST copy the requested source region or fill the destination region with the supplied color. Unsupported effects MUST NOT replace the operation with a fixed color or report a successful copy. A subrectangle lock MUST expose its first pixel and row pitch, excluding Blt until Unlock.
+**Verification**: Test
+
+### DEV-FRAME-17 Win64 D3D9 software surface transfers
+
+**Rule**: UpdateSurface MUST copy matching system-memory RGB pixels into a default-pool surface at the specified point. Point and GPU-backed linear stretching MUST preserve pixels outside the destination rectangle without substituting point sampling when linear filtering is unavailable. Incompatible or locked surfaces MUST fail, and readback MUST preserve the full target without scaling or format conversion.
 **Verification**: Test
 
 ### DEV-FRAME-6 Full-frame transitions
@@ -56,6 +66,21 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 ### DEV-FRAME-7 Software reference comparison
 
 **Rule**: `ADV_VERIFY_SOFTWARE_FRAMES` MUST compare incremental software storage and conversion with full-frame references without changing displayed pixels.
+**Verification**: Test
+
+### DEV-FRAME-20 Win64 virtual window drawing contexts
+
+**Rule**: A virtual window MUST keep its surface while ordinary drawing contexts are released. An active paint context MUST be released by the matching paint completion. Destruction MUST retire the window surface, its drawing contexts and its queued messages without retiring other windows.
+**Verification**: Test
+
+### DEV-FRAME-19 Win64 stock brush drawing
+
+**Rule**: Win64 solid stock brushes MUST keep distinct stable identities and draw their selected colors for supported raster operations. Signed coordinates MUST be clipped against the destination and hollow brushes MUST leave existing pixels unchanged. An unsupported raster operation MUST NOT draw a substitute color.
+**Verification**: Test
+
+### DEV-FRAME-18 Windowed D3D9 COPY presentation
+
+**Rule**: Windowed COPY presentation MUST clip translated regions jointly against the backbuffer and window surface, preserving untouched window pixels. Scaled copies MUST use the shared linear sampler or report the unsupported operation.
 **Verification**: Test
 
 ### DEV-FRAME-8 Software frame boundaries
@@ -240,6 +265,11 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 **Rule**: Volume, pan and frequency methods MUST fail with `DSERR_CONTROLUNAVAIL` when the buffer lacks the control, in Windows's order of checks. A primary buffer's frequency MUST be unavailable, and a deferred buffer MUST report `DSBSTATUS_LOCSOFTWARE` once its voice is acquired. A listener MUST reject front and top vectors at no angle to each other.
 **Verification**: Test
 **Basis**: Wine dsound `dsound`, `ds3d` and `ds3d8` tests, which pass on Windows.
+
+### DEV-AUDIO-13 Win64 secondary PCM buffers
+
+**Rule**: A Win64 software PCM buffer MUST commit unlocked sample bytes to its own shared mixer ring and retain its rate and channel layout. Looping, stopping and seeking MUST operate on that same voice. Classic mono/stereo PCM (8/16/24/32-bit integer or 32-bit IEEE float) MUST retain its encoding in format queries and in the mixed output.
+**Verification**: Test
 
 ### DEV-AUDIO-5 Owned PCM timing
 

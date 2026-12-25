@@ -1,4 +1,5 @@
 import { t } from "./i18n.svelte";
+import { initialProgram, selectableProgram, win64Only } from "./import-capability";
 import { call, inTauri } from "./bridge";
 import { prepareCover, type CoverDraft } from "./cover-art";
 import {
@@ -98,7 +99,8 @@ export function scanLocked(g: ScanRow): boolean {
 }
 
 export function scanNote(g: ScanRow): string {
-  return g.inLib ? t("已在库中") : t("没找到程序");
+  if (g.inLib) return t("已在库中");
+  return win64Only(g.found.exes) ? t("64 位 · 启动器不支持") : t("没找到程序");
 }
 
 export class ScanPick {
@@ -260,7 +262,7 @@ export class ScanPick {
 export interface ExeRow {
   name: string;
   size: string;
-  /** 64-bit programs cannot run. */
+  /** The launcher has no Win64 game runtime. */
   disabled: boolean;
   candidate: ExeCandidate;
 }
@@ -288,16 +290,17 @@ export class ImportPick {
     (this.inspection?.exes ?? []).map((e) => ({
       name: e.path,
       size: sizeLabel(e.size),
-      disabled: e.arch === "x64",
+      disabled: !selectableProgram(e),
       candidate: e,
     })),
   );
   /** The library entry of the chosen program, if it was added before. */
   readonly chosenInLibrary = $derived(this.exes[this.exe]?.candidate.inLibrary ?? null);
-  /** No program that can run: the "没找到程序" state. */
+  readonly win64Only = $derived(win64Only(this.inspection?.exes ?? []));
+  /** No candidate can be selected in this launcher. */
   readonly noExe = $derived(this.phase === "ready" && !this.exes.some((e) => !e.disabled));
   readonly encs = $derived(encChoices(this.title || (this.inspection?.title ?? "")));
-  readonly canAdd = $derived(this.phase === "ready" && !this.noExe && this.exe >= 0 && this.title.trim() !== "" && !this.adding);
+  readonly canAdd = $derived(this.phase === "ready" && this.exes[this.exe]?.disabled === false && this.title.trim() !== "" && !this.adding);
   readonly canCopy = $derived(this.copyableUri !== null && this.phase === "ready" && !this.addedId && !this.adding);
 
   constructor() {
@@ -365,7 +368,7 @@ export class ImportPick {
       const previousCover = this.cover;
       this.#show(inspection, null);
       if (customTitle !== null) this.title = customTitle;
-      const sameExe = previousExe ? inspection.exes.findIndex((e) => e.arch !== "x64" && e.path.toLowerCase() === previousExe) : -1;
+      const sameExe = previousExe ? inspection.exes.findIndex((e) => selectableProgram(e) && e.path.toLowerCase() === previousExe) : -1;
       if (sameExe >= 0) this.exe = sameExe;
       this.enc = previousEnc;
       this.vndb = previousVndb;
@@ -384,9 +387,7 @@ export class ImportPick {
     this.vndb = null;
     this.cover = null;
     this.addedId = null;
-    const usable = inspection.exes.findIndex((e) => e.arch !== "x64");
-    const suggested = inspection.suggested;
-    this.exe = suggested !== null && inspection.exes[suggested]?.arch !== "x64" ? suggested : usable;
+    this.exe = initialProgram(inspection.exes, inspection.suggested);
     this.enc = encOfCodepage(inspection.exes[this.exe]?.codepage ?? 932);
     this.phase = "ready";
   }

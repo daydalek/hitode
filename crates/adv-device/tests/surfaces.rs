@@ -8,6 +8,51 @@ use frames::{Snapshot, Store, frame_mailbox};
 use std::borrow::Cow;
 use std::sync::Arc;
 
+// spec: DEV-FRAME-18
+#[test]
+fn translated_rectangles_preserve_offsets_and_bound_both_surfaces() {
+    use adv_device::surface::translated_rects;
+    let pair = translated_rects([-2, 1, 5, 7], [1, -1, 8, 5], (4, 6), (6, 4));
+    assert_eq!(
+        pair,
+        Some((
+            Rect {
+                x: 0,
+                y: 2,
+                w: 3,
+                h: 4
+            },
+            Rect {
+                x: 3,
+                y: 0,
+                w: 3,
+                h: 4
+            }
+        ))
+    );
+    assert_eq!(
+        translated_rects([0, 0, 4, 4], [-8, -8, -4, -4], (4, 4), (4, 4)),
+        None
+    );
+    assert_eq!(
+        translated_rects([0, 0, 4, 4], [0, 0, 3, 4], (4, 4), (4, 4)),
+        None
+    );
+    let pair = translated_rects(
+        [i32::MIN, 0, i32::MAX, 1],
+        [i32::MIN, 0, i32::MAX, 1],
+        (3, 1),
+        (3, 1),
+    );
+    let full = Rect {
+        x: 0,
+        y: 0,
+        w: 3,
+        h: 1,
+    };
+    assert_eq!(pair, Some((full, full)));
+}
+
 struct Memory {
     bytes: Vec<u8>,
     owned_reads: bool,

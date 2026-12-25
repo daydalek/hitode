@@ -129,7 +129,7 @@ pub(super) fn step_legacy(
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::large_enum_variant)]
 enum Prepared {
     Fallback,
     Native(StepOutcome),

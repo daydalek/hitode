@@ -77,7 +77,6 @@ pub enum Amd64Exit {
     LinkMiss = 8,
     DivideError = 9,
     MxcsrFallback = 10,
-    SegmentFallback = 11,
     SelfModifyingCode = 12,
 }
 
@@ -912,14 +911,4 @@ pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: 
         0,
     ));
     a.emit(encode::add_imm(Size::X, SP, SP, frame, false));
-}
-
-/// Emit `cmp` with a 64-bit immediate using `SCRATCH` when needed.
-pub fn emit_cmp_imm64(a: &mut Asm, rn: Reg, imm: u64) {
-    if imm < (1 << 12) {
-        a.emit(encode::cmp_imm(Size::X, rn, imm as u32, false));
-    } else {
-        emit_mov_imm64(a, SCRATCH, imm);
-        a.emit(encode::cmp(Size::X, rn, SCRATCH, encode::Shift::Lsl, 0));
-    }
 }

@@ -79,11 +79,11 @@ impl Cache {
                 let short = super::short_name(&text.encode_utf16().collect::<Vec<_>>());
                 // First entry wins, including collisions between long names and aliases.
                 names
-                    .entry(text.to_lowercase())
+                    .entry(super::folded_name(&text))
                     .or_insert_with(|| name.clone());
                 if !short.is_empty() {
                     names
-                        .entry(String::from_utf16_lossy(&short).to_lowercase())
+                        .entry(super::folded_name(&String::from_utf16_lossy(&short)))
                         .or_insert(name);
                 }
             }
@@ -94,7 +94,7 @@ impl Cache {
             });
         }
         let entry = entry?;
-        let result = entry.names.get(&name.to_lowercase()).cloned();
+        let result = entry.names.get(&super::folded_name(name)).cloned();
         self.directories.push_back(entry);
         if self.directories.len() > 256 {
             self.directories.pop_front();

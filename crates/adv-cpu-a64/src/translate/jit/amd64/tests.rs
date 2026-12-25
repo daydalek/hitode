@@ -128,10 +128,10 @@ impl Harness {
 
         // Write ScalarState fields to HOST_STATE.
         self.emu.write(HOST_STATE, &vec![0u8; 512]);
-        for i in 0..16 {
+        for (i, reg) in initial.regs.iter().enumerate() {
             self.emu.write(
                 HOST_STATE + abi::STATE_OFF_REGS as u64 + (i * 8) as u64,
-                &initial.regs[i].to_le_bytes(),
+                &reg.to_le_bytes(),
             );
         }
         self.emu.write(
@@ -142,10 +142,10 @@ impl Harness {
             HOST_STATE + abi::STATE_OFF_RFLAGS as u64,
             &initial.rflags.to_le_bytes(),
         );
-        for i in 0..16 {
+        for (i, xmm) in initial.xmm.iter().enumerate() {
             self.emu.write(
                 HOST_STATE + abi::STATE_OFF_XMM as u64 + (i * 16) as u64,
-                &initial.xmm[i],
+                xmm,
             );
         }
         self.emu.write(
@@ -181,16 +181,16 @@ impl Harness {
         );
 
         let mut out = initial.clone();
-        for i in 0..16 {
-            out.regs[i] = read_u64(&self.emu, HOST_STATE, abi::STATE_OFF_REGS + (i * 8) as u32);
+        for (i, reg) in out.regs.iter_mut().enumerate() {
+            *reg = read_u64(&self.emu, HOST_STATE, abi::STATE_OFF_REGS + (i * 8) as u32);
         }
         out.rip = read_u64(&self.emu, HOST_STATE, abi::STATE_OFF_RIP);
         out.rflags = read_u64(&self.emu, HOST_STATE, abi::STATE_OFF_RFLAGS);
-        for i in 0..16 {
+        for (i, xmm) in out.xmm.iter_mut().enumerate() {
             let b = self
                 .emu
                 .read(HOST_STATE + abi::STATE_OFF_XMM as u64 + (i * 16) as u64, 16);
-            out.xmm[i] = b.try_into().unwrap();
+            *xmm = b.try_into().unwrap();
         }
         (reason, exit_rip, inst_idx, remaining, out, counters)
     }

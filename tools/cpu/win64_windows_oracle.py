@@ -180,6 +180,14 @@ def format_cell(report: dict[str, object], host_exit: int, windows_exit: int) ->
     return f"{report.get('guest_exit_code')} {verdict}"
 
 
+def jit_observed(report: dict[str, object]) -> bool:
+    """Evidence of some native work, not evidence of a fallback-free run."""
+    native = report.get("native_instructions")
+    total = report.get("instructions")
+    return (report.get("backend") == "jit" and type(native) is int
+            and type(total) is int and 0 < native <= total)
+
+
 def judge_backend(
     name: str, backend: str, report: dict[str, object], host_exit: int, windows_exit: int,
 ) -> list[str]:
@@ -206,8 +214,12 @@ def judge_pair(
     jit: dict[str, object] | None,
     jit_host: int | None,
     windows_exit: int,
+    *, require_jit: bool = False,
 ) -> list[str]:
     errors = judge_backend(name, "interpreter", interpreter, interpreter_host, windows_exit)
+    if require_jit and (jit is None or not jit_observed(jit)):
+        errors.append(f"{name}: native JIT execution not observed "
+                      "(expected backend=jit and 0 < native_instructions <= instructions)")
     if jit is None:
         return errors
     errors.extend(judge_backend(name, "jit", jit, jit_host if jit_host is not None else -1, windows_exit))
@@ -358,6 +370,7 @@ def check_hitode(root: Path, runner: Path, require_jit: bool) -> list[str]:
             errors.extend(
                 judge_pair(
                     item.path, interpreter, interpreter_host, jit, jit_host, item.windows_exit,
+                    require_jit=require_jit and item.jit,
                 )
             )
             interp_cell = format_cell(interpreter, interpreter_host, item.windows_exit)
@@ -365,6 +378,7 @@ def check_hitode(root: Path, runner: Path, require_jit: bool) -> list[str]:
                 jit_cell = "not run"
             else:
                 jit_cell = format_cell(jit, jit_host if jit_host is not None else -1, item.windows_exit)
+                jit_cell += " (native observed)" if jit_observed(jit) else " (no native evidence)"
             print(f"{item.path:<40} {item.windows_exit:>8} {interp_cell:<16} {jit_cell:<16}")
     return errors
 
@@ -382,7 +396,8 @@ def main() -> None:
     parser.add_argument("--adv-run", type=Path, help="compare this runner with the frozen Windows exits")
     parser.add_argument(
         "--require-jit", action="store_true",
-        help="fail when the runner cannot execute the AMD64 JIT console",
+        help="require native execution evidence for each JIT-enabled fixture; "
+             "mixed JIT/interpreter runs qualify, not necessarily fully native",
     )
     parser.add_argument(
         "--output-dir", type=Path, default=Path("target/win64-windows-oracle"),

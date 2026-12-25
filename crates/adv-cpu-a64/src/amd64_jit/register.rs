@@ -668,10 +668,12 @@ impl RegisterJit {
                 }?;
                 let mut result = state.xmm[dst];
                 let source = state.xmm[source];
-                for (lane, input) in result.chunks_exact_mut(8).zip(source.chunks_exact(8)) {
-                    let lhs = u64::from_le_bytes((&*lane).try_into().unwrap());
-                    let rhs = u64::from_le_bytes(input.try_into().unwrap());
-                    lane.copy_from_slice(&self.call_leaf(entry, lhs, rhs).to_le_bytes());
+                let (result_chunks, _) = result.as_chunks_mut::<8>();
+                let (source_chunks, _) = source.as_chunks::<8>();
+                for (lane, input) in result_chunks.iter_mut().zip(source_chunks.iter()) {
+                    let lhs = u64::from_le_bytes(*lane);
+                    let rhs = u64::from_le_bytes(*input);
+                    *lane = self.call_leaf(entry, lhs, rhs).to_le_bytes();
                 }
                 state.xmm[dst] = result;
                 state.rip = next_rip;
@@ -1037,7 +1039,7 @@ impl RegisterJit {
                 let bit = alu_value(state, source) % bits;
                 let value = mask_width(state.regs[op.dst], width);
                 state.rflags = (state.rflags & !1) | ((value >> bit) & 1);
-                let updated = if toggle {
+                if toggle {
                     Some(value ^ (1 << bit))
                 } else {
                     set.map(|set| {
@@ -1047,8 +1049,7 @@ impl RegisterJit {
                             value & !(1 << bit)
                         }
                     })
-                };
-                updated
+                }
             }
             RegisterOperand::BitScan { source, reverse } => {
                 let width = usize::from(op.width);
@@ -2639,7 +2640,7 @@ fn narrow_arithmetic_flags(
     };
     (previous & !0x8d5)
         | u64::from(carry)
-        | (u64::from((result as u8).count_ones() % 2 == 0) << 2)
+        | (u64::from((result as u8).count_ones().is_multiple_of(2)) << 2)
         | (u64::from((lhs ^ rhs ^ result) & 0x10 != 0) << 4)
         | (u64::from(result == 0) << 6)
         | (u64::from(result & sign != 0) << 7)
@@ -2649,7 +2650,7 @@ fn narrow_arithmetic_flags(
 fn narrow_logic_flags(width: usize, previous: u64, result: u64) -> u64 {
     let sign = 1u64 << (width * 8 - 1);
     (previous & !0x8c5)
-        | (u64::from((result as u8).count_ones() % 2 == 0) << 2)
+        | (u64::from((result as u8).count_ones().is_multiple_of(2)) << 2)
         | (u64::from(result == 0) << 6)
         | (u64::from(result & sign != 0) << 7)
 }
@@ -2766,7 +2767,7 @@ fn arithmetic_flags(
     };
     (previous & !ARITHMETIC_FLAGS)
         | bit(carry, 0)
-        | bit((result as u8).count_ones() % 2 == 0, 2)
+        | bit((result as u8).count_ones().is_multiple_of(2), 2)
         | bit((lhs ^ rhs ^ result) & 0x10 != 0, 4)
         | bit(result == 0, 6)
         | bit(result & sign != 0, 7)
@@ -2857,7 +2858,7 @@ fn shift_flags(
             };
             let mut defined = 0x0c5; // SF, ZF, PF and CF; AF and OF stay unless the count is 1.
             let mut flags = carry
-                | bit((result as u8).count_ones() % 2 == 0, 2)
+                | bit((result as u8).count_ones().is_multiple_of(2), 2)
                 | bit(result & mask == 0, 6)
                 | bit(result & sign != 0, 7);
             if count == 1 {
@@ -2956,7 +2957,7 @@ fn narrow_shift(
         ShiftOp::Shl | ShiftOp::Shr | ShiftOp::Sar => {
             let mut defined = 0x0c5;
             let mut flags = carry
-                | bit((result as u8).count_ones() % 2 == 0, 2)
+                | bit((result as u8).count_ones().is_multiple_of(2), 2)
                 | bit(result == 0, 6)
                 | bit(result & sign != 0, 7);
             if count == 1 {
@@ -3005,7 +3006,7 @@ fn logic_flags(operation: RegisterLogic, previous: u64, result: u64) -> u64 {
         1 << 63
     };
     (previous & !LOGIC_FLAGS)
-        | (u64::from((result as u8).count_ones() % 2 == 0) << 2)
+        | (u64::from((result as u8).count_ones().is_multiple_of(2)) << 2)
         | (u64::from(result == 0) << 6)
         | (u64::from(result & sign != 0) << 7)
 }
@@ -3168,7 +3169,7 @@ mod tests {
         let mut jit = RegisterJit::new().unwrap();
         let mut state = ScalarState::new(0x1_2345_0000);
         state.regs[0] = 0x9876_5432_0123_4567;
-        state.regs[1] = 0x1234_5678_abcdefab;
+        state.regs[1] = 0x1234_5678_abcd_efab;
         let initial = state.clone();
         for bytes in [
             &[0x89, 0xe0][..],         // ESP source
@@ -3234,7 +3235,7 @@ mod tests {
         let mut jit = RegisterJit::new().unwrap();
         let mut state = ScalarState::new(0x1_2345_0000);
         state.regs[0] = 0x9876_5432_0123_4567;
-        state.regs[1] = 0x1234_5678_abcdefab;
+        state.regs[1] = 0x1234_5678_abcd_efab;
         let original = state.clone();
         for bytes in [
             &[0x0f, 0xb6, 0xc4][..],   // AH
@@ -5487,7 +5488,7 @@ mod tests {
         state.regs[4] = 0x2_0000_0000;
         let outcome = jit.step_or_prepare_memory(&mut state, &[0x9d]).unwrap();
         match outcome {
-            StepOutcome::CheckedRead(mut read) => {
+            StepOutcome::CheckedRead(read) => {
                 assert_eq!(read.address(), 0x2_0000_0000);
                 assert!(matches!(
                     read.finish(&mut state, 0).unwrap(),
@@ -5503,7 +5504,7 @@ mod tests {
         state.regs[4] = 0x2_0000_0000;
         let outcome = jit.step_or_prepare_memory(&mut state, &[0x9d]).unwrap();
         match outcome {
-            StepOutcome::CheckedRead(mut read) => {
+            StepOutcome::CheckedRead(read) => {
                 assert!(matches!(
                     read.finish(&mut state, AC | ID).unwrap(),
                     ReadFollow::Done

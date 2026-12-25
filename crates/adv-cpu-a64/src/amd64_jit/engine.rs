@@ -404,6 +404,7 @@ impl Amd64BlockEngine {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn lookup_or_compile(
         &mut self,
         rip: u64,
@@ -1143,7 +1144,7 @@ mod tests {
     #[test]
     fn small_code_cache_eviction_recovers_cleanly() {
         const PAGE_BASE: u64 = 0x1_4001_0000;
-        const BLOCKS: u64 = 80;
+        const BLOCKS: u64 = 200;
         let mut mem = GuestAddressSpace::new(BLOCKS as usize);
         for i in 0..BLOCKS {
             map_rx(
@@ -1152,8 +1153,9 @@ mod tests {
                 &[0xb8, i as u8 + 1, 0, 0, 0, 0xc3],
             );
         }
-        // Very small 8 KiB cache forces repeated eviction while trampolines remain intact.
-        let mut engine = Amd64BlockEngine::with_cache_limits(8 << 10, 8 << 10, 8 << 10).unwrap();
+        // A one-page cache forces repeated eviction while trampolines remain intact.
+        let small = adv_cpu_core::virtual_memory::host_page_size().unwrap();
+        let mut engine = Amd64BlockEngine::with_cache_limits(small, small, small).unwrap();
         for round in 0..2 {
             for i in 0..BLOCKS {
                 let mut s = ScalarState::new(PAGE_BASE + i * PAGE_SIZE as u64);
@@ -1169,7 +1171,7 @@ mod tests {
         }
         assert!(
             engine.stats.code_invalidations > 0,
-            "expected cache evictions on small 8 KiB pool"
+            "expected cache evictions on the one-page pool"
         );
     }
 

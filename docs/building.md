@@ -190,6 +190,26 @@ guest pixels with addresses wider than 32 bits. The 32-bit Wine fronts
 convert those addresses and reject values outside a 4 GiB window. The AMD64
 console installs no GDI, DirectDraw, Direct3D, DirectSound, DirectShow or
 input fronts. A Wine64 session adapts those fronts onto the same store.
+The Wine64 memory DC can select and restore bitmaps of their actual extent;
+ordinary GDI pixel copies preserve source and destination offsets when clipped.
+This does not implement arbitrary raster operations or physical-window presentation.
+Solid GDI stock brushes use their actual colors for `PatBlt` and `FillRect`,
+including hollow brushes and signed clipping. Pattern brush creation and
+unsupported brush families and raster operations remain incomplete.
+Virtual window drawing contexts now have matching release and paint lifetimes.
+Destroying a window retires its contexts and software surface; this is not a
+physical window event pump or native window-procedure dispatch.
+The Wine64 Direct3D9 factory reports one virtual adapter and its current
+software desktop mode. It does not enumerate physical adapters or promise
+fullscreen display-mode switching.
+The windowed COPY swap effect composes translated regions into the virtual
+client surface, preserving pixels outside the copied area. In-bounds scaled
+copies use the shared linear GPU sampler when available; clipped scaling and
+physical host window presentation remain unsupported.
+DirectSound exposes cooperative level selection and one cached primary
+buffer per device, with priority-gated classic format descriptions. Secondary
+PCM still uses the shared mixer; direct primary playback and writes remain
+unsupported.
 
 `adv-run --wine DIST` starts an AMD64 image when `DIST` is a Wine64
 distribution. The session relocates a builtin whose preferred base is
@@ -203,6 +223,64 @@ paths. Each records its SHA-256 and does not freeze a Windows exit until those
 exact bytes have one native Windows x64 sample. This host does not run
 Hitode on Windows. These experimental probes do not establish complete
 guest initialization or game compatibility.
+The Wine64 mapped-file comparison uses retained file identities for newly
+recorded section views, not display names. Bootstrap images and private ranges
+without section provenance remain unsupported; the existing unmap service does
+not yet release guest memory.
+A null-base `MEM_RESERVE` request for read-write private data uses a separate
+bounded address range and commits backing pages on demand. Overlapping commits
+retain existing bytes and `MEM_RELEASE` frees the owned pages. Other allocation
+profiles, decommit and executable protection are not part of this data service;
+the existing committed-page quota is unchanged.
+Wine64 C: file lookup walks the configured prefix, the read-only Wine
+distribution and, for read-only reads, the executable's directory as a
+read-only game root, using case-insensitive name matching and
+directory-relative non-symlink opens. Relative names with a live file
+directory handle retain its scope; distribution and game roots remain
+read-only. Unrooted relative names still use the existing prefix
+namespace; this does not expose the host Z: drive.
+Wine64 synchronization uses named Wine server objects for mutexes, semaphores,
+ordinary non-APC timers and directory handles. Their non-alertable immediate
+and bounded relative waits consult the server; indefinite unsignaled waits,
+APCs, cross-thread scheduling and other legacy wait handles remain incomplete.
+Basic timer queries report server state and remaining time for unset timers
+and absolute deadlines. Relative deadlines require the server's monotonic
+clock basis and are not supported by this query path.
+The server-only synchronization contract can be run with a distribution that
+contains the matching `bin/wineserver`; it is deliberately ignored in the
+ordinary test suite and must be selected explicitly. Startup errors preserve
+bounded server diagnostics instead of only reporting an absent socket.
+
+```sh
+ADV_WINE64_DIST=DIST cargo test -p adv-runtime --lib live_server_mutex_semaphore_timer_contract -- --ignored
+```
+
+The single UI queue retrieves messages posted to its windows or to the
+current thread. An empty PeekMessage leaves the output untouched. A
+GetMessage with no matching message needs a blocking host event pump,
+which this front does not yet implement. Physical input delivery and
+window-procedure dispatch are not validated by this queue test. The current process
+starts DPI-unaware; a supported Wine DPI context may be set once and queried
+again. This is awareness state, not monitor scaling or a physical DPI measurement.
+
+For independent public-API startup checks without game files, build the eight
+authored x64 probes with MinGW-w64 and run them with an existing Wine64
+distribution and a built Hitode CLI:
+
+```sh
+python3 tools/wine/win64_startup.py build target/win64-startup
+python3 tools/wine/win64_startup.py run target/win64-startup --wine DIST --adv-run RUNNER
+```
+
+The probes check that both system tick counters and multimedia time advance,
+and exercise mutex, semaphore, waitable timer, and case-insensitive global
+atom behavior, suspended-thread resume, and overlapping commits of a
+non-executable reserved region without losing existing bytes. Each case runs
+in a fresh temporary data directory and prefix.
+A stalled case times out without suppressing the others. Success requires a
+Wine64 guest-exit report of 323 and host status 67. This is an authored
+behavior contract, not a frozen native Windows result. Build and run may
+be done on different hosts using the same eight files.
 
 The AMD64 interpreter executes `MOV` to or from `CS`, `DS`, `ES`, `FS`, `GS`
 and `SS`, which Wine64 `RtlCaptureContext` uses.
@@ -235,6 +313,12 @@ instruction that the interpreter also rejects still stops as
 `native_instructions` counts native register, vector, control, `CPUID` and `RDTSC` steps. Memory transfers use native
 address calculation followed by a checked guest access. Completed reads and writes appear
 separately as `checked_read_instructions` and `checked_write_instructions` when nonzero.
+Console JIT reports also include a `jit_stats` object with the runtime's existing
+counters. `optimized_blocks` counts blocks compiled or promoted at the optimized
+tier, not instructions retired there. `fallback_count` counts fallback events;
+`interpreter_instructions` is a separate instruction count. These counters describe
+that console run, not a native-only pass or a performance measurement of a game.
+Interpreter, Wine64 and rejected-start reports do not include `jit_stats`.
 The interpreter and default routing remain unchanged.
 
 `python3 tools/cpu/win64_abi_probe.py --calculation jit_index` builds the
@@ -364,11 +448,31 @@ or a substitute for the i386 distribution.
 
 On the same x86_64 Linux host,
 `tools/wine/build-win64.sh WINE_SOURCE_ARCHIVE NEW_WORK_DIR DIST [JOBS]`
-builds a Wine64 installation. `DIST` receives `lib/wine/x86_64-windows`,
-`lib/wine/x86_64-unix`, `share/wine` and `bin/wineserver`, plus
-`share/hitode/win64-dist.json` hashes. The recipe uses a fresh tree without
-the i386 media patches. The result is the distribution `--wine` and
+builds a Wine64 installation into an empty `DIST`. The recipe uses a fresh
+tree without the i386 media patches. `DIST` receives `lib/wine/x86_64-windows`,
+`lib/wine/x86_64-unix`, installed `share/wine` data when present, and the
+Linux x86_64 `bin/wineserver`. The result is the distribution `--wine` and
 `ADV_WINE64_DIST` name. It does not replace the i386 player installation.
+
+Before reporting success, the recipe checks for the AMD64 PE32+ `ntdll`,
+`kernel32`, `kernelbase` and `win32u` modules, ELF64 `ntdll.so` and
+`win32u.so`, and the executable ELF64 server. It writes the versioned
+`share/hitode/win64-dist.json` manifest with the Wine source pin, guest
+architecture, server host, and a sorted inventory of SHA-256 digests and
+byte counts for the module directories, installed Wine data, and server.
+Check a copied or unpacked local build without running any binaries:
+
+```sh
+python3 tools/wine/win64_dist.py verify DIST
+```
+
+Verification rejects missing, added, or changed files in that inventory,
+links in the covered paths, and incorrect module architecture headers. It
+checks the supplied manifest against the local bytes and source pin, not a
+signature or independent proof of build provenance. For an older local
+build without the versioned manifest, `python3 tools/wine/win64_dist.py
+create DIST` checks and records its current bytes. This is a packaging
+check, not a change to runtime admission or evidence that a game starts.
 
 Use authored fixtures and license-verified open-source inputs, not proprietary
 DLLs. The pinned Wine archive carries LGPL-2.1-or-later notices in LICENSE and

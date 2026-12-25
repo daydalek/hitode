@@ -257,6 +257,37 @@ included: `win64_imports.exe` ends with `ExitProcess` and must sit beside
 other import-bearing frozen images, with the frozen Windows exits. This
 optional check does not run in CI.
 
+## Shared SSA smoke check (x86 and AMD64 guests)
+
+The two front ends use the same SSA representation and verifier, and share
+optimization passes. They do not run identical pass schedules. In particular,
+the original 32-bit guest-address description in the IR module applies to
+the x86 path, not to all AMD64 values.
+
+Run the paired smoke check on the **same checkout and test binary**. From the
+repository root, in a POSIX shell:
+
+```sh
+mkdir -p target
+cargo test --locked -p adv-cpu-a64 --lib -- --exact \
+  translate::opt::front::tests::mxcsr_mode_test_folds_to_one_path \
+  translate::opt::front::amd64::tests::constant_folds_and_eliminates_dead_intermediate_flags \
+  > target/shared-ssa.log 2>&1 &&
+python3 tools/cpu/acceptance.py --require-shared-ssa target/shared-ssa.log
+```
+
+| Guest | Evidence in the existing fixture |
+| --- | --- |
+| x86 | The mode-dependent path folds away; only the loop condition remains. The fixture compares the optimized result with the interpreter. |
+| AMD64 | Constant arithmetic folds to 42 and the overwritten intermediate flags disappear. The front end verifies the SSA before and after the passes. |
+
+The optional gate requires an explicit passing test line for **each** named
+fixture; one mode, an ignored case, or a successful zero-test filter is not
+evidence for both. Keep the Cargo exit-status check and use the normal libtest
+output, not quiet mode. These are two distinct authored inputs, not a
+cross-mode differential test of an identical program, a native speed benchmark,
+or a Wine64 game test.
+
 # AMD64 JIT benchmarks
 
 `crates/adv-cpu/examples/amd64_bench.rs` compares four AMD64 execution paths

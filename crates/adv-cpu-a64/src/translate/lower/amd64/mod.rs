@@ -33,8 +33,6 @@ pub enum Amd64LinkKind {
 pub struct CompiledAmd64Block {
     pub words: Vec<u32>,
     pub links: Vec<Amd64LinkSite>,
-    pub entry_rip: u64,
-    pub end_rip: u64,
     pub inst_count: u32,
     pub is_self_loop: bool,
     pub optimized: bool,

@@ -137,6 +137,7 @@ fn load_sse_src(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_sse_arith(
     a: &mut Asm,
     kind: Amd64SseArithKind,
@@ -218,6 +219,7 @@ pub fn emit_sse_arith(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_sse_logic(
     a: &mut Asm,
     kind: Amd64SseLogicKind,
@@ -238,6 +240,7 @@ pub fn emit_sse_logic(
     a.emit(encode::vlogic(op, true, vd, vd, vs));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_sse_int_arith(
     a: &mut Asm,
     kind: Amd64SseIntKind,

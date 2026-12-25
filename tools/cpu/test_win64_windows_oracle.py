@@ -1,4 +1,7 @@
 """Checks for the frozen native Windows AMD64 exit oracle."""
+from contextlib import redirect_stdout
+import io
+import json
 from pathlib import Path
 import platform
 import shutil
@@ -6,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import win64_import_probe as imports
 import win64_windows_oracle as oracle
@@ -87,6 +91,17 @@ class Judgment(unittest.TestCase):
             76,
         )
         self.assertEqual(matched, [])
+
+    def test_required_jit_rejects_missing_or_inconsistent_evidence(self):
+        interp = {"backend": "interpreter", "stop_reason": "guest_exit", "guest_exit_code": 0}
+        for backend, native, total in (
+            ("interpreter", 1, 2), ("jit", 0, 2), ("jit", -1, 2), ("jit", 3, 2),
+            ("jit", True, 2), ("jit", 1, True), ("jit", "1", 2), ("jit", 1, None),
+        ):
+            report = dict(interp, backend=backend, native_instructions=native, instructions=total)
+            with self.subTest(report=report):
+                self.assertTrue(oracle.judge_pair("probe", interp, 0, report, 0, 0, require_jit=True))
+        self.assertTrue(oracle.judge_pair("probe", interp, 0, None, None, 0, require_jit=True))
 
     def test_stack_frame_compares_the_full_windows_process_exit(self):
         errors = oracle.judge_backend(
@@ -170,6 +185,46 @@ class Build(unittest.TestCase):
 
 
 class Cli(unittest.TestCase):
+    def test_require_jit_separates_exit_agreement_from_native_work(self):
+        # Exercise argument parsing, hash checks, runner invocation and table/exit judgment.
+        # This synthetic runner reports evidence; it does not execute a guest.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / "report-runner"
+            runner.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                "def arg(name): return sys.argv[sys.argv.index(name) + 1]\n"
+                "report = json.loads(pathlib.Path(arg('--exe')).read_text())\n"
+                "if arg('--backend') == 'interpreter': report['backend'] = 'interpreter'\n"
+                "pathlib.Path(arg('--report')).write_text(json.dumps(report))\n"
+                "sys.exit(report['guest_exit_code'])\n"
+            )
+            runner.chmod(0o700)
+            probe = root / "sample.json"
+            for backend, native, require, success in (
+                ("interpreter", 0, False, True), ("interpreter", 0, True, False),
+                ("jit", 0, True, False), ("jit", 1, True, True),
+            ):
+                with self.subTest(backend=backend, native=native, require=require):
+                    probe.write_text(json.dumps({
+                        "backend": backend, "native_instructions": native, "instructions": 12,
+                        "stop_reason": "guest_exit", "guest_exit_code": 7,
+                    }))
+                    fixture = oracle.Fixture(probe.name, oracle.digest(probe), 7, True, True)
+                    argv = [str(TOOL), "--fixtures", str(root), "--adv-run", str(runner)]
+                    if require:
+                        argv.append("--require-jit")
+                    out = io.StringIO()
+                    with patch.object(oracle, "FIXTURES", (fixture,)), patch.object(sys, "argv", argv), redirect_stdout(out):
+                        if success:
+                            oracle.main()
+                        else:
+                            with self.assertRaisesRegex(SystemExit, "native JIT execution not observed"):
+                                oracle.main()
+                    evidence = "native observed" if native else "no native evidence"
+                    self.assertIn(f"7 match ({evidence})", out.getvalue())
+
     def test_require_jit_without_a_runner_is_rejected(self):
         result = subprocess.run(
             [sys.executable, str(TOOL), "--require-jit"],
