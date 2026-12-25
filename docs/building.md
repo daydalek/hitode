@@ -193,6 +193,9 @@ input fronts. A Wine64 session adapts those fronts onto the same store.
 The Wine64 memory DC can select and restore bitmaps of their actual extent;
 ordinary GDI pixel copies preserve source and destination offsets when clipped.
 This does not implement arbitrary raster operations or physical-window presentation.
+The Wine64 Direct3D9 factory reports one virtual adapter and its current
+software desktop mode. It does not enumerate physical adapters or promise
+fullscreen display-mode switching.
 
 `adv-run --wine DIST` starts an AMD64 image when `DIST` is a Wine64
 distribution. The session relocates a builtin whose preferred base is
