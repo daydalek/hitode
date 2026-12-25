@@ -99,12 +99,15 @@ pub enum FrontCall {
     DsAddRef,
     DsRelease,
     DsCreateBuffer,
+    DsSetCooperativeLevel,
+    DsCompact,
     DsBufQuery,
     DsBufAddRef,
     DsBufRelease,
     DsBufCaps,
     DsBufPosition,
     DsBufFormat,
+    DsBufSetFormat,
     DsBufStatus,
     DsBufSeek,
     DsBufStop,
@@ -204,12 +207,15 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DsAddRef,
     FrontCall::DsRelease,
     FrontCall::DsCreateBuffer,
+    FrontCall::DsSetCooperativeLevel,
+    FrontCall::DsCompact,
     FrontCall::DsBufQuery,
     FrontCall::DsBufAddRef,
     FrontCall::DsBufRelease,
     FrontCall::DsBufCaps,
     FrontCall::DsBufPosition,
     FrontCall::DsBufFormat,
+    FrontCall::DsBufSetFormat,
     FrontCall::DsBufStatus,
     FrontCall::DsBufSeek,
     FrontCall::DsBufStop,
@@ -249,6 +255,8 @@ pub struct Fronts {
     posted: VecDeque<PostedMessage>,
     message_clock: Instant,
     process_dpi_context: Option<u32>,
+    sound_devices: HashMap<u64, dsound_buffer::Device>,
+    sound_primaries: HashMap<u64, dsound_buffer::Primary>,
     sound_buffers: HashMap<u64, dsound_buffer::Buffer>,
     last_graph: u64,
     presented: u64,
@@ -352,6 +360,8 @@ impl Fronts {
             posted: VecDeque::new(),
             message_clock: Instant::now(),
             process_dpi_context: None,
+            sound_devices: HashMap::new(),
+            sound_primaries: HashMap::new(),
             sound_buffers: HashMap::new(),
             last_graph: 0,
             presented: 0,
@@ -643,21 +653,19 @@ impl Fronts {
             | FrontCall::D3dAdapterModeCount
             | FrontCall::D3dEnumAdapterModes
             | FrontCall::D3dAdapterDisplayMode => self.d3d_factory_call(call, memory, args),
-            FrontCall::DsCreate => self.factory(memory, args[1], DS_VTBL),
+            FrontCall::DsCreate => self.create_sound_device(memory, args),
+            FrontCall::DsQuery
+            | FrontCall::DsAddRef
+            | FrontCall::DsRelease
+            | FrontCall::DsSetCooperativeLevel
+            | FrontCall::DsCompact => self.sound_device_call(call, memory, args),
             FrontCall::CoInitialize | FrontCall::CoUninitialize => Ok(0),
             FrontCall::CoCreateInstance => self.create_graph(memory, args),
-            FrontCall::DdQuery
-            | FrontCall::DdSurfaceQuery
-            | FrontCall::DsQuery
-            | FrontCall::GraphQuery => self.query(memory, args),
-            FrontCall::DdAddRef
-            | FrontCall::DdSurfaceAddRef
-            | FrontCall::DsAddRef
-            | FrontCall::GraphAddRef => Ok(2),
-            FrontCall::DdRelease
-            | FrontCall::DdSurfaceRelease
-            | FrontCall::DsRelease
-            | FrontCall::GraphRelease => Ok(1),
+            FrontCall::DdQuery | FrontCall::DdSurfaceQuery | FrontCall::GraphQuery => {
+                self.query(memory, args)
+            }
+            FrontCall::DdAddRef | FrontCall::DdSurfaceAddRef | FrontCall::GraphAddRef => Ok(2),
+            FrontCall::DdRelease | FrontCall::DdSurfaceRelease | FrontCall::GraphRelease => Ok(1),
             FrontCall::DdSetCooperative => Ok(0),
             FrontCall::DdCreateSurface => self.dd_create_surface(memory, args),
             FrontCall::DdLock => self.dd_lock(memory, args),
@@ -732,6 +740,7 @@ impl Fronts {
             | FrontCall::DsBufCaps
             | FrontCall::DsBufPosition
             | FrontCall::DsBufFormat
+            | FrontCall::DsBufSetFormat
             | FrontCall::DsBufStatus
             | FrontCall::DsBufSeek
             | FrontCall::DsBufStop
@@ -1812,6 +1821,14 @@ const DS_VTBL: &[FrontCall] = &[
     FrontCall::DsAddRef,
     FrontCall::DsRelease,
     FrontCall::DsCreateBuffer,
+    FrontCall::NotImplemented, // GetCaps
+    FrontCall::NotImplemented, // DuplicateSoundBuffer
+    FrontCall::DsSetCooperativeLevel,
+    FrontCall::DsCompact,
+    FrontCall::NotImplemented, // GetSpeakerConfig
+    FrontCall::NotImplemented, // SetSpeakerConfig
+    FrontCall::NotImplemented, // Initialize
+    FrontCall::NotImplemented, // VerifyCertification (8)
 ];
 const DSBUF_VTBL: &[FrontCall] = &[
     FrontCall::DsBufQuery,
@@ -1828,7 +1845,7 @@ const DSBUF_VTBL: &[FrontCall] = &[
     FrontCall::DsBufLock,
     FrontCall::DsBufPlay,
     FrontCall::DsBufSeek,
-    FrontCall::NotImplemented,
+    FrontCall::DsBufSetFormat,
     FrontCall::DsBufVolume,
     FrontCall::DsBufPan,
     FrontCall::DsBufFrequency,
@@ -2806,7 +2823,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            f.dispatch(DS_VTBL[3], &mut m, &args(&[0, desc, out, 0]))
+            f.dispatch(FrontCall::DsCreate, &mut m, &args(&[0, out, 0]))
+                .unwrap(),
+            0
+        );
+        let sound = read_u64(&m, out).unwrap();
+        assert_eq!(
+            f.dispatch(DS_VTBL[3], &mut m, &args(&[sound, desc, out, 0]))
                 .unwrap(),
             0
         );

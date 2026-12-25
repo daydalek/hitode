@@ -37,6 +37,22 @@ pub fn mixable_sample(float: bool, bits: u16) -> bool {
     }
 }
 
+/// The structural WAVEFORMATEX checks used by primary and secondary buffers.
+/// A primary may preserve a nonstandard average-byte rate as described metadata.
+pub fn consistent_wave_header(b: &[u8]) -> bool {
+    if b.len() < 16 {
+        return false;
+    }
+    let half = |at: usize| u32::from(u16::from_le_bytes([b[at], b[at + 1]]));
+    let (channels, align, bits) = (half(2), half(12), half(14));
+    bits >= 8
+        && bits % 8 == 0
+        && channels != 0
+        && b[4..8] != [0; 4]
+        && b[8..12] != [0; 4]
+        && align == channels * bits / 8
+}
+
 impl Format {
     pub fn align(self) -> u32 {
         u32::from(self.channels) * u32::from(self.bits) / 8

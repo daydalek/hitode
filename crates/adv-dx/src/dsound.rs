@@ -208,19 +208,6 @@ fn described(cpu: &dyn Guest, pointer: u32) -> Result<Vec<u8>, CallError> {
     Ok(b)
 }
 
-/// Whether the WAVEFORMATEX header in `b` is self-consistent, as both
-/// buffer creation and primary SetFormat require.
-fn consistent(b: &[u8]) -> bool {
-    let half = |at: usize| u32::from(u16::from_le_bytes([b[at], b[at + 1]]));
-    let (channels, align, bits) = (half(2), half(12), half(14));
-    bits >= 8
-        && bits % 8 == 0
-        && channels != 0
-        && b[4..8] != [0; 4]
-        && b[8..12] != [0; 4]
-        && align == channels * bits / 8
-}
-
 /// Check a secondary buffer's format as Windows does: an inconsistent
 /// description is invalid, and only a consistent one Windows cannot mix is a
 /// bad format.
@@ -237,7 +224,7 @@ fn secondary_format(cpu: &dyn Guest, pointer: u32) -> Result<Result<Format, u32>
     if !matches!(tag, 1 | 3 | 0xfffe) {
         return Ok(Err(UNSUPPORTED));
     }
-    if !consistent(&b) || (channels > 2 && tag != 0xfffe) {
+    if !format::consistent_wave_header(&b) || (channels > 2 && tag != 0xfffe) {
         return Ok(Err(INVALID));
     }
     if tag == 0xfffe {
@@ -2065,7 +2052,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 && bytes.len() >= 20
                 && u16::from_le_bytes([bytes[18], bytes[19]])
                     > u16::from_le_bytes([bytes[14], bytes[15]]);
-            if !consistent(&bytes) || overwide {
+            if !format::consistent_wave_header(&bytes) || overwide {
                 return Ok(INVALID);
             }
             if channels > 2 && !extensible {

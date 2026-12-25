@@ -200,6 +200,10 @@ The windowed COPY swap effect composes translated regions into the virtual
 client surface, preserving pixels outside the copied area. In-bounds scaled
 copies use the shared linear GPU sampler when available; clipped scaling and
 physical host window presentation remain unsupported.
+DirectSound exposes cooperative level selection and one cached primary
+buffer per device, with priority-gated classic format descriptions. Secondary
+PCM still uses the shared mixer; direct primary playback and writes remain
+unsupported.
 
 `adv-run --wine DIST` starts an AMD64 image when `DIST` is a Wine64
 distribution. The session relocates a builtin whose preferred base is

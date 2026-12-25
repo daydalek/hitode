@@ -3,7 +3,7 @@
 //! retained by the audio callback.
 use super::*;
 use adv_device::{RingState, ring::RingConfig};
-use adv_dx::dsound::format::{Format, mixable_sample};
+use adv_dx::dsound::format::{Format, consistent_wave_header, mixable_sample};
 use adv_sync::shared::SharedReadView;
 use std::sync::{
     Arc,
@@ -14,6 +14,26 @@ const INVALID: u64 = 0x8007_0057;
 const UNSUPPORTED: u64 = 0x8000_4001;
 const CONTROL_UNAVAILABLE: u64 = 0x8878_001e;
 const NOMEM: u64 = 0x8007_000e;
+const INVALID_CALL: u64 = 0x8878_0032;
+const PRIORITY_NEEDED: u64 = 0x8878_0046;
+const ALLOCATED: u64 = 0x8878_000a;
+const NORMAL: u32 = 1;
+
+pub(super) struct Device {
+    refs: u32,
+    level: u32,
+    primary: Option<u64>,
+}
+
+/// An ordinary primary controls the format description of the mixer. It has
+/// no guest-backed PCM ring; direct primary writes are a separate mode.
+pub(super) struct Primary {
+    refs: u32,
+    owner: Option<u64>,
+    level: u32,
+    flags: u32,
+    described: Vec<u8>,
+}
 
 struct Samples(Box<[AtomicU8]>);
 impl SharedReadView for Samples {
@@ -62,6 +82,21 @@ impl Buffer {
 fn put32(m: &mut GuestAddressSpace, p: u64, x: u32) -> Result<(), String> {
     m.write(p, &x.to_le_bytes()).map_err(|e| format!("{e:?}"))
 }
+fn write_wave_format(m: &mut GuestAddressSpace, a: &[u64; 8], bytes: &[u8]) -> Result<u64, String> {
+    if a[1] == 0 && a[3] == 0 {
+        return Ok(INVALID);
+    }
+    if a[3] != 0 {
+        put32(m, a[3], bytes.len() as u32)?;
+    }
+    if a[1] != 0 {
+        if (a[2] as u32) < bytes.len() as u32 {
+            return Ok(INVALID);
+        }
+        m.write(a[1], bytes).map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(0)
+}
 fn gain(value: i32) -> f32 {
     if value <= -10000 {
         0.
@@ -71,6 +106,236 @@ fn gain(value: i32) -> f32 {
 }
 
 impl Fronts {
+    pub(super) fn create_sound_device(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        if a[1] == 0 || a[2] != 0 {
+            return Ok(INVALID);
+        }
+        write_u64(m, a[1], 0)?;
+        let obj = self.create_object(m, 0xd500, DS_VTBL)?;
+        write_u64(m, a[1], obj)?;
+        self.sound_devices.insert(
+            obj,
+            Device {
+                refs: 1,
+                level: NORMAL,
+                primary: None,
+            },
+        );
+        Ok(0)
+    }
+
+    pub(super) fn sound_device_call(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        use FrontCall::*;
+        let Some(device) = self.sound_devices.get_mut(&a[0]) else {
+            return Ok(INVALID);
+        };
+        match call {
+            DsQuery => {
+                if a[1] == 0 || a[2] == 0 {
+                    return Ok(0x8000_4003);
+                }
+                let mut iid = [0; 16];
+                m.read(a[1], &mut iid).map_err(|e| format!("{e:?}"))?;
+                let ok = matches!(
+                    iid,
+                    [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]
+                        | [
+                            0x83, 0xfa, 0x9a, 0x27, 0x81, 0x49, 0xce, 0x11, 0xa5, 0x21, 0, 0x20,
+                            0xaf, 0x0b, 0xe5, 0x60
+                        ]
+                        | [
+                            0x93, 0x7e, 0x0a, 0xc5, 0x95, 0xf3, 0x34, 0x48, 0x9e, 0xf6, 0x7f, 0xa9,
+                            0x9d, 0xe5, 0x09, 0x66
+                        ]
+                );
+                write_u64(m, a[2], if ok { a[0] } else { 0 })?;
+                if !ok {
+                    return Ok(0x8000_4002);
+                }
+                device.refs = device.refs.saturating_add(1);
+                Ok(0)
+            }
+            DsAddRef => {
+                device.refs = device.refs.saturating_add(1);
+                Ok(u64::from(device.refs))
+            }
+            DsRelease => {
+                device.refs -= 1;
+                let refs = device.refs;
+                if refs == 0 {
+                    if let Some(primary) = device.primary {
+                        let p = self.sound_primaries.get_mut(&primary).unwrap();
+                        p.owner = None;
+                        if p.refs == 0 {
+                            self.sound_primaries.remove(&primary);
+                        }
+                    }
+                    self.sound_devices.remove(&a[0]);
+                }
+                Ok(u64::from(refs))
+            }
+            DsSetCooperativeLevel => {
+                let level = a[2] as u32;
+                if level == 4 {
+                    return Ok(UNSUPPORTED);
+                } // write-primary needs an actual primary sample ring
+                if !(1..=3).contains(&level) {
+                    return Ok(INVALID);
+                }
+                device.level = level;
+                if let Some(primary) = device.primary {
+                    self.sound_primaries.get_mut(&primary).unwrap().level = level;
+                }
+                Ok(0)
+            }
+            DsCompact => Ok(if device.level == NORMAL {
+                PRIORITY_NEEDED
+            } else {
+                0
+            }),
+            _ => unreachable!(),
+        }
+    }
+
+    fn create_primary(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        owner: u64,
+        out: u64,
+        flags: u32,
+        len: u32,
+        fmt: u64,
+    ) -> Result<u64, String> {
+        if len != 0 || fmt != 0 {
+            return Ok(INVALID);
+        }
+        if flags & !(1 | 4 | 8) != 0 {
+            return Ok(UNSUPPORTED);
+        }
+        let Some(device) = self.sound_devices.get(&owner) else {
+            return Ok(INVALID);
+        };
+        if let Some(obj) = device.primary {
+            write_u64(m, out, obj)?;
+            let p = self.sound_primaries.get_mut(&obj).unwrap();
+            p.refs = p.refs.saturating_add(1);
+            return Ok(0);
+        }
+        let level = device.level;
+        let obj = self.create_object(m, 0xd5b0, DSBUF_VTBL)?;
+        write_u64(m, out, obj)?;
+        self.sound_primaries.insert(
+            obj,
+            Primary {
+                refs: 1,
+                owner: Some(owner),
+                level,
+                flags: flags & !4,
+                described: Format::default().bytes(),
+            },
+        );
+        self.sound_devices.get_mut(&owner).unwrap().primary = Some(obj);
+        Ok(0)
+    }
+
+    fn primary_call(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        use FrontCall::*;
+        let b = self.sound_primaries.get_mut(&a[0]).unwrap();
+        match call {
+            DsBufQuery => {
+                if a[1] == 0 || a[2] == 0 {
+                    return Ok(0x8000_4003);
+                }
+                let mut iid = [0; 16];
+                m.read(a[1], &mut iid).map_err(|e| format!("{e:?}"))?;
+                let ok = matches!(
+                    iid,
+                    [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]
+                        | [
+                            0x85, 0xfa, 0x9a, 0x27, 0x81, 0x49, 0xce, 0x11, 0xa5, 0x21, 0, 0x20,
+                            0xaf, 0x0b, 0xe5, 0x60
+                        ]
+                );
+                write_u64(m, a[2], if ok { a[0] } else { 0 })?;
+                if !ok {
+                    return Ok(0x8000_4002);
+                }
+                b.refs = b.refs.saturating_add(1);
+                Ok(0)
+            }
+            DsBufAddRef => {
+                b.refs = b.refs.saturating_add(1);
+                Ok(u64::from(b.refs))
+            }
+            DsBufRelease => {
+                b.refs = b.refs.saturating_sub(1);
+                let refs = b.refs;
+                if refs == 0 && b.owner.is_none() {
+                    self.sound_primaries.remove(&a[0]);
+                }
+                Ok(u64::from(refs))
+            }
+            DsBufCaps => {
+                if a[1] == 0 || read_i32(m, a[1])? != 20 {
+                    return Ok(INVALID);
+                }
+                for (i, x) in [20, b.flags | 8, 0, 0, 0].into_iter().enumerate() {
+                    put32(m, a[1] + i as u64 * 4, x)?;
+                }
+                Ok(0)
+            }
+            DsBufFormat => write_wave_format(m, a, &b.described),
+            DsBufSetFormat => {
+                if b.level == NORMAL {
+                    return Ok(PRIORITY_NEEDED);
+                }
+                if a[1] == 0 {
+                    return Ok(INVALID);
+                }
+                let mut raw = [0; 18];
+                m.read(a[1], &mut raw).map_err(|e| format!("{e:?}"))?;
+                let word = |i| u16::from_le_bytes([raw[i], raw[i + 1]]);
+                if !consistent_wave_header(&raw) {
+                    return Ok(INVALID);
+                }
+                if !matches!(word(0), 1 | 3) || !mixable_sample(word(0) == 3, word(14)) {
+                    return Ok(UNSUPPORTED);
+                }
+                if word(2) > 2 {
+                    return Ok(ALLOCATED);
+                }
+                raw[16..].fill(0);
+                b.described = raw.to_vec();
+                Ok(0)
+            }
+            DsBufGetVolume | DsBufGetPan | DsBufGetFrequency | DsBufVolume | DsBufPan
+            | DsBufFrequency => Ok(CONTROL_UNAVAILABLE),
+            DsBufStatus => {
+                if a[1] == 0 {
+                    return Ok(INVALID);
+                }
+                put32(m, a[1], 0)?;
+                Ok(0)
+            }
+            DsBufLock | DsBufUnlock | DsBufSeek => Ok(INVALID_CALL),
+            _ => Ok(UNSUPPORTED), // direct primary playback and write access are not modeled
+        }
+    }
+
     pub(super) fn create_sound_buffer(
         &mut self,
         m: &mut GuestAddressSpace,
@@ -80,7 +345,7 @@ impl Fronts {
             return Ok(INVALID);
         }
         write_u64(m, a[2], 0)?;
-        if a[1] == 0 || a[3] != 0 {
+        if a[1] == 0 || a[3] != 0 || !self.sound_devices.contains_key(&a[0]) {
             return Ok(INVALID);
         }
         let mut d = [0; 24];
@@ -88,13 +353,19 @@ impl Fronts {
         let dw = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
         let flags = dw(4);
         let len = dw(8);
-        if !matches!(dw(0), 24 | 40) || dw(12) != 0 || !(1..=0x0fff_ffff).contains(&len) {
+        if !matches!(dw(0), 24 | 40) || dw(12) != 0 {
+            return Ok(INVALID);
+        }
+        let fmt = u64::from_le_bytes(d[16..24].try_into().unwrap());
+        if flags & 1 != 0 {
+            return self.create_primary(m, a[0], a[2], flags, len, fmt);
+        }
+        if !(1..=0x0fff_ffff).contains(&len) {
             return Ok(INVALID);
         }
         if flags & !(2 | 8 | 0xe0 | 0x10000) != 0 {
             return Ok(UNSUPPORTED);
         }
-        let fmt = u64::from_le_bytes(d[16..24].try_into().unwrap());
         if fmt == 0 {
             return Ok(INVALID);
         }
@@ -194,6 +465,9 @@ impl Fronts {
     ) -> Result<u64, String> {
         use FrontCall::*;
         let id = a[0];
+        if self.sound_primaries.contains_key(&id) {
+            return self.primary_call(call, m, a);
+        }
         let Some(b) = self.sound_buffers.get_mut(&id) else {
             return Ok(INVALID);
         };
@@ -392,22 +666,8 @@ impl Fronts {
                 }
                 Ok(0)
             }
-            DsBufFormat => {
-                if a[1] == 0 && a[3] == 0 {
-                    return Ok(INVALID);
-                }
-                let f = b.format.bytes();
-                if a[3] != 0 {
-                    put32(m, a[3], f.len() as u32)?;
-                }
-                if a[1] != 0 {
-                    if (a[2] as u32) < f.len() as u32 {
-                        return Ok(INVALID);
-                    }
-                    m.write(a[1], &f).map_err(|e| format!("{e:?}"))?;
-                }
-                Ok(0)
-            }
+            DsBufFormat => write_wave_format(m, a, &b.format.bytes()),
+            DsBufSetFormat => Ok(INVALID_CALL),
             DsBufGetFrequency | DsBufGetPan | DsBufGetVolume | DsBufFrequency | DsBufPan
             | DsBufVolume => {
                 let cap = match call {
@@ -474,6 +734,105 @@ mod tests {
     use super::*;
     use adv_cpu::amd64::Permissions;
 
+    // spec: DEV-AUDIO-10 DEV-AUDIO-9
+    #[test]
+    fn primary_format_requires_cooperative_priority_and_survives_zero_references() {
+        let mut m = GuestAddressSpace::new(8192);
+        let thunks = FRONT_CALLS
+            .iter()
+            .enumerate()
+            .map(|(i, call)| (*call, 0x1000 + 8 * i as u64))
+            .collect();
+        let mut f = Fronts::new(&mut m, 0x1_0000_0000, 1 << 20, thunks).unwrap();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            adv_cpu::amd64::Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        f.audio_out = AudioControl::new(false);
+        let (desc, fmt, out, got, size) = (0x2100, 0x2140, 0x2180, 0x21a0, 0x21d0);
+        let args = |values: &[u64]| {
+            let mut a = [0; 8];
+            a[..values.len()].copy_from_slice(values);
+            a
+        };
+        assert_eq!(
+            f.dispatch(FrontCall::DsCreate, &mut m, &args(&[0, out, 0]))
+                .unwrap(),
+            0
+        );
+        let dev = read_u64(&m, out).unwrap();
+        for (i, v) in [40u32, 5, 0, 0].into_iter().enumerate() {
+            put32(&mut m, desc + 4 * i as u64, v).unwrap();
+        }
+        write_u64(&mut m, desc + 16, 0).unwrap();
+        let create = args(&[dev, desc, out, 0]);
+        assert_eq!(f.dispatch(DS_VTBL[3], &mut m, &create).unwrap(), 0);
+        let primary = read_u64(&m, out).unwrap();
+        assert_ne!(primary, 0);
+        assert_eq!(f.dispatch(DS_VTBL[3], &mut m, &create).unwrap(), 0);
+        assert_eq!(read_u64(&m, out).unwrap(), primary);
+        assert!(f.sound_buffers.is_empty()); // no fictitious guest PCM ring for the primary
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[2], &mut m, &args(&[primary]))
+                .unwrap(),
+            1
+        );
+        let mut wave = Format::default().bytes();
+        wave[8..12].copy_from_slice(&(44100u32 * 4 + 1).to_le_bytes());
+        m.write(fmt, &wave).unwrap();
+        let set = args(&[primary, fmt]);
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[14], &mut m, &set).unwrap(),
+            PRIORITY_NEEDED
+        );
+        assert_eq!(
+            f.dispatch(DS_VTBL[7], &mut m, &args(&[dev])).unwrap(),
+            PRIORITY_NEEDED
+        );
+        assert_eq!(
+            f.dispatch(DS_VTBL[6], &mut m, &args(&[dev, 0, 2])).unwrap(),
+            0
+        );
+        assert_eq!(f.dispatch(DS_VTBL[7], &mut m, &args(&[dev])).unwrap(), 0);
+        assert_eq!(f.dispatch(DSBUF_VTBL[14], &mut m, &set).unwrap(), 0);
+        let get = args(&[primary, got, 18, size]);
+        assert_eq!(f.dispatch(DSBUF_VTBL[5], &mut m, &get).unwrap(), 0);
+        let mut observed = [0; 18];
+        m.read(got, &mut observed).unwrap();
+        assert_eq!(observed.as_slice(), wave.as_slice());
+        assert_eq!(read_i32(&m, size).unwrap(), 18);
+        m.write(fmt + 12, &3u16.to_le_bytes()).unwrap();
+        assert_eq!(f.dispatch(DSBUF_VTBL[14], &mut m, &set).unwrap(), INVALID);
+        assert_eq!(
+            f.dispatch(DS_VTBL[6], &mut m, &args(&[dev, 0, 4])).unwrap(),
+            UNSUPPORTED
+        );
+        assert_eq!(f.dispatch(DSBUF_VTBL[5], &mut m, &get).unwrap(), 0);
+        m.read(got, &mut observed).unwrap();
+        assert_eq!(observed.as_slice(), wave.as_slice());
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[2], &mut m, &args(&[primary]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(f.dispatch(DS_VTBL[3], &mut m, &create).unwrap(), 0);
+        assert_eq!(read_u64(&m, out).unwrap(), primary);
+        assert_eq!(f.dispatch(DS_VTBL[2], &mut m, &args(&[dev])).unwrap(), 0);
+        assert_eq!(f.dispatch(DSBUF_VTBL[5], &mut m, &get).unwrap(), 0);
+        assert_eq!(
+            f.dispatch(DSBUF_VTBL[2], &mut m, &args(&[primary]))
+                .unwrap(),
+            0
+        );
+        assert!(!f.sound_primaries.contains_key(&primary));
+    }
+
     // spec: DEV-AUDIO-13
     #[test]
     fn wide_classic_formats_round_trip_and_mix_their_numeric_samples() {
@@ -522,7 +881,13 @@ mod tests {
             wave[14..16].copy_from_slice(&bits.to_le_bytes());
             m.write(fmt, &wave).unwrap();
             assert_eq!(
-                f.dispatch(DS_VTBL[3], &mut m, &[0, desc, out, 0, 0, 0, 0, 0])
+                f.dispatch(FrontCall::DsCreate, &mut m, &[0, out, 0, 0, 0, 0, 0, 0])
+                    .unwrap(),
+                0
+            );
+            let sound = read_u64(&m, out).unwrap();
+            assert_eq!(
+                f.dispatch(DS_VTBL[3], &mut m, &[sound, desc, out, 0, 0, 0, 0, 0])
                     .unwrap(),
                 0
             );
