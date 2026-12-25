@@ -226,6 +226,10 @@ bounded address range and commits backing pages on demand. Overlapping commits
 retain existing bytes and `MEM_RELEASE` frees the owned pages. Other allocation
 profiles, decommit and executable protection are not part of this data service;
 the existing committed-page quota is unchanged.
+Wine64 synchronization uses named Wine server objects for mutexes, semaphores,
+ordinary non-APC timers and directory handles. Their non-alertable immediate
+and bounded relative waits consult the server; indefinite unsignaled waits,
+APCs, cross-thread scheduling and other legacy wait handles remain incomplete.
 
 The single UI queue retrieves messages posted to its windows or to the
 current thread. An empty PeekMessage leaves the output untouched. A

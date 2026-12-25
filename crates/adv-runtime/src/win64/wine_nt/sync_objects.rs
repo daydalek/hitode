@@ -1,0 +1,596 @@
+//! Ordinary Wine server synchronization objects for the current Wine64 client.
+//! The server owns object names, counting, mutex ownership and timer state.
+//! The current single-thread session supports bounded non-alertable waits;
+//! asynchronous APCs and cooperative guest-thread scheduling are separate.
+use super::{Nt, STATUS_NOT_IMPLEMENTED, read_u32, read_u64, write_u32, write_u64};
+use crate::win64::wine_server::Client;
+use adv_cpu::amd64::{Access, GuestAddressSpace};
+use adv_nt::{object::Attributes, protocol::*, status};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: u32 = 0x102;
+const MAX_POLL: Duration = Duration::from_secs(2);
+const SELECT_WAIT: u32 = 1;
+const SELECT_WAIT_ALL: u32 = 2;
+const SELECT_INTERRUPTIBLE: i32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Directory,
+    Mutex,
+    Semaphore,
+    Timer,
+}
+
+#[derive(Clone, Copy)]
+struct Object {
+    raw: u32,
+    kind: Kind,
+}
+
+pub(super) struct Objects {
+    entries: HashMap<u64, Object>,
+    next: u64,
+}
+impl Default for Objects {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next: 0x7000_0000,
+        }
+    }
+}
+impl Objects {
+    pub(super) fn raw(&self, handle: u64) -> Option<u32> {
+        self.entries.get(&handle).map(|o| o.raw)
+    }
+    pub(super) fn remove(&mut self, handle: u64) {
+        self.entries.remove(&handle);
+    }
+    fn remember(&mut self, raw: u32, kind: Kind) -> Option<u64> {
+        if raw == 0 || self.next >= 0x8000_0000 {
+            return None;
+        }
+        let handle = self.next;
+        self.next += 4;
+        self.entries.insert(handle, Object { raw, kind });
+        Some(handle)
+    }
+    fn expect(&self, handle: u64, kind: Kind) -> Result<u32, u32> {
+        self.entries
+            .get(&handle)
+            .filter(|o| o.kind == kind)
+            .map(|o| o.raw)
+            .ok_or(status::INVALID_HANDLE)
+    }
+    fn attributes(
+        &self,
+        m: &GuestAddressSpace,
+        address: u64,
+        optional: bool,
+    ) -> Result<Attributes, u32> {
+        if address == 0 {
+            return if optional {
+                Ok(Attributes {
+                    root: 0,
+                    attributes: 0,
+                    name: None,
+                    security: vec![],
+                })
+            } else {
+                Err(status::INVALID_PARAMETER)
+            };
+        }
+        m.check(address, 48, Access::Read)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let dword = |at| read_u32(m, address + at).map_err(|_| status::ACCESS_VIOLATION);
+        let pointer = |at| read_u64(m, address + at).map_err(|_| status::ACCESS_VIOLATION);
+        if dword(0)? != 48 {
+            return Err(status::INVALID_PARAMETER);
+        }
+        // Do not silently discard caller-supplied security or QoS descriptors.
+        if pointer(32)? != 0 || pointer(40)? != 0 {
+            return Err(STATUS_NOT_IMPLEMENTED);
+        }
+        let root = match pointer(8)? {
+            0 => 0,
+            root => self.expect(root, Kind::Directory)?,
+        };
+        let name = pointer(16)?;
+        let name = if name == 0 {
+            None
+        } else {
+            m.check(name, 16, Access::Read)
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+            let mut head = [0; 16];
+            m.read(name, &mut head)
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+            let len = u16::from_le_bytes(head[..2].try_into().unwrap()) as usize;
+            let max = u16::from_le_bytes(head[2..4].try_into().unwrap()) as usize;
+            let buffer = u64::from_le_bytes(head[8..16].try_into().unwrap());
+            if len > max || !len.is_multiple_of(2) || (len != 0 && (buffer == 0 || buffer & 1 != 0))
+            {
+                return Err(status::INVALID_PARAMETER);
+            }
+            let mut bytes = vec![0; len];
+            if len != 0 {
+                m.read(buffer, &mut bytes)
+                    .map_err(|_| status::ACCESS_VIOLATION)?;
+            }
+            Some(
+                bytes
+                    .chunks_exact(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .collect(),
+            )
+        };
+        if (!optional || root != 0) && name.as_ref().is_none_or(Vec::is_empty) {
+            return Err(status::OBJECT_NAME_INVALID);
+        }
+        Ok(Attributes {
+            root,
+            attributes: dword(24)?,
+            name,
+            security: vec![],
+        })
+    }
+}
+
+fn success(code: u32) -> bool {
+    code & 0x8000_0000 == 0
+}
+fn output(m: &GuestAddressSpace, p: u64, n: usize, required: bool) -> bool {
+    if p == 0 {
+        return !required;
+    }
+    m.check(p, n, Access::Write).is_ok()
+}
+fn io_error(e: std::io::Error) -> String {
+    format!("Wine synchronization service: {e}")
+}
+
+impl Nt {
+    fn publish_sync(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        client: &mut Client,
+        out: u64,
+        code: u32,
+        raw: u32,
+        kind: Kind,
+    ) -> Result<u32, String> {
+        if !success(code) {
+            return Ok(code);
+        }
+        if raw == 0 {
+            return Ok(status::INVALID_HANDLE);
+        }
+        let Some(local) = self.sync_objects.remember(raw, kind) else {
+            client.close_handle(raw).map_err(io_error)?;
+            return Ok(status::NO_MEMORY);
+        };
+        if let Err(error) = write_u64(m, out, local) {
+            self.sync_objects.remove(local);
+            client.close_handle(raw).map_err(io_error)?;
+            return Err(error);
+        }
+        Ok(code)
+    }
+
+    pub(super) fn sync_call(
+        &mut self,
+        name: &str,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        let Some(client) = client else {
+            return Ok(STATUS_NOT_IMPLEMENTED);
+        };
+        if matches!(
+            name,
+            "NtCreateMutant"
+                | "NtOpenMutant"
+                | "NtCreateSemaphore"
+                | "NtOpenSemaphore"
+                | "NtCreateTimer"
+                | "NtOpenTimer"
+                | "NtOpenDirectoryObject"
+        ) {
+            if !output(m, a[0], 8, true) {
+                return Ok(status::ACCESS_VIOLATION);
+            }
+            write_u64(m, a[0], 0)?;
+            let create = name.starts_with("NtCreate");
+            let attributes = match self.sync_objects.attributes(m, a[2], create) {
+                Ok(v) => v,
+                Err(code) => return Ok(code),
+            };
+            let data = if create {
+                if a[2] == 0 { vec![] } else { attributes.wire() }
+            } else {
+                attributes.name_bytes()
+            };
+            let access = a[1] as u32;
+            macro_rules! open {
+                ($request:expr,$kind:expr) => {{
+                    let mut request = $request;
+                    let reply = client
+                        .call(&mut request, &[&data], &mut [])
+                        .map_err(io_error)?;
+                    self.publish_sync(m, client, a[0], reply.header.error, reply.handle, $kind)
+                }};
+            }
+            return match name {
+                "NtCreateMutant" => open!(
+                    CreateMutexRequest {
+                        access,
+                        owned: i32::from(a[3] as u8 != 0),
+                        ..Default::default()
+                    },
+                    Kind::Mutex
+                ),
+                "NtOpenMutant" => open!(
+                    OpenMutexRequest {
+                        access,
+                        attributes: attributes.attributes,
+                        rootdir: attributes.root,
+                        ..Default::default()
+                    },
+                    Kind::Mutex
+                ),
+                "NtCreateSemaphore" => {
+                    let (initial, max) = (a[3] as i32, a[4] as i32);
+                    if initial < 0 || max <= 0 || initial > max {
+                        return Ok(status::INVALID_PARAMETER);
+                    }
+                    open!(
+                        CreateSemaphoreRequest {
+                            access,
+                            initial: initial as u32,
+                            max: max as u32,
+                            ..Default::default()
+                        },
+                        Kind::Semaphore
+                    )
+                }
+                "NtOpenSemaphore" => open!(
+                    OpenSemaphoreRequest {
+                        access,
+                        attributes: attributes.attributes,
+                        rootdir: attributes.root,
+                        ..Default::default()
+                    },
+                    Kind::Semaphore
+                ),
+                "NtCreateTimer" => {
+                    if a[3] > 1 {
+                        return Ok(status::INVALID_PARAMETER);
+                    }
+                    open!(
+                        CreateTimerRequest {
+                            access,
+                            manual: i32::from(a[3] == 0),
+                            ..Default::default()
+                        },
+                        Kind::Timer
+                    )
+                }
+                "NtOpenTimer" => open!(
+                    OpenTimerRequest {
+                        access,
+                        attributes: attributes.attributes,
+                        rootdir: attributes.root,
+                        ..Default::default()
+                    },
+                    Kind::Timer
+                ),
+                "NtOpenDirectoryObject" => open!(
+                    OpenDirectoryRequest {
+                        access,
+                        attributes: attributes.attributes,
+                        rootdir: attributes.root,
+                        ..Default::default()
+                    },
+                    Kind::Directory
+                ),
+                _ => unreachable!(),
+            };
+        }
+        let kind = match name {
+            "NtReleaseMutant" => Kind::Mutex,
+            "NtReleaseSemaphore" => Kind::Semaphore,
+            "NtSetTimer" | "NtCancelTimer" => Kind::Timer,
+            _ => return Ok(STATUS_NOT_IMPLEMENTED),
+        };
+        let handle = match self.sync_objects.expect(a[0], kind) {
+            Ok(raw) => raw,
+            Err(code) => return Ok(code),
+        };
+        match name {
+            "NtReleaseMutant" => {
+                if !output(m, a[1], 4, false) {
+                    return Ok(status::ACCESS_VIOLATION);
+                }
+                let mut request = ReleaseMutexRequest {
+                    handle,
+                    ..Default::default()
+                };
+                let reply = client.call(&mut request, &[], &mut []).map_err(io_error)?;
+                if success(reply.header.error) && a[1] != 0 {
+                    write_u32(m, a[1], 1u32.wrapping_sub(reply.prev_count))?;
+                }
+                Ok(reply.header.error)
+            }
+            "NtReleaseSemaphore" => {
+                if !output(m, a[2], 4, false) {
+                    return Ok(status::ACCESS_VIOLATION);
+                }
+                let count = a[1] as i32;
+                if count <= 0 {
+                    return Ok(status::INVALID_PARAMETER);
+                }
+                let mut request = ReleaseSemaphoreRequest {
+                    handle,
+                    count: count as u32,
+                    ..Default::default()
+                };
+                let reply = client.call(&mut request, &[], &mut []).map_err(io_error)?;
+                if success(reply.header.error) && a[2] != 0 {
+                    write_u32(m, a[2], reply.prev_count)?;
+                }
+                Ok(reply.header.error)
+            }
+            "NtSetTimer" => {
+                if a[2] != 0 || a[3] != 0 || a[4] as u8 != 0 {
+                    return Ok(STATUS_NOT_IMPLEMENTED);
+                }
+                if !output(m, a[6], 1, false) || m.check(a[1], 8, Access::Read).is_err() {
+                    return Ok(status::ACCESS_VIOLATION);
+                }
+                let period = a[5] as i32;
+                if period < 0 {
+                    return Ok(status::INVALID_PARAMETER);
+                }
+                let expire = read_u64(m, a[1])? as i64;
+                let mut request = SetTimerRequest {
+                    handle,
+                    expire,
+                    period,
+                    ..Default::default()
+                };
+                let reply = client.call(&mut request, &[], &mut []).map_err(io_error)?;
+                if success(reply.header.error) && a[6] != 0 {
+                    m.write(a[6], &[u8::from(reply.signaled != 0)])
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                Ok(reply.header.error)
+            }
+            "NtCancelTimer" => {
+                if !output(m, a[1], 1, false) {
+                    return Ok(status::ACCESS_VIOLATION);
+                }
+                let mut request = CancelTimerRequest {
+                    handle,
+                    ..Default::default()
+                };
+                let reply = client.call(&mut request, &[], &mut []).map_err(io_error)?;
+                if success(reply.header.error) && a[1] != 0 {
+                    m.write(a[1], &[u8::from(reply.signaled != 0)])
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                Ok(reply.header.error)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn sync_wait(
+        &self,
+        name: &str,
+        m: &GuestAddressSpace,
+        a: &[u64; 8],
+        client: Option<&mut Client>,
+    ) -> Result<Option<u32>, String> {
+        let (handles, any, alertable, timeout) = if name == "NtWaitForSingleObject" {
+            (vec![a[0]], true, a[1] as u8 != 0, a[2])
+        } else {
+            let count = a[0] as usize;
+            if count == 0 || count > 64 || a[2] > 1 {
+                return Ok(Some(status::INVALID_PARAMETER));
+            }
+            if m.check(a[1], count * 8, Access::Read).is_err() {
+                return Ok(Some(status::ACCESS_VIOLATION));
+            }
+            let mut handles = Vec::with_capacity(count);
+            for i in 0..count {
+                handles.push(read_u64(m, a[1] + 8 * i as u64)?);
+            }
+            (handles, a[2] == 1, a[3] as u8 != 0, a[4])
+        };
+        if !handles.iter().any(|&h| self.sync_objects.raw(h).is_some()) {
+            return Ok(None);
+        }
+        let Some(client) = client else {
+            return Ok(Some(STATUS_NOT_IMPLEMENTED));
+        };
+        if alertable {
+            return Ok(Some(STATUS_NOT_IMPLEMENTED));
+        }
+        let mut raw = Vec::with_capacity(handles.len());
+        for h in handles {
+            let Some(obj) = self.sync_objects.entries.get(&h) else {
+                return Ok(Some(STATUS_NOT_IMPLEMENTED));
+            };
+            if obj.kind == Kind::Directory {
+                return Ok(Some(status::INVALID_HANDLE));
+            }
+            raw.push(obj.raw);
+        }
+        let time = if timeout == 0 {
+            None
+        } else {
+            if m.check(timeout, 8, Access::Read).is_err() {
+                return Ok(Some(status::ACCESS_VIOLATION));
+            }
+            Some(read_u64(m, timeout)? as i64)
+        };
+        let mut operation = Vec::with_capacity(4 + 4 * raw.len());
+        for word in std::iter::once(if any { SELECT_WAIT } else { SELECT_WAIT_ALL }).chain(raw) {
+            operation.extend_from_slice(&word.to_le_bytes());
+        }
+        let result = poll_wait(time, || {
+            // A zero timeout must produce an immediate server answer, so no
+            // asynchronous wait descriptor or APC is left pending by this path.
+            let mut request = SelectRequest {
+                flags: SELECT_INTERRUPTIBLE,
+                cookie: 1,
+                timeout: 0,
+                size: operation.len() as u32,
+                ..Default::default()
+            };
+            let mut apc = [0; 64];
+            let reply = client
+                .call(&mut request, &[&[0; 40], &operation], &mut apc)
+                .map_err(io_error)?;
+            if reply.signaled == 0 || matches!(reply.header.error, 0x100 | 0xc0 | status::PENDING) {
+                return Err(
+                    "Wine64 immediate synchronization wait requires asynchronous dispatch".into(),
+                );
+            }
+            Ok(reply.header.error)
+        })?;
+        Ok(Some(result))
+    }
+}
+
+fn poll_wait(
+    timeout: Option<i64>,
+    mut poll: impl FnMut() -> Result<u32, String>,
+) -> Result<u32, String> {
+    let start = Instant::now();
+    let duration = timeout
+        .filter(|t| *t <= 0)
+        .and_then(|t| t.unsigned_abs().checked_mul(100))
+        .map(Duration::from_nanos)
+        .filter(|d| *d <= MAX_POLL);
+    loop {
+        let result = poll()?;
+        if result != TIMEOUT {
+            return Ok(result);
+        }
+        let Some(deadline) = duration else {
+            return Ok(STATUS_NOT_IMPLEMENTED);
+        };
+        let remaining = deadline.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(TIMEOUT);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adv_cpu::amd64::Permissions;
+
+    // spec: EXEC-AMD64-69
+    #[test]
+    fn named_attributes_translate_only_owned_directory_handles_and_reject_security() {
+        let mut m = GuestAddressSpace::new(4);
+        m.map_zeroed(
+            0x2000,
+            4096,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let mut objects = Objects::default();
+        let root = objects.remember(0x44, Kind::Directory).unwrap();
+        let other = objects.remember(0x48, Kind::Mutex).unwrap();
+        assert_ne!(root, 0x44);
+        assert_ne!(root, other);
+        let (attrs, unicode, name) = (0x2000, 0x2080, 0x2100);
+        write_u32(&mut m, attrs, 48).unwrap();
+        write_u64(&mut m, attrs + 8, root).unwrap();
+        write_u64(&mut m, attrs + 16, unicode).unwrap();
+        write_u32(&mut m, attrs + 24, 0x40).unwrap();
+        let units: Vec<u16> = "OrdinaryMutex".encode_utf16().collect();
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        m.write(name, &bytes).unwrap();
+        m.write(unicode, &(bytes.len() as u16).to_le_bytes())
+            .unwrap();
+        m.write(unicode + 2, &(bytes.len() as u16).to_le_bytes())
+            .unwrap();
+        write_u64(&mut m, unicode + 8, name).unwrap();
+        let a = objects.attributes(&m, attrs, false).unwrap();
+        assert_eq!(a.root, 0x44);
+        assert_eq!(a.name, Some(units));
+        assert_eq!(&a.wire()[..4], &0x44u32.to_le_bytes());
+        assert_eq!(
+            objects.attributes(&m, 0, false).err(),
+            Some(status::INVALID_PARAMETER)
+        );
+        write_u64(&mut m, attrs + 32, 0x2200).unwrap();
+        assert_eq!(
+            objects.attributes(&m, attrs, false).err(),
+            Some(STATUS_NOT_IMPLEMENTED)
+        );
+        write_u64(&mut m, attrs + 32, 0).unwrap();
+        write_u64(&mut m, attrs + 8, other).unwrap();
+        assert_eq!(
+            objects.attributes(&m, attrs, false).err(),
+            Some(status::INVALID_HANDLE)
+        );
+        write_u64(&mut m, attrs + 8, root).unwrap();
+        objects.remove(root);
+        assert_eq!(
+            objects.attributes(&m, attrs, false).err(),
+            Some(status::INVALID_HANDLE)
+        );
+        assert!(!output(&m, 0x4000, 8, true));
+    }
+
+    // spec: EXEC-AMD64-69
+    #[test]
+    fn nonalertable_wait_policy_never_invents_a_signal_or_infinite_block() {
+        let mut calls = 0;
+        let code = poll_wait(Some(0), || {
+            calls += 1;
+            Ok(TIMEOUT)
+        })
+        .unwrap();
+        assert_eq!(code, TIMEOUT);
+        assert_eq!(calls, 1);
+        assert_eq!(
+            poll_wait(None, || Ok(status::SUCCESS)).unwrap(),
+            status::SUCCESS
+        );
+        assert_eq!(
+            poll_wait(None, || Ok(TIMEOUT)).unwrap(),
+            STATUS_NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            poll_wait(Some(-30_000_000), || Ok(TIMEOUT)).unwrap(),
+            STATUS_NOT_IMPLEMENTED
+        );
+        let mut calls = 0;
+        assert_eq!(
+            poll_wait(Some(-1_000_000), || {
+                calls += 1;
+                Ok(if calls == 1 { TIMEOUT } else { 1 })
+            })
+            .unwrap(),
+            1
+        );
+        assert_eq!(calls, 2);
+        assert!(poll_wait(Some(0), || Err("asynchronous reply".into())).is_err());
+    }
+}

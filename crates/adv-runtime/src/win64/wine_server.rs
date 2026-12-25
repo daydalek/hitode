@@ -259,7 +259,7 @@ impl Client {
         Ok(self.call(&mut request, &[], &mut [])?.header.error)
     }
 
-    fn call<R: Request>(
+    pub(super) fn call<R: Request>(
         &mut self,
         request: &mut R,
         data: &[&[u8]],

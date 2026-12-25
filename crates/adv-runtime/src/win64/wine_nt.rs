@@ -7,6 +7,7 @@
 mod atom;
 mod data_reservations;
 mod mapped_files;
+mod sync_objects;
 
 use super::syscalls64::SYSCALLS;
 use super::wine_server::Client;
@@ -66,6 +67,7 @@ pub struct Nt {
     mapped_names: HashMap<u64, String>,
     section_views: mapped_files::Views,
     private_data: data_reservations::DataReservations,
+    sync_objects: sync_objects::Objects,
     unix_funcs: HashMap<String, u64>,
     next_handle: u64,
     prefix: PathBuf,
@@ -102,6 +104,7 @@ impl Nt {
             mapped_names: HashMap::new(),
             section_views: mapped_files::Views::default(),
             private_data: data_reservations::DataReservations::default(),
+            sync_objects: sync_objects::Objects::default(),
             unix_funcs: HashMap::new(),
             next_handle: 0x100,
             prefix,
@@ -137,6 +140,16 @@ impl Nt {
             }
             "NtTerminateProcess" | "NtTerminateThread" => SyscallEffect::Exit(args[1] as u32),
             "NtClose" => {
+                if let Some(raw) = self.sync_objects.raw(args[0]) {
+                    let Some(client) = client else {
+                        return Ok(SyscallEffect::Status(STATUS_NOT_IMPLEMENTED));
+                    };
+                    let status = client.close_handle(raw).map_err(|e| e.to_string())?;
+                    if status & 0x8000_0000 == 0 {
+                        self.sync_objects.remove(args[0]);
+                    }
+                    return Ok(SyscallEffect::Status(status));
+                }
                 self.files.remove(&args[0]);
                 self.file_names.remove(&args[0]);
                 self.sections.remove(&args[0]);
@@ -193,7 +206,7 @@ impl Nt {
             "NtCreateEvent" | "NtOpenEvent" | "NtCreateKeyedEvent" | "NtCreateDirectoryObject" => {
                 SyscallEffect::Status(self.dummy_handle(memory, args[0])?)
             }
-            "NtOpenDirectoryObject" | "NtOpenSection" | "NtQueryDirectoryObject" => {
+            "NtOpenSection" | "NtQueryDirectoryObject" => {
                 if args[0] != 0 {
                     let _ = write_u64(memory, args[0], 0);
                 }
@@ -202,12 +215,23 @@ impl Nt {
             "NtSetEvent" | "NtResetEvent" | "NtClearEvent" | "NtPulseEvent" => {
                 SyscallEffect::Status(STATUS_SUCCESS)
             }
-            "NtWaitForSingleObject"
-            | "NtWaitForMultipleObjects"
-            | "NtWaitForKeyedEvent"
-            | "NtReleaseKeyedEvent" => SyscallEffect::Status(STATUS_SUCCESS),
-            "NtCreateMutant" | "NtReleaseMutant" | "NtOpenMutant" => {
-                SyscallEffect::Status(STATUS_SUCCESS)
+            "NtWaitForSingleObject" | "NtWaitForMultipleObjects" => SyscallEffect::Status(
+                self.sync_wait(name, memory, &args, client)?
+                    .unwrap_or(STATUS_SUCCESS),
+            ),
+            "NtWaitForKeyedEvent" | "NtReleaseKeyedEvent" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtOpenDirectoryObject"
+            | "NtCreateMutant"
+            | "NtReleaseMutant"
+            | "NtOpenMutant"
+            | "NtCreateSemaphore"
+            | "NtOpenSemaphore"
+            | "NtReleaseSemaphore"
+            | "NtCreateTimer"
+            | "NtOpenTimer"
+            | "NtSetTimer"
+            | "NtCancelTimer" => {
+                SyscallEffect::Status(self.sync_call(name, memory, &args, client)?)
             }
             "NtQueryDefaultLocale" | "NtQueryDefaultUILanguage" | "NtQueryInstallUILanguage" => {
                 SyscallEffect::Status(self.query_locale(memory, &args, name)?)
