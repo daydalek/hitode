@@ -468,6 +468,26 @@ impl Nt {
                 if !output(m, a[1], 4, false) {
                     return Ok(status::ACCESS_VIOLATION);
                 }
+                if let Some(res) = client
+                    .inproc_operation(
+                        handle,
+                        3,
+                        0,
+                        adv_nt::ntsync::MUTEX_UNLOCK,
+                        [client.tid.max(1), 0],
+                    )
+                    .map_err(io_error)?
+                {
+                    return match res {
+                        Ok(value) => {
+                            if a[1] != 0 {
+                                write_u32(m, a[1], 1u32.wrapping_sub(value[1]))?;
+                            }
+                            Ok(status::SUCCESS)
+                        }
+                        Err(code) => Ok(code),
+                    };
+                }
                 let mut request = ReleaseMutexRequest {
                     handle,
                     ..Default::default()
@@ -485,6 +505,20 @@ impl Nt {
                 let count = a[1] as i32;
                 if count <= 0 {
                     return Ok(status::INVALID_PARAMETER);
+                }
+                if let Some(res) = client
+                    .inproc_operation(handle, 4, 2, adv_nt::ntsync::SEM_RELEASE, [count as u32, 0])
+                    .map_err(io_error)?
+                {
+                    return match res {
+                        Ok(value) => {
+                            if a[2] != 0 {
+                                write_u32(m, a[2], value[0])?;
+                            }
+                            Ok(status::SUCCESS)
+                        }
+                        Err(code) => Ok(code),
+                    };
                 }
                 let mut request = ReleaseSemaphoreRequest {
                     handle,
@@ -592,10 +626,15 @@ impl Nt {
             Some(read_u64(m, timeout)? as i64)
         };
         let mut operation = Vec::with_capacity(4 + 4 * raw.len());
-        for word in std::iter::once(if any { SELECT_WAIT } else { SELECT_WAIT_ALL }).chain(raw) {
+        for word in std::iter::once(if any { SELECT_WAIT } else { SELECT_WAIT_ALL })
+            .chain(raw.iter().copied())
+        {
             operation.extend_from_slice(&word.to_le_bytes());
         }
         let result = poll_wait(time, || {
+            if let Some(status) = client.inproc_wait_immediate(&raw, !any).map_err(io_error)? {
+                return Ok(status);
+            }
             // A zero timeout must produce an immediate server answer, so no
             // asynchronous wait descriptor or APC is left pending by this path.
             let mut request = SelectRequest {
@@ -767,6 +806,25 @@ impl Nt {
                     Ok(raw) => raw,
                     Err(code) => return Ok(code),
                 };
+                let ntsync_cmd = match op {
+                    0 => adv_nt::ntsync::EVENT_PULSE,
+                    1 => adv_nt::ntsync::EVENT_SET,
+                    _ => adv_nt::ntsync::EVENT_RESET,
+                };
+                if let Some(res) = client
+                    .inproc_operation(handle, 2, 2, ntsync_cmd, [0; 2])
+                    .map_err(io_error)?
+                {
+                    return match res {
+                        Ok(value) => {
+                            if has_prev && a[1] != 0 {
+                                write_u32(m, a[1], value[0])?;
+                            }
+                            Ok(status::SUCCESS)
+                        }
+                        Err(code) => Ok(code),
+                    };
+                }
                 let mut request = EventOpRequest {
                     handle,
                     op,
@@ -804,6 +862,22 @@ impl Nt {
                     Ok(raw) => raw,
                     Err(code) => return Ok(code),
                 };
+                if let Some(res) = client
+                    .inproc_operation(handle, 2, 1, adv_nt::ntsync::EVENT_READ, [0; 2])
+                    .map_err(io_error)?
+                {
+                    return match res {
+                        Ok(value) => {
+                            write_u32(m, a[2], u32::from(value[0] == 0))?;
+                            write_u32(m, a[2] + 4, value[1])?;
+                            if a[4] != 0 {
+                                write_u32(m, a[4], 8)?;
+                            }
+                            Ok(status::SUCCESS)
+                        }
+                        Err(code) => Ok(code),
+                    };
+                }
                 let mut request = QueryEventRequest {
                     handle,
                     ..Default::default()
@@ -840,6 +914,12 @@ impl Nt {
                 return Ok(status::INVALID_HANDLE);
             }
             raw.push(obj.raw);
+        }
+        if let Some(status) = client
+            .inproc_wait_immediate(&raw, wait_all)
+            .map_err(io_error)?
+        {
+            return Ok(status);
         }
         let mut operation = Vec::with_capacity(4 + 4 * raw.len());
         let op = if wait_all {

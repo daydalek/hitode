@@ -14,7 +14,7 @@ use super::win32k64::WIN32K;
 use super::wine_fronts::{FRONT_CALLS, FrontCall, Fronts};
 use super::wine_nt::{Nt, SyscallEffect, map_pe_bytes};
 use super::wine_server::{Client, ServerProcess};
-use adv_cpu::amd64::{GuestAddressSpace, Permissions, ScalarState, ScalarStep};
+use adv_cpu::amd64::{GuestAddressSpace, Permissions, ScalarState, ScalarStep, ScalarStepError};
 use adv_pe::{ExportTarget, Pe64Image};
 use adv_unix::elf64_image::{
     self, Image as ElfImage, R_X86_64_64, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT, R_X86_64_RELATIVE,
@@ -945,7 +945,48 @@ impl Session {
                                             quantum += 1;
                                         }
                                         Err(error) => {
-                                            if let Some((code, params)) =
+                                            if matches!(
+                                                error,
+                                                ScalarStepError::Read(_)
+                                                    | ScalarStepError::Write(_)
+                                                    | ScalarStepError::Fetch(_)
+                                            ) && let Some(addr) = fault_address(error)
+                                                && self
+                                                    .nt
+                                                    .ensure_reserved_page(&mut self.memory, addr)
+                                            {
+                                                let step2 = threads
+                                                    .current_mut()
+                                                    .state
+                                                    .step(&mut self.memory);
+                                                match step2 {
+                                                    Ok(
+                                                        ScalarStep::Returned | ScalarStep::Advanced,
+                                                    ) => {
+                                                        self.retired += 1;
+                                                        quantum += 1;
+                                                    }
+                                                    Err(error2) => {
+                                                        if let Some((code, params)) =
+                                                            scalar_error_to_exception(error2)
+                                                            && self.dispatch_exception(
+                                                                threads, code, 0, cur_rip, &params,
+                                                            )?
+                                                        {
+                                                            self.retired += 1;
+                                                            quantum += 1;
+                                                        } else {
+                                                            let cur = threads.current();
+                                                            return Err(io::Error::other(format!(
+                                                                "AMD64 Wine guest stopped: {error2:?} at {:#x}; retired {}; missing {:?}",
+                                                                cur.state.rip,
+                                                                self.retired,
+                                                                self.nt.missing
+                                                            )));
+                                                        }
+                                                    }
+                                                }
+                                            } else if let Some((code, params)) =
                                                 scalar_error_to_exception(error)
                                                 && self.dispatch_exception(
                                                     threads, code, 0, cur_rip, &params,
@@ -997,7 +1038,49 @@ impl Session {
                                             quantum += 1;
                                         }
                                         Err(error) => {
-                                            if let Some((code, params)) =
+                                            if matches!(
+                                                error,
+                                                ScalarStepError::Read(_)
+                                                    | ScalarStepError::Write(_)
+                                                    | ScalarStepError::Fetch(_)
+                                            ) && let Some(addr) = fault_address(error)
+                                                && self
+                                                    .nt
+                                                    .ensure_reserved_page(&mut self.memory, addr)
+                                            {
+                                                let step2 = threads
+                                                    .current_mut()
+                                                    .state
+                                                    .step(&mut self.memory);
+                                                match step2 {
+                                                    Ok(
+                                                        ScalarStep::Returned | ScalarStep::Advanced,
+                                                    ) => {
+                                                        self.retired += 1;
+                                                        quantum += 1;
+                                                    }
+                                                    Err(error2) => {
+                                                        if let Some((code, params)) =
+                                                            scalar_error_to_exception(error2)
+                                                            && self.dispatch_exception(
+                                                                threads, code, 0, thunk_rip,
+                                                                &params,
+                                                            )?
+                                                        {
+                                                            self.retired += 1;
+                                                            quantum += 1;
+                                                        } else {
+                                                            let cur = threads.current();
+                                                            return Err(io::Error::other(format!(
+                                                                "AMD64 Wine guest stopped: {error2:?} at {:#x}; retired {}; missing {:?}",
+                                                                cur.state.rip,
+                                                                self.retired,
+                                                                self.nt.missing
+                                                            )));
+                                                        }
+                                                    }
+                                                }
+                                            } else if let Some((code, params)) =
                                                 scalar_error_to_exception(error)
                                                 && self.dispatch_exception(
                                                     threads, code, 0, thunk_rip, &params,
@@ -1048,7 +1131,48 @@ impl Session {
                                             quantum += 1;
                                         }
                                         Err(error) => {
-                                            if let Some((code, params)) =
+                                            if matches!(
+                                                error,
+                                                ScalarStepError::Read(_)
+                                                    | ScalarStepError::Write(_)
+                                                    | ScalarStepError::Fetch(_)
+                                            ) && let Some(addr) = fault_address(error)
+                                                && self
+                                                    .nt
+                                                    .ensure_reserved_page(&mut self.memory, addr)
+                                            {
+                                                let step2 = threads
+                                                    .current_mut()
+                                                    .state
+                                                    .step(&mut self.memory);
+                                                match step2 {
+                                                    Ok(
+                                                        ScalarStep::Returned | ScalarStep::Advanced,
+                                                    ) => {
+                                                        self.retired += 1;
+                                                        quantum += 1;
+                                                    }
+                                                    Err(error2) => {
+                                                        if let Some((code, params)) =
+                                                            scalar_error_to_exception(error2)
+                                                            && self.dispatch_exception(
+                                                                threads, code, 0, cur_rip, &params,
+                                                            )?
+                                                        {
+                                                            self.retired += 1;
+                                                            quantum += 1;
+                                                        } else {
+                                                            let cur = threads.current();
+                                                            return Err(io::Error::other(format!(
+                                                                "AMD64 Wine guest stopped: {error2:?} at {:#x}; retired {}; missing {:?}",
+                                                                cur.state.rip,
+                                                                self.retired,
+                                                                self.nt.missing
+                                                            )));
+                                                        }
+                                                    }
+                                                }
+                                            } else if let Some((code, params)) =
                                                 scalar_error_to_exception(error)
                                                 && self.dispatch_exception(
                                                     threads, code, 0, cur_rip, &params,
@@ -1069,7 +1193,16 @@ impl Session {
                             }
                             Amd64SliceOutcome::Fault { error, .. } => {
                                 let fault_rip = threads.current().state.rip;
-                                if let Some((code, params)) = scalar_error_to_exception(error)
+                                if matches!(
+                                    error,
+                                    ScalarStepError::Read(_)
+                                        | ScalarStepError::Write(_)
+                                        | ScalarStepError::Fetch(_)
+                                ) && let Some(addr) = fault_address(error)
+                                    && self.nt.ensure_reserved_page(&mut self.memory, addr)
+                                {
+                                } else if let Some((code, params)) =
+                                    scalar_error_to_exception(error)
                                     && self
                                         .dispatch_exception(threads, code, 0, fault_rip, &params)?
                                 {
@@ -1098,6 +1231,16 @@ impl Session {
                         quantum += 1;
                     }
                     Err(error) => {
+                        if matches!(
+                            error,
+                            ScalarStepError::Read(_)
+                                | ScalarStepError::Write(_)
+                                | ScalarStepError::Fetch(_)
+                        ) && let Some(addr) = fault_address(error)
+                            && self.nt.ensure_reserved_page(&mut self.memory, addr)
+                        {
+                            continue;
+                        }
                         if let Some((code, params)) = scalar_error_to_exception(error)
                             && self.dispatch_exception(threads, code, 0, rip, &params)?
                         {
@@ -2668,6 +2811,18 @@ fn scalar_error_to_exception(error: adv_cpu::amd64::ScalarStepError) -> Option<(
         | ScalarStepError::SimdException
         | ScalarStepError::Unsupported(_) => None,
     }
+}
+
+fn fault_address(error: adv_cpu::amd64::ScalarStepError) -> Option<u64> {
+    use adv_cpu::amd64::ScalarStepError;
+    let addr = match error {
+        ScalarStepError::Fetch(e) | ScalarStepError::Read(e) | ScalarStepError::Write(e) => {
+            mem_err_addr(e)
+        }
+        ScalarStepError::NonCanonicalTarget(addr) => addr,
+        _ => return None,
+    };
+    (addr != 0).then_some(addr)
 }
 
 fn guest_memory_fault(error: &str) -> bool {

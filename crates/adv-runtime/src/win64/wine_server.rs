@@ -14,7 +14,9 @@ use adv_nt::protocol::{
 use adv_nt::server::{Connection, Progress, Time};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     fs, io,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     rc::Rc,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -134,9 +136,17 @@ impl ServerProcess {
     }
 }
 
+#[derive(Clone)]
+struct CachedInproc {
+    fd: Rc<adv_nt::ntsync::Fd>,
+    kind: u32,
+    access: u32,
+}
+
 pub struct Client {
     connection: Connection,
     progress: Shared,
+    inproc: HashMap<u32, CachedInproc>,
     pub pid: u32,
     pub tid: u32,
 }
@@ -150,6 +160,7 @@ impl Client {
         Ok(Self {
             connection,
             progress: shared,
+            inproc: HashMap::new(),
             pid: first.pid,
             tid: first.tid,
         })
@@ -227,6 +238,7 @@ impl Client {
     }
 
     pub fn close_handle(&mut self, handle: u32) -> io::Result<u32> {
+        self.inproc.remove(&handle);
         let mut request = CloseHandleRequest {
             handle,
             ..Default::default()
@@ -303,6 +315,7 @@ impl Client {
             Self {
                 connection,
                 progress: self.progress.clone(),
+                inproc: HashMap::new(),
                 pid: self.pid,
                 tid,
             },
@@ -360,7 +373,136 @@ impl Client {
             ..Default::default()
         };
         let reply = self.request(&mut req, &[], &mut [])?;
+        if options & 1 != 0 {
+            self.inproc.remove(&src_handle);
+        }
         Ok((reply.header.error, reply.handle))
+    }
+
+    pub fn has_inproc_sync(&self) -> bool {
+        self.connection.inproc_device_fd().is_some()
+    }
+
+    fn inproc_fd(&mut self, handle: u32) -> io::Result<Result<CachedInproc, u32>> {
+        if let Some(cached) = self.inproc.get(&handle) {
+            return Ok(Ok(cached.clone()));
+        }
+        let time = self.progress.time();
+        let result = self
+            .connection
+            .inproc_sync_fd(&mut self.progress, time, handle)
+            .map_err(io::Error::other)?;
+        match result {
+            Ok((fd, kind, access)) => {
+                let entry = CachedInproc {
+                    fd: Rc::new(fd),
+                    kind,
+                    access,
+                };
+                if handle < 0xffff_fffa {
+                    self.inproc.insert(handle, entry.clone());
+                }
+                Ok(Ok(entry))
+            }
+            Err(status) => Ok(Err(status)),
+        }
+    }
+
+    /// Executes an ntsync object ioctl when the server uses in-process sync.
+    /// Returns `Ok(None)` when the server does not expose in-process sync.
+    pub fn inproc_operation(
+        &mut self,
+        handle: u32,
+        kind: u32,
+        access: u32,
+        command: u32,
+        mut value: [u32; 2],
+    ) -> io::Result<Option<Result<[u32; 2], u32>>> {
+        if !self.has_inproc_sync() {
+            return Ok(None);
+        }
+        let cached = match self.inproc_fd(handle)? {
+            Ok(v) => v,
+            Err(adv_nt::status::NOT_IMPLEMENTED) => return Ok(None),
+            Err(status) => return Ok(Some(Err(status))),
+        };
+        if kind != 0 && kind != cached.kind {
+            return Ok(Some(Err(adv_nt::status::OBJECT_TYPE_MISMATCH)));
+        }
+        if cached.access & access != access {
+            return Ok(Some(Err(0xc000_0022)));
+        }
+        // SAFETY: value holds the two u32 words used by every ntsync object ioctl.
+        match unsafe { adv_nt::ntsync::ioctl(cached.fd.as_raw_fd(), command, value.as_mut_ptr()) } {
+            Ok(_) => Ok(Some(Ok(value))),
+            Err(libc::EOWNERDEAD) if command == adv_nt::ntsync::MUTEX_READ => {
+                value[0] = u32::MAX;
+                Ok(Some(Ok(value)))
+            }
+            Err(errno) => Ok(Some(Err(inproc_errno_to_status(errno, command)))),
+        }
+    }
+
+    /// Performs a single zero-timeout ntsync wait poll when in-process sync is active.
+    pub fn inproc_wait_immediate(
+        &mut self,
+        handles: &[u32],
+        wait_all: bool,
+    ) -> io::Result<Option<u32>> {
+        let Some(device_fd) = self.connection.inproc_device_fd() else {
+            return Ok(None);
+        };
+        let time = self.progress.time();
+        self.progress.step(time);
+        let mut fds = Vec::with_capacity(handles.len());
+        let mut raw_fds = Vec::with_capacity(handles.len());
+        for &handle in handles {
+            match self.inproc_fd(handle)? {
+                Ok(cached) => {
+                    if cached.access & 0x0010_0000 == 0 {
+                        return Ok(Some(0xc000_0022));
+                    }
+                    raw_fds.push(cached.fd.as_raw_fd());
+                    fds.push(cached.fd);
+                }
+                Err(adv_nt::status::NOT_IMPLEMENTED) => return Ok(None),
+                Err(status) => return Ok(Some(status)),
+            }
+        }
+        let args = adv_nt::ntsync::WaitArgs {
+            timeout: 0,
+            objs: raw_fds.as_ptr() as u64,
+            count: raw_fds.len() as u32,
+            index: 0,
+            flags: 0,
+            owner: self.tid.max(1),
+            alert: 0,
+            pad: 0,
+        };
+        let request = if wait_all {
+            adv_nt::ntsync::WAIT_ALL
+        } else {
+            adv_nt::ntsync::WAIT_ANY
+        };
+        // SAFETY: raw_fds lives through the wait_ioctl call and contains valid ntsync descriptors.
+        let pending = match unsafe { adv_nt::ntsync::wait_ioctl(device_fd, request, &args) } {
+            Ok(p) => p,
+            Err(errno) => return Ok(Some(inproc_errno_to_status(errno, request))),
+        };
+        let status = match pending.result() {
+            Some(Ok((index, abandoned))) => {
+                if abandoned {
+                    0x80 + index
+                } else {
+                    index
+                }
+            }
+            Some(Err(errno)) => inproc_errno_to_status(errno, request),
+            None => 0x102,
+        };
+        drop(pending);
+        drop(fds);
+        Ok(Some(status))
     }
 
     pub fn call_raw(
@@ -402,5 +544,18 @@ impl Client {
         reply_data: &mut [u8],
     ) -> io::Result<R::Reply> {
         self.request(request, data, reply_data)
+    }
+}
+
+fn inproc_errno_to_status(errno: i32, command: u32) -> u32 {
+    match errno {
+        libc::EOVERFLOW if command == adv_nt::ntsync::SEM_RELEASE => 0xc000_0047,
+        libc::EOVERFLOW => 0xc000_0191,
+        libc::EPERM => 0xc000_0046,
+        libc::EINVAL => adv_nt::status::INVALID_PARAMETER,
+        libc::ETIMEDOUT => 0x102,
+        libc::EBADF => adv_nt::status::INVALID_HANDLE,
+        libc::ENOMEM => adv_nt::status::NO_MEMORY,
+        _ => adv_nt::status::INVALID_PARAMETER,
     }
 }

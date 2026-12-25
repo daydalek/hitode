@@ -1062,6 +1062,36 @@ impl Connection {
             .call_raw(progress, time, fixed, data, reply_data)
     }
 
+    /// Host file descriptor of the server's in-process synchronization device, if enabled.
+    pub fn inproc_device_fd(&self) -> Option<RawFd> {
+        self.inproc_device.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Requests the in-process synchronization descriptor, type and access mask for `handle`.
+    pub fn inproc_sync_fd(
+        &mut self,
+        progress: &mut dyn Progress,
+        time: Time,
+        handle: u32,
+    ) -> Result<Result<(crate::ntsync::Fd, u32, u32), u32>, Error> {
+        let number = crate::protocol::REQUEST_NAMES
+            .iter()
+            .position(|&s| s == "get_inproc_sync_fd")
+            .unwrap() as i32;
+        let mut fixed = [0u8; FIXED_SIZE];
+        fixed[..4].copy_from_slice(&number.to_ne_bytes());
+        fixed[12..16].copy_from_slice(&handle.to_ne_bytes());
+        self.channel
+            .call_raw(progress, time, &mut fixed, &[], &mut [])?;
+        let word = |offset| u32::from_ne_bytes(fixed[offset..offset + 4].try_into().unwrap());
+        let status = word(0);
+        if status != 0 {
+            return Ok(Err(status));
+        }
+        let (_, fd) = receive_fd(&self.socket, progress, time)?;
+        Ok(Ok((crate::ntsync::Fd::from(fd), word(8), word(12))))
+    }
+
     /// A cloned master socket for registering more threads of this process.
     pub fn try_clone_socket(&self) -> io::Result<UnixStream> {
         self.socket.try_clone()

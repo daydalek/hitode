@@ -718,6 +718,35 @@ impl Nt {
         (address < start.saturating_add(size)).then_some((start, size))
     }
 
+    pub(super) fn ensure_reserved_page(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        address: u64,
+    ) -> bool {
+        if memory.page_permissions(address).is_some() {
+            return false;
+        }
+        let Some((alloc_base, alloc_size)) = self.vm_alloc_at(address) else {
+            return false;
+        };
+        let page = address & !(PAGE - 1);
+        let end = alloc_base.saturating_add(alloc_size);
+        if page < alloc_base || page >= end {
+            return false;
+        }
+        memory
+            .map_zeroed(
+                page,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .is_ok()
+    }
+
     fn allocate(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u32, String> {
         let base_ptr = args[1];
         let size_ptr = args[3];
@@ -749,8 +778,9 @@ impl Nt {
             }
         }
         if size == 0 {
-            size = PAGE;
+            return Ok(STATUS_INVALID_PARAMETER);
         }
+        let protect = args[5] as u32;
         size = size.div_ceil(PAGE) * PAGE;
         let mut base = requested & !(PAGE - 1);
         if requested == 0 {
@@ -781,13 +811,36 @@ impl Nt {
         if self.private_data.overlaps(base, size) {
             return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
         }
-        let commit = flags & data_reservations::MEM_COMMIT != 0 || flags == 0;
+        let is_reserve = flags & data_reservations::MEM_RESERVE != 0;
+        let want_commit = flags & data_reservations::MEM_COMMIT != 0;
         let perms = Permissions {
-            read: true,
-            write: args[5] & 0x02 == 0 || args[5] & 0xcc != 0 || args[5] & 0x04 != 0,
-            execute: args[5] & 0xf0 != 0,
+            read: protect != 0x01,
+            write: protect & 0xcc != 0 || protect & 0x04 != 0,
+            execute: protect & 0xf0 != 0,
         };
-        if commit {
+        if is_reserve && !want_commit {
+            if let Some((alloc_base, alloc_size)) = self.vm_alloc_at(base) {
+                let end = base.saturating_add(size);
+                let alloc_end = alloc_base.saturating_add(alloc_size);
+                if end <= alloc_end {
+                    return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
+                }
+            }
+            if requested == 0 || self.vm_alloc_at(base).is_none() {
+                self.vm_allocs.insert(base, size);
+            }
+            write_u64(memory, base_ptr, base)?;
+            write_u64(memory, size_ptr, size)?;
+            return Ok(STATUS_SUCCESS);
+        }
+        if want_commit {
+            if let Some((alloc_base, alloc_size)) = self.vm_alloc_at(base) {
+                let end = base.saturating_add(size);
+                let alloc_end = alloc_base.saturating_add(alloc_size);
+                if base < alloc_base || end > alloc_end {
+                    return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
+                }
+            }
             for page in (base..base.saturating_add(size)).step_by(PAGE as usize) {
                 if memory.page_permissions(page).is_none() {
                     memory
@@ -795,8 +848,14 @@ impl Nt {
                         .map_err(|error| format!("NtAllocateVirtualMemory: {error:?}"))?;
                 }
             }
+            if requested == 0 {
+                self.vm_allocs.insert(base, size);
+            }
+            write_u64(memory, base_ptr, base)?;
+            write_u64(memory, size_ptr, size)?;
+            return Ok(STATUS_SUCCESS);
         }
-        if requested == 0 || (flags & data_reservations::MEM_RESERVE != 0) {
+        if self.vm_alloc_at(base).is_none() {
             self.vm_allocs.insert(base, size);
         }
         write_u64(memory, base_ptr, base)?;
@@ -1340,16 +1399,61 @@ impl Nt {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u32, String> {
-        if args[0] == 0 && args[1] != 0 {
-            write_u32(memory, args[1], 0)?;
-            write_u32(memory, args[1] + 8, PAGE as u32)?;
-            write_u32(memory, args[1] + 12, 0x10000)?;
-            write_u64(memory, args[1] + 16, 0x10000)?;
-            write_u64(memory, args[1] + 24, 0x7fff_ffff_0000)?;
-            write_u64(memory, args[1] + 32, 1)?;
-            memory
-                .write(args[1] + 40, &[1])
-                .map_err(|error| format!("{error:?}"))?;
+        if args[0] == 0 {
+            if args[3] != 0 {
+                write_u32(memory, args[3], 64)?;
+            }
+            if args[2] < 64 {
+                return Ok(adv_nt::status::INFO_LENGTH_MISMATCH);
+            }
+            if args[1] != 0 {
+                memory
+                    .write(args[1], &[0u8; 64])
+                    .map_err(|error| format!("{error:?}"))?;
+                // Win64 SYSTEM_BASIC_INFORMATION (64 bytes):
+                // +0x04 KeMaximumIncrement, +0x08 PageSize, +0x0c..+0x14 physical page bounds,
+                // +0x18 AllocationGranularity (ULONG_PTR), +0x20 LowestUserAddress,
+                // +0x28 HighestUserAddress, +0x30 ActiveProcessorsAffinityMask,
+                // +0x38 NumberOfProcessors.
+                write_u32(memory, args[1] + 4, 156_250)?;
+                write_u32(memory, args[1] + 8, PAGE as u32)?;
+                write_u32(memory, args[1] + 12, 0x40000)?;
+                write_u32(memory, args[1] + 16, 1)?;
+                write_u32(memory, args[1] + 20, 0x40000)?;
+                write_u64(memory, args[1] + 24, 0x10000)?;
+                write_u64(memory, args[1] + 32, 0x10000)?;
+                write_u64(memory, args[1] + 40, 0x7fff_fffe_ffff)?;
+                write_u64(memory, args[1] + 48, 1)?;
+                memory
+                    .write(args[1] + 56, &[1])
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+            return Ok(STATUS_SUCCESS);
+        }
+        if args[0] == 1 {
+            if args[3] != 0 {
+                write_u32(memory, args[3], 12)?;
+            }
+            if args[2] < 12 {
+                return Ok(adv_nt::status::INFO_LENGTH_MISMATCH);
+            }
+            if args[1] != 0 {
+                // SYSTEM_CPU_INFORMATION (12 bytes):
+                // +0x00 ProcessorArchitecture (9 = PROCESSOR_ARCHITECTURE_AMD64)
+                // +0x02 ProcessorLevel (6 = Family 6)
+                // +0x04 ProcessorRevision (model/stepping)
+                // +0x06 MaximumProcessors (1)
+                // +0x08 ProcessorFeatureBits
+                let mut cpu = [0u8; 12];
+                cpu[0..2].copy_from_slice(&9u16.to_le_bytes());
+                cpu[2..4].copy_from_slice(&6u16.to_le_bytes());
+                cpu[4..6].copy_from_slice(&0x0900u16.to_le_bytes());
+                cpu[6..8].copy_from_slice(&1u16.to_le_bytes());
+                memory
+                    .write(args[1], &cpu)
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+            return Ok(STATUS_SUCCESS);
         }
         if args[3] != 0 {
             write_u32(memory, args[3], 64)?;
@@ -2062,4 +2166,133 @@ fn write_u64(memory: &mut GuestAddressSpace, address: u64, value: u64) -> Result
     memory
         .write(address, &value.to_le_bytes())
         .map_err(|error| format!("{error:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_system_basic_information_uses_win64_offsets_and_checks_length() {
+        let mut nt = Nt::new(PathBuf::from("."), PathBuf::from("."));
+        let mut memory = GuestAddressSpace::new(4 * 1024 * 1024);
+        let buf = 0x1000_0000u64;
+        let ret_len = 0x1000_0100u64;
+        memory
+            .map_zeroed(
+                buf,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+
+        // Buffer too small returns STATUS_INFO_LENGTH_MISMATCH and reports 64.
+        let status = nt
+            .query_system(&mut memory, &[0, buf, 44, ret_len, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(status, STATUS_INFO_LENGTH_MISMATCH);
+        assert_eq!(read_u32(&memory, ret_len).unwrap(), 64);
+
+        // Full 64-byte buffer populates Win64 SYSTEM_BASIC_INFORMATION offsets.
+        let status = nt
+            .query_system(&mut memory, &[0, buf, 64, ret_len, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(read_u32(&memory, ret_len).unwrap(), 64);
+        assert_eq!(read_u32(&memory, buf + 8).unwrap(), PAGE as u32);
+        assert_eq!(read_u64(&memory, buf + 24).unwrap(), 0x10000);
+        assert_eq!(read_u64(&memory, buf + 32).unwrap(), 0x10000);
+        assert_eq!(read_u64(&memory, buf + 40).unwrap(), 0x7fff_fffe_ffff);
+        assert_eq!(read_u64(&memory, buf + 48).unwrap(), 1);
+        let mut procs = [0u8; 1];
+        memory.read(buf + 56, &mut procs).unwrap();
+        assert_eq!(procs[0], 1);
+
+        // SystemCpuInformation (class 1, 12 bytes) reports AMD64 and 1 processor.
+        let status = nt
+            .query_system(&mut memory, &[1, buf, 8, ret_len, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(status, STATUS_INFO_LENGTH_MISMATCH);
+        assert_eq!(read_u32(&memory, ret_len).unwrap(), 12);
+
+        let status = nt
+            .query_system(&mut memory, &[1, buf, 12, ret_len, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(status, STATUS_SUCCESS);
+        let mut cpu = [0u8; 12];
+        memory.read(buf, &mut cpu).unwrap();
+        assert_eq!(u16::from_le_bytes([cpu[0], cpu[1]]), 9);
+        assert_eq!(u16::from_le_bytes([cpu[6], cpu[7]]), 1);
+    }
+
+    #[test]
+    fn ensure_reserved_page_commits_only_within_registered_reservation() {
+        let mut nt = Nt::new(PathBuf::from("."), PathBuf::from("."));
+        let mut memory = GuestAddressSpace::new(4 * 1024 * 1024);
+        let base_ptr = 0x2000_0000u64;
+        let size_ptr = 0x2000_0008u64;
+        memory
+            .map_zeroed(
+                base_ptr,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+
+        // Reserve a 3-page region at a fixed base (goes through the general vm_allocs path).
+        let region_base = 0x1_06a8_a000u64;
+        write_u64(&mut memory, base_ptr, region_base).unwrap();
+        write_u64(&mut memory, size_ptr, 3 * PAGE).unwrap();
+        let status = nt
+            .allocate(
+                &mut memory,
+                &[
+                    u64::MAX,
+                    base_ptr,
+                    0,
+                    size_ptr,
+                    u64::from(data_reservations::MEM_RESERVE),
+                    0x04,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap();
+        assert_eq!(status, STATUS_SUCCESS);
+        assert!(memory.page_permissions(region_base + 2 * PAGE).is_none());
+
+        // Overlapping pure reserve returns STATUS_CONFLICTING_ADDRESSES.
+        write_u64(&mut memory, base_ptr, region_base).unwrap();
+        write_u64(&mut memory, size_ptr, PAGE).unwrap();
+        let status = nt
+            .allocate(
+                &mut memory,
+                &[
+                    u64::MAX,
+                    base_ptr,
+                    0,
+                    size_ptr,
+                    u64::from(data_reservations::MEM_RESERVE),
+                    0x04,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap();
+        assert_eq!(status, adv_nt::status::CONFLICTING_ADDRESSES);
+
+        // ensure_reserved_page maps an uncommitted page inside the reservation once.
+        assert!(nt.ensure_reserved_page(&mut memory, region_base + 2 * PAGE + 0x18));
+        assert!(memory.page_permissions(region_base + 2 * PAGE).is_some());
+        assert!(!nt.ensure_reserved_page(&mut memory, region_base + 2 * PAGE + 0x18));
+        assert!(!nt.ensure_reserved_page(&mut memory, region_base + 3 * PAGE));
+    }
 }
