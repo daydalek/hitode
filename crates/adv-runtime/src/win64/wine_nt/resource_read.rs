@@ -31,7 +31,9 @@ pub(super) fn read(
         return None;
     }
     let result = (|| {
-        if scope != Some(&Scope::Prefix) || !info.read_data_access() {
+        if (scope != Some(&Scope::Prefix) && scope != Some(&Scope::Game))
+            || !info.read_data_access()
+        {
             return Err(ACCESS_DENIED);
         }
         let file = nt.files.get_mut(&handle).ok_or(status::INVALID_HANDLE)?;

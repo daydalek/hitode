@@ -76,6 +76,9 @@ pub(super) fn write(
     let [handle, event, apc, context, io, buffer, length, offset] = *args;
     let info = nt.file_information.get(&handle)?;
     let scope = nt.file_scopes.get(&handle);
+    if scope == Some(&Scope::Game) {
+        return Some(ACCESS_DENIED);
+    }
     if !save_data(info) || scope == Some(&Scope::Distribution) {
         return None;
     }

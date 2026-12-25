@@ -82,6 +82,7 @@ pub struct Nt {
     next_handle: u64,
     prefix: PathBuf,
     dist_windows: PathBuf,
+    game_root: Option<PathBuf>,
     nls_dir: PathBuf,
     pub missing: Vec<String>,
 }
@@ -122,9 +123,14 @@ impl Nt {
             next_handle: 0x100,
             prefix,
             dist_windows,
+            game_root: None,
             nls_dir,
             missing: Vec::new(),
         }
+    }
+
+    pub(super) fn set_game_root(&mut self, root: PathBuf) {
+        self.game_root = Some(root);
     }
 
     pub fn syscall(
@@ -778,7 +784,13 @@ impl Nt {
             read_u64(memory, attributes + 8).map_err(|_| STATUS_ACCESS_VIOLATION)?
         };
         if root == 0 {
-            return scoped_paths::open(&self.prefix, &self.dist_windows, path, spec);
+            return scoped_paths::open_with_game(
+                &self.prefix,
+                &self.dist_windows,
+                self.game_root.as_deref(),
+                path,
+                spec,
+            );
         }
         let file = self.files.get(&root).ok_or(STATUS_INVALID_HANDLE)?;
         let scope = *self.file_scopes.get(&root).ok_or(STATUS_INVALID_HANDLE)?;

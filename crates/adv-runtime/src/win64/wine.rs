@@ -104,13 +104,21 @@ pub fn run_wine(
         )
         .map_err(map_error)?;
 
+    let mut nt = Nt::new(prefix.to_path_buf(), dist.join("lib/wine/x86_64-windows"));
+    if let Some(root) = exe
+        .canonicalize()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+    {
+        nt.set_game_root(root);
+    }
     let mut session = Session {
         memory,
         thunks: Thunks::new(thunk_base),
         modules: HashMap::new(),
         windows,
         unix: dist.join("lib/wine/x86_64-unix"),
-        nt: Nt::new(prefix.to_path_buf(), dist.join("lib/wine/x86_64-windows")),
+        nt,
         fronts: None,
         front_thunks: HashMap::new(),
         syscall_thunk: 0,

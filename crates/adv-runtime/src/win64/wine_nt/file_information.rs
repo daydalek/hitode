@@ -594,8 +594,10 @@ fn volume_information(
     // volume label or mount name. Distribution objects remain read-only even
     // when the underlying disk itself is writable.
     let backing = fstatvfs(file).map_err(|_| status::NOT_SUPPORTED)?;
-    let read_only = scope == scoped_paths::Scope::Distribution
-        || backing.f_flag.contains(StatVfsMountFlags::RDONLY);
+    let read_only = matches!(
+        scope,
+        scoped_paths::Scope::Distribution | scoped_paths::Scope::Game
+    ) || backing.f_flag.contains(StatVfsMountFlags::RDONLY);
     if class == FILE_FS_DEVICE_INFORMATION {
         let characteristics = if read_only { FILE_READ_ONLY_DEVICE } else { 0 };
         let bytes = volume_device_information(FILE_DEVICE_DISK_FILE_SYSTEM, characteristics);
@@ -3055,6 +3057,79 @@ mod tests {
         fs::create_dir(&swap).unwrap();
         assert_eq!(f.call("NtClose", &[swap_handle]), status::SUCCESS);
         assert!(swap.is_dir());
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn game_root_serves_read_only_assets_without_mutating_them() {
+        let mut f = Fixture::new();
+        let game = f.root.join("Game");
+        fs::create_dir_all(game.join("Assets")).unwrap();
+        fs::write(game.join("Assets/Data.arc"), b"asset-data").unwrap();
+        fs::write(game.join("Config.ini"), b"game-config").unwrap();
+        fs::write(game.join("Write.ini"), b"write-data").unwrap();
+        fs::create_dir_all(game.join("Windows/System32")).unwrap();
+        fs::write(game.join("Windows/System32/Fake.dll"), b"fake").unwrap();
+        f.nt.set_game_root(game.clone());
+
+        let arc = f.open(r"C:\Assets\Data.arc", READ, 0);
+        assert_eq!(f.query(arc, 128, NAME), status::SUCCESS);
+        assert_eq!(f.name(), r"\Assets\Data.arc");
+        assert_eq!(
+            f.call("NtReadFile", &[arc, 0, 0, 0, IO, RESULT, 10, 0, 0]),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<10>(RESULT), *b"asset-data");
+
+        let dir = f.open(r"C:\Assets", READ, 0);
+        assert_eq!(f.query(dir, 24, STANDARD), status::SUCCESS);
+        assert_eq!(f.get::<2>(RESULT + 20), [0, 1]);
+        let child = f.open("data.arc", READ, dir);
+        assert_eq!(
+            f.call("NtReadFile", &[child, 0, 0, 0, IO, RESULT, 10, 0, 0]),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<10>(RESULT), *b"asset-data");
+
+        let config = f.open(r"C:\Config.ini", READ | 0x0001_0000, 0);
+        f.memory.write(IO, &[0xaa; 16]).unwrap();
+        assert_eq!(
+            f.call("NtWriteFile", &[config, 0, 0, 0, IO, 0x3100, 1, 0, 0]),
+            ACCESS_DENIED
+        );
+        assert_eq!(f.get::<16>(IO), [0xaa; 16]);
+        assert_eq!(f.disposition(config, false, 1), ACCESS_DENIED);
+        assert_eq!(fget_config_prefix(&mut f), b"prefix-config");
+
+        f.set_attributes(r"C:\Write.ini", 0);
+        f.memory.write(IO, &[0xee; 16]).unwrap();
+        assert_eq!(
+            f.call(
+                "NtOpenFile",
+                &[0x2080, READ | 0x4000_0000, 0x2000, IO, 0, 0x20]
+            ),
+            status::OBJECT_NAME_NOT_FOUND
+        );
+        assert_eq!(f.get::<16>(IO), [0xee; 16]);
+
+        f.set_attributes(r"C:\windows\system32\Fake.dll", 0);
+        f.memory.write(IO, &[0; 16]).unwrap();
+        assert!(matches!(
+            f.call("NtOpenFile", &[0x2080, READ, 0x2000, IO, 0, 0x20]),
+            status::OBJECT_NAME_NOT_FOUND | status::OBJECT_PATH_NOT_FOUND
+        ));
+    }
+
+    fn fget_config_prefix(f: &mut Fixture) -> Vec<u8> {
+        let drive = f.dir.parent().unwrap().to_path_buf();
+        fs::write(drive.join("Config.ini"), b"prefix-config").unwrap();
+        let both = f.open(r"C:\Config.ini", READ, 0);
+        assert_eq!(
+            f.call("NtReadFile", &[both, 0, 0, 0, IO, RESULT, 13, 0, 0]),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<13>(RESULT), *b"prefix-config");
+        fs::read(drive.join("Config.ini")).unwrap()
     }
 
     // spec: EXEC-AMD64-70

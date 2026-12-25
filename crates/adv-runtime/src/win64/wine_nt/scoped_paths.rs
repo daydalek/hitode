@@ -18,6 +18,7 @@ const NAME_COLLISION: u32 = 0xc000_0035;
 pub(super) enum Scope {
     Prefix,
     Distribution,
+    Game,
 }
 pub(super) struct Opened {
     pub file: File,
@@ -335,6 +336,16 @@ fn dist_file(
 }
 
 pub(super) fn open(prefix: &Path, dist: &Path, guest: &str, spec: OpenSpec) -> Result<Opened, u32> {
+    open_with_game(prefix, dist, None, guest, spec)
+}
+
+pub(super) fn open_with_game(
+    prefix: &Path,
+    dist: &Path,
+    game: Option<&Path>,
+    guest: &str,
+    spec: OpenSpec,
+) -> Result<Opened, u32> {
     let normalized = guest.replace('/', "\\");
     let (drive, parts, trailing) = parse(&normalized)?;
     if drive {
@@ -350,12 +361,29 @@ pub(super) fn open(prefix: &Path, dist: &Path, guest: &str, spec: OpenSpec) -> R
             }
         }
         let mut scoped = vec!["drive_c"];
-        scoped.extend(parts);
-        open_under(prefix, &scoped, trailing, spec)
-            .map(|opened| opened.opened(Scope::Prefix, "\\", 1))
+        scoped.extend(parts.iter().copied());
+        match open_under(prefix, &scoped, trailing, spec) {
+            Ok(opened) => Ok(opened.opened(Scope::Prefix, "\\", 1)),
+            Err(code)
+                if missing(code)
+                    && !spec.mutation()
+                    && !parts
+                        .first()
+                        .is_some_and(|part| part.eq_ignore_ascii_case("windows")) =>
+            {
+                let Some(game) = game else {
+                    return Err(code);
+                };
+                match open_under(game, &parts, trailing, OpenSpec::read_only()) {
+                    Ok(opened) => Ok(opened.opened(Scope::Game, "\\", 0)),
+                    Err(error) if missing(error) => Err(code),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(code) => Err(code),
+        }
     } else {
-        // Keep the existing prefix-relative namespace and bare DLL lookup;
-        // a game working directory is a separate, not yet installed mapping.
+        // Keep the existing prefix-relative namespace and bare DLL lookup.
         if parts.len() == 1 && !trailing {
             match dist_file(dist, &parts, false, spec, r"\windows\system32") {
                 Ok(file) => return Ok(file),
@@ -363,7 +391,20 @@ pub(super) fn open(prefix: &Path, dist: &Path, guest: &str, spec: OpenSpec) -> R
                 Err(code) => return Err(code),
             }
         }
-        open_under(prefix, &parts, trailing, spec).map(|opened| opened.opened(Scope::Prefix, "", 0))
+        match open_under(prefix, &parts, trailing, spec) {
+            Ok(opened) => Ok(opened.opened(Scope::Prefix, "", 0)),
+            Err(code) if missing(code) && !spec.mutation() => {
+                let Some(game) = game else {
+                    return Err(code);
+                };
+                match open_under(game, &parts, trailing, OpenSpec::read_only()) {
+                    Ok(opened) => Ok(opened.opened(Scope::Game, "\\", 0)),
+                    Err(error) if missing(error) => Err(code),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(code) => Err(code),
+        }
     }
 }
 
@@ -797,7 +838,7 @@ pub(super) fn open_relative(
         Scope::Prefix => {
             open_at_directory(fd, &parts, trailing, spec).map(|opened| opened.opened(scope, "", 0))
         }
-        Scope::Distribution => checked_distribution(
+        Scope::Distribution | Scope::Game => checked_distribution(
             open_at_directory(fd, &parts, trailing, OpenSpec::read_only())?.opened(scope, "", 0),
             spec,
         ),
