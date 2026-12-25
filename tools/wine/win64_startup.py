@@ -7,7 +7,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-CASES = ("system_tick", "multimedia_tick", "mutex", "semaphore", "timer", "atom")
+CASES = ("system_tick", "multimedia_tick", "mutex", "semaphore", "timer", "atom",
+         "thread", "virtual_commit")
 PASS = 0x143
 SOURCE = Path(__file__).with_suffix(".c")
 

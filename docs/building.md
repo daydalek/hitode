@@ -226,7 +226,7 @@ window-procedure dispatch are not validated by this queue test. The current proc
 starts DPI-unaware; a supported Wine DPI context may be set once and queried
 again. This is awareness state, not monitor scaling or a physical DPI measurement.
 
-For independent public-API startup checks without game files, build the six
+For independent public-API startup checks without game files, build the eight
 authored x64 probes with MinGW-w64 and run them with an existing Wine64
 distribution and a built Hitode CLI:
 
@@ -237,11 +237,13 @@ python3 tools/wine/win64_startup.py run target/win64-startup --wine DIST --adv-r
 
 The probes check that both system tick counters and multimedia time advance,
 and exercise mutex, semaphore, waitable timer, and case-insensitive global
-atom behavior. Each case runs in a fresh temporary data directory and prefix.
+atom behavior, suspended-thread resume, and overlapping commits of a
+non-executable reserved region without losing existing bytes. Each case runs
+in a fresh temporary data directory and prefix.
 A stalled case times out without suppressing the others. Success requires a
 Wine64 guest-exit report of 323 and host status 67. This is an authored
 behavior contract, not a frozen native Windows result. Build and run may
-be done on different hosts using the same six files.
+be done on different hosts using the same eight files.
 
 The AMD64 interpreter executes `MOV` to or from `CS`, `DS`, `ES`, `FS`, `GS`
 and `SS`, which Wine64 `RtlCaptureContext` uses.
