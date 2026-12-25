@@ -498,6 +498,193 @@ mod tests {
     use super::*;
     use adv_cpu::amd64::Permissions;
 
+    // A real server is mandatory for this test. The ordinary suite never
+    // counts its absence as a live synchronization result.
+    // spec: EXEC-AMD64-69
+    #[test]
+    #[ignore = "requires ADV_WINE64_DIST with the matching Wine server"]
+    fn live_server_mutex_semaphore_timer_contract() {
+        use crate::win64::wine_server::ServerProcess;
+        let dist = std::path::PathBuf::from(
+            std::env::var_os("ADV_WINE64_DIST").expect("Wine server distribution"),
+        );
+        let prefix = std::env::temp_dir().join(format!(
+            "hitode-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(prefix.clone());
+        let server = ServerProcess::start(&dist, &prefix).expect("start isolated Wine server");
+        let mut client = Client::connect(&server.socket_dir).expect("connect matching Wine server");
+        let mut m = GuestAddressSpace::new(16);
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        m.map_zeroed(0x2000, 3 * 4096, rw).unwrap();
+        client
+            .init_process_done(0x3000, 0x4000)
+            .expect("initialize ordinary server client");
+        let mut nt = Nt::new(prefix, dist.join("lib/wine/x86_64-windows"));
+        let (out, previous, due, timeout, attributes, unicode, name) =
+            (0x2000, 0x2008, 0x2010, 0x2018, 0x2080, 0x20c0, 0x2100);
+        write_u64(&mut m, timeout, 0).unwrap();
+        let wait = |nt: &Nt, m: &GuestAddressSpace, client: &mut Client, handle, deadline| {
+            nt.sync_wait(
+                "NtWaitForSingleObject",
+                m,
+                &[handle, 0, deadline, 0, 0, 0, 0, 0],
+                Some(client),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let args = |a: &[u64]| {
+            let mut out = [0; 8];
+            out[..a.len()].copy_from_slice(a);
+            out
+        };
+        // Named object identity comes from the real Wine server, not a local name table.
+        write_u32(&mut m, attributes, 48).unwrap();
+        write_u64(&mut m, attributes + 16, unicode).unwrap();
+        write_u32(&mut m, attributes + 24, 0xc0).unwrap();
+        let units: Vec<u16> = r"\BaseNamedObjects\HitodeSyncContract"
+            .encode_utf16()
+            .collect();
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        m.write(name, &bytes).unwrap();
+        m.write(unicode, &(bytes.len() as u16).to_le_bytes())
+            .unwrap();
+        m.write(unicode + 2, &(bytes.len() as u16).to_le_bytes())
+            .unwrap();
+        write_u64(&mut m, unicode + 8, name).unwrap();
+        assert_eq!(
+            nt.sync_call(
+                "NtCreateMutant",
+                &mut m,
+                &args(&[out, 0x1f0001, attributes, 0]),
+                Some(&mut client)
+            )
+            .unwrap(),
+            status::SUCCESS
+        );
+        let first = read_u64(&m, out).unwrap();
+        assert_ne!(first, 0);
+        assert_eq!(
+            nt.sync_call(
+                "NtOpenMutant",
+                &mut m,
+                &args(&[out, 0x1f0001, attributes]),
+                Some(&mut client)
+            )
+            .unwrap(),
+            status::SUCCESS
+        );
+        let alias = read_u64(&m, out).unwrap();
+        assert_ne!(alias, first);
+        assert_eq!(wait(&nt, &m, &mut client, first, timeout), status::SUCCESS);
+        assert_eq!(wait(&nt, &m, &mut client, alias, timeout), status::SUCCESS);
+        assert_eq!(
+            nt.sync_call(
+                "NtReleaseMutant",
+                &mut m,
+                &args(&[first, 0]),
+                Some(&mut client)
+            )
+            .unwrap(),
+            status::SUCCESS
+        );
+        assert_eq!(
+            nt.sync_call(
+                "NtReleaseMutant",
+                &mut m,
+                &args(&[alias, 0]),
+                Some(&mut client)
+            )
+            .unwrap(),
+            status::SUCCESS
+        );
+        assert_eq!(
+            nt.sync_call(
+                "NtCreateSemaphore",
+                &mut m,
+                &args(&[out, 0x1f0003, 0, 0, 1]),
+                Some(&mut client)
+            )
+            .unwrap(),
+            status::SUCCESS
+        );
+        let sem = read_u64(&m, out).unwrap();
+        assert_ne!(sem, 0);
+        assert_eq!(wait(&nt, &m, &mut client, sem, timeout), TIMEOUT);
+        assert_eq!(
+            nt.sync_call(
+                "NtReleaseSemaphore",
+                &mut m,
+                &args(&[sem, 1, previous]),
+                Some(&mut client)
+            )
+            .unwrap(),
+            status::SUCCESS
+        );
+        assert_eq!(read_u32(&m, previous).unwrap(), 0);
+        assert_eq!(wait(&nt, &m, &mut client, sem, timeout), status::SUCCESS);
+        assert_eq!(wait(&nt, &m, &mut client, sem, timeout), TIMEOUT);
+        assert_eq!(
+            nt.sync_call(
+                "NtCreateTimer",
+                &mut m,
+                &args(&[out, 0x1f0003, 0, 0]),
+                Some(&mut client)
+            )
+            .unwrap(),
+            status::SUCCESS
+        );
+        let timer = read_u64(&m, out).unwrap();
+        write_u64(&mut m, due, (-100_000i64) as u64).unwrap();
+        assert_eq!(
+            nt.sync_call(
+                "NtSetTimer",
+                &mut m,
+                &args(&[timer, due, 0, 0, 0, 0, 0]),
+                Some(&mut client)
+            )
+            .unwrap(),
+            status::SUCCESS
+        );
+        write_u64(&mut m, timeout, (-20_000_000i64) as u64).unwrap();
+        assert_eq!(wait(&nt, &m, &mut client, timer, timeout), status::SUCCESS);
+        assert_eq!(
+            nt.sync_call(
+                "NtCancelTimer",
+                &mut m,
+                &args(&[timer, 0]),
+                Some(&mut client)
+            )
+            .unwrap(),
+            status::SUCCESS
+        );
+        for handle in [first, alias, sem, timer] {
+            assert_eq!(
+                client
+                    .close_handle(nt.sync_objects.raw(handle).unwrap())
+                    .unwrap(),
+                status::SUCCESS
+            );
+            nt.sync_objects.remove(handle);
+        }
+    }
+
     // spec: EXEC-AMD64-69
     #[test]
     fn named_attributes_translate_only_owned_directory_handles_and_reject_security() {

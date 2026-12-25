@@ -17,11 +17,14 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 pub struct ServerProcess {
     child: Option<Child>,
+    stderr_reader: Option<JoinHandle<()>>,
     pub socket_dir: PathBuf,
 }
 
@@ -50,31 +53,61 @@ impl ServerProcess {
         if socket.exists() && UnixStream::connect(&socket).is_err() {
             let _ = fs::remove_file(&socket);
         }
-        let child = Command::new(&binary)
+        let mut child = Command::new(&binary)
             .arg("-f")
             .env("WINEPREFIX", prefix)
             .env("WINEDEBUG", "-all")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
+        let diagnostics = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured = Arc::clone(&diagnostics);
+        let stderr_reader = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut buffer = [0; 1024];
+                while let Ok(n) = stderr.read(&mut buffer) {
+                    if n == 0 {
+                        break;
+                    }
+                    // Keep a bounded diagnostic while draining the pipe so
+                    // later server output cannot stall the child.
+                    let mut saved = captured.lock().unwrap_or_else(|e| e.into_inner());
+                    let count = n.min(4096usize.saturating_sub(saved.len()));
+                    saved.extend_from_slice(&buffer[..count]);
+                }
+            })
+        });
+        let mut process = Self {
+            child: Some(child),
+            stderr_reader,
+            socket_dir,
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
+        let detail = || {
+            let saved = diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            String::from_utf8_lossy(&saved).trim().to_owned()
+        };
         loop {
             if UnixStream::connect(&socket).is_ok() {
-                break;
+                return Ok(process);
+            }
+            if let Some(status) = process.child.as_mut().unwrap().try_wait()? {
+                drop(process); // drains diagnostics and reaps the child
+                return Err(io::Error::other(format!(
+                    "wineserver exited during startup ({status}): {}",
+                    detail()
+                )));
             }
             if Instant::now() >= deadline {
+                drop(process);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "wineserver did not publish a socket",
+                    format!("wineserver did not publish a socket: {}", detail()),
                 ));
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Ok(Self {
-            child: Some(child),
-            socket_dir,
-        })
     }
 }
 
@@ -83,6 +116,9 @@ impl Drop for ServerProcess {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
         }
     }
 }
@@ -399,3 +435,42 @@ fn send_fd(socket: &UnixStream, value: i32, fd: RawFd) -> io::Result<()> {
 // Silence unused import if Read/Write traits stay unused after libc paths.
 #[allow(dead_code)]
 fn _traits(_: &dyn Read, _: &dyn Write) {}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn reports_server_stderr_when_startup_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "hitode-server-error-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("bin")).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let executable = root.join("bin/wineserver");
+        fs::write(
+            &executable,
+            b"#!/bin/sh\nprintf 'test server refusal\\n' >&2\nexit 17\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = match ServerProcess::start(&root, &root.join("prefix")) {
+            Ok(_) => panic!("a server which exits cannot be ready"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("test server refusal"), "{error}");
+        assert!(error.to_string().contains("17"), "{error}");
+    }
+}

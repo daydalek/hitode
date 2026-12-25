@@ -230,6 +230,14 @@ Wine64 synchronization uses named Wine server objects for mutexes, semaphores,
 ordinary non-APC timers and directory handles. Their non-alertable immediate
 and bounded relative waits consult the server; indefinite unsignaled waits,
 APCs, cross-thread scheduling and other legacy wait handles remain incomplete.
+The server-only synchronization contract can be run with a distribution that
+contains the matching `bin/wineserver`; it is deliberately ignored in the
+ordinary test suite and must be selected explicitly. Startup errors preserve
+bounded server diagnostics instead of only reporting an absent socket.
+
+```sh
+ADV_WINE64_DIST=DIST cargo test -p adv-runtime --lib live_server_mutex_semaphore_timer_contract -- --ignored
+```
 
 The single UI queue retrieves messages posted to its windows or to the
 current thread. An empty PeekMessage leaves the output untouched. A
