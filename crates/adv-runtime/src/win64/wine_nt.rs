@@ -5,6 +5,7 @@
 //! files, sections, registry, threads, `NtContinue`, and the server protocol.
 
 mod atom;
+mod mapped_files;
 
 use super::syscalls64::SYSCALLS;
 use super::wine_server::Client;
@@ -62,6 +63,7 @@ pub struct Nt {
     keys: HashSet<u64>,
     pub mapped_images: Vec<u64>,
     mapped_names: HashMap<u64, String>,
+    section_views: mapped_files::Views,
     unix_funcs: HashMap<String, u64>,
     next_handle: u64,
     prefix: PathBuf,
@@ -74,6 +76,7 @@ struct Section {
     bytes: Vec<u8>,
     image: bool,
     name: String,
+    backing: Option<std::sync::Arc<mapped_files::Backing>>,
 }
 
 impl Nt {
@@ -95,6 +98,7 @@ impl Nt {
             keys: HashSet::new(),
             mapped_images: Vec::new(),
             mapped_names: HashMap::new(),
+            section_views: mapped_files::Views::default(),
             unix_funcs: HashMap::new(),
             next_handle: 0x100,
             prefix,
@@ -219,7 +223,13 @@ impl Nt {
                 SyscallEffect::Status(self.map_view(memory, &args)?)
             }
             "NtUnmapViewOfSection" | "NtUnmapViewOfSectionEx" => {
+                // The current unmap service does not release guest pages.
+                // Do not retain or infer a file identity for a logically retired view.
+                self.section_views.forget(args[1]);
                 SyscallEffect::Status(STATUS_SUCCESS)
+            }
+            "NtAreMappedFilesTheSame" => {
+                SyscallEffect::Status(self.are_mapped_files_same(memory, args[0], args[1]))
             }
             "NtQuerySection" => SyscallEffect::Status(self.query_section(memory, &args)?),
             "NtDuplicateObject" => SyscallEffect::Status(STATUS_SUCCESS),
@@ -911,6 +921,19 @@ impl Nt {
         Ok(STATUS_SUCCESS)
     }
 
+    fn are_mapped_files_same(&self, memory: &GuestAddressSpace, first: u64, second: u64) -> u32 {
+        if memory.page_permissions(first).is_none() || memory.page_permissions(second).is_none() {
+            return adv_nt::status::INVALID_ADDRESS;
+        }
+        match self.section_views.compare(first, second) {
+            Some(true) => STATUS_SUCCESS,
+            Some(false) => 0xc000_00d4, // STATUS_NOT_SAME_DEVICE
+            // Bootstrap images and private allocations do not yet have a
+            // reliable section provenance record. Do not compare their names.
+            None => STATUS_NOT_IMPLEMENTED,
+        }
+    }
+
     fn create_section(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -919,10 +942,12 @@ impl Nt {
         let file_handle = args[6];
         let attributes = args[5] as u32;
         let mut bytes = Vec::new();
+        let mut backing = None;
         if file_handle != 0 {
             let Some(file) = self.files.get_mut(&file_handle) else {
                 return Ok(STATUS_INVALID_HANDLE);
             };
+            backing = mapped_files::Backing::from_file(file);
             file.seek(SeekFrom::Start(0))
                 .map_err(|error| error.to_string())?;
             file.read_to_end(&mut bytes)
@@ -940,6 +965,7 @@ impl Nt {
                 bytes,
                 image: attributes & SEC_IMAGE != 0,
                 name,
+                backing,
             },
         );
         write_u64(memory, args[0], handle)?;
@@ -953,6 +979,7 @@ impl Nt {
         let bytes = section.bytes.clone();
         let image = section.image;
         let section_name = section.name.clone();
+        let backing = section.backing.clone();
         let base_ptr = args[2];
         let size_ptr = args[6];
         let mut size = if size_ptr != 0 {
@@ -976,7 +1003,8 @@ impl Nt {
                 }
             }
             // A second view of an already mapped image must keep snapped imports.
-            if memory.page_permissions(base).is_none() {
+            let fresh = memory.page_permissions(base).is_none();
+            if fresh {
                 map_pe_bytes(memory, &pe, base, &bytes)?;
                 if base != pe.headers().image_base {
                     for fixup in pe
@@ -999,6 +1027,9 @@ impl Nt {
             if size_ptr != 0 {
                 write_u64(memory, size_ptr, size)?;
             }
+            if fresh {
+                self.section_views.record(base, size, true, backing);
+            }
             return Ok(STATUS_SUCCESS);
         }
         if size == 0 {
@@ -1014,7 +1045,8 @@ impl Nt {
             base = self.next_alloc;
             self.next_alloc += size;
         }
-        if memory.page_permissions(base).is_none() {
+        let fresh = memory.page_permissions(base).is_none();
+        if fresh {
             memory
                 .map_zeroed(
                     base,
@@ -1038,6 +1070,9 @@ impl Nt {
         }
         if size_ptr != 0 {
             write_u64(memory, size_ptr, size)?;
+        }
+        if fresh {
+            self.section_views.record(base, size, false, backing);
         }
         Ok(STATUS_SUCCESS)
     }

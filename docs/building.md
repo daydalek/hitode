@@ -217,6 +217,10 @@ paths. Each records its SHA-256 and does not freeze a Windows exit until those
 exact bytes have one native Windows x64 sample. This host does not run
 Hitode on Windows. These experimental probes do not establish complete
 guest initialization or game compatibility.
+The Wine64 mapped-file comparison uses retained file identities for newly
+recorded section views, not display names. Bootstrap images and private ranges
+without section provenance remain unsupported; the existing unmap service does
+not yet release guest memory.
 
 The single UI queue retrieves messages posted to its windows or to the
 current thread. An empty PeekMessage leaves the output untouched. A
