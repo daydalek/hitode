@@ -401,13 +401,16 @@ impl Fronts {
             let Some(src) = self.d3d_surfaces.get(&a[1]) else {
                 return Ok(D3DERR_INVALIDCALL);
             };
-            // Only distinct, same-format default-pool surfaces can be stretched.
+            // Filter is a 32-bit enum in the x64 ABI. Cross-format transfers
+            // use only the shared color decoder and nearest sampler.
+            let filter = a[5] as u32;
             if src.device != a[0]
                 || src.pool != 0
-                || src.format != dst.format
+                || !d3d_stretch_formats(src.format, dst.format)
+                || (src.format != dst.format && filter > 1)
                 || src.id == dst.id
                 || (src.implicit && !dst.implicit)
-                || a[5] > 2
+                || filter > 2
                 || self.store[src.id].locked.is_some()
             {
                 return Ok(D3DERR_INVALIDCALL);
@@ -419,7 +422,7 @@ impl Fronts {
             if scaled && !dst.implicit {
                 return Ok(D3DERR_INVALIDCALL);
             }
-            if scaled && a[5] == 2 {
+            if scaled && filter == 2 {
                 #[cfg(feature = "gpu")]
                 {
                     self.store

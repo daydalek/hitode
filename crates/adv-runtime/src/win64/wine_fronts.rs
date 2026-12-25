@@ -41,6 +41,13 @@ fn d3d_offscreen_format(format: u32) -> Option<PixelFormat> {
     }
 }
 
+// Color-only transfer policy for the software StretchRect front. RGB565 is
+// decoded by the shared SurfaceStore; the X byte is not destination alpha.
+fn d3d_stretch_formats(source: u32, destination: u32) -> bool {
+    (source == destination && d3d_offscreen_format(source).is_some())
+        || (source == D3DFMT_R5G6B5 && destination == D3DFMT_X8R8G8B8)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrontCall {
     GdiCreateCompatibleDc,
@@ -1691,10 +1698,7 @@ impl Fronts {
                 supported
             }
             D3dCheckDepthStencilMatch => false,
-            D3dCheckDeviceFormatConversion => {
-                // StretchRect supports same-format color copies, not conversion.
-                word(3) == word(4) && d3d_offscreen_format(word(3)).is_some()
-            }
+            D3dCheckDeviceFormatConversion => d3d_stretch_formats(word(3), word(4)),
             _ => unreachable!(),
         };
         if supported { 0 } else { D3DERR_NOTAVAILABLE }
@@ -3480,7 +3484,9 @@ mod tests {
             (12, &[22, 22, 75], D3DERR_NOTAVAILABLE),
             (13, &[22, 22], 0),
             (13, &[23, 23], 0),
-            (13, &[23, 22], D3DERR_NOTAVAILABLE),
+            (13, &[23, 22], 0),
+            (13, &[22, 23], D3DERR_NOTAVAILABLE),
+            (13, &[23, 21], D3DERR_NOTAVAILABLE),
             (13, &[21, 22], D3DERR_NOTAVAILABLE),
         ] {
             let mut arguments = args(&[factory, 0, 1]);
@@ -3667,21 +3673,115 @@ mod tests {
             0
         );
         let backbuffer = read_u64(&m, out).unwrap();
+        let fill = 0xff12_3455u32;
         assert_eq!(
             f.dispatch(
-                DEV_VTBL[34],
+                DEV_VTBL[43],
                 &mut m,
-                &args(&[dev, stage, 0, backbuffer, 0, 1])
+                &args(&[dev, 0, 0, 1, u64::from(fill)])
+            )
+            .unwrap(),
+            0
+        );
+        let dest_rect = rect + 16;
+        for (i, v) in [0u32, 0, 2, 2, 1, 0, 5, 2].into_iter().enumerate() {
+            m.write(rect + i as u64 * 4, &v.to_le_bytes()).unwrap();
+        }
+        let stretch =
+            |f: &mut Fronts, m: &mut GuestAddressSpace, src: u64, dst: u64, filter: u64| {
+                f.dispatch(
+                    DEV_VTBL[34],
+                    m,
+                    &args(&[dev, src, rect, dst, dest_rect, filter]),
+                )
+                .unwrap()
+            };
+        // Wrong pool and unsupported cross-format linear must not touch the target.
+        assert_eq!(
+            stretch(&mut f, &mut m, upload, backbuffer, 1),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            stretch(&mut f, &mut m, stage, backbuffer, 2),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            f.dispatch(SURF_VTBL[13], &mut m, &args(&[stage, out, 0, 0x10]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            stretch(&mut f, &mut m, stage, backbuffer, 1),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            f.dispatch(SURF_VTBL[14], &mut m, &args(&[stage])).unwrap(),
+            0
+        );
+        let back_id = f.d3d_devices[&dev].backbuffer.unwrap();
+        assert_eq!(
+            read_i32(&m, f.store[back_id].row(1, 0)).unwrap() as u32,
+            fill
+        );
+        // Source rectangle 2x2 maps to destination 4x2; 0x0123 has G=9/63 and B=3/31.
+        assert_eq!(stretch(&mut f, &mut m, stage, backbuffer, 1), 0);
+        let create = |f: &mut Fronts, m: &mut GuestAddressSpace, format, pool| {
+            assert_eq!(
+                f.dispatch(DEV_VTBL[36], m, &args(&[dev, 6, 3, format, pool, out, 0]))
+                    .unwrap(),
+                0
+            );
+            read_u64(m, out).unwrap()
+        };
+        let sys32 = create(&mut f, &mut m, 22, 2);
+        let alpha = create(&mut f, &mut m, 21, 0);
+        assert_eq!(stretch(&mut f, &mut m, stage, alpha, 1), D3DERR_INVALIDCALL);
+        assert_eq!(
+            f.dispatch(
+                DEV_VTBL[30],
+                &mut m,
+                &args(&[dev, upload, rect, backbuffer, 0])
             )
             .unwrap(),
             D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[32], &mut m, &args(&[dev, backbuffer, sys32]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(SURF_VTBL[13], &mut m, &args(&[sys32, out, 0, 0x10]))
+                .unwrap(),
+            0
+        );
+        let pitch = read_i32(&m, out).unwrap() as u64;
+        let bits = read_u64(&m, out + 8).unwrap();
+        for y in 0..3 {
+            for x in 0..6 {
+                let got = read_i32(&m, bits + x * 4 + y * pitch).unwrap() as u32;
+                let expected = match (x, y) {
+                    (1 | 2, 0) => 0x002418,
+                    (1 | 2, 1) => 0xff0000,
+                    (3 | 4, 0 | 1) => 0x00ff00,
+                    _ => {
+                        assert_eq!(got, fill);
+                        continue;
+                    }
+                };
+                assert_eq!(got & 0x00ff_ffff, expected);
+            }
+        }
+        assert_eq!(
+            f.dispatch(SURF_VTBL[14], &mut m, &args(&[sys32])).unwrap(),
+            0
         );
         assert_eq!(
             f.dispatch(DEV_VTBL[32], &mut m, &args(&[dev, stage, upload]))
                 .unwrap(),
             D3DERR_INVALIDCALL
         );
-        for surface in [backbuffer, final_surface, stage, upload] {
+        for surface in [sys32, alpha, backbuffer, final_surface, stage, upload] {
             assert_eq!(
                 f.dispatch(SURF_VTBL[2], &mut m, &args(&[surface])).unwrap(),
                 0
