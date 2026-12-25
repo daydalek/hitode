@@ -348,7 +348,15 @@ fn record(out: &mut [u8], class: u32, stat: &Stat, name_bytes: u32) {
 mod tests {
     use super::super::{Permissions, SYSCALLS, SyscallEffect};
     use super::*;
-    use std::{fs, os::unix::fs::symlink, path::PathBuf, time::SystemTime};
+    use std::{
+        fs,
+        os::unix::fs::symlink,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+        time::SystemTime,
+    };
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
     const IO: u64 = 0x2400;
     const BUFFER: u64 = 0x2500;
@@ -372,8 +380,11 @@ mod tests {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let root = std::env::temp_dir()
-                .join(format!("hitode-win64-dir-{}-{unique}", std::process::id()));
+            let root = std::env::temp_dir().join(format!(
+                "hitode-win64-dir-{}-{unique}-{}",
+                std::process::id(),
+                NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+            ));
             let prefix = root.join("prefix");
             let dist = root.join("dist");
             let dir = prefix.join("drive_c/Resources");

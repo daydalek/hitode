@@ -269,8 +269,11 @@ mod tests {
     use super::*;
     use std::{
         fs,
+        sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
     const RW: Permissions = Permissions {
         read: true,
@@ -593,12 +596,13 @@ mod tests {
     #[test]
     fn section_views_compare_open_file_identity_not_display_names() {
         let folder = std::env::temp_dir().join(format!(
-            "hitode-map-{}-{}",
+            "hitode-map-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&folder).unwrap();
         struct Cleanup(std::path::PathBuf);

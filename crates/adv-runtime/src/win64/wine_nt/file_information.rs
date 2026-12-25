@@ -25,6 +25,7 @@ const BUFFER_OVERFLOW: u32 = 0x8000_0005;
 const BASIC: u32 = 4;
 const STANDARD: u32 = 5;
 const NAME: u32 = 9;
+const RENAME: u32 = 10;
 const POSITION: u32 = 14;
 const ALL: u32 = 18;
 const END_OF_FILE: u32 = 20;
@@ -69,6 +70,11 @@ impl OpenInformation {
         self.desired_access & 0x4 != 0 && !self.write_data_access()
     }
 
+    pub(super) fn delete_access(&self) -> bool {
+        // DELETE or a generic right that includes it.
+        self.desired_access & 0x1001_0000 != 0
+    }
+
     pub(super) fn resource_data_mode(&self) -> bool {
         // Do not route code-capable or unknown-access opens here.
         self.desired_access & 0x3200_0020 == 0 && self.buffered_synchronous()
@@ -100,15 +106,28 @@ pub(super) fn query(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]
     })
 }
 
-/// Only the cursor or the end-of-file size of an existing scoped, buffered
-/// synchronous regular file can be changed here. Neither path opens a host
-/// pathname or touches descriptors other than the addressed one.
+/// Only the cursor, end-of-file size or name of an existing scoped, buffered
+/// synchronous regular file can be changed here. None of these paths opens a
+/// host pathname or touches descriptors other than the addressed ones.
 pub(super) fn set(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> u32 {
     let [handle, io, buffer, length, class, ..] = *args;
     let (length, class) = (length as u32, class as u32);
-    if !matches!(class, POSITION | END_OF_FILE) {
-        return status::NOT_IMPLEMENTED;
+    match class {
+        POSITION | END_OF_FILE => set_size(nt, memory, handle, io, buffer, length, class),
+        RENAME => set_rename(nt, memory, handle, io, buffer, length),
+        _ => status::NOT_IMPLEMENTED,
     }
+}
+
+fn set_size(
+    nt: &mut Nt,
+    memory: &mut GuestAddressSpace,
+    handle: u64,
+    io: u64,
+    buffer: u64,
+    length: u32,
+    class: u32,
+) -> u32 {
     let result = (|| {
         if length < 8 {
             return Err(status::INVALID_PARAMETER_3);
@@ -134,6 +153,101 @@ pub(super) fn set(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) 
             END_OF_FILE => set_end_of_file(nt, memory, handle, io, bytes),
             _ => unreachable!(),
         }
+    })();
+    result.map_or_else(|status| status, |()| status::SUCCESS)
+}
+
+fn set_rename(
+    nt: &Nt,
+    memory: &mut GuestAddressSpace,
+    handle: u64,
+    io: u64,
+    buffer: u64,
+    length: u32,
+) -> u32 {
+    const HEADER: usize = 20;
+    let result = (|| {
+        if (length as usize) < HEADER {
+            return Err(status::INVALID_PARAMETER_3);
+        }
+        if io == 0 || buffer == 0 {
+            return Err(status::ACCESS_VIOLATION);
+        }
+        let io_end = io.checked_add(16).ok_or(status::ACCESS_VIOLATION)?;
+        let buffer_end = buffer
+            .checked_add(u64::from(length))
+            .ok_or(status::ACCESS_VIOLATION)?;
+        if buffer < io_end && io < buffer_end {
+            return Err(status::INVALID_PARAMETER);
+        }
+        memory
+            .check(io, 16, Access::Write)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        memory
+            .check(buffer, length as usize, Access::Read)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let mut header = [0u8; HEADER];
+        memory
+            .read(buffer, &mut header)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let flags = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let root = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        let name_len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+        if name_len == 0 || !name_len.is_multiple_of(2) || name_len > length as usize - HEADER {
+            return Err(status::INVALID_PARAMETER);
+        }
+        let mut raw = vec![0u8; name_len];
+        memory
+            .read(buffer + HEADER as u64, &mut raw)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let target = String::from_utf16(&units).map_err(|_| status::OBJECT_NAME_INVALID)?;
+        let replace = (flags & 0xff) != 0;
+
+        let info = nt
+            .file_information
+            .get(&handle)
+            .ok_or(status::INVALID_HANDLE)?;
+        if nt.file_scopes.get(&handle) != Some(&scoped_paths::Scope::Prefix) {
+            return Err(ACCESS_DENIED);
+        }
+        if !resource_write::save_data(info) {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        if !info.delete_access() {
+            return Err(ACCESS_DENIED);
+        }
+        let source_name = info.name().ok_or(status::NOT_IMPLEMENTED)?;
+        let file = nt.files.get(&handle).ok_or(status::INVALID_HANDLE)?;
+        let metadata = file.metadata().map_err(|_| status::INVALID_HANDLE)?;
+        if !metadata.is_file() {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        let source =
+            scoped_paths::rename_source(&nt.prefix, source_name, (metadata.dev(), metadata.ino()))?;
+        let destination = if root == 0 {
+            scoped_paths::rename_target(&nt.prefix, &nt.dist_windows, &target, replace)?
+        } else {
+            let root_file = nt.files.get(&root).ok_or(status::INVALID_HANDLE)?;
+            let scope = *nt.file_scopes.get(&root).ok_or(status::INVALID_HANDLE)?;
+            let parent = nt.file_information.get(&root).and_then(|info| info.name());
+            scoped_paths::rename_target_relative(root_file, scope, &target, parent, replace)?
+        };
+        if destination.scope != scoped_paths::Scope::Prefix {
+            return Err(ACCESS_DENIED);
+        }
+        let destination_name = destination.name.as_deref().ok_or(status::NOT_IMPLEMENTED)?;
+        if !resource_write::save_data_name(destination_name) {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        source.rename_to(destination)?;
+        write_io_status(memory, io, status::SUCCESS, 0)
     })();
     result.map_or_else(|status| status, |()| status::SUCCESS)
 }
@@ -586,6 +700,28 @@ mod tests {
             self.memory.write(0x2042, &length).unwrap();
             self.memory.write(0x2048, &0x2060u64.to_le_bytes()).unwrap();
             self.memory.write(0x2060, &bytes).unwrap();
+        }
+
+        fn rename_bytes(&mut self, address: u64, flags: u32, root: u64, target: &str) -> u64 {
+            let units: Vec<u16> = target.encode_utf16().collect();
+            let name_len = units.len() * 2;
+            let mut bytes = vec![0u8; 20 + name_len];
+            bytes[..4].copy_from_slice(&flags.to_le_bytes());
+            bytes[8..16].copy_from_slice(&root.to_le_bytes());
+            bytes[16..20].copy_from_slice(&(name_len as u32).to_le_bytes());
+            for (index, unit) in units.iter().enumerate() {
+                bytes[20 + index * 2..22 + index * 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            self.memory.write(address, &bytes).unwrap();
+            bytes.len() as u64
+        }
+
+        fn rename(&mut self, handle: u64, flags: u32, root: u64, target: &str) -> u32 {
+            let length = self.rename_bytes(0x2500, flags, root, target);
+            self.call(
+                "NtSetInformationFile",
+                &[handle, IO, 0x2500, length, u64::from(RENAME)],
+            )
         }
 
         fn delete(&mut self, name: &str, root: u64) -> u32 {
@@ -1362,7 +1498,7 @@ mod tests {
             ),
             status::INVALID_PARAMETER_3
         );
-        for class in [4, 10, 13, 64] {
+        for class in [4, 13, 64] {
             assert_eq!(
                 f.call("NtSetInformationFile", &[file, IO, input, 8, class]),
                 status::NOT_IMPLEMENTED
@@ -1792,6 +1928,326 @@ mod tests {
             );
             assert_eq!(fs::read(f.dist.join("Shared.sav")).unwrap(), b"shared");
         }
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn rename_file_moves_authorized_save_data_and_preserves_identity() {
+        let mut f = Fixture::new();
+        let old = f.dir.join("Old.sav");
+        let new = f.dir.join("New.sav");
+        fs::write(&old, b"save-data").unwrap();
+        let delete = 0x0001_0000u64;
+        let handle = f.open(r"C:\resources\old.sav", READ | 0x4000_0000 | delete, 0);
+        f.memory.write(IO, &[0xa4; 16]).unwrap();
+        assert_eq!(
+            f.rename(handle, 0, 0, r"C:\resources\New.sav"),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        assert!(!old.exists());
+        assert_eq!(fs::read(&new).unwrap(), b"save-data");
+        assert!(f.nt.files.contains_key(&handle));
+
+        let config = f.dir.join("Config.ini");
+        let existing = f.dir.join("Existing.ini");
+        fs::write(&config, b"config").unwrap();
+        fs::write(&existing, b"old").unwrap();
+        let root = f.open(r"C:\resources", READ, 0);
+        let config_handle = f.open(r"C:\resources\config.ini", READ | 0x4000_0000 | delete, 0);
+        f.memory.write(IO, &[0xb5; 16]).unwrap();
+        assert_eq!(
+            f.rename(config_handle, 0, root, "existing.ini"),
+            0xc000_0035
+        );
+        assert_eq!(f.get::<16>(IO), [0xb5; 16]);
+        assert_eq!(fs::read(&existing).unwrap(), b"old");
+        assert_eq!(fs::read(&config).unwrap(), b"config");
+        assert_eq!(
+            f.rename(config_handle, 1, root, "existing.ini"),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        assert!(!config.exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"config");
+
+        let log = f.dir.join("Play.log");
+        let moved = f.dir.join("Moved.log");
+        fs::write(&log, b"log").unwrap();
+        let log_handle = f.open(r"C:\resources\play.log", READ | 0x4000_0000 | delete, 0);
+        assert_eq!(f.rename(log_handle, 0, root, "Moved.log"), status::SUCCESS);
+        assert_eq!(fs::read(&moved).unwrap(), b"log");
+        assert!(!log.exists());
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn rename_file_rejects_unauthorized_modes_scopes_and_targets() {
+        let mut f = Fixture::new();
+        let config = f.dir.join("Config.ini");
+        let asset = f.dir.join("Asset.arc");
+        fs::write(&config, b"config").unwrap();
+        fs::write(&asset, b"asset").unwrap();
+        let delete = 0x0001_0000u64;
+        let read_only = f.open(r"C:\resources\config.ini", READ, 0);
+        let write_without_delete = f.open(r"C:\resources\config.ini", READ | 0x4000_0000, 0);
+        let append_only = f.open(r"C:\resources\config.ini", 4, 0);
+        let unscoped = f.open(r"C:\resources\config.ini", READ | 0x4000_0000 | delete, 0);
+        f.nt.file_scopes.remove(&unscoped);
+        let distribution = f.open(r"C:\resources\config.ini", READ | 0x4000_0000 | delete, 0);
+        f.nt.file_scopes
+            .insert(distribution, scoped_paths::Scope::Distribution);
+        let no_buffering = f.open_with_options(
+            r"C:\resources\config.ini",
+            READ | 0x4000_0000 | delete,
+            0,
+            0x28,
+        );
+        let asynchronous = f.create_open_existing(r"C:\resources\config.ini", 0);
+        let unsupported = f.open(r"C:\resources\asset.arc", READ | 0x4000_0000 | delete, 0);
+        fs::create_dir(f.dir.join("Store.sav")).unwrap();
+        let directory = f.open(r"C:\resources\store.sav", READ | delete, 0);
+        let closed = f.open(r"C:\resources\config.ini", READ | 0x4000_0000 | delete, 0);
+        assert_eq!(f.call("NtClose", &[closed]), status::SUCCESS);
+
+        f.memory.write(IO, &[0xfe; 16]).unwrap();
+        for (handle, expected) in [
+            (read_only, ACCESS_DENIED),
+            (write_without_delete, ACCESS_DENIED),
+            (append_only, ACCESS_DENIED),
+            (unscoped, ACCESS_DENIED),
+            (distribution, ACCESS_DENIED),
+            (no_buffering, status::NOT_IMPLEMENTED),
+            (asynchronous, status::NOT_IMPLEMENTED),
+            (unsupported, status::NOT_IMPLEMENTED),
+            (directory, status::NOT_IMPLEMENTED),
+            (closed, status::INVALID_HANDLE),
+            (0, status::INVALID_HANDLE),
+        ] {
+            assert_eq!(f.rename(handle, 0, 0, r"C:\resources\New.sav"), expected);
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+            assert_eq!(fs::read(&config).unwrap(), b"config");
+            assert_eq!(fs::read(&asset).unwrap(), b"asset");
+            assert!(!f.dir.join("New.sav").exists());
+        }
+
+        let source = f.open(r"C:\resources\config.ini", READ | 0x4000_0000 | delete, 0);
+        let root = f.open(r"C:\resources", READ, 0);
+        let root_file = f.open(r"C:\resources\config.ini", READ, 0);
+        fs::create_dir_all(f.dist.join("Pack")).unwrap();
+        fs::write(f.dist.join("Pack/ReadOnly.sav"), b"readonly").unwrap();
+        fs::write(f.dist.join("Shared.sav"), b"shared").unwrap();
+        let dist_root = f.open(r"C:\windows\system32\pack", READ, 0);
+        fs::create_dir(f.dir.join("Folder.sav")).unwrap();
+        let outside = f.root.join("Outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("Target.sav"), b"outside").unwrap();
+        symlink(outside.join("Target.sav"), f.dir.join("Link.sav")).unwrap();
+        let unmapped_drive = format!(r"{}:\Data.SAV", 'Z');
+        f.memory.write(IO, &[0xfe; 16]).unwrap();
+
+        for (target, root, expected) in [
+            (
+                r"C:\resources\New.arc".to_string(),
+                0,
+                status::NOT_IMPLEMENTED,
+            ),
+            (
+                r"C:\windows\system32\pack\new.sav".to_string(),
+                0,
+                ACCESS_DENIED,
+            ),
+            ("new.sav".to_string(), dist_root, ACCESS_DENIED),
+            ("shared.sav".to_string(), 0, ACCESS_DENIED),
+            ("folder.sav".to_string(), root, ACCESS_DENIED),
+            ("link.sav".to_string(), root, ACCESS_DENIED),
+            (
+                r"..\Outside\Target.sav".to_string(),
+                root,
+                status::OBJECT_NAME_INVALID,
+            ),
+            (unmapped_drive.clone(), 0, status::OBJECT_NAME_INVALID),
+            (
+                r"C:\resources\Missing\New.sav".to_string(),
+                0,
+                status::OBJECT_PATH_NOT_FOUND,
+            ),
+            (
+                "config.ini".to_string(),
+                root_file,
+                status::OBJECT_TYPE_MISMATCH,
+            ),
+            ("new.sav".to_string(), u64::MAX - 1, status::INVALID_HANDLE),
+            ("unrooted.sav".to_string(), 0, status::NOT_IMPLEMENTED),
+            (r"C:\resources\New.sav\".to_string(), 0, ACCESS_DENIED),
+        ] {
+            assert_eq!(f.rename(source, 1, root, &target), expected);
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+            assert_eq!(fs::read(&config).unwrap(), b"config");
+            assert_eq!(fs::read(&asset).unwrap(), b"asset");
+            assert!(f.dir.join("Store.sav").is_dir());
+            assert!(f.dir.join("Folder.sav").is_dir());
+            assert!(f.dir.join("Link.sav").symlink_metadata().is_ok());
+            assert_eq!(fs::read(outside.join("Target.sav")).unwrap(), b"outside");
+            assert_eq!(
+                fs::read(f.dist.join("Pack/ReadOnly.sav")).unwrap(),
+                b"readonly"
+            );
+            assert_eq!(fs::read(f.dist.join("Shared.sav")).unwrap(), b"shared");
+            assert!(!f.dir.join("New.sav").exists());
+            assert!(!f.dir.join("New.arc").exists());
+        }
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn rename_file_validates_inputs_before_moving() {
+        let mut f = Fixture::new();
+        let old = f.dir.join("Old.sav");
+        let new = f.dir.join("New.sav");
+        fs::write(&old, b"save").unwrap();
+        let delete = 0x0001_0000u64;
+        let handle = f.open(r"C:\resources\old.sav", READ | 0x4000_0000 | delete, 0);
+        let input = 0x3100;
+        let length = f.rename_bytes(input, 0, 0, r"C:\resources\New.sav");
+        f.memory.write(IO, &[0x91; 16]).unwrap();
+        f.memory
+            .protect(
+                0x3000,
+                4096,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        for (io, buffer, len) in [
+            (0, input, length),
+            (IO, 0, length),
+            (0x3ffc, input, length),
+            (0x2ffc, input, length),
+            (IO, 0x3ffc, length),
+            (IO, u64::MAX - 4, length),
+            (IO, input, 19),
+        ] {
+            let expected = if len < 20 {
+                status::INVALID_PARAMETER_3
+            } else {
+                status::ACCESS_VIOLATION
+            };
+            assert_eq!(
+                f.call(
+                    "NtSetInformationFile",
+                    &[handle, io, buffer, len, u64::from(RENAME)]
+                ),
+                expected
+            );
+            assert_eq!(f.get::<16>(IO), [0x91; 16]);
+            assert_eq!(fs::read(&old).unwrap(), b"save");
+            assert!(!new.exists());
+        }
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[handle, IO, IO + 8, length, u64::from(RENAME)]
+            ),
+            status::INVALID_PARAMETER
+        );
+        assert_eq!(f.get::<16>(IO), [0x91; 16]);
+        assert_eq!(fs::read(&old).unwrap(), b"save");
+
+        let header = 0x2500;
+        let _ = f.rename_bytes(header, 0, 0, r"C:\resources\New.sav");
+        for (name_len, length, expected) in [
+            (0u32, 24u64, status::INVALID_PARAMETER),
+            (3, 24, status::INVALID_PARAMETER),
+            (6, 24, status::INVALID_PARAMETER),
+        ] {
+            f.memory
+                .write(header + 16, &name_len.to_le_bytes())
+                .unwrap();
+            assert_eq!(
+                f.call(
+                    "NtSetInformationFile",
+                    &[handle, IO, header, length, u64::from(RENAME)]
+                ),
+                expected
+            );
+            assert_eq!(f.get::<16>(IO), [0x91; 16]);
+            assert_eq!(fs::read(&old).unwrap(), b"save");
+            assert!(!new.exists());
+        }
+        let _ = f.rename_bytes(header, 0, 0, r"C:\resources\New.sav");
+        f.memory.write(header + 16, &2u32.to_le_bytes()).unwrap();
+        f.memory
+            .write(header + 20, &0xd800u16.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[handle, IO, header, 24, u64::from(RENAME)]
+            ),
+            status::OBJECT_NAME_INVALID
+        );
+        assert_eq!(f.get::<16>(IO), [0x91; 16]);
+        assert_eq!(fs::read(&old).unwrap(), b"save");
+        assert!(!new.exists());
+
+        // Input need only be readable.
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[handle, IO, input, length, u64::from(RENAME)]
+            ),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        assert!(!old.exists());
+        assert_eq!(fs::read(&new).unwrap(), b"save");
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn rename_file_refuses_a_replaced_source_path() {
+        let mut f = Fixture::new();
+        let old = f.dir.join("Old.sav");
+        fs::write(&old, b"original").unwrap();
+        let delete = 0x0001_0000u64;
+        let handle = f.open(r"C:\resources\old.sav", READ | 0x4000_0000 | delete, 0);
+        fs::remove_file(&old).unwrap();
+        fs::write(&old, b"replacement").unwrap();
+        f.memory.write(IO, &[0xc6; 16]).unwrap();
+        assert_eq!(
+            f.rename(handle, 0, 0, r"C:\resources\New.sav"),
+            status::OBJECT_NAME_NOT_FOUND
+        );
+        assert_eq!(f.get::<16>(IO), [0xc6; 16]);
+        assert_eq!(fs::read(&old).unwrap(), b"replacement");
+        assert!(!f.dir.join("New.sav").exists());
+
+        let keep = f.dir.join("Keep.sav");
+        fs::write(&keep, b"keep").unwrap();
+        let keep_handle = f.open(r"C:\resources\keep.sav", READ | 0x4000_0000 | delete, 0);
+        let root = f.open(r"C:\resources", READ, 0);
+        let outside = f.root.join("Outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("Keep.sav"), b"decoy").unwrap();
+        fs::rename(&f.dir, f.dir.with_file_name("Renamed")).unwrap();
+        symlink(&outside, &f.dir).unwrap();
+        f.memory.write(IO, &[0xd7; 16]).unwrap();
+        let result = f.rename(keep_handle, 0, root, "Moved.sav");
+        assert!(matches!(
+            result,
+            ACCESS_DENIED | status::OBJECT_PATH_NOT_FOUND
+        ));
+        assert_eq!(f.get::<16>(IO), [0xd7; 16]);
+        assert_eq!(
+            fs::read(f.dir.with_file_name("Renamed/Keep.sav")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(outside.join("Keep.sav")).unwrap(), b"decoy");
+        assert!(!f.dir.with_file_name("Renamed/Moved.sav").exists());
     }
 
     // spec: EXEC-AMD64-70

@@ -450,6 +450,198 @@ pub(super) fn removable_relative(
     })
 }
 
+/// A scoped regular file source or rename destination anchored at its parent
+/// descriptor. Renaming addresses only the captured entries in those parents.
+pub(super) struct RenameEntry {
+    directory: OwnedFd,
+    leaf: OsString,
+    pub(super) scope: Scope,
+    /// Guest namespace spelling captured during the descriptor walk.
+    pub(super) name: Option<String>,
+}
+
+impl RenameEntry {
+    pub(super) fn rename_to(self, target: RenameEntry) -> Result<(), u32> {
+        fs::renameat(&self.directory, &self.leaf, &target.directory, &target.leaf)
+            .map_err(io_status)
+    }
+}
+
+fn target_at(
+    mut directory: OwnedFd,
+    parts: &[&str],
+    trailing: bool,
+    replace: bool,
+) -> Result<(OwnedFd, OsString, Vec<String>), u32> {
+    if trailing {
+        return Err(ACCESS_DENIED);
+    }
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Err(ACCESS_DENIED);
+    };
+    let mut components = Vec::with_capacity(parts.len());
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    for component in parents {
+        let name = entry(&directory, component)?.ok_or(status::OBJECT_PATH_NOT_FOUND)?;
+        directory = fs::openat(
+            &directory,
+            &name,
+            dir_flags | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(io_status)?;
+        components.push(
+            name.into_string()
+                .map_err(|_| status::OBJECT_NAME_INVALID)?,
+        );
+    }
+    let leaf_name = match entry(&directory, leaf)? {
+        Some(existing) => {
+            let stat =
+                fs::statat(&directory, &existing, AtFlags::SYMLINK_NOFOLLOW).map_err(io_status)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(ACCESS_DENIED);
+            }
+            if !replace {
+                return Err(NAME_COLLISION);
+            }
+            existing
+        }
+        None => OsString::from(leaf),
+    };
+    components.push(
+        leaf_name
+            .clone()
+            .into_string()
+            .map_err(|_| status::OBJECT_NAME_INVALID)?,
+    );
+    Ok((directory, leaf_name, components))
+}
+
+#[cfg(target_vendor = "apple")]
+fn stat_identity(stat: &fs::Stat) -> Result<(u64, u64), u32> {
+    Ok((
+        u64::try_from(stat.st_dev).map_err(|_| status::INVALID_HANDLE)?,
+        stat.st_ino,
+    ))
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn stat_identity(stat: &fs::Stat) -> Result<(u64, u64), u32> {
+    Ok((stat.st_dev, stat.st_ino))
+}
+
+pub(super) fn rename_source(
+    prefix: &Path,
+    guest: &str,
+    identity: (u64, u64),
+) -> Result<RenameEntry, u32> {
+    let Some(relative) = guest.strip_prefix('\\') else {
+        return Err(ACCESS_DENIED);
+    };
+    if relative.is_empty() {
+        return Err(ACCESS_DENIED);
+    }
+    let parts: Vec<&str> = relative.split('\\').collect();
+    if parts.iter().any(|part| !valid_component(part)) {
+        return Err(status::OBJECT_NAME_INVALID);
+    }
+    if parts[0].eq_ignore_ascii_case("windows") {
+        return Err(ACCESS_DENIED);
+    }
+    let drive_c = prefix.join("drive_c");
+    let (directory, leaf, components) = removable_at(root_directory(&drive_c)?, &parts, false)?;
+    let stat = fs::statat(&directory, &leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(io_status)?;
+    if stat_identity(&stat)? != identity {
+        return Err(status::OBJECT_NAME_NOT_FOUND);
+    }
+    let suffix = components.join("\\");
+    Ok(RenameEntry {
+        directory,
+        leaf,
+        scope: Scope::Prefix,
+        name: join_names(Some("\\"), Some(&suffix)),
+    })
+}
+
+pub(super) fn rename_target(
+    prefix: &Path,
+    dist: &Path,
+    guest: &str,
+    replace: bool,
+) -> Result<RenameEntry, u32> {
+    let normalized = guest.replace('/', "\\");
+    let (drive, parts, trailing) = parse(&normalized)?;
+    if drive {
+        if parts.len() > 2
+            && parts[0].eq_ignore_ascii_case("windows")
+            && (parts[1].eq_ignore_ascii_case("system32")
+                || parts[1].eq_ignore_ascii_case("syswow64"))
+        {
+            return Err(ACCESS_DENIED);
+        }
+        let mut scoped = vec!["drive_c"];
+        scoped.extend(parts.iter().copied());
+        let (directory, leaf, components) =
+            target_at(root_directory(prefix)?, &scoped, trailing, replace)?;
+        let suffix = components[1..].join("\\");
+        return Ok(RenameEntry {
+            directory,
+            leaf,
+            scope: Scope::Prefix,
+            name: join_names(Some("\\"), Some(&suffix)),
+        });
+    }
+    if parts.len() == 1 && !trailing {
+        let dist_root = root_directory(dist)?;
+        if entry(&dist_root, parts[0])?.is_some() {
+            return Err(ACCESS_DENIED);
+        }
+    }
+    let (directory, leaf, components) =
+        target_at(root_directory(prefix)?, &parts, trailing, replace)?;
+    let suffix = components.join("\\");
+    Ok(RenameEntry {
+        directory,
+        leaf,
+        scope: Scope::Prefix,
+        name: join_names(Some(""), Some(&suffix)),
+    })
+}
+
+pub(super) fn rename_target_relative(
+    root: &File,
+    scope: Scope,
+    guest: &str,
+    parent: Option<&str>,
+    replace: bool,
+) -> Result<RenameEntry, u32> {
+    let normalized = guest.replace('/', "\\");
+    let (drive, parts, trailing) = parse(&normalized)?;
+    if drive {
+        return Err(status::OBJECT_NAME_INVALID);
+    }
+    if scope != Scope::Prefix {
+        return Err(ACCESS_DENIED);
+    }
+    if !root
+        .metadata()
+        .map_err(|_| status::INVALID_HANDLE)?
+        .is_dir()
+    {
+        return Err(status::OBJECT_TYPE_MISMATCH);
+    }
+    let directory: OwnedFd = root.try_clone().map_err(|_| status::INVALID_HANDLE)?.into();
+    let (directory, leaf, components) = target_at(directory, &parts, trailing, replace)?;
+    let suffix = components.join("\\");
+    Ok(RenameEntry {
+        directory,
+        leaf,
+        scope,
+        name: join_names(parent, Some(&suffix)),
+    })
+}
+
 /// A RootDirectory handle carries the same scope as its original open. In
 /// particular, a read-only distribution directory cannot be used to create or
 /// modify a child by issuing a relative open.
@@ -491,8 +683,11 @@ mod tests {
         io::{Read, Write},
         os::unix::fs::symlink,
         path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
     struct Fixture {
         root: PathBuf,
@@ -502,12 +697,13 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let root = std::env::temp_dir().join(format!(
-                "hitode-scoped-files-{}-{}",
+                "hitode-scoped-files-{}-{}-{}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
             ));
             let prefix = root.join("prefix");
             let dist = root.join("dist");
