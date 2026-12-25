@@ -536,6 +536,41 @@ APPLE_DEVELOPMENT_TEAM=<team> python3 tools/macos/package_launcher.py ios
 
 For TrollStore, install `ldid` (for example with `brew install ldid`) and run `python3 tools/macos/package_launcher.py ios --trollstore`. This writes `target/package/ios/Hitode-TrollStore.ipa` with `get-task-allow` and extended virtual addressing on the main executable and needs no Apple signing team. Install and launch it with JIT from TrollStore.
 
+## AMD64 JIT differential tests and benchmarks
+
+On x86-64 Linux with `aarch64-linux-gnu-gcc` and `qemu-aarch64`, run the unified
+AMD64 differential and runtime suites against the reference interpreter and
+legacy `RegisterJit`:
+
+```sh
+export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64
+
+cargo test --locked --target aarch64-unknown-linux-gnu -p adv-cpu-a64 --test amd64_differential
+cargo test --locked --target aarch64-unknown-linux-gnu -p adv-cpu-a64 --lib -- amd64
+cargo test --locked --target aarch64-unknown-linux-gnu -p adv-runtime --lib -- win64::tests::jit_
+```
+
+On native Linux ARM64 (4 KiB host pages) or Apple Silicon macOS (16 KiB host
+pages), drop `--target` and run the same suites plus release benchmarks:
+
+```sh
+cargo test --locked -p adv-cpu-a64 --test amd64_differential
+cargo test --locked -p adv-cpu-a64 --lib -- amd64
+cargo test --locked -p adv-runtime --lib -- win64::tests::jit_
+cargo run --locked --release -p adv-cpu --example amd64_bench
+cargo run --locked --release -p adv-cpu --example engine_bench
+```
+
+Set `ADV_AMD64_BENCH_SCALE` (percentage, default `100`) and
+`ADV_AMD64_BENCH_WORKLOADS` (comma-separated names) to scope `amd64_bench`.
+Check Win32 code generation stability on the host with:
+
+```sh
+cargo test --locked -p adv-cpu-a64 --lib -- translation_words_match_baseline
+```
+
 ## Local output
 
 Before distribution, run `python3 tools/privacy/scan.py --artifacts <app> <apk> <ipa> <licenses.zip>`.

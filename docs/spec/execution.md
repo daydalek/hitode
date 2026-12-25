@@ -397,6 +397,13 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: A Wine64 session MUST serve win32k system calls through the shared GDI, user and input fronts. `NtUserGetSystemDpiForProcess` MUST return 96. `NtUserInitializeClientPfnArrays` MUST succeed.
 **Verification**: Test
 
+### EXEC-AMD64-66 Continuous AMD64 block JIT and shared SSA tier
+
+**Rule**: AMD64 JIT MUST run validated blocks natively and promote hot blocks via `translate::opt`. Writes, permission changes, and `FreeLibrary` MUST invalidate affected blocks. Instruction budgets and per-instruction fallback MUST preserve `EXEC-AMD64-26`, `ScalarState`, and `RegisterJit`.
+**Verification**: Test — `adv-cpu-a64 --test amd64_differential`, `adv-runtime --lib -- win64::tests::jit_`
+
+The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. Declined instructions fall back individually without disabling compiled execution.
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

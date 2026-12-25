@@ -13,6 +13,7 @@
 //! 2. Legacy single-step `RegisterJit`
 //! 3. Tier-1 continuous `Amd64BlockEngine` (`with_tier2(false)`)
 //! 4. Tier-2 shared-SSA `Amd64BlockEngine` (`with_tier2(true).with_tier2_threshold(0)`)
+// spec: A64A-AMD64-1
 
 use adv_cpu_a64::amd64_jit::{
     Amd64BlockEngine, Amd64SliceConfig, Amd64SliceOutcome, ReadFollow, RegisterJit, StepOutcome,

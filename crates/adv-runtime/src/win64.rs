@@ -5616,6 +5616,7 @@ mod tests {
         )
     ))]
     #[test]
+    // spec: EXEC-AMD64-66
     fn jit_configurable_retire_limit_supports_small_cutoff_and_over_1m_loop() {
         // mov ecx, 400_000; xor eax, eax; loop: add eax, 1; dec ecx; jnz loop; sub eax, 399_958; ret
         let mut code = vec![0xb9];

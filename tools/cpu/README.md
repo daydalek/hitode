@@ -256,3 +256,35 @@ included: `win64_imports.exe` ends with `ExitProcess` and must sit beside
 `hitodelink.dll`. The interpreter and JIT both compare that pair, and the
 other import-bearing frozen images, with the frozen Windows exits. This
 optional check does not run in CI.
+
+# AMD64 JIT benchmarks
+
+`crates/adv-cpu/examples/amd64_bench.rs` compares four AMD64 execution paths
+on twelve self-authored workloads (`integer_arith`, `cond_branches`,
+`nested_loops`, `function_calls`, `stack_access`, `memory_copy`, `memory_rmw`,
+`pointer_chasing`, `fp_arith`, `simd_packed`, `import_calls`, and
+`mixed_fallback`):
+
+- `interpreter` (`ScalarState` reference)
+- `register_jit` (legacy single-step `RegisterJit`)
+- `tier1_block_jit` (continuous AMD64 Tier-1 native block JIT)
+- `tier2_ssa_jit` (hot blocks promoted through the shared `translate::opt` SSA optimizer)
+
+Every engine must match the interpreter's final `RAX`. Cold execution time,
+compile time, and hot median execution time are reported separately alongside
+all 19 counters (`guest_instructions`, `native_instructions`,
+`interpreter_instructions`, `compiled_blocks`, `executed_blocks`,
+`block_cache_hits`, `block_cache_misses`, `block_link_hits`,
+`block_link_misses`, `jit_compile_time_us`, `jit_execution_time_us`,
+`interpreter_execution_time_us`, `fallback_count`, `fallback_reasons`,
+`translated_code_bytes`, `average_instructions_per_dispatch`,
+`optimized_blocks`, `code_invalidations`, and `memory_slow_paths`).
+
+```sh
+ADV_AMD64_BENCH_SCALE=25 cargo run --locked --release -p adv-cpu --example amd64_bench
+ADV_AMD64_BENCH_WORKLOADS=integer_arith,nested_loops cargo run --locked --release -p adv-cpu --example amd64_bench
+```
+
+Use `qemu-aarch64` only for functional verification and relative dispatch
+comparisons; hardware throughput acceptance requires native ARM64 runs on 4 KiB
+Linux and 16 KiB Apple Silicon hosts.

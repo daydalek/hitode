@@ -206,3 +206,17 @@ The countdown uses a literal address or a fixed runtime slot, followed by a load
 
 Closing an execution owner MUST discard queued compilation and wait for any
 compilation already in flight to finish.
+
+## AMD64 unified translation
+
+### A64A-AMD64-1 Dual-frontend unified pipeline
+
+**Rule**: x86-32 and AMD64 front ends MUST keep their own semantics and memory models. Both share `translate::opt`, register allocation, `asm`/`encode`, and `cache`. AMD64 changes MUST NOT alter Win32 Tier-1 translated words or Win32's 4 GiB window.
+**Applies to**: AArch64
+**Verification**: Test — `translate::jit::tests::translation_words_match_baseline`, `amd64_differential`
+
+- `adv_cpu_core::architecture` defines `GuestMode`, `AddressWidth`, and `OperandWidth`. Shared code distinguishes guest address, operand, register, and IR widths without widening Win32 hot paths.
+- `translate::front::amd64::block` decodes validated AMD64 basic blocks with control-flow boundaries and RIP-relative addressing. It enforces page boundaries, length limits, and precise `FallbackReason` exits.
+- `translate::jit::amd64` emits continuous AArch64 code for Tier-1 AMD64 blocks over `translate::lower::amd64` and sparse 64-bit Software TLB checks. High canonical addresses such as `0x1_4000_0000` and `0x7fff_1000_1000` remain supported. Slow-path helpers preserve `x16`/`x17` across read-modify-write sequences.
+- Hot AMD64 blocks promote into `translate::opt` (`front::amd64`, `alloc`, `back::amd64`). AMD64 skips Win32-only record reads and aliases `Low32`/`ZeroExtend32(Int32)` via `alias_root`. Software TLB slow paths preserve resident `XMM0..15` (`v0..v15`). Hot loops emit compact countdown-checked backedges with exact RFLAGS recovery.
+- `amd64_jit` keys cached blocks by `(rip, guest_mode, address_space_id, page_versions, config)`. It links direct, conditional, and indirect edges and unlinks on invalidation. Page versions and `invalidate_range` handle SMC and permission changes. Declined instructions fall back to the interpreter per step without demoting execution.
