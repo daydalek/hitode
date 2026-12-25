@@ -14,6 +14,7 @@ mod simd;
 pub use memory::{Access, GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions};
 
 /// AMD64 state for the checked instruction step, not an NT thread context.
+#[repr(C, align(16))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScalarState {
     /// Encoding order: RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8 through R15.
@@ -3809,5 +3810,21 @@ mod tests {
         state.regs[0] = 0x53;
         state.step(&mut mem).unwrap();
         assert_eq!(state.ds, 0x53);
+    }
+
+    #[test]
+    fn scalar_state_has_stable_repr_c_layout() {
+        use std::mem::{align_of, offset_of};
+        assert!(align_of::<ScalarState>() >= 16);
+        assert_eq!(offset_of!(ScalarState, regs), 0);
+        assert_eq!(offset_of!(ScalarState, rip), 128);
+        assert_eq!(offset_of!(ScalarState, rflags), 136);
+        assert_eq!(offset_of!(ScalarState, xmm), 144);
+        assert_eq!(offset_of!(ScalarState, xmm) % 16, 0);
+        assert_eq!(offset_of!(ScalarState, mxcsr), 400);
+        assert_eq!(offset_of!(ScalarState, x87_control), 404);
+        assert_eq!(offset_of!(ScalarState, x87_status), 406);
+        assert_eq!(offset_of!(ScalarState, cs), 408);
+        assert_eq!(offset_of!(ScalarState, gs_base), 424);
     }
 }

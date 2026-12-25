@@ -199,9 +199,12 @@ fn run_console(
         .transpose()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?
         .unwrap_or(Duration::from_secs(5));
+    let retire_limit = options
+        .instruction_limit
+        .unwrap_or(adv_runtime::win64::DEFAULT_CONSOLE_RETIRE_LIMIT);
     let image = source.snapshot()?;
     if options.win64_jit_requested {
-        let result = image.run_jit_console_in(limit, search_dir)?;
+        let result = image.run_jit_console_with_retire_limit(limit, retire_limit, search_dir)?;
         return Ok((
             result.outcome,
             Some(result.native_instructions),
@@ -209,7 +212,7 @@ fn run_console(
             result.checked_write_instructions,
         ));
     }
-    let outcome = image.run_console_in(limit, search_dir)?;
+    let outcome = image.run_console_with_retire_limit(limit, retire_limit, search_dir)?;
     Ok((outcome, None, 0, 0))
 }
 
@@ -6536,6 +6539,63 @@ mod tests {
         options.headless = true;
         options.jit = false;
         assert_eq!(run(&options).unwrap(), Some(42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instruction_limit_cli_parses_rejects_zero_and_caps_console_execution() {
+        let dir = temp_dir("instruction-limit");
+        let exe_path = dir.join("loop.exe");
+        let report_path = dir.join("report.json");
+        // mov ecx, 100; xor eax, eax; loop: add eax, 1; dec ecx; jnz loop; ret
+        let exe = multi_import_exe(&[], |_| {
+            vec![
+                0xb9, 100, 0, 0, 0, 0x31, 0xc0, 0x83, 0xc0, 0x01, 0xff, 0xc9, 0x75, 0xf9, 0xc3,
+            ]
+        });
+        std::fs::write(&exe_path, exe).unwrap();
+
+        let err = Options::parse_args(
+            [
+                exe_path.to_str().unwrap(),
+                "--headless",
+                "--backend",
+                "interpreter",
+                "--instruction-limit",
+                "0",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .err()
+        .expect("zero instruction limit must be rejected");
+        assert!(err.contains("greater than zero"), "{err}");
+
+        let opts = Options::parse_args(
+            [
+                exe_path.to_str().unwrap(),
+                "--headless",
+                "--backend",
+                "interpreter",
+                "--instruction-limit",
+                "12",
+                "--report",
+                report_path.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(opts.instruction_limit, Some(12));
+        let stop_err = run(&opts).expect_err("instruction limit returns error");
+        assert!(stop_err.contains("instruction limit"), "{stop_err}");
+        let report = std::fs::read_to_string(&report_path).unwrap();
+        assert!(
+            report.contains("\"stop_reason\":\"instruction_limit\""),
+            "{report}"
+        );
+        assert!(report.contains("\"instructions\":12"), "{report}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

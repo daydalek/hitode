@@ -60,7 +60,10 @@ pub mod trap;
 #[doc(hidden)]
 pub mod virtual_memory;
 
-pub use architecture::{ArchitecturalState, StateError};
+pub use architecture::{
+    AddressWidth, ArchitecturalState, GuestCpuState, GuestMode, OperandWidth, RegisterWidth,
+    StateError,
+};
 pub use cliffs::{Cliffs, Count as CliffCount, InterpreterReason, X87Cliff};
 pub use code_image::AotImage;
 pub use cpu_profile::{

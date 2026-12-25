@@ -69,6 +69,10 @@ pub(crate) enum IntUnary {
     Widen,
     /// An I32 sign-extended to I64.
     SignWiden,
+    /// An I64 with its upper 32 bits cleared.
+    ZeroExtend32,
+    /// An I64 with its low 32 bits sign-extended to 64 bits.
+    SignExtend32,
     ByteSwap,
 }
 
@@ -841,7 +845,9 @@ pub(crate) struct BlockData {
 pub(crate) enum Source {
     /// A general register, I32.
     Reg(u8),
-    /// EFLAGS, as a `Flags` value.
+    /// A 64-bit AMD64 general register (`0..=15`), I64.
+    Reg64(u8),
+    /// EFLAGS/RFLAGS, as a `Flags` value.
     Eflags,
     /// An XMM register, V128.
     Xmm(u8),
@@ -857,6 +863,8 @@ pub(crate) enum Source {
     /// The x87 status word's C1, I32 0 or 1.
     X87C1,
     FsBase,
+    /// AMD64 GS segment base (`TEB`), I64.
+    GsBase,
     /// Dynamic guest MXCSR (used to pass runtime sticky bits without specialization), I32.
     Mxcsr,
     /// Frame bytes at entry ESP plus `offset`: I32 for 4 bytes, I64 for 8.
@@ -877,6 +885,7 @@ impl Source {
             | Source::X87C1
             | Source::FsBase
             | Source::Mxcsr => Type::I32,
+            Source::Reg64(_) | Source::GsBase => Type::I64,
             Source::Frame { width, .. } if width <= 4 => Type::I32,
             Source::Frame { .. } => Type::I64,
             Source::Eflags => Type::Flags,
@@ -888,9 +897,16 @@ impl Source {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Func {
+    pub guest_mode: adv_cpu_core::GuestMode,
     pub blocks: Vec<BlockData>,
     pub types: Vec<Type>,
     pub records: Vec<IrRecord>,
+    /// Recovery and exit records for `GuestMode::Amd64` (empty for `X86`).
+    pub amd64_records: Vec<super::recovery::Amd64IrRecord>,
+    /// Per-instruction pre-fault records for `GuestMode::Amd64` keyed by `inst_idx`.
+    pub amd64_fault_records: BTreeMap<u32, RecordId>,
+    /// Exact post-iteration record at `entry_rip` for AMD64 self-loop budget exits.
+    pub amd64_backedge_record: Option<RecordId>,
     /// The sources of block 0's parameters, in order.
     pub entry: Vec<Source>,
     /// The head at trace index 0 when the form returns at its head: charged
@@ -901,6 +917,9 @@ pub(crate) struct Func {
     /// (bits 16–23) the form never writes: records leave them at their entry
     /// values.
     pub kept: u32,
+    /// AMD64 GPRs (bits 0–15) and XMMs (bits 0–15) the form never writes.
+    pub kept_gpr: u16,
+    pub kept_xmm: u16,
     /// Charged heads in resident forms leave through complete records.
     pub resident: bool,
     /// Block parameters introduced solely to carry lazy EFLAGS recipes.
@@ -958,6 +977,11 @@ impl Func {
         RecordId(self.records.len() as u32 - 1)
     }
 
+    pub(crate) fn amd64_record(&mut self, record: super::recovery::Amd64IrRecord) -> RecordId {
+        self.amd64_records.push(record);
+        RecordId(self.amd64_records.len() as u32 - 1)
+    }
+
     pub(crate) fn ty(&self, value: Value) -> Type {
         self.types[value.0 as usize]
     }
@@ -976,7 +1000,13 @@ impl Func {
             Op::Host(_) => Type::I64,
             Op::Int(_, a, _) | Op::Select { a, .. } => self.ty(a),
             Op::IntUnary(IntUnary::Low32 | IntUnary::High32, _) => Type::I32,
-            Op::IntUnary(IntUnary::Widen | IntUnary::SignWiden, _) => Type::I64,
+            Op::IntUnary(
+                IntUnary::Widen
+                | IntUnary::SignWiden
+                | IntUnary::ZeroExtend32
+                | IntUnary::SignExtend32,
+                _,
+            ) => Type::I64,
             Op::IntUnary(_, a) => self.ty(a),
             Op::Div { .. }
             | Op::Remainder { .. }

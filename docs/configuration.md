@@ -202,6 +202,7 @@ host clock. Builds without it omit these hooks.
 | `--height` | Feature | `480` |
 | `--frames` | Fixture | No frame limit |
 | `--seconds` | Fixture | No wall-clock limit |
+| `--instruction-limit` | Fixture | `1000000` for freestanding AMD64 console probes |
 | `--data-dir` | Feature | `target/adv-data/<exe>` |
 | `--cdrom` | Feature | None; repeat to mount read-only disc images |
 | `--install-dir` | Feature | None: `C:\Program Files` lives in the data folder |

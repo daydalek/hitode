@@ -4,6 +4,7 @@
 //! Floating point runs under the canonical FPCR and validates by value
 //! (A64-OPT-4).
 mod alloc;
+pub(crate) mod amd64;
 mod batch;
 
 use super::computation::rows::Domain;
@@ -2694,12 +2695,12 @@ impl<'a> Emitter<'a> {
                     IntUnary::Neg => sub(size, d, Reg::ZR, a, Lsl, 0),
                     IntUnary::ZeroExtend8 => ubfx(W, d, a, 0, 8),
                     IntUnary::ZeroExtend16 => ubfx(W, d, a, 0, 16),
-                    IntUnary::SignExtend8 => sbfx(W, d, a, 0, 8),
-                    IntUnary::SignExtend16 => sbfx(W, d, a, 0, 16),
+                    IntUnary::SignExtend8 => sbfx(size, d, a, 0, 8),
+                    IntUnary::SignExtend16 => sbfx(size, d, a, 0, 16),
                     IntUnary::High32 => lsr_imm(X, d, a, 32),
-                    IntUnary::SignWiden => sbfx(X, d, a, 0, 32),
-                    IntUnary::ByteSwap => rev(W, d, a),
-                    _ => mov(W, d, a),
+                    IntUnary::SignWiden | IntUnary::SignExtend32 => sbfx(X, d, a, 0, 32),
+                    IntUnary::ByteSwap => rev(size, d, a),
+                    IntUnary::Low32 | IntUnary::Widen | IntUnary::ZeroExtend32 => mov(W, d, a),
                 });
             }
             Op::Div {

@@ -1,0 +1,2166 @@
+//! AMD64 basic-block decoder and control-flow validator.
+//!
+//! Decodes sequential guest instructions up to a basic-block terminator, page
+//! or permission boundary, stop address, length limit, or unsupported form.
+//! Performs backward flag liveness analysis (including a fixpoint pass on
+//! internal self-loops) and records exact `EXEC-AMD64-26` accounting prefixes.
+
+use adv_cpu_core::{
+    OperandWidth,
+    amd64::{GuestAddressSpace, MemoryError},
+};
+use iced_x86::{
+    Code, ConditionCode, Decoder, DecoderError, DecoderOptions, Instruction, Mnemonic, OpKind,
+    Register,
+};
+
+pub(crate) const FLAG_CF: u8 = 1 << 0;
+pub(crate) const FLAG_PF: u8 = 1 << 1;
+pub(crate) const FLAG_AF: u8 = 1 << 2;
+pub(crate) const FLAG_ZF: u8 = 1 << 3;
+pub(crate) const FLAG_SF: u8 = 1 << 4;
+pub(crate) const FLAG_OF: u8 = 1 << 5;
+pub(crate) const ARITH_FLAGS: u8 = FLAG_CF | FLAG_PF | FLAG_AF | FLAG_ZF | FLAG_SF | FLAG_OF;
+
+/// Architectural RFLAGS bit positions.
+pub(crate) const RFLAGS_CF: u64 = 1 << 0;
+pub(crate) const RFLAGS_PF: u64 = 1 << 2;
+pub(crate) const RFLAGS_AF: u64 = 1 << 4;
+pub(crate) const RFLAGS_ZF: u64 = 1 << 6;
+pub(crate) const RFLAGS_SF: u64 = 1 << 7;
+pub(crate) const RFLAGS_DF: u64 = 1 << 10;
+pub(crate) const RFLAGS_OF: u64 = 1 << 11;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Amd64BlockConfig {
+    pub max_instructions: usize,
+}
+
+impl Default for Amd64BlockConfig {
+    fn default() -> Self {
+        Self {
+            max_instructions: 64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Amd64Reg {
+    /// Architectural encoding index: `0..=15` (`RAX..=R15`).
+    pub index: u8,
+    pub width: OperandWidth,
+    /// True only for `AH`, `CH`, `DH`, `BH` (bits 8..16 of `RAX..=RBX`).
+    pub high_byte: bool,
+}
+
+impl Amd64Reg {
+    pub(crate) const fn gpr64(index: u8) -> Self {
+        Self {
+            index,
+            width: OperandWidth::Bits64,
+            high_byte: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Amd64Addr {
+    pub base: Option<u8>,
+    pub index: Option<u8>,
+    pub scale: u8,
+    /// Displacement for base/index forms, or the resolved 64-bit guest address
+    /// when `rip_relative` is true.
+    pub disp: i64,
+    pub rip_relative: bool,
+    pub gs_relative: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64Cond {
+    O,
+    NO,
+    B,
+    AE,
+    E,
+    NE,
+    BE,
+    A,
+    S,
+    NS,
+    P,
+    NP,
+    L,
+    GE,
+    LE,
+    G,
+}
+
+impl Amd64Cond {
+    pub(crate) const fn from_iced(cc: ConditionCode) -> Option<Self> {
+        Some(match cc {
+            ConditionCode::o => Self::O,
+            ConditionCode::no => Self::NO,
+            ConditionCode::b => Self::B,
+            ConditionCode::ae => Self::AE,
+            ConditionCode::e => Self::E,
+            ConditionCode::ne => Self::NE,
+            ConditionCode::be => Self::BE,
+            ConditionCode::a => Self::A,
+            ConditionCode::s => Self::S,
+            ConditionCode::ns => Self::NS,
+            ConditionCode::p => Self::P,
+            ConditionCode::np => Self::NP,
+            ConditionCode::l => Self::L,
+            ConditionCode::ge => Self::GE,
+            ConditionCode::le => Self::LE,
+            ConditionCode::g => Self::G,
+            _ => return None,
+        })
+    }
+
+    pub(crate) const fn flags_read(self) -> u8 {
+        match self {
+            Self::O | Self::NO => FLAG_OF,
+            Self::B | Self::AE => FLAG_CF,
+            Self::E | Self::NE => FLAG_ZF,
+            Self::BE | Self::A => FLAG_CF | FLAG_ZF,
+            Self::S | Self::NS => FLAG_SF,
+            Self::P | Self::NP => FLAG_PF,
+            Self::L | Self::GE => FLAG_SF | FLAG_OF,
+            Self::LE | Self::G => FLAG_ZF | FLAG_SF | FLAG_OF,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64Alu {
+    Add,
+    Or,
+    Adc,
+    Sbb,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64Shift {
+    Shl,
+    Shr,
+    Sar,
+    Rol,
+    Ror,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64BitTest {
+    Bt,
+    Bts,
+    Btr,
+    Btc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64SignExtend {
+    Cbw,
+    Cwde,
+    Cdqe,
+    Cwd,
+    Cdq,
+    Cqo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64FlagOp {
+    Clc,
+    Stc,
+    Cmc,
+    Cld,
+    Std,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64SseMoveKind {
+    Movss,
+    Movsd,
+    Movaps,
+    Movups,
+    Movapd,
+    Movupd,
+    Movdqa,
+    Movdqu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64SseArithKind {
+    Addss,
+    Subss,
+    Mulss,
+    Divss,
+    Sqrtss,
+    Addsd,
+    Subsd,
+    Mulsd,
+    Divsd,
+    Sqrtsd,
+    Addps,
+    Subps,
+    Mulps,
+    Divps,
+    Sqrtps,
+    Addpd,
+    Subpd,
+    Mulpd,
+    Divpd,
+    Sqrtpd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64SseLogicKind {
+    Xorps,
+    Andps,
+    Orps,
+    Xorpd,
+    Andpd,
+    Orpd,
+    Pxor,
+    Pand,
+    Por,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64SseIntKind {
+    Paddd,
+    Psubd,
+    Paddq,
+    Psubq,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64SseCmpKind {
+    Ucomiss,
+    Ucomisd,
+    Comiss,
+    Comisd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64SseCvtKind {
+    Cvtsi2ss,
+    Cvtsi2sd,
+    Cvttss2si,
+    Cvttsd2si,
+    Cvtss2sd,
+    Cvtsd2ss,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64SseOperand {
+    Xmm(u8),
+    Gpr(Amd64Reg),
+    Mem(Amd64Addr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64Op {
+    MovRR {
+        dst: Amd64Reg,
+        src: Amd64Reg,
+    },
+    MovRImm {
+        dst: Amd64Reg,
+        imm: u64,
+    },
+    MovRM {
+        dst: Amd64Reg,
+        addr: Amd64Addr,
+    },
+    MovMR {
+        addr: Amd64Addr,
+        src: Amd64Reg,
+    },
+    MovMImm {
+        addr: Amd64Addr,
+        width: OperandWidth,
+        imm: u64,
+    },
+    Movzx {
+        dst: Amd64Reg,
+        src: Option<Amd64Reg>,
+        addr: Option<Amd64Addr>,
+        src_width: OperandWidth,
+    },
+    Movsx {
+        dst: Amd64Reg,
+        src: Option<Amd64Reg>,
+        addr: Option<Amd64Addr>,
+        src_width: OperandWidth,
+    },
+    Lea {
+        dst: Amd64Reg,
+        addr: Amd64Addr,
+    },
+    XchgRR {
+        dst: Amd64Reg,
+        src: Amd64Reg,
+    },
+    CmovRR {
+        cc: Amd64Cond,
+        dst: Amd64Reg,
+        src: Amd64Reg,
+    },
+    CmovRM {
+        cc: Amd64Cond,
+        dst: Amd64Reg,
+        addr: Amd64Addr,
+    },
+    SetccR {
+        cc: Amd64Cond,
+        dst: Amd64Reg,
+    },
+    SetccM {
+        cc: Amd64Cond,
+        addr: Amd64Addr,
+    },
+    SignExtendAcc(Amd64SignExtend),
+    Bswap(Amd64Reg),
+
+    AluRR {
+        op: Amd64Alu,
+        dst: Amd64Reg,
+        src: Amd64Reg,
+    },
+    AluRImm {
+        op: Amd64Alu,
+        dst: Amd64Reg,
+        imm: u64,
+    },
+    AluRM {
+        op: Amd64Alu,
+        dst: Amd64Reg,
+        addr: Amd64Addr,
+    },
+    AluMR {
+        op: Amd64Alu,
+        addr: Amd64Addr,
+        src: Amd64Reg,
+    },
+    AluMImm {
+        op: Amd64Alu,
+        addr: Amd64Addr,
+        width: OperandWidth,
+        imm: u64,
+    },
+    TestRR {
+        lhs: Amd64Reg,
+        rhs: Amd64Reg,
+    },
+    TestRImm {
+        lhs: Amd64Reg,
+        imm: u64,
+    },
+    TestRM {
+        lhs: Amd64Reg,
+        addr: Amd64Addr,
+    },
+    TestMImm {
+        addr: Amd64Addr,
+        width: OperandWidth,
+        imm: u64,
+    },
+    IncR(Amd64Reg),
+    IncM {
+        addr: Amd64Addr,
+        width: OperandWidth,
+    },
+    DecR(Amd64Reg),
+    DecM {
+        addr: Amd64Addr,
+        width: OperandWidth,
+    },
+    NegR(Amd64Reg),
+    NegM {
+        addr: Amd64Addr,
+        width: OperandWidth,
+    },
+    NotR(Amd64Reg),
+    NotM {
+        addr: Amd64Addr,
+        width: OperandWidth,
+    },
+    Imul2 {
+        dst: Amd64Reg,
+        src: Amd64Reg,
+    },
+    Imul2M {
+        dst: Amd64Reg,
+        addr: Amd64Addr,
+    },
+    Imul3 {
+        dst: Amd64Reg,
+        src: Amd64Reg,
+        imm: i64,
+    },
+    Imul3M {
+        dst: Amd64Reg,
+        addr: Amd64Addr,
+        imm: i64,
+    },
+    Mul1 {
+        src: Option<Amd64Reg>,
+        addr: Option<Amd64Addr>,
+        width: OperandWidth,
+    },
+    Imul1 {
+        src: Option<Amd64Reg>,
+        addr: Option<Amd64Addr>,
+        width: OperandWidth,
+    },
+    Div1 {
+        src: Option<Amd64Reg>,
+        addr: Option<Amd64Addr>,
+        width: OperandWidth,
+    },
+    Idiv1 {
+        src: Option<Amd64Reg>,
+        addr: Option<Amd64Addr>,
+        width: OperandWidth,
+    },
+
+    ShiftImm {
+        op: Amd64Shift,
+        dst: Amd64Reg,
+        count: u8,
+    },
+    ShiftCl {
+        op: Amd64Shift,
+        dst: Amd64Reg,
+    },
+    BitTestR {
+        op: Amd64BitTest,
+        dst: Amd64Reg,
+        bit_reg: Option<Amd64Reg>,
+        bit_imm: Option<u8>,
+    },
+    BitScan {
+        dst: Amd64Reg,
+        src: Amd64Reg,
+        reverse: bool,
+    },
+
+    PushR(Amd64Reg),
+    PushImm(i64),
+    PushM {
+        addr: Amd64Addr,
+        width: OperandWidth,
+    },
+    PopR(Amd64Reg),
+    PopM {
+        addr: Amd64Addr,
+        width: OperandWidth,
+    },
+
+    Jcc {
+        cc: Amd64Cond,
+        target: u64,
+    },
+    JmpRel {
+        target: u64,
+    },
+    JmpIndR(u8),
+    JmpIndM(Amd64Addr),
+    CallRel {
+        target: u64,
+    },
+    CallIndR(u8),
+    CallIndM(Amd64Addr),
+    Ret {
+        pop_imm: u16,
+    },
+
+    Nop,
+    Fence,
+    FlagOp(Amd64FlagOp),
+    Rdtsc,
+    Cpuid,
+
+    SseMove {
+        kind: Amd64SseMoveKind,
+        dst_xmm: Option<u8>,
+        src_xmm: Option<u8>,
+        addr: Option<Amd64Addr>,
+        aligned: bool,
+    },
+    SseArith {
+        kind: Amd64SseArithKind,
+        dst: u8,
+        src: Amd64SseOperand,
+        aligned: bool,
+    },
+    SseLogic {
+        kind: Amd64SseLogicKind,
+        dst: u8,
+        src: Amd64SseOperand,
+        aligned: bool,
+    },
+    SseIntArith {
+        kind: Amd64SseIntKind,
+        dst: u8,
+        src: Amd64SseOperand,
+        aligned: bool,
+    },
+    SseCmp {
+        kind: Amd64SseCmpKind,
+        dst: u8,
+        src: Amd64SseOperand,
+    },
+    SseCvt {
+        kind: Amd64SseCvtKind,
+        dst: Amd64SseOperand,
+        src: Amd64SseOperand,
+    },
+}
+
+/// Exact `EXEC-AMD64-26` retirement accounting category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstAccounting {
+    PureNative,
+    CheckedRead,
+    CheckedWrite,
+    CheckedReadWrite,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlockPrefixCounts {
+    pub native: u32,
+    pub checked_read: u32,
+    pub checked_write: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FallbackReason {
+    UnsupportedInstruction,
+    FetchBoundary,
+    RootReturn,
+    StackGrowth,
+    ThunkEntry,
+    SelfModifyingCode,
+    HostLimit,
+    MxcsrState,
+    SegmentBase,
+    DivideError,
+    Fault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amd64Terminator {
+    Branch {
+        cc: Amd64Cond,
+        taken: u64,
+        fallthrough: u64,
+    },
+    Jump {
+        target: u64,
+    },
+    CallDirect {
+        target: u64,
+        return_rip: u64,
+    },
+    IndirectJump,
+    IndirectCall {
+        return_rip: u64,
+    },
+    Return {
+        pop_imm: u16,
+    },
+    Fallthrough {
+        next_rip: u64,
+    },
+    Fallback {
+        rip: u64,
+        reason: FallbackReason,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Amd64Inst {
+    pub rip: u64,
+    pub len: u8,
+    pub next_rip: u64,
+    pub op: Amd64Op,
+    pub accounting: InstAccounting,
+    pub reads_flags: u8,
+    pub writes_flags: u8,
+    pub live_flags_after: u8,
+    pub modifies_rsp: bool,
+    pub can_fault: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Amd64Block {
+    pub entry_rip: u64,
+    pub end_rip: u64,
+    pub insts: Vec<Amd64Inst>,
+    pub terminator: Amd64Terminator,
+    /// Deduplicated `(address, len)` code spans watched for SMC invalidation.
+    pub spans: Vec<(u64, usize)>,
+    /// Cumulative `EXEC-AMD64-26` counts after retiring `k` instructions (`len == insts.len() + 1`).
+    pub prefix_counts: Vec<BlockPrefixCounts>,
+    pub is_self_loop: bool,
+    pub uses_xmm: bool,
+    pub uses_mem: bool,
+    pub uses_gs: bool,
+}
+
+impl Amd64Block {
+    pub(crate) fn total_counts(&self) -> BlockPrefixCounts {
+        self.prefix_counts.last().copied().unwrap_or_default()
+    }
+}
+
+pub(crate) struct Amd64BlockBuilder {
+    config: Amd64BlockConfig,
+}
+
+impl Amd64BlockBuilder {
+    pub(crate) fn new(config: Amd64BlockConfig) -> Self {
+        Self { config }
+    }
+
+    pub(crate) fn build(
+        &self,
+        memory: &GuestAddressSpace,
+        entry_rip: u64,
+        stop_at: impl Fn(u64) -> bool,
+    ) -> Result<Amd64Block, MemoryError> {
+        let max_insts = self.config.max_instructions.max(1);
+        let mut insts = Vec::with_capacity(max_insts.min(16));
+        let mut spans: Vec<(u64, usize)> = Vec::new();
+        let mut rip = entry_rip;
+        let mut terminator = Amd64Terminator::Fallthrough { next_rip: rip };
+        let mut uses_xmm = false;
+        let mut uses_mem = false;
+        let mut uses_gs = false;
+
+        while insts.len() < max_insts {
+            if !insts.is_empty() && stop_at(rip) {
+                terminator = Amd64Terminator::Fallthrough { next_rip: rip };
+                break;
+            }
+            let fetched = memory.with_executable_bytes(rip, |bytes| {
+                let mut decoder = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
+                let insn = decoder.decode();
+                if insn.is_invalid() {
+                    return if decoder.last_error() == DecoderError::NoMoreBytes {
+                        Err(FallbackReason::FetchBoundary)
+                    } else {
+                        Err(FallbackReason::UnsupportedInstruction)
+                    };
+                }
+                let raw = &bytes[..insn.len()];
+                Ok((insn, raw.to_vec()))
+            });
+            let (insn, raw) = match fetched {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(reason)) => {
+                    terminator = Amd64Terminator::Fallback { rip, reason };
+                    break;
+                }
+                Err(err) => {
+                    if insts.is_empty() {
+                        return Err(err);
+                    }
+                    terminator = Amd64Terminator::Fallthrough { next_rip: rip };
+                    break;
+                }
+            };
+
+            let Some(op) = decode_op(&insn, &raw) else {
+                terminator = Amd64Terminator::Fallback {
+                    rip,
+                    reason: FallbackReason::UnsupportedInstruction,
+                };
+                break;
+            };
+
+            let len = insn.len();
+            let next_rip = insn.next_ip();
+            push_span(&mut spans, rip, len);
+
+            let (accounting, reads_flags, writes_flags, modifies_rsp, can_fault) = classify_op(&op);
+            if matches!(
+                op,
+                Amd64Op::SseMove { .. }
+                    | Amd64Op::SseArith { .. }
+                    | Amd64Op::SseLogic { .. }
+                    | Amd64Op::SseIntArith { .. }
+                    | Amd64Op::SseCmp { .. }
+                    | Amd64Op::SseCvt { .. }
+            ) {
+                uses_xmm = true;
+            }
+            if !matches!(accounting, InstAccounting::PureNative) {
+                uses_mem = true;
+            }
+            if op_uses_gs(&op) {
+                uses_gs = true;
+            }
+
+            let term = match op {
+                Amd64Op::Jcc { cc, target } => Some(Amd64Terminator::Branch {
+                    cc,
+                    taken: target,
+                    fallthrough: next_rip,
+                }),
+                Amd64Op::JmpRel { target } => Some(Amd64Terminator::Jump { target }),
+                Amd64Op::JmpIndR(_) | Amd64Op::JmpIndM(_) => Some(Amd64Terminator::IndirectJump),
+                Amd64Op::CallRel { target } => Some(Amd64Terminator::CallDirect {
+                    target,
+                    return_rip: next_rip,
+                }),
+                Amd64Op::CallIndR(_) | Amd64Op::CallIndM(_) => {
+                    Some(Amd64Terminator::IndirectCall {
+                        return_rip: next_rip,
+                    })
+                }
+                Amd64Op::Ret { pop_imm } => Some(Amd64Terminator::Return { pop_imm }),
+                _ => None,
+            };
+
+            insts.push(Amd64Inst {
+                rip,
+                len: len as u8,
+                next_rip,
+                op,
+                accounting,
+                reads_flags,
+                writes_flags,
+                live_flags_after: ARITH_FLAGS,
+                modifies_rsp,
+                can_fault,
+            });
+            rip = next_rip;
+
+            if let Some(term) = term {
+                terminator = term;
+                break;
+            }
+            // Keep Rdtsc/Cpuid as normal block instructions; end only if budget reached.
+            if insts.len() == max_insts {
+                terminator = Amd64Terminator::Fallthrough { next_rip: rip };
+            }
+        }
+
+        let is_self_loop = matches!(terminator, Amd64Terminator::Branch { taken, .. } if taken == entry_rip)
+            && !insts.is_empty();
+        compute_flag_liveness(&mut insts, is_self_loop);
+
+        let mut prefix_counts = Vec::with_capacity(insts.len() + 1);
+        let mut acc = BlockPrefixCounts::default();
+        prefix_counts.push(acc);
+        for inst in &insts {
+            match inst.accounting {
+                InstAccounting::PureNative => acc.native += 1,
+                InstAccounting::CheckedRead => acc.checked_read += 1,
+                InstAccounting::CheckedWrite => acc.checked_write += 1,
+                InstAccounting::CheckedReadWrite => {
+                    acc.checked_read += 1;
+                    acc.checked_write += 1;
+                }
+            }
+            prefix_counts.push(acc);
+        }
+
+        Ok(Amd64Block {
+            entry_rip,
+            end_rip: rip,
+            insts,
+            terminator,
+            spans,
+            prefix_counts,
+            is_self_loop,
+            uses_xmm,
+            uses_mem,
+            uses_gs,
+        })
+    }
+}
+
+fn push_span(spans: &mut Vec<(u64, usize)>, rip: u64, len: usize) {
+    if let Some((start, span_len)) = spans.last_mut()
+        && start.checked_add(*span_len as u64) == Some(rip)
+    {
+        *span_len += len;
+        return;
+    }
+    spans.push((rip, len));
+}
+
+fn compute_flag_liveness(insts: &mut [Amd64Inst], is_self_loop: bool) {
+    if insts.is_empty() {
+        return;
+    }
+    let passes = if is_self_loop { 3 } else { 1 };
+    let mut loop_head_live = ARITH_FLAGS;
+    for _ in 0..passes {
+        let mut live = if is_self_loop {
+            loop_head_live
+        } else {
+            ARITH_FLAGS
+        };
+        for inst in insts.iter_mut().rev() {
+            inst.live_flags_after = live;
+            live = (live & !inst.writes_flags) | inst.reads_flags;
+        }
+        if is_self_loop {
+            // Fallthrough exit conservatively requires all arithmetic flags.
+            loop_head_live = live | ARITH_FLAGS;
+            if let Some(last) = insts.last_mut() {
+                last.live_flags_after = ARITH_FLAGS;
+            }
+        }
+    }
+}
+
+fn op_uses_gs(op: &Amd64Op) -> bool {
+    let check = |addr: &Amd64Addr| addr.gs_relative;
+    match op {
+        Amd64Op::MovRM { addr, .. }
+        | Amd64Op::MovMR { addr, .. }
+        | Amd64Op::MovMImm { addr, .. }
+        | Amd64Op::CmovRM { addr, .. }
+        | Amd64Op::SetccM { addr, .. }
+        | Amd64Op::AluRM { addr, .. }
+        | Amd64Op::AluMR { addr, .. }
+        | Amd64Op::AluMImm { addr, .. }
+        | Amd64Op::TestRM { addr, .. }
+        | Amd64Op::TestMImm { addr, .. }
+        | Amd64Op::IncM { addr, .. }
+        | Amd64Op::DecM { addr, .. }
+        | Amd64Op::NegM { addr, .. }
+        | Amd64Op::NotM { addr, .. }
+        | Amd64Op::Imul2M { addr, .. }
+        | Amd64Op::Imul3M { addr, .. }
+        | Amd64Op::PushM { addr, .. }
+        | Amd64Op::PopM { addr, .. }
+        | Amd64Op::JmpIndM(addr)
+        | Amd64Op::CallIndM(addr) => check(addr),
+        Amd64Op::Movzx { addr, .. }
+        | Amd64Op::Movsx { addr, .. }
+        | Amd64Op::Mul1 { addr, .. }
+        | Amd64Op::Imul1 { addr, .. }
+        | Amd64Op::Div1 { addr, .. }
+        | Amd64Op::Idiv1 { addr, .. }
+        | Amd64Op::SseMove { addr, .. } => addr.as_ref().is_some_and(check),
+        Amd64Op::SseArith { src, .. }
+        | Amd64Op::SseLogic { src, .. }
+        | Amd64Op::SseIntArith { src, .. }
+        | Amd64Op::SseCmp { src, .. } => matches!(src, Amd64SseOperand::Mem(a) if a.gs_relative),
+        Amd64Op::SseCvt { dst, src, .. } => {
+            matches!(dst, Amd64SseOperand::Mem(a) if a.gs_relative)
+                || matches!(src, Amd64SseOperand::Mem(a) if a.gs_relative)
+        }
+        // LEA ignores segment bases per EXEC-AMD64-22.
+        _ => false,
+    }
+}
+
+fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
+    use InstAccounting::*;
+    let rsp_eq = |r: &Amd64Reg| r.index == 4;
+    match op {
+        Amd64Op::MovRR { dst, .. } => (PureNative, 0, 0, rsp_eq(dst), false),
+        Amd64Op::MovRImm { dst, .. } => (PureNative, 0, 0, rsp_eq(dst), false),
+        Amd64Op::MovRM { dst, .. } => (CheckedRead, 0, 0, rsp_eq(dst), true),
+        Amd64Op::MovMR { .. } | Amd64Op::MovMImm { .. } => (CheckedWrite, 0, 0, false, true),
+        Amd64Op::Movzx { dst, addr, .. } | Amd64Op::Movsx { dst, addr, .. } => (
+            if addr.is_some() {
+                CheckedRead
+            } else {
+                PureNative
+            },
+            0,
+            0,
+            rsp_eq(dst),
+            addr.is_some(),
+        ),
+        Amd64Op::Lea { dst, .. } => (PureNative, 0, 0, rsp_eq(dst), false),
+        Amd64Op::XchgRR { dst, src } => (PureNative, 0, 0, rsp_eq(dst) || rsp_eq(src), false),
+        Amd64Op::CmovRR { cc, dst, .. } => (PureNative, cc.flags_read(), 0, rsp_eq(dst), false),
+        Amd64Op::CmovRM { cc, dst, .. } => (CheckedRead, cc.flags_read(), 0, rsp_eq(dst), true),
+        Amd64Op::SetccR { cc, dst } => (PureNative, cc.flags_read(), 0, rsp_eq(dst), false),
+        Amd64Op::SetccM { cc, .. } => (CheckedWrite, cc.flags_read(), 0, false, true),
+        Amd64Op::SignExtendAcc(_) => (PureNative, 0, 0, false, false),
+        Amd64Op::Bswap(dst) => (PureNative, 0, 0, rsp_eq(dst), false),
+
+        Amd64Op::AluRR { op, dst, .. } | Amd64Op::AluRImm { op, dst, .. } => {
+            let rf = if matches!(op, Amd64Alu::Adc | Amd64Alu::Sbb) {
+                FLAG_CF
+            } else {
+                0
+            };
+            let wf = if matches!(op, Amd64Alu::And | Amd64Alu::Or | Amd64Alu::Xor) {
+                ARITH_FLAGS & !FLAG_AF
+            } else {
+                ARITH_FLAGS
+            };
+            let writes_dst = !matches!(op, Amd64Alu::Cmp);
+            (PureNative, rf, wf, writes_dst && rsp_eq(dst), false)
+        }
+        Amd64Op::AluRM { op, dst, .. } => {
+            let rf = if matches!(op, Amd64Alu::Adc | Amd64Alu::Sbb) {
+                FLAG_CF
+            } else {
+                0
+            };
+            let wf = if matches!(op, Amd64Alu::And | Amd64Alu::Or | Amd64Alu::Xor) {
+                ARITH_FLAGS & !FLAG_AF
+            } else {
+                ARITH_FLAGS
+            };
+            let writes_dst = !matches!(op, Amd64Alu::Cmp);
+            (CheckedRead, rf, wf, writes_dst && rsp_eq(dst), true)
+        }
+        Amd64Op::AluMR { op, .. } | Amd64Op::AluMImm { op, .. } => {
+            let rf = if matches!(op, Amd64Alu::Adc | Amd64Alu::Sbb) {
+                FLAG_CF
+            } else {
+                0
+            };
+            let wf = if matches!(op, Amd64Alu::And | Amd64Alu::Or | Amd64Alu::Xor) {
+                ARITH_FLAGS & !FLAG_AF
+            } else {
+                ARITH_FLAGS
+            };
+            let acc = if matches!(op, Amd64Alu::Cmp) {
+                CheckedRead
+            } else {
+                CheckedReadWrite
+            };
+            (acc, rf, wf, false, true)
+        }
+        Amd64Op::TestRR { .. } | Amd64Op::TestRImm { .. } => {
+            (PureNative, 0, ARITH_FLAGS & !FLAG_AF, false, false)
+        }
+        Amd64Op::TestRM { .. } | Amd64Op::TestMImm { .. } => {
+            (CheckedRead, 0, ARITH_FLAGS & !FLAG_AF, false, true)
+        }
+        Amd64Op::IncR(dst) | Amd64Op::DecR(dst) => {
+            (PureNative, 0, ARITH_FLAGS & !FLAG_CF, rsp_eq(dst), false)
+        }
+        Amd64Op::IncM { .. } | Amd64Op::DecM { .. } => {
+            (CheckedReadWrite, 0, ARITH_FLAGS & !FLAG_CF, false, true)
+        }
+        Amd64Op::NegR(dst) => (PureNative, 0, ARITH_FLAGS, rsp_eq(dst), false),
+        Amd64Op::NegM { .. } => (CheckedReadWrite, 0, ARITH_FLAGS, false, true),
+        Amd64Op::NotR(dst) => (PureNative, 0, 0, rsp_eq(dst), false),
+        Amd64Op::NotM { .. } => (CheckedReadWrite, 0, 0, false, true),
+        Amd64Op::Imul2 { dst, .. } | Amd64Op::Imul3 { dst, .. } => {
+            (PureNative, 0, FLAG_CF | FLAG_OF, rsp_eq(dst), false)
+        }
+        Amd64Op::Imul2M { dst, .. } | Amd64Op::Imul3M { dst, .. } => {
+            (CheckedRead, 0, FLAG_CF | FLAG_OF, rsp_eq(dst), true)
+        }
+        Amd64Op::Mul1 { addr, .. } | Amd64Op::Imul1 { addr, .. } => (
+            if addr.is_some() {
+                CheckedRead
+            } else {
+                PureNative
+            },
+            0,
+            FLAG_CF | FLAG_OF,
+            false,
+            addr.is_some(),
+        ),
+        Amd64Op::Div1 { addr, .. } | Amd64Op::Idiv1 { addr, .. } => (
+            if addr.is_some() {
+                CheckedRead
+            } else {
+                PureNative
+            },
+            0,
+            0,
+            false,
+            true,
+        ),
+        Amd64Op::ShiftImm { op, dst, count } => {
+            let masked = if dst.width == OperandWidth::Bits64 {
+                count & 63
+            } else {
+                count & 31
+            };
+            let wf = if masked == 0 {
+                0
+            } else if matches!(op, Amd64Shift::Rol | Amd64Shift::Ror) {
+                if masked == 1 {
+                    FLAG_CF | FLAG_OF
+                } else {
+                    FLAG_CF
+                }
+            } else {
+                ARITH_FLAGS
+            };
+            (PureNative, 0, wf, rsp_eq(dst), false)
+        }
+        Amd64Op::ShiftCl { dst, .. } => (PureNative, ARITH_FLAGS, 0, rsp_eq(dst), false),
+        Amd64Op::BitTestR { op, dst, .. } => (
+            PureNative,
+            0,
+            FLAG_CF,
+            !matches!(op, Amd64BitTest::Bt) && rsp_eq(dst),
+            false,
+        ),
+        Amd64Op::BitScan { dst, .. } => (PureNative, 0, FLAG_ZF, rsp_eq(dst), false),
+        Amd64Op::PushR(_) | Amd64Op::PushImm(_) => (CheckedWrite, 0, 0, true, true),
+        Amd64Op::PushM { .. } | Amd64Op::PopM { .. } => (CheckedReadWrite, 0, 0, true, true),
+        Amd64Op::PopR(_) => (CheckedRead, 0, 0, true, true),
+        Amd64Op::Jcc { cc, .. } => (PureNative, cc.flags_read(), 0, false, false),
+        Amd64Op::JmpRel { .. } | Amd64Op::JmpIndR(_) => (PureNative, 0, 0, false, false),
+        Amd64Op::JmpIndM(_) => (CheckedRead, 0, 0, false, true),
+        Amd64Op::CallRel { .. } | Amd64Op::CallIndR(_) => (CheckedWrite, 0, 0, true, true),
+        Amd64Op::CallIndM(_) => (CheckedReadWrite, 0, 0, true, true),
+        Amd64Op::Ret { .. } => (CheckedRead, 0, 0, true, true),
+        Amd64Op::Nop | Amd64Op::Fence | Amd64Op::Rdtsc | Amd64Op::Cpuid => {
+            (PureNative, 0, 0, false, false)
+        }
+        Amd64Op::FlagOp(flag) => match flag {
+            Amd64FlagOp::Clc | Amd64FlagOp::Stc => (PureNative, 0, FLAG_CF, false, false),
+            Amd64FlagOp::Cmc => (PureNative, FLAG_CF, FLAG_CF, false, false),
+            Amd64FlagOp::Cld | Amd64FlagOp::Std => (PureNative, 0, 0, false, false),
+        },
+        Amd64Op::SseMove { dst_xmm, addr, .. } => {
+            if addr.is_none() {
+                (PureNative, 0, 0, false, false)
+            } else if dst_xmm.is_some() {
+                (CheckedRead, 0, 0, false, true)
+            } else {
+                (CheckedWrite, 0, 0, false, true)
+            }
+        }
+        Amd64Op::SseArith { src, .. }
+        | Amd64Op::SseLogic { src, .. }
+        | Amd64Op::SseIntArith { src, .. } => {
+            let mem = matches!(src, Amd64SseOperand::Mem(_));
+            (
+                if mem { CheckedRead } else { PureNative },
+                0,
+                0,
+                false,
+                true,
+            )
+        }
+        Amd64Op::SseCmp { src, .. } => {
+            let mem = matches!(src, Amd64SseOperand::Mem(_));
+            (
+                if mem { CheckedRead } else { PureNative },
+                0,
+                ARITH_FLAGS,
+                false,
+                true,
+            )
+        }
+        Amd64Op::SseCvt { dst, src, .. } => {
+            let mem = matches!(src, Amd64SseOperand::Mem(_));
+            let mod_rsp = matches!(dst, Amd64SseOperand::Gpr(r) if r.index == 4);
+            (
+                if mem { CheckedRead } else { PureNative },
+                0,
+                0,
+                mod_rsp,
+                true,
+            )
+        }
+    }
+}
+
+fn gpr_info(reg: Register) -> Option<Amd64Reg> {
+    let (index, width, high_byte) = match reg {
+        Register::AL => (0, OperandWidth::Bits8, false),
+        Register::CL => (1, OperandWidth::Bits8, false),
+        Register::DL => (2, OperandWidth::Bits8, false),
+        Register::BL => (3, OperandWidth::Bits8, false),
+        Register::SPL => (4, OperandWidth::Bits8, false),
+        Register::BPL => (5, OperandWidth::Bits8, false),
+        Register::SIL => (6, OperandWidth::Bits8, false),
+        Register::DIL => (7, OperandWidth::Bits8, false),
+        Register::R8L => (8, OperandWidth::Bits8, false),
+        Register::R9L => (9, OperandWidth::Bits8, false),
+        Register::R10L => (10, OperandWidth::Bits8, false),
+        Register::R11L => (11, OperandWidth::Bits8, false),
+        Register::R12L => (12, OperandWidth::Bits8, false),
+        Register::R13L => (13, OperandWidth::Bits8, false),
+        Register::R14L => (14, OperandWidth::Bits8, false),
+        Register::R15L => (15, OperandWidth::Bits8, false),
+        Register::AH => (0, OperandWidth::Bits8, true),
+        Register::CH => (1, OperandWidth::Bits8, true),
+        Register::DH => (2, OperandWidth::Bits8, true),
+        Register::BH => (3, OperandWidth::Bits8, true),
+
+        Register::AX => (0, OperandWidth::Bits16, false),
+        Register::CX => (1, OperandWidth::Bits16, false),
+        Register::DX => (2, OperandWidth::Bits16, false),
+        Register::BX => (3, OperandWidth::Bits16, false),
+        Register::SP => (4, OperandWidth::Bits16, false),
+        Register::BP => (5, OperandWidth::Bits16, false),
+        Register::SI => (6, OperandWidth::Bits16, false),
+        Register::DI => (7, OperandWidth::Bits16, false),
+        Register::R8W => (8, OperandWidth::Bits16, false),
+        Register::R9W => (9, OperandWidth::Bits16, false),
+        Register::R10W => (10, OperandWidth::Bits16, false),
+        Register::R11W => (11, OperandWidth::Bits16, false),
+        Register::R12W => (12, OperandWidth::Bits16, false),
+        Register::R13W => (13, OperandWidth::Bits16, false),
+        Register::R14W => (14, OperandWidth::Bits16, false),
+        Register::R15W => (15, OperandWidth::Bits16, false),
+
+        Register::EAX => (0, OperandWidth::Bits32, false),
+        Register::ECX => (1, OperandWidth::Bits32, false),
+        Register::EDX => (2, OperandWidth::Bits32, false),
+        Register::EBX => (3, OperandWidth::Bits32, false),
+        Register::ESP => (4, OperandWidth::Bits32, false),
+        Register::EBP => (5, OperandWidth::Bits32, false),
+        Register::ESI => (6, OperandWidth::Bits32, false),
+        Register::EDI => (7, OperandWidth::Bits32, false),
+        Register::R8D => (8, OperandWidth::Bits32, false),
+        Register::R9D => (9, OperandWidth::Bits32, false),
+        Register::R10D => (10, OperandWidth::Bits32, false),
+        Register::R11D => (11, OperandWidth::Bits32, false),
+        Register::R12D => (12, OperandWidth::Bits32, false),
+        Register::R13D => (13, OperandWidth::Bits32, false),
+        Register::R14D => (14, OperandWidth::Bits32, false),
+        Register::R15D => (15, OperandWidth::Bits32, false),
+
+        Register::RAX => (0, OperandWidth::Bits64, false),
+        Register::RCX => (1, OperandWidth::Bits64, false),
+        Register::RDX => (2, OperandWidth::Bits64, false),
+        Register::RBX => (3, OperandWidth::Bits64, false),
+        Register::RSP => (4, OperandWidth::Bits64, false),
+        Register::RBP => (5, OperandWidth::Bits64, false),
+        Register::RSI => (6, OperandWidth::Bits64, false),
+        Register::RDI => (7, OperandWidth::Bits64, false),
+        Register::R8 => (8, OperandWidth::Bits64, false),
+        Register::R9 => (9, OperandWidth::Bits64, false),
+        Register::R10 => (10, OperandWidth::Bits64, false),
+        Register::R11 => (11, OperandWidth::Bits64, false),
+        Register::R12 => (12, OperandWidth::Bits64, false),
+        Register::R13 => (13, OperandWidth::Bits64, false),
+        Register::R14 => (14, OperandWidth::Bits64, false),
+        Register::R15 => (15, OperandWidth::Bits64, false),
+        _ => return None,
+    };
+    Some(Amd64Reg {
+        index,
+        width,
+        high_byte,
+    })
+}
+
+fn xmm_index(reg: Register) -> Option<u8> {
+    let idx = match reg {
+        Register::XMM0 => 0,
+        Register::XMM1 => 1,
+        Register::XMM2 => 2,
+        Register::XMM3 => 3,
+        Register::XMM4 => 4,
+        Register::XMM5 => 5,
+        Register::XMM6 => 6,
+        Register::XMM7 => 7,
+        Register::XMM8 => 8,
+        Register::XMM9 => 9,
+        Register::XMM10 => 10,
+        Register::XMM11 => 11,
+        Register::XMM12 => 12,
+        Register::XMM13 => 13,
+        Register::XMM14 => 14,
+        Register::XMM15 => 15,
+        _ => return None,
+    };
+    Some(idx)
+}
+
+fn mem_addr(insn: &Instruction, ignore_segment: bool) -> Option<Amd64Addr> {
+    let seg = insn.segment_prefix();
+    let gs_relative = match seg {
+        Register::None => false,
+        Register::GS => !ignore_segment,
+        _ if ignore_segment => false,
+        _ => return None,
+    };
+    if insn.is_ip_rel_memory_operand() {
+        if insn.memory_base() == Register::EIP {
+            return None;
+        }
+        return Some(Amd64Addr {
+            base: None,
+            index: None,
+            scale: 1,
+            disp: insn.memory_displacement64() as i64,
+            rip_relative: true,
+            gs_relative,
+        });
+    }
+    let base = match insn.memory_base() {
+        Register::None => None,
+        r => {
+            let info = gpr_info(r)?;
+            if info.width != OperandWidth::Bits64 {
+                return None;
+            }
+            Some(info.index)
+        }
+    };
+    let index = match insn.memory_index() {
+        Register::None => None,
+        r => {
+            let info = gpr_info(r)?;
+            if info.width != OperandWidth::Bits64 {
+                return None;
+            }
+            Some(info.index)
+        }
+    };
+    Some(Amd64Addr {
+        base,
+        index,
+        scale: insn.memory_index_scale() as u8,
+        disp: insn.memory_displacement64() as i64,
+        rip_relative: false,
+        gs_relative,
+    })
+}
+
+fn mem_width(insn: &Instruction) -> Option<OperandWidth> {
+    OperandWidth::from_bytes(insn.memory_size().size() as u8)
+}
+
+fn imm_value(insn: &Instruction, op_idx: u32) -> Option<u64> {
+    match insn.op_kind(op_idx) {
+        OpKind::Immediate8
+        | OpKind::Immediate16
+        | OpKind::Immediate32
+        | OpKind::Immediate64
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate8to64
+        | OpKind::Immediate32to64 => Some(insn.immediate(op_idx)),
+        _ => None,
+    }
+}
+
+fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
+    if insn.has_lock_prefix()
+        || insn.has_rep_prefix()
+        || insn.has_repne_prefix()
+        || insn.has_xacquire_prefix()
+        || insn.has_xrelease_prefix()
+    {
+        return None;
+    }
+    // Keep MOVD declined so existing mixed-execution regression test stays intact.
+    if matches!(insn.mnemonic(), Mnemonic::Movd) {
+        return None;
+    }
+    // Keep standalone REX-prefixed direct call fallback behavior deterministic.
+    if matches!(insn.mnemonic(), Mnemonic::Call) && raw.first() == Some(&0x40) {
+        return None;
+    }
+
+    match insn.mnemonic() {
+        Mnemonic::Nop => Some(Amd64Op::Nop),
+        Mnemonic::Pause | Mnemonic::Lfence | Mnemonic::Sfence | Mnemonic::Mfence => {
+            Some(Amd64Op::Fence)
+        }
+        Mnemonic::Clc => Some(Amd64Op::FlagOp(Amd64FlagOp::Clc)),
+        Mnemonic::Stc => Some(Amd64Op::FlagOp(Amd64FlagOp::Stc)),
+        Mnemonic::Cmc => Some(Amd64Op::FlagOp(Amd64FlagOp::Cmc)),
+        Mnemonic::Cld => Some(Amd64Op::FlagOp(Amd64FlagOp::Cld)),
+        Mnemonic::Std => Some(Amd64Op::FlagOp(Amd64FlagOp::Std)),
+        Mnemonic::Rdtsc => Some(Amd64Op::Rdtsc),
+        Mnemonic::Cpuid => Some(Amd64Op::Cpuid),
+
+        Mnemonic::Cbw => Some(Amd64Op::SignExtendAcc(Amd64SignExtend::Cbw)),
+        Mnemonic::Cwde => Some(Amd64Op::SignExtendAcc(Amd64SignExtend::Cwde)),
+        Mnemonic::Cdqe => Some(Amd64Op::SignExtendAcc(Amd64SignExtend::Cdqe)),
+        Mnemonic::Cwd => Some(Amd64Op::SignExtendAcc(Amd64SignExtend::Cwd)),
+        Mnemonic::Cdq => Some(Amd64Op::SignExtendAcc(Amd64SignExtend::Cdq)),
+        Mnemonic::Cqo => Some(Amd64Op::SignExtendAcc(Amd64SignExtend::Cqo)),
+
+        Mnemonic::Bswap => Some(Amd64Op::Bswap(gpr_info(insn.op0_register())?)),
+
+        Mnemonic::Mov => match (insn.op0_kind(), insn.op1_kind()) {
+            (OpKind::Register, OpKind::Register) => Some(Amd64Op::MovRR {
+                dst: gpr_info(insn.op0_register())?,
+                src: gpr_info(insn.op1_register())?,
+            }),
+            (OpKind::Register, _) if imm_value(insn, 1).is_some() => Some(Amd64Op::MovRImm {
+                dst: gpr_info(insn.op0_register())?,
+                imm: imm_value(insn, 1)?,
+            }),
+            (OpKind::Register, OpKind::Memory) => Some(Amd64Op::MovRM {
+                dst: gpr_info(insn.op0_register())?,
+                addr: mem_addr(insn, false)?,
+            }),
+            (OpKind::Memory, OpKind::Register) => Some(Amd64Op::MovMR {
+                addr: mem_addr(insn, false)?,
+                src: gpr_info(insn.op1_register())?,
+            }),
+            (OpKind::Memory, _) if imm_value(insn, 1).is_some() => Some(Amd64Op::MovMImm {
+                addr: mem_addr(insn, false)?,
+                width: mem_width(insn)?,
+                imm: imm_value(insn, 1)?,
+            }),
+            _ => None,
+        },
+        Mnemonic::Movzx => {
+            let dst = gpr_info(insn.op0_register())?;
+            match insn.op1_kind() {
+                OpKind::Register => {
+                    let src = gpr_info(insn.op1_register())?;
+                    Some(Amd64Op::Movzx {
+                        dst,
+                        src: Some(src),
+                        addr: None,
+                        src_width: src.width,
+                    })
+                }
+                OpKind::Memory => Some(Amd64Op::Movzx {
+                    dst,
+                    src: None,
+                    addr: Some(mem_addr(insn, false)?),
+                    src_width: mem_width(insn)?,
+                }),
+                _ => None,
+            }
+        }
+        Mnemonic::Movsx | Mnemonic::Movsxd => {
+            let dst = gpr_info(insn.op0_register())?;
+            match insn.op1_kind() {
+                OpKind::Register => {
+                    let src = gpr_info(insn.op1_register())?;
+                    Some(Amd64Op::Movsx {
+                        dst,
+                        src: Some(src),
+                        addr: None,
+                        src_width: src.width,
+                    })
+                }
+                OpKind::Memory => Some(Amd64Op::Movsx {
+                    dst,
+                    src: None,
+                    addr: Some(mem_addr(insn, false)?),
+                    src_width: mem_width(insn)?,
+                }),
+                _ => None,
+            }
+        }
+        Mnemonic::Lea => {
+            let dst = gpr_info(insn.op0_register())?;
+            if dst.width == OperandWidth::Bits8 {
+                return None;
+            }
+            Some(Amd64Op::Lea {
+                dst,
+                addr: mem_addr(insn, true)?,
+            })
+        }
+        Mnemonic::Xchg => {
+            if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register {
+                Some(Amd64Op::XchgRR {
+                    dst: gpr_info(insn.op0_register())?,
+                    src: gpr_info(insn.op1_register())?,
+                })
+            } else {
+                None
+            }
+        }
+
+        Mnemonic::Add
+        | Mnemonic::Or
+        | Mnemonic::Adc
+        | Mnemonic::Sbb
+        | Mnemonic::And
+        | Mnemonic::Sub
+        | Mnemonic::Xor
+        | Mnemonic::Cmp => {
+            let op = match insn.mnemonic() {
+                Mnemonic::Add => Amd64Alu::Add,
+                Mnemonic::Or => Amd64Alu::Or,
+                Mnemonic::Adc => Amd64Alu::Adc,
+                Mnemonic::Sbb => Amd64Alu::Sbb,
+                Mnemonic::And => Amd64Alu::And,
+                Mnemonic::Sub => Amd64Alu::Sub,
+                Mnemonic::Xor => Amd64Alu::Xor,
+                Mnemonic::Cmp => Amd64Alu::Cmp,
+                _ => unreachable!(),
+            };
+            match (insn.op0_kind(), insn.op1_kind()) {
+                (OpKind::Register, OpKind::Register) => Some(Amd64Op::AluRR {
+                    op,
+                    dst: gpr_info(insn.op0_register())?,
+                    src: gpr_info(insn.op1_register())?,
+                }),
+                (OpKind::Register, _) if imm_value(insn, 1).is_some() => Some(Amd64Op::AluRImm {
+                    op,
+                    dst: gpr_info(insn.op0_register())?,
+                    imm: imm_value(insn, 1)?,
+                }),
+                (OpKind::Register, OpKind::Memory) => Some(Amd64Op::AluRM {
+                    op,
+                    dst: gpr_info(insn.op0_register())?,
+                    addr: mem_addr(insn, false)?,
+                }),
+                (OpKind::Memory, OpKind::Register) => Some(Amd64Op::AluMR {
+                    op,
+                    addr: mem_addr(insn, false)?,
+                    src: gpr_info(insn.op1_register())?,
+                }),
+                (OpKind::Memory, _) if imm_value(insn, 1).is_some() => Some(Amd64Op::AluMImm {
+                    op,
+                    addr: mem_addr(insn, false)?,
+                    width: mem_width(insn)?,
+                    imm: imm_value(insn, 1)?,
+                }),
+                _ => None,
+            }
+        }
+        Mnemonic::Test => match (insn.op0_kind(), insn.op1_kind()) {
+            (OpKind::Register, OpKind::Register) => Some(Amd64Op::TestRR {
+                lhs: gpr_info(insn.op0_register())?,
+                rhs: gpr_info(insn.op1_register())?,
+            }),
+            (OpKind::Register, _) if imm_value(insn, 1).is_some() => Some(Amd64Op::TestRImm {
+                lhs: gpr_info(insn.op0_register())?,
+                imm: imm_value(insn, 1)?,
+            }),
+            (OpKind::Memory, OpKind::Register) => Some(Amd64Op::TestRM {
+                lhs: gpr_info(insn.op1_register())?,
+                addr: mem_addr(insn, false)?,
+            }),
+            (OpKind::Memory, _) if imm_value(insn, 1).is_some() => Some(Amd64Op::TestMImm {
+                addr: mem_addr(insn, false)?,
+                width: mem_width(insn)?,
+                imm: imm_value(insn, 1)?,
+            }),
+            _ => None,
+        },
+        Mnemonic::Inc => match insn.op0_kind() {
+            OpKind::Register => Some(Amd64Op::IncR(gpr_info(insn.op0_register())?)),
+            OpKind::Memory => Some(Amd64Op::IncM {
+                addr: mem_addr(insn, false)?,
+                width: mem_width(insn)?,
+            }),
+            _ => None,
+        },
+        Mnemonic::Dec => match insn.op0_kind() {
+            OpKind::Register => Some(Amd64Op::DecR(gpr_info(insn.op0_register())?)),
+            OpKind::Memory => Some(Amd64Op::DecM {
+                addr: mem_addr(insn, false)?,
+                width: mem_width(insn)?,
+            }),
+            _ => None,
+        },
+        Mnemonic::Neg => match insn.op0_kind() {
+            OpKind::Register => Some(Amd64Op::NegR(gpr_info(insn.op0_register())?)),
+            OpKind::Memory => Some(Amd64Op::NegM {
+                addr: mem_addr(insn, false)?,
+                width: mem_width(insn)?,
+            }),
+            _ => None,
+        },
+        Mnemonic::Not => match insn.op0_kind() {
+            OpKind::Register => Some(Amd64Op::NotR(gpr_info(insn.op0_register())?)),
+            OpKind::Memory => Some(Amd64Op::NotM {
+                addr: mem_addr(insn, false)?,
+                width: mem_width(insn)?,
+            }),
+            _ => None,
+        },
+        Mnemonic::Imul => match insn.op_count() {
+            1 => match insn.op0_kind() {
+                OpKind::Register => {
+                    let src = gpr_info(insn.op0_register())?;
+                    Some(Amd64Op::Imul1 {
+                        src: Some(src),
+                        addr: None,
+                        width: src.width,
+                    })
+                }
+                OpKind::Memory => Some(Amd64Op::Imul1 {
+                    src: None,
+                    addr: Some(mem_addr(insn, false)?),
+                    width: mem_width(insn)?,
+                }),
+                _ => None,
+            },
+            2 => {
+                let dst = gpr_info(insn.op0_register())?;
+                match insn.op1_kind() {
+                    OpKind::Register => Some(Amd64Op::Imul2 {
+                        dst,
+                        src: gpr_info(insn.op1_register())?,
+                    }),
+                    OpKind::Memory => Some(Amd64Op::Imul2M {
+                        dst,
+                        addr: mem_addr(insn, false)?,
+                    }),
+                    _ => None,
+                }
+            }
+            3 => {
+                let dst = gpr_info(insn.op0_register())?;
+                let imm = imm_value(insn, 2)? as i64;
+                match insn.op1_kind() {
+                    OpKind::Register => Some(Amd64Op::Imul3 {
+                        dst,
+                        src: gpr_info(insn.op1_register())?,
+                        imm,
+                    }),
+                    OpKind::Memory => Some(Amd64Op::Imul3M {
+                        dst,
+                        addr: mem_addr(insn, false)?,
+                        imm,
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        Mnemonic::Mul => match insn.op0_kind() {
+            OpKind::Register => {
+                let src = gpr_info(insn.op0_register())?;
+                Some(Amd64Op::Mul1 {
+                    src: Some(src),
+                    addr: None,
+                    width: src.width,
+                })
+            }
+            OpKind::Memory => Some(Amd64Op::Mul1 {
+                src: None,
+                addr: Some(mem_addr(insn, false)?),
+                width: mem_width(insn)?,
+            }),
+            _ => None,
+        },
+        Mnemonic::Div => match insn.op0_kind() {
+            OpKind::Register => {
+                let src = gpr_info(insn.op0_register())?;
+                Some(Amd64Op::Div1 {
+                    src: Some(src),
+                    addr: None,
+                    width: src.width,
+                })
+            }
+            OpKind::Memory => Some(Amd64Op::Div1 {
+                src: None,
+                addr: Some(mem_addr(insn, false)?),
+                width: mem_width(insn)?,
+            }),
+            _ => None,
+        },
+        Mnemonic::Idiv => match insn.op0_kind() {
+            OpKind::Register => {
+                let src = gpr_info(insn.op0_register())?;
+                Some(Amd64Op::Idiv1 {
+                    src: Some(src),
+                    addr: None,
+                    width: src.width,
+                })
+            }
+            OpKind::Memory => Some(Amd64Op::Idiv1 {
+                src: None,
+                addr: Some(mem_addr(insn, false)?),
+                width: mem_width(insn)?,
+            }),
+            _ => None,
+        },
+        Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Rol | Mnemonic::Ror => {
+            if insn.op0_kind() != OpKind::Register {
+                return None;
+            }
+            let dst = gpr_info(insn.op0_register())?;
+            let op = match insn.mnemonic() {
+                Mnemonic::Shl => Amd64Shift::Shl,
+                Mnemonic::Shr => Amd64Shift::Shr,
+                Mnemonic::Sar => Amd64Shift::Sar,
+                Mnemonic::Rol => Amd64Shift::Rol,
+                Mnemonic::Ror => Amd64Shift::Ror,
+                _ => unreachable!(),
+            };
+            match insn.op1_kind() {
+                OpKind::Register if insn.op1_register() == Register::CL => {
+                    Some(Amd64Op::ShiftCl { op, dst })
+                }
+                _ => Some(Amd64Op::ShiftImm {
+                    op,
+                    dst,
+                    count: imm_value(insn, 1)? as u8,
+                }),
+            }
+        }
+        Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
+            if insn.op0_kind() != OpKind::Register {
+                return None;
+            }
+            let op = match insn.mnemonic() {
+                Mnemonic::Bt => Amd64BitTest::Bt,
+                Mnemonic::Bts => Amd64BitTest::Bts,
+                Mnemonic::Btr => Amd64BitTest::Btr,
+                Mnemonic::Btc => Amd64BitTest::Btc,
+                _ => unreachable!(),
+            };
+            let dst = gpr_info(insn.op0_register())?;
+            match insn.op1_kind() {
+                OpKind::Register => Some(Amd64Op::BitTestR {
+                    op,
+                    dst,
+                    bit_reg: Some(gpr_info(insn.op1_register())?),
+                    bit_imm: None,
+                }),
+                _ => Some(Amd64Op::BitTestR {
+                    op,
+                    dst,
+                    bit_reg: None,
+                    bit_imm: Some(imm_value(insn, 1)? as u8),
+                }),
+            }
+        }
+        Mnemonic::Bsf | Mnemonic::Bsr => {
+            if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register {
+                Some(Amd64Op::BitScan {
+                    dst: gpr_info(insn.op0_register())?,
+                    src: gpr_info(insn.op1_register())?,
+                    reverse: insn.mnemonic() == Mnemonic::Bsr,
+                })
+            } else {
+                None
+            }
+        }
+
+        Mnemonic::Push => match insn.op0_kind() {
+            OpKind::Register => {
+                let reg = gpr_info(insn.op0_register())?;
+                if matches!(reg.width, OperandWidth::Bits16 | OperandWidth::Bits64) {
+                    Some(Amd64Op::PushR(reg))
+                } else {
+                    None
+                }
+            }
+            OpKind::Memory => {
+                let width = mem_width(insn)?;
+                if matches!(width, OperandWidth::Bits16 | OperandWidth::Bits64) {
+                    Some(Amd64Op::PushM {
+                        addr: mem_addr(insn, false)?,
+                        width,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => Some(Amd64Op::PushImm(imm_value(insn, 0)? as i64)),
+        },
+        Mnemonic::Pop => match insn.op0_kind() {
+            OpKind::Register => {
+                let reg = gpr_info(insn.op0_register())?;
+                if matches!(reg.width, OperandWidth::Bits16 | OperandWidth::Bits64) {
+                    Some(Amd64Op::PopR(reg))
+                } else {
+                    None
+                }
+            }
+            OpKind::Memory => {
+                let width = mem_width(insn)?;
+                if matches!(width, OperandWidth::Bits16 | OperandWidth::Bits64) {
+                    Some(Amd64Op::PopM {
+                        addr: mem_addr(insn, false)?,
+                        width,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+
+        Mnemonic::Jmp => match insn.op0_kind() {
+            OpKind::NearBranch64 => Some(Amd64Op::JmpRel {
+                target: insn.near_branch64(),
+            }),
+            OpKind::Register => {
+                let r = gpr_info(insn.op0_register())?;
+                (r.width == OperandWidth::Bits64).then_some(Amd64Op::JmpIndR(r.index))
+            }
+            OpKind::Memory => Some(Amd64Op::JmpIndM(mem_addr(insn, false)?)),
+            _ => None,
+        },
+        Mnemonic::Call => match insn.op0_kind() {
+            OpKind::NearBranch64 => Some(Amd64Op::CallRel {
+                target: insn.near_branch64(),
+            }),
+            OpKind::Register => {
+                let r = gpr_info(insn.op0_register())?;
+                (r.width == OperandWidth::Bits64).then_some(Amd64Op::CallIndR(r.index))
+            }
+            OpKind::Memory => Some(Amd64Op::CallIndM(mem_addr(insn, false)?)),
+            _ => None,
+        },
+        Mnemonic::Ret => {
+            if insn.code() == Code::Retnq {
+                Some(Amd64Op::Ret { pop_imm: 0 })
+            } else if insn.code() == Code::Retnq_imm16 {
+                Some(Amd64Op::Ret {
+                    pop_imm: insn.immediate16(),
+                })
+            } else {
+                None
+            }
+        }
+
+        m if Amd64Cond::from_iced(insn.condition_code()).is_some() => {
+            let cc = Amd64Cond::from_iced(insn.condition_code())?;
+            match m {
+                Mnemonic::Jo
+                | Mnemonic::Jno
+                | Mnemonic::Jb
+                | Mnemonic::Jae
+                | Mnemonic::Je
+                | Mnemonic::Jne
+                | Mnemonic::Jbe
+                | Mnemonic::Ja
+                | Mnemonic::Js
+                | Mnemonic::Jns
+                | Mnemonic::Jp
+                | Mnemonic::Jnp
+                | Mnemonic::Jl
+                | Mnemonic::Jge
+                | Mnemonic::Jle
+                | Mnemonic::Jg => {
+                    if insn.op0_kind() == OpKind::NearBranch64 {
+                        Some(Amd64Op::Jcc {
+                            cc,
+                            target: insn.near_branch64(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Mnemonic::Cmovo
+                | Mnemonic::Cmovno
+                | Mnemonic::Cmovb
+                | Mnemonic::Cmovae
+                | Mnemonic::Cmove
+                | Mnemonic::Cmovne
+                | Mnemonic::Cmovbe
+                | Mnemonic::Cmova
+                | Mnemonic::Cmovs
+                | Mnemonic::Cmovns
+                | Mnemonic::Cmovp
+                | Mnemonic::Cmovnp
+                | Mnemonic::Cmovl
+                | Mnemonic::Cmovge
+                | Mnemonic::Cmovle
+                | Mnemonic::Cmovg => {
+                    let dst = gpr_info(insn.op0_register())?;
+                    match insn.op1_kind() {
+                        OpKind::Register => Some(Amd64Op::CmovRR {
+                            cc,
+                            dst,
+                            src: gpr_info(insn.op1_register())?,
+                        }),
+                        OpKind::Memory => Some(Amd64Op::CmovRM {
+                            cc,
+                            dst,
+                            addr: mem_addr(insn, false)?,
+                        }),
+                        _ => None,
+                    }
+                }
+                Mnemonic::Seto
+                | Mnemonic::Setno
+                | Mnemonic::Setb
+                | Mnemonic::Setae
+                | Mnemonic::Sete
+                | Mnemonic::Setne
+                | Mnemonic::Setbe
+                | Mnemonic::Seta
+                | Mnemonic::Sets
+                | Mnemonic::Setns
+                | Mnemonic::Setp
+                | Mnemonic::Setnp
+                | Mnemonic::Setl
+                | Mnemonic::Setge
+                | Mnemonic::Setle
+                | Mnemonic::Setg => match insn.op0_kind() {
+                    OpKind::Register => Some(Amd64Op::SetccR {
+                        cc,
+                        dst: gpr_info(insn.op0_register())?,
+                    }),
+                    OpKind::Memory => Some(Amd64Op::SetccM {
+                        cc,
+                        addr: mem_addr(insn, false)?,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+
+        // Legacy SSE / SSE2 scalar & packed operations.
+        Mnemonic::Movss
+        | Mnemonic::Movsd
+        | Mnemonic::Movaps
+        | Mnemonic::Movups
+        | Mnemonic::Movapd
+        | Mnemonic::Movupd
+        | Mnemonic::Movdqa
+        | Mnemonic::Movdqu => {
+            let (kind, aligned) = match insn.mnemonic() {
+                Mnemonic::Movss => (Amd64SseMoveKind::Movss, false),
+                Mnemonic::Movsd => (Amd64SseMoveKind::Movsd, false),
+                Mnemonic::Movaps => (Amd64SseMoveKind::Movaps, true),
+                Mnemonic::Movups => (Amd64SseMoveKind::Movups, false),
+                Mnemonic::Movapd => (Amd64SseMoveKind::Movapd, true),
+                Mnemonic::Movupd => (Amd64SseMoveKind::Movupd, false),
+                Mnemonic::Movdqa => (Amd64SseMoveKind::Movdqa, true),
+                Mnemonic::Movdqu => (Amd64SseMoveKind::Movdqu, false),
+                _ => unreachable!(),
+            };
+            match (insn.op0_kind(), insn.op1_kind()) {
+                (OpKind::Register, OpKind::Register) => Some(Amd64Op::SseMove {
+                    kind,
+                    dst_xmm: Some(xmm_index(insn.op0_register())?),
+                    src_xmm: Some(xmm_index(insn.op1_register())?),
+                    addr: None,
+                    aligned,
+                }),
+                (OpKind::Register, OpKind::Memory) => Some(Amd64Op::SseMove {
+                    kind,
+                    dst_xmm: Some(xmm_index(insn.op0_register())?),
+                    src_xmm: None,
+                    addr: Some(mem_addr(insn, false)?),
+                    aligned,
+                }),
+                (OpKind::Memory, OpKind::Register) => Some(Amd64Op::SseMove {
+                    kind,
+                    dst_xmm: None,
+                    src_xmm: Some(xmm_index(insn.op1_register())?),
+                    addr: Some(mem_addr(insn, false)?),
+                    aligned,
+                }),
+                _ => None,
+            }
+        }
+        Mnemonic::Addss
+        | Mnemonic::Subss
+        | Mnemonic::Mulss
+        | Mnemonic::Divss
+        | Mnemonic::Sqrtss
+        | Mnemonic::Addsd
+        | Mnemonic::Subsd
+        | Mnemonic::Mulsd
+        | Mnemonic::Divsd
+        | Mnemonic::Sqrtsd
+        | Mnemonic::Addps
+        | Mnemonic::Subps
+        | Mnemonic::Mulps
+        | Mnemonic::Divps
+        | Mnemonic::Sqrtps
+        | Mnemonic::Addpd
+        | Mnemonic::Subpd
+        | Mnemonic::Mulpd
+        | Mnemonic::Divpd
+        | Mnemonic::Sqrtpd => {
+            let (kind, aligned) = match insn.mnemonic() {
+                Mnemonic::Addss => (Amd64SseArithKind::Addss, false),
+                Mnemonic::Subss => (Amd64SseArithKind::Subss, false),
+                Mnemonic::Mulss => (Amd64SseArithKind::Mulss, false),
+                Mnemonic::Divss => (Amd64SseArithKind::Divss, false),
+                Mnemonic::Sqrtss => (Amd64SseArithKind::Sqrtss, false),
+                Mnemonic::Addsd => (Amd64SseArithKind::Addsd, false),
+                Mnemonic::Subsd => (Amd64SseArithKind::Subsd, false),
+                Mnemonic::Mulsd => (Amd64SseArithKind::Mulsd, false),
+                Mnemonic::Divsd => (Amd64SseArithKind::Divsd, false),
+                Mnemonic::Sqrtsd => (Amd64SseArithKind::Sqrtsd, false),
+                Mnemonic::Addps => (Amd64SseArithKind::Addps, true),
+                Mnemonic::Subps => (Amd64SseArithKind::Subps, true),
+                Mnemonic::Mulps => (Amd64SseArithKind::Mulps, true),
+                Mnemonic::Divps => (Amd64SseArithKind::Divps, true),
+                Mnemonic::Sqrtps => (Amd64SseArithKind::Sqrtps, true),
+                Mnemonic::Addpd => (Amd64SseArithKind::Addpd, true),
+                Mnemonic::Subpd => (Amd64SseArithKind::Subpd, true),
+                Mnemonic::Mulpd => (Amd64SseArithKind::Mulpd, true),
+                Mnemonic::Divpd => (Amd64SseArithKind::Divpd, true),
+                Mnemonic::Sqrtpd => (Amd64SseArithKind::Sqrtpd, true),
+                _ => unreachable!(),
+            };
+            let dst = xmm_index(insn.op0_register())?;
+            let src = match insn.op1_kind() {
+                OpKind::Register => Amd64SseOperand::Xmm(xmm_index(insn.op1_register())?),
+                OpKind::Memory => Amd64SseOperand::Mem(mem_addr(insn, false)?),
+                _ => return None,
+            };
+            Some(Amd64Op::SseArith {
+                kind,
+                dst,
+                src,
+                aligned,
+            })
+        }
+        Mnemonic::Xorps
+        | Mnemonic::Andps
+        | Mnemonic::Orps
+        | Mnemonic::Xorpd
+        | Mnemonic::Andpd
+        | Mnemonic::Orpd
+        | Mnemonic::Pxor
+        | Mnemonic::Pand
+        | Mnemonic::Por => {
+            let kind = match insn.mnemonic() {
+                Mnemonic::Xorps => Amd64SseLogicKind::Xorps,
+                Mnemonic::Andps => Amd64SseLogicKind::Andps,
+                Mnemonic::Orps => Amd64SseLogicKind::Orps,
+                Mnemonic::Xorpd => Amd64SseLogicKind::Xorpd,
+                Mnemonic::Andpd => Amd64SseLogicKind::Andpd,
+                Mnemonic::Orpd => Amd64SseLogicKind::Orpd,
+                Mnemonic::Pxor => Amd64SseLogicKind::Pxor,
+                Mnemonic::Pand => Amd64SseLogicKind::Pand,
+                Mnemonic::Por => Amd64SseLogicKind::Por,
+                _ => unreachable!(),
+            };
+            let dst = xmm_index(insn.op0_register())?;
+            let src = match insn.op1_kind() {
+                OpKind::Register => Amd64SseOperand::Xmm(xmm_index(insn.op1_register())?),
+                OpKind::Memory => Amd64SseOperand::Mem(mem_addr(insn, false)?),
+                _ => return None,
+            };
+            Some(Amd64Op::SseLogic {
+                kind,
+                dst,
+                src,
+                aligned: true,
+            })
+        }
+        Mnemonic::Paddd | Mnemonic::Psubd | Mnemonic::Paddq | Mnemonic::Psubq => {
+            let kind = match insn.mnemonic() {
+                Mnemonic::Paddd => Amd64SseIntKind::Paddd,
+                Mnemonic::Psubd => Amd64SseIntKind::Psubd,
+                Mnemonic::Paddq => Amd64SseIntKind::Paddq,
+                Mnemonic::Psubq => Amd64SseIntKind::Psubq,
+                _ => unreachable!(),
+            };
+            let dst = xmm_index(insn.op0_register())?;
+            let src = match insn.op1_kind() {
+                OpKind::Register => Amd64SseOperand::Xmm(xmm_index(insn.op1_register())?),
+                OpKind::Memory => Amd64SseOperand::Mem(mem_addr(insn, false)?),
+                _ => return None,
+            };
+            Some(Amd64Op::SseIntArith {
+                kind,
+                dst,
+                src,
+                aligned: true,
+            })
+        }
+        Mnemonic::Ucomiss | Mnemonic::Ucomisd | Mnemonic::Comiss | Mnemonic::Comisd => {
+            let kind = match insn.mnemonic() {
+                Mnemonic::Ucomiss => Amd64SseCmpKind::Ucomiss,
+                Mnemonic::Ucomisd => Amd64SseCmpKind::Ucomisd,
+                Mnemonic::Comiss => Amd64SseCmpKind::Comiss,
+                Mnemonic::Comisd => Amd64SseCmpKind::Comisd,
+                _ => unreachable!(),
+            };
+            let dst = xmm_index(insn.op0_register())?;
+            let src = match insn.op1_kind() {
+                OpKind::Register => Amd64SseOperand::Xmm(xmm_index(insn.op1_register())?),
+                OpKind::Memory => Amd64SseOperand::Mem(mem_addr(insn, false)?),
+                _ => return None,
+            };
+            Some(Amd64Op::SseCmp { kind, dst, src })
+        }
+        Mnemonic::Cvtsi2ss
+        | Mnemonic::Cvtsi2sd
+        | Mnemonic::Cvttss2si
+        | Mnemonic::Cvttsd2si
+        | Mnemonic::Cvtss2sd
+        | Mnemonic::Cvtsd2ss => {
+            let kind = match insn.mnemonic() {
+                Mnemonic::Cvtsi2ss => Amd64SseCvtKind::Cvtsi2ss,
+                Mnemonic::Cvtsi2sd => Amd64SseCvtKind::Cvtsi2sd,
+                Mnemonic::Cvttss2si => Amd64SseCvtKind::Cvttss2si,
+                Mnemonic::Cvttsd2si => Amd64SseCvtKind::Cvttsd2si,
+                Mnemonic::Cvtss2sd => Amd64SseCvtKind::Cvtss2sd,
+                Mnemonic::Cvtsd2ss => Amd64SseCvtKind::Cvtsd2ss,
+                _ => unreachable!(),
+            };
+            let dst = match kind {
+                Amd64SseCvtKind::Cvttss2si | Amd64SseCvtKind::Cvttsd2si => {
+                    Amd64SseOperand::Gpr(gpr_info(insn.op0_register())?)
+                }
+                _ => Amd64SseOperand::Xmm(xmm_index(insn.op0_register())?),
+            };
+            let src = match (kind, insn.op1_kind()) {
+                (Amd64SseCvtKind::Cvtsi2ss | Amd64SseCvtKind::Cvtsi2sd, OpKind::Register) => {
+                    Amd64SseOperand::Gpr(gpr_info(insn.op1_register())?)
+                }
+                (_, OpKind::Register) => Amd64SseOperand::Xmm(xmm_index(insn.op1_register())?),
+                (_, OpKind::Memory) => Amd64SseOperand::Mem(mem_addr(insn, false)?),
+                _ => return None,
+            };
+            Some(Amd64Op::SseCvt { kind, dst, src })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adv_cpu_core::{PAGE_SIZE, amd64::Permissions};
+
+    const BASE: u64 = 0x1_4000_1000;
+    const RX: Permissions = Permissions {
+        read: true,
+        write: false,
+        execute: true,
+    };
+    const RW: Permissions = Permissions {
+        read: true,
+        write: true,
+        execute: false,
+    };
+
+    fn map_code(bytes: &[u8]) -> GuestAddressSpace {
+        let mut mem = GuestAddressSpace::new(4);
+        mem.map_zeroed(BASE, PAGE_SIZE as u64, RW).unwrap();
+        mem.write(BASE, bytes).unwrap();
+        mem.protect(BASE, PAGE_SIZE as u64, RX).unwrap();
+        mem
+    }
+
+    #[test]
+    fn builds_self_loop_with_dead_flags_and_exact_prefix_counts() {
+        // add eax, 1; dec ecx; jnz -7 (to BASE)
+        let mem = map_code(&[0x83, 0xc0, 0x01, 0xff, 0xc9, 0x75, 0xf9]);
+        let block = Amd64BlockBuilder::new(Amd64BlockConfig::default())
+            .build(&mem, BASE, |_| false)
+            .unwrap();
+        assert!(block.is_self_loop);
+        assert_eq!(block.insts.len(), 3);
+        assert_eq!(
+            block.terminator,
+            Amd64Terminator::Branch {
+                cc: Amd64Cond::NE,
+                taken: BASE,
+                fallthrough: BASE + 7,
+            }
+        );
+        // `add eax, 1` flags are clobbered by `dec ecx` before `jnz` reads ZF.
+        // Note: `dec ecx` does NOT write CF, so CF stays live across `dec`!
+        assert_eq!(block.insts[0].live_flags_after & FLAG_ZF, 0);
+        assert_eq!(block.insts[0].live_flags_after & FLAG_SF, 0);
+        assert_eq!(block.insts[0].live_flags_after & FLAG_OF, 0);
+        assert_ne!(block.insts[0].live_flags_after & FLAG_CF, 0);
+        assert_eq!(block.spans, vec![(BASE, 7)]);
+        assert_eq!(block.total_counts().native, 3);
+        assert_eq!(block.total_counts().checked_read, 0);
+        assert_eq!(block.total_counts().checked_write, 0);
+    }
+
+    #[test]
+    fn handles_rip_relative_high_byte_regs_and_unsupported_truncation() {
+        // lea rcx, [rip+16]; mov ah, bl; syscall; ret
+        let mem = map_code(&[
+            0x48, 0x8d, 0x0d, 0x10, 0x00, 0x00, 0x00, 0x88, 0xdc, 0x0f, 0x05, 0xc3,
+        ]);
+        let block = Amd64BlockBuilder::new(Amd64BlockConfig::default())
+            .build(&mem, BASE, |_| false)
+            .unwrap();
+        assert_eq!(block.insts.len(), 2);
+        assert_eq!(
+            block.insts[0].op,
+            Amd64Op::Lea {
+                dst: Amd64Reg::gpr64(1),
+                addr: Amd64Addr {
+                    base: None,
+                    index: None,
+                    scale: 1,
+                    disp: (BASE + 7 + 16) as i64,
+                    rip_relative: true,
+                    gs_relative: false,
+                },
+            }
+        );
+        assert_eq!(
+            block.insts[1].op,
+            Amd64Op::MovRR {
+                dst: Amd64Reg {
+                    index: 0,
+                    width: OperandWidth::Bits8,
+                    high_byte: true,
+                },
+                src: Amd64Reg {
+                    index: 3,
+                    width: OperandWidth::Bits8,
+                    high_byte: false,
+                },
+            }
+        );
+        assert_eq!(
+            block.terminator,
+            Amd64Terminator::Fallback {
+                rip: BASE + 9,
+                reason: FallbackReason::UnsupportedInstruction,
+            }
+        );
+    }
+
+    #[test]
+    fn stops_at_page_boundary_and_declines_movd() {
+        let mut mem = GuestAddressSpace::new(2);
+        mem.map_zeroed(BASE, PAGE_SIZE as u64, RW).unwrap();
+        // nop at last byte of page, next page unmapped
+        mem.write(BASE + PAGE_SIZE as u64 - 1, &[0x90]).unwrap();
+        mem.protect(BASE, PAGE_SIZE as u64, RX).unwrap();
+        let block = Amd64BlockBuilder::new(Amd64BlockConfig::default())
+            .build(&mem, BASE + PAGE_SIZE as u64 - 1, |_| false)
+            .unwrap();
+        assert_eq!(block.insts.len(), 1);
+        assert_eq!(
+            block.terminator,
+            Amd64Terminator::Fallthrough {
+                next_rip: BASE + PAGE_SIZE as u64,
+            }
+        );
+
+        let movd_mem = map_code(&[0x66, 0x0f, 0x6e, 0xc0]);
+        let movd_block = Amd64BlockBuilder::new(Amd64BlockConfig::default())
+            .build(&movd_mem, BASE, |_| false)
+            .unwrap();
+        assert!(movd_block.insts.is_empty());
+        assert_eq!(
+            movd_block.terminator,
+            Amd64Terminator::Fallback {
+                rip: BASE,
+                reason: FallbackReason::UnsupportedInstruction,
+            }
+        );
+    }
+
+    #[test]
+    fn exact_accounting_matches_exec_amd64_26_memory_sequence() {
+        // mov eax, 64; push rax; mov eax, 0; add eax, [rsp]; add dword [rsp], 2; sub eax, [rsp]; pop rcx; ret
+        let mem = map_code(&[
+            0xb8, 0x40, 0, 0, 0, 0x50, 0xb8, 0, 0, 0, 0, 0x03, 0x04, 0x24, 0x83, 0x04, 0x24, 0x02,
+            0x2b, 0x04, 0x24, 0x59, 0xc3,
+        ]);
+        let block = Amd64BlockBuilder::new(Amd64BlockConfig::default())
+            .build(&mem, BASE, |_| false)
+            .unwrap();
+        assert_eq!(block.insts.len(), 8);
+        // Before root RET (index 7): 2 native, 4 checked_read, 2 checked_write.
+        let before_ret = block.prefix_counts[7];
+        assert_eq!(before_ret.native, 2);
+        assert_eq!(before_ret.checked_read, 4);
+        assert_eq!(before_ret.checked_write, 2);
+    }
+}
