@@ -98,6 +98,7 @@ pub enum FrontCall {
     DdSurfaceAddRef,
     DdSurfaceRelease,
     D3dCreate9,
+    D3dCreate9Ex,
     D3dQuery,
     D3dAddRef,
     D3dRelease,
@@ -105,6 +106,8 @@ pub enum FrontCall {
     D3dAdapterModeCount,
     D3dEnumAdapterModes,
     D3dAdapterDisplayMode,
+    D3dAdapterDisplayModeEx,
+    D3dGetAdapterLuid,
     D3dCheckDeviceType,
     D3dCheckDeviceFormat,
     D3dCheckDeviceMultiSampleType,
@@ -112,6 +115,7 @@ pub enum FrontCall {
     D3dCheckDeviceFormatConversion,
     D3dGetDeviceCaps,
     D3dCreateDevice,
+    D3dCreateDeviceEx,
     DevQuery,
     DevAddRef,
     DevRelease,
@@ -250,6 +254,7 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DdSurfaceAddRef,
     FrontCall::DdSurfaceRelease,
     FrontCall::D3dCreate9,
+    FrontCall::D3dCreate9Ex,
     FrontCall::D3dQuery,
     FrontCall::D3dAddRef,
     FrontCall::D3dRelease,
@@ -257,6 +262,8 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::D3dAdapterModeCount,
     FrontCall::D3dEnumAdapterModes,
     FrontCall::D3dAdapterDisplayMode,
+    FrontCall::D3dAdapterDisplayModeEx,
+    FrontCall::D3dGetAdapterLuid,
     FrontCall::D3dCheckDeviceType,
     FrontCall::D3dCheckDeviceFormat,
     FrontCall::D3dCheckDeviceMultiSampleType,
@@ -264,6 +271,7 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::D3dCheckDeviceFormatConversion,
     FrontCall::D3dGetDeviceCaps,
     FrontCall::D3dCreateDevice,
+    FrontCall::D3dCreateDeviceEx,
     FrontCall::DevQuery,
     FrontCall::DevAddRef,
     FrontCall::DevRelease,
@@ -912,6 +920,57 @@ impl Fronts {
                 let factory = self.create_object(memory, 0xd3d9, D3D_VTBL)?;
                 self.d3d_factories.insert(factory, 1);
                 Ok(factory)
+            }
+            FrontCall::D3dCreate9Ex => {
+                if args[1] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                write_u64(memory, args[1], 0)?;
+                if !matches!(args[0] as u32 & !0x8000_0000, 31 | 32) {
+                    return Ok(D3DERR_NOTAVAILABLE);
+                }
+                let factory = self.create_object(memory, 0xd3d9, D3D9EX_VTBL)?;
+                self.d3d_factories.insert(factory, 1);
+                write_u64(memory, args[1], factory)?;
+                Ok(0)
+            }
+            FrontCall::D3dAdapterDisplayModeEx => {
+                if !self.d3d_factories.contains_key(&args[0]) || args[1] != 0 || args[2] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                // D3DDISPLAYMODEEX: Size (24), Width, Height, RefreshRate, Format, ScanLineOrdering
+                let mut mode = [0u8; 24];
+                mode[0..4].copy_from_slice(&24u32.to_le_bytes());
+                mode[4..8].copy_from_slice(&self.store.width.to_le_bytes());
+                mode[8..12].copy_from_slice(&self.store.height.to_le_bytes());
+                mode[12..16].copy_from_slice(&60u32.to_le_bytes());
+                mode[16..20].copy_from_slice(&22u32.to_le_bytes()); // D3DFMT_X8R8G8B8
+                mode[20..24].copy_from_slice(&1u32.to_le_bytes()); // PROGRESSIVE
+                memory
+                    .write(args[2], &mode)
+                    .map_err(|error| format!("{error:?}"))?;
+                if args[3] != 0 {
+                    memory
+                        .write(args[3], &1u32.to_le_bytes())
+                        .map_err(|error| format!("{error:?}"))?;
+                }
+                Ok(0)
+            }
+            FrontCall::D3dGetAdapterLuid => {
+                if !self.d3d_factories.contains_key(&args[0]) || args[1] != 0 || args[2] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                let mut luid = [0u8; 8];
+                luid[0..4].copy_from_slice(&1u32.to_le_bytes());
+                memory
+                    .write(args[2], &luid)
+                    .map_err(|error| format!("{error:?}"))?;
+                Ok(0)
+            }
+            FrontCall::D3dCreateDeviceEx => {
+                let mut forwarded = *args;
+                forwarded[6] = args[7];
+                self.create_d3d_device(memory, &forwarded)
             }
             FrontCall::D3dQuery
             | FrontCall::D3dAddRef
@@ -2293,6 +2352,11 @@ impl Fronts {
             (58, FrontCall::DevGetRenderState),
             (75, FrontCall::DevSetScissor),
             (76, FrontCall::DevGetScissor),
+            (121, FrontCall::DevPresent),
+            (125, FrontCall::ReturnZero),
+            (126, FrontCall::ReturnZero),
+            (127, FrontCall::ReturnZero),
+            (132, FrontCall::DevReset),
         ] {
             write_u64(memory, vtbl + 8 * slot, self.thunk(call))?;
         }
@@ -2869,6 +2933,30 @@ const D3D_VTBL: &[FrontCall] = &[
     FrontCall::D3dGetDeviceCaps,
     FrontCall::ReturnZero,
     FrontCall::D3dCreateDevice,
+];
+const D3D9EX_VTBL: &[FrontCall] = &[
+    FrontCall::D3dQuery,
+    FrontCall::D3dAddRef,
+    FrontCall::D3dRelease,
+    FrontCall::ReturnZero,
+    FrontCall::D3dAdapterCount,
+    FrontCall::ReturnZero,
+    FrontCall::D3dAdapterModeCount,
+    FrontCall::D3dEnumAdapterModes,
+    FrontCall::D3dAdapterDisplayMode,
+    FrontCall::D3dCheckDeviceType,
+    FrontCall::D3dCheckDeviceFormat,
+    FrontCall::D3dCheckDeviceMultiSampleType,
+    FrontCall::D3dCheckDepthStencilMatch,
+    FrontCall::D3dCheckDeviceFormatConversion,
+    FrontCall::D3dGetDeviceCaps,
+    FrontCall::ReturnZero,
+    FrontCall::D3dCreateDevice,
+    FrontCall::D3dAdapterModeCount,
+    FrontCall::D3dEnumAdapterModes,
+    FrontCall::D3dAdapterDisplayModeEx,
+    FrontCall::D3dCreateDeviceEx,
+    FrontCall::D3dGetAdapterLuid,
 ];
 // IDirect3DDevice9 slots in data/abi/com.tsv: primitive/UP draws and patch draws.
 const DEV_UNSUPPORTED_DRAW_SLOTS: &[u64] = &[81, 82, 83, 84, 115, 116];
@@ -5793,5 +5881,90 @@ mod tests {
         let mut keys = [1u8; 4];
         memory.read(0x2500, &mut keys).unwrap();
         assert_eq!(keys, [0, 0, 0, 0]);
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn d3d9ex_factory_and_device_creation_expose_ex_methods() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            adv_cpu::amd64::Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let out_factory = 0x2000;
+        let out_mode = 0x2020;
+        let out_luid = 0x2060;
+        let pp = 0x2100;
+        let out_dev = 0x2200;
+
+        assert_eq!(
+            f.dispatch(FrontCall::D3dCreate9Ex, &mut m, &args(&[32, out_factory]))
+                .unwrap(),
+            0
+        );
+        let factory = read_u64(&m, out_factory).unwrap();
+        assert_ne!(factory, 0);
+
+        assert_eq!(
+            f.dispatch(
+                FrontCall::D3dAdapterDisplayModeEx,
+                &mut m,
+                &args(&[factory, 0, out_mode, 0])
+            )
+            .unwrap(),
+            0
+        );
+        let mut mode = [0u8; 24];
+        m.read(out_mode, &mut mode).unwrap();
+        assert_eq!(u32::from_le_bytes(mode[0..4].try_into().unwrap()), 24);
+        assert_eq!(
+            u32::from_le_bytes(mode[4..8].try_into().unwrap()),
+            f.store.width
+        );
+        assert_eq!(
+            u32::from_le_bytes(mode[8..12].try_into().unwrap()),
+            f.store.height
+        );
+
+        assert_eq!(
+            f.dispatch(
+                FrontCall::D3dGetAdapterLuid,
+                &mut m,
+                &args(&[factory, 0, out_luid])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(read_u64(&m, out_luid).unwrap(), 1);
+
+        for (off, word) in [(0, 4u32), (4, 3), (24, 1), (40, 1)] {
+            m.write(pp + off, &word.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            f.dispatch(
+                FrontCall::D3dCreateDeviceEx,
+                &mut m,
+                &args(&[factory, 0, 1, 0, 0, pp, 0, out_dev])
+            )
+            .unwrap(),
+            0
+        );
+        let dev = read_u64(&m, out_dev).unwrap();
+        assert_ne!(dev, 0);
+        let vtbl = read_u64(&m, dev).unwrap();
+        assert_eq!(
+            read_u64(&m, vtbl + 121 * 8).unwrap(),
+            f.thunks[&FrontCall::DevPresent]
+        );
+        assert_eq!(
+            read_u64(&m, vtbl + 132 * 8).unwrap(),
+            f.thunks[&FrontCall::DevReset]
+        );
     }
 }

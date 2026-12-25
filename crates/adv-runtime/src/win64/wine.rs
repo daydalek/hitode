@@ -2524,6 +2524,7 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
             FrontCall::DdCreate
         }
         ("d3d9.dll", "Direct3DCreate9") => FrontCall::D3dCreate9,
+        ("d3d9.dll", "Direct3DCreate9Ex") => FrontCall::D3dCreate9Ex,
         ("dsound.dll", "DirectSoundCreate") | ("dsound.dll", "DirectSoundCreate8") => {
             FrontCall::DsCreate
         }
