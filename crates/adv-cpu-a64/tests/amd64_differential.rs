@@ -1,0 +1,871 @@
+#![cfg(all(
+    target_arch = "aarch64",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+
+//! Four-way AMD64 differential verification across:
+//! 1. Reference interpreter (`ScalarState::step`)
+//! 2. Legacy single-step `RegisterJit`
+//! 3. Tier-1 continuous `Amd64BlockEngine` (`with_tier2(false)`)
+//! 4. Tier-2 shared-SSA `Amd64BlockEngine` (`with_tier2(true).with_tier2_threshold(0)`)
+// spec: A64A-AMD64-1
+
+use adv_cpu_a64::amd64_jit::{
+    Amd64BlockEngine, Amd64SliceConfig, Amd64SliceOutcome, ReadFollow, RegisterJit, StepOutcome,
+};
+use adv_cpu_core::amd64::{
+    GuestAddressSpace, PAGE_SIZE, Permissions, ScalarState, ScalarStep, ScalarStepError,
+};
+use iced_x86::code_asm::*;
+
+const CODE_BASE: u64 = 0x1_4000_1000;
+const HIGH_CODE: u64 = 0x7fff_1000_1000;
+const DATA_BASE: u64 = 0x2_0000_0000;
+const DATA_BASE_2: u64 = 0x2_0000_1000;
+const RO_BASE: u64 = 0x2_0000_2000;
+const STACK_BASE: u64 = 0x3_0000_0000;
+const STACK_SIZE: u64 = 2 * PAGE_SIZE as u64;
+const ROOT_RSP: u64 = STACK_BASE + PAGE_SIZE as u64 + 0x800;
+const ROOT_RET: u64 = 0x4_0000_0008;
+
+/// CF | PF | AF | ZF | SF | DF | OF
+const DEFINED_RFLAGS: u64 = 0x0cd5;
+
+const RW: Permissions = Permissions {
+    read: true,
+    write: true,
+    execute: false,
+};
+const RO: Permissions = Permissions {
+    read: true,
+    write: false,
+    execute: false,
+};
+const RX: Permissions = Permissions {
+    read: true,
+    write: false,
+    execute: true,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineKind {
+    Interpreter,
+    RegisterJit,
+    Tier1Block,
+    Tier2Ssa,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RunStop {
+    Returned,
+    Budget,
+    Fault(FaultClass),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FaultClass {
+    DivideError,
+    Fetch,
+    Read,
+    Write,
+    Other(String),
+}
+
+fn classify_error(err: &ScalarStepError) -> FaultClass {
+    match err {
+        ScalarStepError::DivideError => FaultClass::DivideError,
+        ScalarStepError::Fetch(_) => FaultClass::Fetch,
+        ScalarStepError::Read(_) => FaultClass::Read,
+        ScalarStepError::Write(_) => FaultClass::Write,
+        other => FaultClass::Other(format!("{other:?}")),
+    }
+}
+
+#[derive(Clone)]
+struct RunResult {
+    state: ScalarState,
+    stop: RunStop,
+    retired: u64,
+    snapshots: Vec<(u64, Vec<u8>)>,
+}
+
+#[derive(Clone)]
+struct Scenario {
+    name: &'static str,
+    code_pages: Vec<(u64, Vec<u8>)>,
+    code_perms: Permissions,
+    data_pages: Vec<(u64, Permissions, Vec<u8>)>,
+    entry_rip: u64,
+    init_fn: fn(&mut ScalarState),
+    root_rsp: u64,
+    budget: u64,
+    compare_flags_mask: u64,
+    cache_limits: Option<(usize, usize, usize)>,
+}
+
+impl Scenario {
+    fn simple(name: &'static str, code: Vec<u8>, budget: u64) -> Self {
+        Self {
+            name,
+            code_pages: vec![(CODE_BASE, code)],
+            code_perms: RX,
+            data_pages: vec![
+                (DATA_BASE, RW, vec![0u8; PAGE_SIZE]),
+                (DATA_BASE_2, RW, vec![0u8; PAGE_SIZE]),
+                (RO_BASE, RO, vec![0xaa; PAGE_SIZE]),
+            ],
+            entry_rip: CODE_BASE,
+            init_fn: |_| {},
+            root_rsp: ROOT_RSP,
+            budget,
+            compare_flags_mask: DEFINED_RFLAGS,
+            cache_limits: None,
+        }
+    }
+
+    fn with_code_perms(mut self, perms: Permissions) -> Self {
+        self.code_perms = perms;
+        self
+    }
+
+    fn with_init(mut self, init_fn: fn(&mut ScalarState)) -> Self {
+        self.init_fn = init_fn;
+        self
+    }
+
+    fn with_data(mut self, addr: u64, perms: Permissions, bytes: Vec<u8>) -> Self {
+        if let Some(slot) = self.data_pages.iter_mut().find(|(a, _, _)| *a == addr) {
+            slot.1 = perms;
+            slot.2 = bytes;
+        } else {
+            self.data_pages.push((addr, perms, bytes));
+        }
+        self
+    }
+
+    fn with_flags_mask(mut self, mask: u64) -> Self {
+        self.compare_flags_mask = mask;
+        self
+    }
+
+    fn with_cache_limits(mut self, initial: usize, max_len: usize, fallback: usize) -> Self {
+        self.cache_limits = Some((initial, max_len, fallback));
+        self
+    }
+}
+
+fn assemble(rip: u64, build: impl FnOnce(&mut CodeAssembler)) -> Vec<u8> {
+    let mut a = CodeAssembler::new(64).unwrap();
+    build(&mut a);
+    a.assemble(rip).unwrap()
+}
+
+fn build_env(s: &Scenario) -> (GuestAddressSpace, ScalarState, Vec<(u64, usize)>) {
+    let mut mem = GuestAddressSpace::new(s.code_pages.len() + s.data_pages.len() + 8);
+    let mut watch_ranges = Vec::new();
+    for (addr, code) in &s.code_pages {
+        let map_len = (code.len().max(1)).next_multiple_of(PAGE_SIZE);
+        mem.map_zeroed(*addr, map_len as u64, RW).unwrap();
+        if !code.is_empty() {
+            mem.write(*addr, code).unwrap();
+        }
+        mem.protect(*addr, map_len as u64, s.code_perms).unwrap();
+        if s.code_perms.write {
+            watch_ranges.push((*addr, map_len));
+        }
+    }
+    for (addr, perms, bytes) in &s.data_pages {
+        let map_len = (bytes.len().max(1)).next_multiple_of(PAGE_SIZE);
+        mem.map_zeroed(*addr, map_len as u64, RW).unwrap();
+        if !bytes.is_empty() {
+            mem.write(*addr, bytes).unwrap();
+        }
+        if *perms != RW {
+            mem.protect(*addr, map_len as u64, *perms).unwrap();
+        }
+        if perms.write {
+            watch_ranges.push((*addr, map_len));
+        }
+    }
+    mem.map_zeroed(STACK_BASE, STACK_SIZE, RW).unwrap();
+    mem.write(s.root_rsp, &ROOT_RET.to_le_bytes()).unwrap();
+    watch_ranges.push((STACK_BASE, STACK_SIZE as usize));
+
+    let mut state = ScalarState::new(s.entry_rip);
+    state.regs[4] = s.root_rsp;
+    state.rflags = 0x202;
+    (s.init_fn)(&mut state);
+    (mem, state, watch_ranges)
+}
+
+fn snapshot_ranges(mem: &GuestAddressSpace, ranges: &[(u64, usize)]) -> Vec<(u64, Vec<u8>)> {
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(addr, len) in ranges {
+        let mut buf = vec![0u8; len];
+        mem.read(addr, &mut buf).unwrap();
+        out.push((addr, buf));
+    }
+    out
+}
+
+fn read_guest(mem: &GuestAddressSpace, addr: u64, width: usize) -> Result<u64, ScalarStepError> {
+    let mut buf = [0u8; 8];
+    mem.read(addr, &mut buf[..width])
+        .map_err(ScalarStepError::Read)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn write_guest(
+    mem: &mut GuestAddressSpace,
+    addr: u64,
+    value: u64,
+    width: usize,
+) -> Result<(), ScalarStepError> {
+    mem.write(addr, &value.to_le_bytes()[..width])
+        .map_err(ScalarStepError::Write)
+}
+
+fn run_engine(s: &Scenario, kind: EngineKind) -> RunResult {
+    let (mut mem, mut state, watch_ranges) = build_env(s);
+    let mut retired = 0u64;
+    let stop = match kind {
+        EngineKind::Interpreter => {
+            let mut stop = RunStop::Budget;
+            while retired < s.budget {
+                let at_root = state.regs[4] == s.root_rsp;
+                match state.step(&mut mem) {
+                    Ok(ScalarStep::Advanced) => retired += 1,
+                    Ok(ScalarStep::Returned) => {
+                        retired += 1;
+                        if at_root {
+                            stop = RunStop::Returned;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        stop = RunStop::Fault(classify_error(&e));
+                        break;
+                    }
+                }
+            }
+            stop
+        }
+        EngineKind::RegisterJit => {
+            let mut jit = RegisterJit::new().unwrap();
+            let mut stop = RunStop::Budget;
+            while retired < s.budget {
+                let at_root = state.regs[4] == s.root_rsp;
+                let prepared = mem
+                    .with_executable_bytes(state.rip, |bytes| {
+                        if at_root && bytes.first() == Some(&0xc3) {
+                            return Ok(None);
+                        }
+                        jit.step_or_prepare_memory(&mut state, bytes).map(Some)
+                    })
+                    .map_err(ScalarStepError::Fetch);
+                let res = match prepared {
+                    Ok(Ok(None)) | Ok(Ok(Some(StepOutcome::Declined))) => {
+                        match state.step(&mut mem) {
+                            Ok(ScalarStep::Advanced) => {
+                                retired += 1;
+                                continue;
+                            }
+                            Ok(ScalarStep::Returned) => {
+                                retired += 1;
+                                if at_root {
+                                    stop = RunStop::Returned;
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(e) => {
+                                stop = RunStop::Fault(classify_error(&e));
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Err(ref msg)) if msg == "DivideError" => Err(ScalarStepError::DivideError),
+                    Ok(Err(msg)) => panic!("{}: RegisterJit error: {msg}", s.name),
+                    Ok(Ok(Some(StepOutcome::Native))) => Ok(false),
+                    Ok(Ok(Some(StepOutcome::CheckedRead(mut read)))) => {
+                        (|| -> Result<bool, ScalarStepError> {
+                            loop {
+                                let val = read_guest(&mem, read.address(), read.width())?;
+                                match read.finish(&mut state, val)? {
+                                    ReadFollow::Done => return Ok(false),
+                                    ReadFollow::Read(next) => read = next,
+                                    ReadFollow::Write(write) => {
+                                        write_guest(
+                                            &mut mem,
+                                            write.address(),
+                                            write.value(),
+                                            write.width(),
+                                        )?;
+                                        write.commit(&mut state);
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        })()
+                    }
+                    Ok(Ok(Some(StepOutcome::CheckedWrite(write)))) => {
+                        write_guest(&mut mem, write.address(), write.value(), write.width()).map(
+                            |()| {
+                                write.commit(&mut state);
+                                false
+                            },
+                        )
+                    }
+                    Ok(Ok(Some(StepOutcome::CheckedModify(modify)))) => {
+                        read_guest(&mem, modify.address(), modify.width()).and_then(|val| {
+                            if let Some(write) = jit.finish_modify(&mut state, modify, val).unwrap()
+                            {
+                                write_guest(
+                                    &mut mem,
+                                    write.address(),
+                                    write.value(),
+                                    write.width(),
+                                )?;
+                                write.commit(&mut state);
+                            }
+                            Ok(false)
+                        })
+                    }
+                    Err(e) => Err(e),
+                };
+                match res {
+                    Ok(false) => retired += 1,
+                    Ok(true) => {
+                        retired += 1;
+                        stop = RunStop::Returned;
+                        break;
+                    }
+                    Err(e) => {
+                        stop = RunStop::Fault(classify_error(&e));
+                        break;
+                    }
+                }
+            }
+            stop
+        }
+        EngineKind::Tier1Block | EngineKind::Tier2Ssa => {
+            let mut engine = match s.cache_limits {
+                Some((init, max_len, fb)) => {
+                    Amd64BlockEngine::with_cache_limits(init, max_len, fb).unwrap()
+                }
+                None => Amd64BlockEngine::new().unwrap(),
+            };
+            if kind == EngineKind::Tier1Block {
+                engine = engine.with_tier2(false);
+            } else {
+                engine = engine.with_tier2(true).with_tier2_threshold(0);
+            }
+            let mut stop = RunStop::Budget;
+            while retired < s.budget {
+                let budget = s.budget - retired;
+                let out = engine
+                    .run_slice_with_config(
+                        &mut state,
+                        &mut mem,
+                        Amd64SliceConfig {
+                            budget,
+                            root_rsp: s.root_rsp,
+                            stack_committed_low: STACK_BASE,
+                            stack_end: STACK_BASE + STACK_SIZE,
+                            thunk_range: None,
+                        },
+                    )
+                    .unwrap();
+                match out {
+                    Amd64SliceOutcome::BudgetExhausted { retired: r } => {
+                        retired += r;
+                        break;
+                    }
+                    Amd64SliceOutcome::BudgetPartial {
+                        remaining,
+                        retired: r,
+                    } => {
+                        retired += r;
+                        for _ in 0..remaining {
+                            if retired >= s.budget {
+                                break;
+                            }
+                            let at_root = state.regs[4] == s.root_rsp;
+                            match state.step(&mut mem) {
+                                Ok(ScalarStep::Advanced) => retired += 1,
+                                Ok(ScalarStep::Returned) => {
+                                    retired += 1;
+                                    if at_root {
+                                        stop = RunStop::Returned;
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    stop = RunStop::Fault(classify_error(&e));
+                                    break;
+                                }
+                            }
+                        }
+                        if !matches!(stop, RunStop::Budget) {
+                            break;
+                        }
+                    }
+                    Amd64SliceOutcome::RootReturn { retired: r }
+                    | Amd64SliceOutcome::Fallback { retired: r, .. } => {
+                        retired += r;
+                        let at_root = state.regs[4] == s.root_rsp;
+                        match state.step(&mut mem) {
+                            Ok(ScalarStep::Advanced) => retired += 1,
+                            Ok(ScalarStep::Returned) => {
+                                retired += 1;
+                                if at_root {
+                                    stop = RunStop::Returned;
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                stop = RunStop::Fault(classify_error(&e));
+                                break;
+                            }
+                        }
+                    }
+                    Amd64SliceOutcome::Fault { error, retired: r } => {
+                        retired += r;
+                        stop = RunStop::Fault(classify_error(&error));
+                        break;
+                    }
+                    other => panic!("{}: unexpected outcome {other:?}", s.name),
+                }
+            }
+            stop
+        }
+    };
+    let snapshots = snapshot_ranges(&mem, &watch_ranges);
+    RunResult {
+        state,
+        stop,
+        retired,
+        snapshots,
+    }
+}
+
+fn assert_4way(s: &Scenario) {
+    let want = run_engine(s, EngineKind::Interpreter);
+    for kind in [
+        EngineKind::RegisterJit,
+        EngineKind::Tier1Block,
+        EngineKind::Tier2Ssa,
+    ] {
+        let got = run_engine(s, kind);
+        assert_eq!(
+            got.stop, want.stop,
+            "{} [{kind:?}]: stop mismatch (got={:?} want={:?})",
+            s.name, got.stop, want.stop
+        );
+        assert_eq!(
+            got.retired, want.retired,
+            "{} [{kind:?}]: retired mismatch (got={} want={})",
+            s.name, got.retired, want.retired
+        );
+        assert_eq!(
+            got.state.regs, want.state.regs,
+            "{} [{kind:?}]: GPR mismatch\n  got ={:016x?}\n  want={:016x?}",
+            s.name, got.state.regs, want.state.regs
+        );
+        assert_eq!(
+            got.state.rip, want.state.rip,
+            "{} [{kind:?}]: RIP mismatch (got={:#x} want={:#x})",
+            s.name, got.state.rip, want.state.rip
+        );
+        assert_eq!(
+            got.state.rflags & s.compare_flags_mask,
+            want.state.rflags & s.compare_flags_mask,
+            "{} [{kind:?}]: RFLAGS mismatch (mask={:#x} got={:#x} want={:#x})",
+            s.name,
+            s.compare_flags_mask,
+            got.state.rflags,
+            want.state.rflags
+        );
+        assert_eq!(
+            got.state.xmm, want.state.xmm,
+            "{} [{kind:?}]: XMM mismatch",
+            s.name
+        );
+        assert_eq!(
+            got.snapshots, want.snapshots,
+            "{} [{kind:?}]: guest memory mismatch",
+            s.name
+        );
+    }
+}
+
+#[test]
+fn alu_partial_regs_r8_r15_and_af_preservation() {
+    let code = assemble(CODE_BASE, |a| {
+        a.mov(al, 0x5au32).unwrap();
+        a.mov(ah, 0xa5u32).unwrap();
+        a.mov(r8w, 0x1234u32).unwrap();
+        a.mov(r8b, 0x7fu32).unwrap();
+        a.mov(r9d, 0xdead_beefu32).unwrap();
+        a.add(r10, r11).unwrap();
+        a.adc(r12, r13).unwrap();
+        a.sub(r14d, r15d).unwrap();
+        a.sbb(r14, 0x10).unwrap();
+        a.and(eax, r9d).unwrap();
+        a.or(r11d, 0x0f0f).unwrap();
+        a.xor(r12d, r14d).unwrap();
+        a.inc(r13).unwrap();
+        a.dec(r15d).unwrap();
+        a.neg(r10d).unwrap();
+        a.not(r11).unwrap();
+        a.cmp(r12, r13).unwrap();
+        a.test(r14d, r15d).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("alu_partial_r8_r15", code, 1000).with_init(|s| {
+            s.regs[0] = 0x1122_3344_5566_7788;
+            s.regs[8] = 0xaaaa_bbbb_cccc_dddd;
+            s.regs[9] = 0x9999_8888_7777_6666;
+            s.regs[10] = 0x7fff_ffff_ffff_fff0;
+            s.regs[11] = 0x0000_0000_0000_0025;
+            s.regs[12] = 0x0123_4567_89ab_cdef;
+            s.regs[13] = 0xfedc_ba98_7654_3210;
+            s.regs[14] = 0x1_0000_0005;
+            s.regs[15] = 0x2_0000_000a;
+            s.rflags = 0x202 | 0x11; // CF | AF
+        }),
+    );
+}
+
+#[test]
+fn shifts_mul_div_bswap_cmov_setcc_and_bit_ops() {
+    let code = assemble(CODE_BASE, |a| {
+        a.mov(cl, 0u32).unwrap();
+        a.shl(rax, cl).unwrap();
+        a.mov(cl, 5u32).unwrap();
+        a.shr(rbx, cl).unwrap();
+        a.sar(r8, cl).unwrap();
+        a.ror(r9d, 7).unwrap();
+        a.rol(r10, 13).unwrap();
+        a.imul_3(r11, r12, -3).unwrap();
+        a.imul_2(r13d, r9d).unwrap();
+        a.bswap(r12).unwrap();
+        a.bswap(r9d).unwrap();
+        a.cmp(r11, r12).unwrap();
+        a.cmovne(r14, r11).unwrap();
+        a.cmove(r15, r12).unwrap();
+        a.setb(r15b).unwrap();
+        a.bsf(rsi, r10).unwrap();
+        a.bsr(rdi, r10).unwrap();
+        a.bt(r10, 3).unwrap();
+        a.bts(r10, 4).unwrap();
+        a.btr(r10, 5).unwrap();
+        a.btc(r10, 6).unwrap();
+        a.mov(eax, 100u32).unwrap();
+        a.xor(edx, edx).unwrap();
+        a.mov(ecx, 7u32).unwrap();
+        a.div(ecx).unwrap();
+        a.mov(eax, -100i32 as u32).unwrap();
+        a.cdq().unwrap();
+        a.mov(ecx, 9u32).unwrap();
+        a.idiv(ecx).unwrap();
+        a.ret().unwrap();
+    });
+    // DIV/IDIV and bit-scan ops leave some architectural flags undefined on x86-64.
+    assert_4way(
+        &Scenario::simple("shifts_mul_div_bitops", code, 1000)
+            .with_init(|s| {
+                s.regs[0] = 0x1234_5678_9abc_def0;
+                s.regs[3] = 0xfedc_ba98_7654_3210;
+                s.regs[8] = 0x8000_0000_0000_1234;
+                s.regs[9] = 0x0102_0304_0506_0708;
+                s.regs[10] = 0x0000_0000_00f0_0028;
+                s.regs[12] = 0x4000_0000_0000_0005;
+                s.regs[13] = 0x0000_0000_0000_1234;
+                s.regs[14] = 0x1111_2222_3333_4444;
+                s.regs[15] = 0x5555_6666_7777_8888;
+            })
+            .with_flags_mask(0),
+    );
+}
+
+#[test]
+fn loops_nested_calls_indirect_and_stack_frames() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut outer = a.create_label();
+        let mut inner = a.create_label();
+        let mut helper = a.create_label();
+        let mut indirect = a.create_label();
+
+        a.sub(rsp, 0x20).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.mov(r8d, 5u32).unwrap();
+        a.lea(r10, ptr(indirect)).unwrap();
+        a.set_label(&mut outer).unwrap();
+        a.mov(ecx, 7u32).unwrap();
+        a.set_label(&mut inner).unwrap();
+        a.add(eax, r8d).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(inner).unwrap();
+        a.mov(dword_ptr(rsp + 8), eax).unwrap();
+        a.call(helper).unwrap();
+        a.call(r10).unwrap();
+        a.dec(r8d).unwrap();
+        a.jnz(outer).unwrap();
+        a.add(rsp, 0x20).unwrap();
+        a.ret().unwrap();
+
+        a.set_label(&mut helper).unwrap();
+        a.add(eax, 3).unwrap();
+        a.ret().unwrap();
+
+        a.set_label(&mut indirect).unwrap();
+        a.add(eax, 2).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(&Scenario::simple("nested_calls_indirect", code, 10_000));
+}
+
+#[test]
+fn sse2_ops_and_non_default_mxcsr_fallback() {
+    let code = assemble(CODE_BASE, |a| {
+        a.movaps(xmm0, xmmword_ptr(rdi)).unwrap();
+        a.movups(xmm1, xmmword_ptr(rdi + 16)).unwrap();
+        a.addsd(xmm0, xmm1).unwrap();
+        a.subsd(xmm0, xmm2).unwrap();
+        a.mulsd(xmm0, xmm3).unwrap();
+        a.divsd(xmm0, xmm4).unwrap();
+        a.addss(xmm5, xmm6).unwrap();
+        a.ucomisd(xmm0, xmm1).unwrap();
+        a.paddd(xmm7, xmm8).unwrap();
+        a.pxor(xmm9, xmm10).unwrap();
+        a.pand(xmm11, xmm12).unwrap();
+        a.por(xmm13, xmm14).unwrap();
+        a.movups(xmmword_ptr(rsi), xmm0).unwrap();
+        a.ret().unwrap();
+    });
+    let mut data = vec![0u8; PAGE_SIZE];
+    data[..8].copy_from_slice(&3.5f64.to_le_bytes());
+    data[8..16].copy_from_slice(&1.25f64.to_le_bytes());
+    data[16..24].copy_from_slice(&2.25f64.to_le_bytes());
+    data[24..32].copy_from_slice(&4.5f64.to_le_bytes());
+
+    let init = |s: &mut ScalarState| {
+        s.regs[7] = DATA_BASE; // RDI (16-byte aligned)
+        s.regs[6] = DATA_BASE_2; // RSI
+        s.xmm[2][..8].copy_from_slice(&1.0f64.to_le_bytes());
+        s.xmm[3][..8].copy_from_slice(&2.0f64.to_le_bytes());
+        s.xmm[4][..8].copy_from_slice(&3.0f64.to_le_bytes());
+        s.xmm[5][..4].copy_from_slice(&1.5f32.to_le_bytes());
+        s.xmm[6][..4].copy_from_slice(&2.25f32.to_le_bytes());
+        s.xmm[7] = [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0];
+        s.xmm[8] = [10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0];
+        s.xmm[9] = [0xaa; 16];
+        s.xmm[10] = [0x55; 16];
+        s.xmm[11] = [0xf0; 16];
+        s.xmm[12] = [0x3c; 16];
+        s.xmm[13] = [0x01; 16];
+        s.xmm[14] = [0x80; 16];
+    };
+    assert_4way(
+        &Scenario::simple("sse2_default_mxcsr", code.clone(), 1000)
+            .with_data(DATA_BASE, RW, data.clone())
+            .with_init(init),
+    );
+    assert_4way(
+        &Scenario::simple("sse2_non_default_mxcsr", code, 1000)
+            .with_data(DATA_BASE, RW, data)
+            .with_init(|s| {
+                s.mxcsr = 0x3f80; // RZ rounding mode triggers fallback
+                s.regs[7] = DATA_BASE;
+                s.regs[6] = DATA_BASE_2;
+                s.xmm[2][..8].copy_from_slice(&1.0f64.to_le_bytes());
+                s.xmm[3][..8].copy_from_slice(&2.0f64.to_le_bytes());
+                s.xmm[4][..8].copy_from_slice(&3.0f64.to_le_bytes());
+                s.xmm[5][..4].copy_from_slice(&1.5f32.to_le_bytes());
+                s.xmm[6][..4].copy_from_slice(&2.25f32.to_le_bytes());
+            }),
+    );
+}
+
+#[test]
+fn mixed_fallback_lahf_sahf_pushfq_popfq_and_budget_cutoffs() {
+    let mixed = assemble(CODE_BASE, |a| {
+        a.mov(eax, 10u32).unwrap();
+        a.add(eax, 5).unwrap();
+        a.lahf().unwrap();
+        a.pushfq().unwrap();
+        a.xor(ebx, ebx).unwrap();
+        a.popfq().unwrap();
+        a.sahf().unwrap();
+        a.adc(eax, 7).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(&Scenario::simple("mixed_fallback", mixed, 100));
+
+    let loop_code = assemble(CODE_BASE, |a| {
+        let mut top = a.create_label();
+        a.mov(ecx, 100u32).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.set_label(&mut top).unwrap();
+        a.add(eax, 1).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(top).unwrap();
+        a.ret().unwrap();
+    });
+    for budget in [1u64, 5, 13, 37, 100] {
+        assert_4way(&Scenario::simple(
+            "loop_budget_cutoff",
+            loop_code.clone(),
+            budget,
+        ));
+    }
+}
+
+#[test]
+fn architectural_faults_match_interpreter_state_and_kind() {
+    let unmapped_r = assemble(CODE_BASE, |a| {
+        a.add(eax, 1).unwrap();
+        a.mov(ebx, dword_ptr(rdi)).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("fault_unmapped_read", unmapped_r, 100).with_init(|s| {
+            s.regs[7] = 0x5_0000_0000;
+        }),
+    );
+
+    let unmapped_w = assemble(CODE_BASE, |a| {
+        a.add(eax, 2).unwrap();
+        a.mov(dword_ptr(rdi), eax).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("fault_unmapped_write", unmapped_w, 100).with_init(|s| {
+            s.regs[7] = 0x5_0000_0000;
+        }),
+    );
+
+    let ro_write = assemble(CODE_BASE, |a| {
+        a.add(eax, 3).unwrap();
+        a.mov(dword_ptr(rdi), eax).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("fault_ro_write", ro_write, 100).with_init(|s| {
+            s.regs[7] = RO_BASE;
+        }),
+    );
+
+    let nx_fetch = assemble(CODE_BASE, |a| {
+        a.add(eax, 4).unwrap();
+        a.jmp(rdi).unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("fault_nx_fetch", nx_fetch, 100).with_init(|s| {
+            s.regs[7] = DATA_BASE;
+        }),
+    );
+
+    let non_canon_r = assemble(CODE_BASE, |a| {
+        a.add(eax, 5).unwrap();
+        a.mov(ebx, dword_ptr(rdi)).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("fault_non_canonical_read", non_canon_r, 100).with_init(|s| {
+            s.regs[7] = 0x0001_0000_0000_0000;
+        }),
+    );
+
+    let non_canon_w = assemble(CODE_BASE, |a| {
+        a.add(eax, 6).unwrap();
+        a.mov(dword_ptr(rdi), eax).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("fault_non_canonical_write", non_canon_w, 100).with_init(|s| {
+            s.regs[7] = 0x0001_0000_0000_0000;
+        }),
+    );
+
+    let misaligned_sse = assemble(CODE_BASE, |a| {
+        a.add(eax, 7).unwrap();
+        a.movaps(xmm0, xmmword_ptr(rdi)).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("fault_misaligned_movaps", misaligned_sse, 100).with_init(|s| {
+            s.regs[7] = DATA_BASE + 4;
+        }),
+    );
+
+    let div_zero = assemble(CODE_BASE, |a| {
+        a.mov(eax, 99u32).unwrap();
+        a.xor(edx, edx).unwrap();
+        a.xor(ecx, ecx).unwrap();
+        a.div(ecx).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(&Scenario::simple("fault_div_zero", div_zero, 100));
+}
+
+#[test]
+fn high_sparse_addresses_cross_page_smc_and_small_cache_limits() {
+    // High sparse code address + cross-page load/store at DATA_BASE + 0xffc.
+    let high_code = assemble(HIGH_CODE, |a| {
+        a.mov(rax, 0x1122_3344_5566_7788u64).unwrap();
+        a.mov(qword_ptr(rdi), rax).unwrap();
+        a.mov(rbx, qword_ptr(rdi)).unwrap();
+        a.ret().unwrap();
+    });
+    let mut s = Scenario {
+        name: "high_sparse_cross_page",
+        code_pages: vec![(HIGH_CODE, high_code)],
+        code_perms: RX,
+        data_pages: vec![
+            (DATA_BASE, RW, vec![0u8; PAGE_SIZE]),
+            (DATA_BASE_2, RW, vec![0u8; PAGE_SIZE]),
+        ],
+        entry_rip: HIGH_CODE,
+        init_fn: |st| {
+            st.regs[7] = DATA_BASE + PAGE_SIZE as u64 - 4; // spans DATA_BASE..DATA_BASE_2
+        },
+        root_rsp: ROOT_RSP,
+        budget: 100,
+        compare_flags_mask: DEFINED_RFLAGS,
+        cache_limits: None,
+    };
+    assert_4way(&s);
+
+    // Verify small host-page-aligned code cache limits behave identically across all engines.
+    let host_page = adv_cpu_core::virtual_memory::host_page_size().unwrap();
+    s.name = "small_cache_one_page";
+    s = s.with_cache_limits(host_page, host_page, host_page);
+    assert_4way(&s);
+    s.name = "small_cache_two_pages";
+    s = s.with_cache_limits(host_page * 2, host_page * 2, host_page * 2);
+    assert_4way(&s);
+
+    // SMC self-patch: patch immediate byte of `mov eax, 1; ret` at CODE_BASE+0x20 to 9.
+    const RWX: Permissions = Permissions {
+        read: true,
+        write: true,
+        execute: true,
+    };
+    let smc = assemble(CODE_BASE, |a| {
+        a.mov(rdi, CODE_BASE + 0x21).unwrap();
+        a.mov(byte_ptr(rdi), 9u32).unwrap();
+        a.jmp(CODE_BASE + 0x20).unwrap();
+    });
+    let mut page = vec![0x90u8; 0x30];
+    page[..smc.len()].copy_from_slice(&smc);
+    page[0x20..0x26].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    assert_4way(&Scenario::simple("smc_self_patch", page, 100).with_code_perms(RWX));
+}

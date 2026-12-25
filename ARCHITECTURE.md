@@ -156,10 +156,10 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | Modules | Responsible for | Not responsible for |
 |---|---|---|
 | [`translate` module](crates/adv-cpu-a64/src/translate/mod.rs) | Translation modules and public exports | |
-| [`translate::front` module](crates/adv-cpu-a64/src/translate/front/mod.rs) | Decodes guest code and prepares immutable units with traces, switch tables and instruction access summaries (A64A-ROLE-2) | Host code emission |
-| [`translate::lower` module](crates/adv-cpu-a64/src/translate/lower/mod.rs) | Shared AArch64 emission for checked access, direct body calls, entry and exit, link slots, and fault sites (A64A-ROLE-4) | Register allocation |
-| [`translate::jit` module](crates/adv-cpu-a64/src/translate/jit/mod.rs) | Tier-1 lowering (A64-TR-3) | Executable memory |
-| `translate::opt` in [`opt`](crates/adv-cpu-a64/src/translate/opt/mod.rs) | Resident and worker lowering | Executable memory |
+| [`translate::front` module](crates/adv-cpu-a64/src/translate/front/mod.rs) | Decodes x86 and AMD64 guest code and prepares immutable units with traces, validated AMD64 basic blocks, switch tables and instruction access summaries (A64A-ROLE-2) | Host code emission |
+| [`translate::lower` module](crates/adv-cpu-a64/src/translate/lower/mod.rs) | Shared AArch64 emission for checked access, AMD64 ABI/Software TLB helpers, direct body calls, entry and exit, link slots, and fault sites (A64A-ROLE-4) | Register allocation |
+| [`translate::jit` module](crates/adv-cpu-a64/src/translate/jit/mod.rs) | Tier-1 lowering for Win32 traces (A64-TR-3) and continuous AMD64 basic blocks | Executable memory |
+| `translate::opt` in [`opt`](crates/adv-cpu-a64/src/translate/opt/mod.rs) | Shared SSA IR, optimizer, register allocator and AArch64 backend for Win32 resident/worker lowering and AMD64 Tier-2 hot blocks | Executable memory |
 | [`facts`](crates/adv-cpu-a64/src/facts.rs) | Tier-1 and resident entry keys, key guards and page range guards (A64A-ROLE-3) | Code placement |
 | [`native::store` module](crates/adv-cpu-a64/src/native/store.rs) | Native code placement and fault sites, shared resident and Tier-1 version chains, links and page watches | Guest semantics |
 | [`native::compile` module](crates/adv-cpu-a64/src/native/compile.rs) | Reusable Tier-1 build buffers and the optimized compile pool | Code placement |
@@ -172,7 +172,7 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`runtime`](crates/adv-cpu-a64/src/runtime.rs) | The execution thread's runtime context and generated-code ABI (A64-REG-1). Native entries return the reason, remaining countdown, shadow pointer and recall deferrals in registers. Plan events arrive in stub arguments or exit payloads (A64A-ROLE-8). |  |
 | [`cache`](crates/adv-cpu-a64/src/cache.rs) | Executable storage leased from the process code pool, never writable and executable through one mapping (A64-CTL-1, A64-CTL-2) | What code goes into it |
 | [`asm`](crates/adv-cpu-a64/src/asm.rs), [`encode`](crates/adv-cpu-a64/src/encode.rs) | An instruction buffer with labels; `const fn` AArch64 encoders checked against clang vectors | Instruction selection |
-| [`amd64_jit`](crates/adv-cpu-a64/src/amd64_jit/mod.rs) | Native AMD64 block cache, execution engine, stats, and legacy single-step `RegisterJit` on the shared loader and executor, with interpreter fallback for declined instructions | Guest memory or runtime dispatch |
+| [`amd64_jit`](crates/adv-cpu-a64/src/amd64_jit/mod.rs) | AMD64 compiled block cache with versioned page invalidation, direct/indirect block linking, Tier-1 to Tier-2 SSA promotion, precise interpreter fallback, slice budgets, stats, and legacy single-step `RegisterJit` | Guest memory ownership or Win64 runtime dispatch |
 | [`jit_map`](crates/adv-cpu-a64/src/jit_map.rs) | Opt-in maps of placed units for samplers | Changing translation |
 
 ### adv-cpu-core
@@ -182,11 +182,11 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`backend`](crates/adv-cpu-core/src/backend/mod.rs) | The guest CPU interface the machine drives: `Backend::run`, `TrapHandler` and its body and service hooks | Scheduling; anything about Win32 |
 | [`quick`](crates/adv-cpu-core/src/quick.rs) | Common instruction decoding and the fetch window used by first visits and the AArch64 front end | Executing decoded instructions |
 | [`interpreter`](crates/adv-cpu-core/src/interpreter.rs) | Tier 0: predecoded integer execution with restartable faults, also the oracle for differential tests | x87 and SSE arithmetic |
-| [`amd64`](crates/adv-cpu-core/src/amd64.rs) | Separate AMD64 register state, sparse guest pages and checked scalar integer, SSE, x87 control, `FXSAVE`, segment selectors, `CPUID`, `RDTSC` and near transfer steps used by the shared console executor and the Wine64 session | Scheduling or executable loading |
+| [`amd64`](crates/adv-cpu-core/src/amd64.rs) | Separate AMD64 register state, sparse guest pages and checked scalar integer, SSE, x87 control, `FXSAVE`, segment selectors, `CPUID`, `RDTSC` and near transfer steps used as the reference interpreter, fallback target, and differential oracle | Scheduling or executable loading |
 | [`spin`](crates/adv-cpu-core/src/spin.rs) | Proof of spin backedges shared by Tier 0 and a64 | Scheduling |
 | [`floating`](crates/adv-cpu-core/src/floating.rs), [`state`](crates/adv-cpu-core/src/state.rs) | Exact, transactional x87, SSE and packed-integer execution; executor-independent floating state |  |
 | [`integer`](crates/adv-cpu-core/src/integer.rs), [`strings`](crates/adv-cpu-core/src/strings.rs) | Integer operand and flag semantics shared by execution and preparation-time analysis; guarded REP copies, fills, comparisons and scans |  |
-| [`architecture`](crates/adv-cpu-core/src/architecture.rs) | Guest architectural state | OS context layouts, which `adv-nt::context` owns |
+| [`architecture`](crates/adv-cpu-core/src/architecture.rs) | Guest architectural state, `GuestMode`, `AddressWidth`, and `OperandWidth` descriptors shared by x86 and AMD64 front ends | OS context layouts, which `adv-nt::context` owns |
 | [`memory`](crates/adv-cpu-core/src/memory.rs) | The guest window: page permissions and classes, watched code, dirty ranges and host ranges | Address-space policy, which `adv-machine::vm` owns |
 | [`virtual_memory`](crates/adv-cpu-core/src/virtual_memory.rs), [`dual_view`](crates/adv-cpu-core/src/dual_view.rs), [`shared_memory`](crates/adv-cpu-core/src/shared_memory.rs) | Stable host reservations and coherent aliased views for code, devices and shared guest storage |  |
 | [`body`](crates/adv-cpu-core/src/body.rs) | Direct bodies: the `body!` macro, `BodyContext`, and the `Window` and `GuestMem` accesses shared by both paths (A64-CALL-2, NAT-BODY-17) | Which functions have bodies, which `adv-nt::native` decides |
@@ -238,7 +238,7 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 The `adv-cpu` facade exposes the AArch64 engine:
 
 - **Tier 0** is a predecoding interpreter shared with the translator. It runs first visits and the events that call for interpreter execution under A64A-FALL-4. It is the oracle for differential tests.
-- **a64** runs on every AArch64 host. An entry runs once in a first-visit executor, and a second visit translates a trace. Guest registers live in fixed host registers, and guest memory is accessed directly through a guarded 4 GiB window. Faults recover from side tables. See [docs/spec/a64.md](docs/spec/a64.md).
+- **a64** runs on every AArch64 host with two guest front ends over shared SSA optimization (`translate::opt`), register allocation, AArch64 code emission (`asm`/`encode`) and executable storage (`cache`). For Win32 x86, an entry runs once in a first-visit executor, and a second visit translates a trace; guest registers live in fixed host registers and guest memory uses a guarded 4 GiB direct window with side-table fault recovery. For Win64 AMD64, validated basic blocks run continuously in Tier-1 native code, hot blocks promote through the shared SSA pipeline, memory uses checked sparse 64-bit Software TLB paths, and declined instructions fall back precisely to `adv_cpu_core::amd64`. See [docs/spec/a64.md](docs/spec/a64.md) and [docs/spec/a64-architecture.md](docs/spec/a64-architecture.md).
 
 The supported product hosts are macOS on Apple silicon, iOS/iPadOS and Android on AArch64.
 

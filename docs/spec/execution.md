@@ -443,6 +443,13 @@ An unmapped C: read request MAY fall back to the executable's directory as a rea
 **Rule**: Wine64 global string atom calls MUST use the Wine server's shared table. They MUST preserve counted UTF-16 names, case-insensitive identity, reference counts and server errors. An invalid result buffer MUST NOT acquire an atom reference.
 **Verification**: Test
 
+### EXEC-AMD64-72 Continuous AMD64 block JIT and shared SSA tier
+
+**Rule**: AMD64 JIT MUST run validated blocks natively and promote hot blocks via `translate::opt`. Writes, permission changes, and `FreeLibrary` MUST invalidate affected blocks. Instruction budgets and per-instruction fallback MUST preserve `EXEC-AMD64-26`, `ScalarState`, and `RegisterJit`.
+**Verification**: Test — `adv-cpu-a64 --test amd64_differential`, `adv-runtime --lib -- win64::tests::jit_`
+
+The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. Declined instructions fall back individually without disabling compiled execution.
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

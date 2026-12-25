@@ -786,7 +786,7 @@ pub fn emit_jump_exit_dyn_rip(
 /// Save caller-saved resident AMD64 state (`R8..=R15`, `RFLAGS`, `LR`, `XMM0..=XMM15`)
 /// around a C helper call. Arguments must already be in `x0..=x5`, helper pointer in `VAL_REG`.
 pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: bool) {
-    let frame = if save_xmm { 336 } else { 80 };
+    let frame = if save_xmm { 352 } else { 96 };
     a.emit(encode::sub_imm(Size::X, SP, SP, frame, false));
     a.emit(encode::stp(
         Size::X,
@@ -828,6 +828,14 @@ pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: 
         SP,
         64,
     ));
+    a.emit(encode::stp(
+        Size::X,
+        Index::Offset,
+        ADDR_REG,
+        VAL_REG,
+        SP,
+        80,
+    ));
     if save_xmm {
         for i in (0..16u8).step_by(2) {
             a.emit(encode::stp_v(
@@ -836,7 +844,7 @@ pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: 
                 xmm_reg(i),
                 xmm_reg(i + 1),
                 SP,
-                80 + (i as i32) * 16,
+                96 + (i as i32) * 16,
             ));
         }
     }
@@ -850,10 +858,18 @@ pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: 
                 xmm_reg(i),
                 xmm_reg(i + 1),
                 SP,
-                80 + (i as i32) * 16,
+                96 + (i as i32) * 16,
             ));
         }
     }
+    a.emit(encode::ldp(
+        Size::X,
+        Index::Offset,
+        ADDR_REG,
+        VAL_REG,
+        SP,
+        80,
+    ));
     a.emit(encode::ldp(
         Size::X,
         Index::Offset,
