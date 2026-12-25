@@ -11,7 +11,11 @@ use adv_nt::{
     status,
 };
 use rustix::fs::{StatVfsMountFlags, fstatvfs};
-use std::{fs::File, io::Seek, os::unix::fs::MetadataExt};
+use std::{
+    fs::File,
+    io::{Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
+};
 
 const ACCESS_DENIED: u32 = 0xc000_0022;
 const BUFFER_OVERFLOW: u32 = 0x8000_0005;
@@ -25,18 +29,35 @@ const ALL: u32 = 18;
 pub(super) struct OpenInformation {
     name: Option<String>,
     desired_access: u32,
+    options: u32,
 }
 
 impl OpenInformation {
-    pub(super) fn new(name: Option<String>, desired_access: u32) -> Self {
+    pub(super) fn new(name: Option<String>, desired_access: u32, options: u32) -> Self {
         Self {
             name,
             desired_access,
+            options,
         }
     }
 
     pub(super) fn name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+    fn data_access(&self) -> bool {
+        // FILE_READ_DATA or FILE_WRITE_DATA, including their generic masks.
+        self.desired_access & 0xd000_0003 != 0
+    }
+
+    fn buffered_synchronous(&self) -> bool {
+        const NO_INTERMEDIATE_BUFFERING: u32 = 0x08;
+        const SYNCHRONOUS_IO_ALERT: u32 = 0x10;
+        const SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+        self.options & NO_INTERMEDIATE_BUFFERING == 0
+            && matches!(
+                self.options & (SYNCHRONOUS_IO_ALERT | SYNCHRONOUS_IO_NONALERT),
+                SYNCHRONOUS_IO_ALERT | SYNCHRONOUS_IO_NONALERT
+            )
     }
 }
 
@@ -52,6 +73,60 @@ pub(super) fn query(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]
         }
         information(file, info, length, class)
     })
+}
+
+/// Only the cursor of an existing scoped, buffered synchronous regular file
+/// can be changed here. This never changes file data or opens a path.
+pub(super) fn set(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> u32 {
+    let result = (|| {
+        let [handle, io, buffer, length, class, ..] = *args;
+        let (length, class) = (length as u32, class as u32);
+        if class != POSITION {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        if length < 8 {
+            return Err(status::INVALID_PARAMETER_3);
+        }
+        if io == 0 || buffer == 0 {
+            return Err(status::ACCESS_VIOLATION);
+        }
+        let io_end = io.checked_add(16).ok_or(status::ACCESS_VIOLATION)?;
+        let buffer_end = buffer.checked_add(8).ok_or(status::ACCESS_VIOLATION)?;
+        if buffer < io_end && io < buffer_end {
+            return Err(status::INVALID_PARAMETER);
+        }
+        // No pointer validation can be left until after the cursor moves.
+        memory
+            .check(io, 16, Access::Write)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let mut bytes = [0; 8];
+        memory
+            .read(buffer, &mut bytes)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let offset =
+            u64::try_from(i64::from_le_bytes(bytes)).map_err(|_| status::INVALID_PARAMETER)?;
+
+        let info = nt
+            .file_information
+            .get(&handle)
+            .ok_or(status::INVALID_HANDLE)?;
+        let file = nt.files.get_mut(&handle).ok_or(status::INVALID_HANDLE)?;
+        if !nt.file_scopes.contains_key(&handle) || !info.data_access() {
+            return Err(ACCESS_DENIED);
+        }
+        if !info.buffered_synchronous()
+            || !file
+                .metadata()
+                .map_err(|_| status::INVALID_HANDLE)?
+                .is_file()
+        {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| status::INVALID_PARAMETER)?;
+        write_io_status(memory, io, status::SUCCESS, 0)
+    })();
+    result.map_or_else(|status| status, |()| status::SUCCESS)
 }
 
 pub(super) fn query_volume(nt: &Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> u32 {
@@ -141,13 +216,21 @@ fn finish_query(
     if !bytes.is_empty() && memory.write(buffer, &bytes).is_err() {
         return status::ACCESS_VIOLATION;
     }
+    write_io_status(memory, io, code, bytes.len()).map_or_else(|status| status, |()| code)
+}
+
+fn write_io_status(
+    memory: &mut GuestAddressSpace,
+    address: u64,
+    code: u32,
+    transferred: usize,
+) -> Result<(), u32> {
     let mut iosb = [0u8; 16];
     iosb[..4].copy_from_slice(&code.to_le_bytes());
-    iosb[8..].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
-    if memory.write(io, &iosb).is_err() {
-        return status::ACCESS_VIOLATION;
-    }
-    code
+    iosb[8..].copy_from_slice(&(transferred as u64).to_le_bytes());
+    memory
+        .write(address, &iosb)
+        .map_err(|_| status::ACCESS_VIOLATION)
 }
 
 pub(super) fn query_attributes(
@@ -274,7 +357,7 @@ fn information(
             if metadata.is_dir() {
                 return Err(status::NOT_IMPLEMENTED);
             }
-            if info.desired_access & 0xd000_0003 == 0 {
+            if !info.data_access() {
                 return Err(ACCESS_DENIED);
             }
             file.stream_position()
@@ -410,12 +493,38 @@ mod tests {
         }
 
         fn open(&mut self, name: &str, access: u64, root: u64) -> u64 {
+            self.open_with_options(name, access, root, 0x20)
+        }
+
+        fn open_with_options(&mut self, name: &str, access: u64, root: u64, options: u64) -> u64 {
             self.set_attributes(name, root);
             assert_eq!(
-                self.call("NtOpenFile", &[0x2080, access, 0x2000, IO, 0, 0x20]),
+                self.call("NtOpenFile", &[0x2080, access, 0x2000, IO, 0, options]),
                 status::SUCCESS
             );
             self.qword(0x2080)
+        }
+
+        fn create_open_existing(&mut self, name: &str, options: u64) -> u64 {
+            self.set_attributes(name, 0);
+            assert_eq!(
+                self.call(
+                    "NtCreateFile",
+                    &[0x2080, READ, 0x2000, IO, 0, 0, 0, 1, options]
+                ),
+                status::SUCCESS
+            );
+            self.qword(0x2080)
+        }
+
+        fn seek(&mut self, handle: u64, offset: i64) -> u32 {
+            let input = 0x2360;
+            self.memory.write(input, &offset.to_le_bytes()).unwrap();
+            let high = 0xaabb_ccdd_0000_0000;
+            self.call(
+                "NtSetInformationFile",
+                &[handle, IO, input, high | 8, high | u64::from(POSITION)],
+            )
         }
 
         fn query(&mut self, handle: u64, length: u32, class: u32) -> u32 {
@@ -916,5 +1025,197 @@ mod tests {
         );
         assert_eq!(f.word(IO), status::INVALID_HANDLE);
         assert_eq!(f.qword(IO + 8), 0);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn set_file_position_affects_next_read_without_changing_contents_or_other_handles() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Asset.ARC");
+        fs::write(&path, b"0123456789").unwrap();
+        let file = f.open(r"C:\resources\asset.arc", READ, 0);
+        let other = f.create_open_existing(r"C:\resources\asset.arc", 0xdead_beef_0000_0020);
+        f.memory.write(IO, &[0xa3; 16]).unwrap();
+        assert_eq!(f.seek(file, 3), status::SUCCESS);
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        assert_eq!(f.query(file, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 3);
+        assert_eq!(
+            f.call("NtReadFile", &[file, 0, 0, 0, IO, RESULT, 3, 0]),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<3>(RESULT), *b"345");
+        assert_eq!(f.query(file, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 6);
+        assert_eq!(f.query(other, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 0);
+
+        // Beyond EOF only moves the cursor; it does not extend the file.
+        assert_eq!(f.seek(other, 4096), status::SUCCESS);
+        assert_eq!(f.query(other, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 4096);
+        assert_eq!(f.query(file, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 6);
+        assert_eq!(fs::read(&path).unwrap(), b"0123456789");
+
+        // Read-only scoped files use their own cursor too.
+        fs::create_dir_all(f.dist.join("Pack")).unwrap();
+        let builtin_path = f.dist.join("Pack/ReadOnly.DAT");
+        fs::write(&builtin_path, b"abcdef").unwrap();
+        let root = f.open(r"C:\windows\system32\pack", READ, 0);
+        let builtin = f.open("readonly.dat", READ, root);
+        assert_eq!(f.seek(builtin, 1), status::SUCCESS);
+        assert_eq!(
+            f.call("NtReadFile", &[builtin, 0, 0, 0, IO, RESULT, 3, 0]),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<3>(RESULT), *b"bcd");
+        assert_eq!(fs::read(builtin_path).unwrap(), b"abcdef");
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn set_file_position_rejects_nonseek_operations_and_unqualified_handles() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Asset.ARC");
+        fs::write(&path, b"resource").unwrap();
+        let file = f.open(r"C:\resources\asset.arc", READ, 0);
+        let directory = f.open(r"C:\resources", READ, 0);
+        let attributes_only = f.open(r"C:\resources\asset.arc", 0x80, 0);
+        let no_buffering = f.open_with_options(r"C:\resources\asset.arc", READ, 0, 0x28);
+        let async_file = f.create_open_existing(r"C:\resources\asset.arc", 0);
+        let unscoped = f.open(r"C:\resources\asset.arc", READ, 0);
+        f.nt.file_scopes.remove(&unscoped);
+
+        assert_eq!(f.seek(file, 3), status::SUCCESS);
+        f.memory.write(IO, &[0xfe; 16]).unwrap();
+        for (handle, offset, expected) in [
+            (file, -1, status::INVALID_PARAMETER),
+            (file, i64::MIN, status::INVALID_PARAMETER),
+            (directory, 1, status::NOT_IMPLEMENTED),
+            (attributes_only, 1, ACCESS_DENIED),
+            (no_buffering, 1, status::NOT_IMPLEMENTED),
+            (async_file, 1, status::NOT_IMPLEMENTED),
+            (unscoped, 1, ACCESS_DENIED),
+            (0, 1, status::INVALID_HANDLE),
+        ] {
+            assert_eq!(f.seek(handle, offset), expected);
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+        }
+        let input = 0x2360;
+        f.memory.write(input, &1u64.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[file, IO, input, 7, u64::from(POSITION)]
+            ),
+            status::INVALID_PARAMETER_3
+        );
+        for class in [4, 10, 13, 20, 64] {
+            assert_eq!(
+                f.call("NtSetInformationFile", &[file, IO, input, 8, class]),
+                status::NOT_IMPLEMENTED
+            );
+        }
+        assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+        assert_eq!(f.get::<8>(input), 1u64.to_le_bytes());
+        assert_eq!(
+            f.nt.files
+                .get_mut(&file)
+                .unwrap()
+                .stream_position()
+                .unwrap(),
+            3
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"resource");
+        assert_eq!(f.call("NtClose", &[file]), status::SUCCESS);
+        assert_eq!(f.seek(file, 1), status::INVALID_HANDLE);
+        assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn set_file_position_checks_all_memory_before_moving_the_cursor() {
+        let mut f = Fixture::new();
+        fs::write(f.dir.join("Asset.ARC"), b"resource").unwrap();
+        let file = f.open(r"C:\resources\asset.arc", READ, 0);
+        let input = 0x3100;
+        f.memory.write(input, &5i64.to_le_bytes()).unwrap();
+        f.memory.write(0x3ffc, &[0xba; 4]).unwrap();
+        f.memory.write(0x2ffc, &[0xca; 4]).unwrap();
+        f.memory
+            .protect(
+                0x3000,
+                4096,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        f.memory.write(IO, &[0x91; 16]).unwrap();
+        for (io, buffer) in [
+            (0, input),
+            (IO, 0),
+            (0x2ffc, input),
+            (0x3ffc, input),
+            (IO, 0x3ffc),
+            (IO, u64::MAX - 4),
+        ] {
+            assert_eq!(
+                f.call(
+                    "NtSetInformationFile",
+                    &[file, io, buffer, 8, u64::from(POSITION)]
+                ),
+                status::ACCESS_VIOLATION
+            );
+            assert_eq!(f.get::<16>(IO), [0x91; 16]);
+            assert_eq!(f.get::<4>(0x2ffc), [0xca; 4]);
+            assert_eq!(f.get::<4>(0x3ffc), [0xba; 4]);
+            assert_eq!(
+                f.nt.files
+                    .get_mut(&file)
+                    .unwrap()
+                    .stream_position()
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[file, IO, IO + 8, 8, u64::from(POSITION)]
+            ),
+            status::INVALID_PARAMETER
+        );
+        assert_eq!(f.get::<16>(IO), [0x91; 16]);
+        assert_eq!(
+            f.nt.files
+                .get_mut(&file)
+                .unwrap()
+                .stream_position()
+                .unwrap(),
+            0
+        );
+
+        // Input need only be readable.
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[file, IO, input, 8, u64::from(POSITION)]
+            ),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<8>(input), 5i64.to_le_bytes());
+        assert_eq!(
+            f.nt.files
+                .get_mut(&file)
+                .unwrap()
+                .stream_position()
+                .unwrap(),
+            5
+        );
+        assert_eq!(f.get::<16>(IO), [0; 16]);
     }
 }

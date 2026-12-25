@@ -409,6 +409,7 @@ Synchronous directory queries MUST return bounded, filtered records from the sam
 Basic and standard file information MUST come from the descriptor, not a new path lookup. Position information MUST report the live regular-file cursor. Name information MUST preserve the scoped name captured at open. Status blocks MUST report the actual bytes returned. Unsupported classes MUST NOT report success.
 Named attribute queries MUST use the same scoped resolution and return the complete fixed record from descriptor metadata. They MUST validate output before opening a path.
 Volume queries MUST use a scoped file or directory handle. Device and file-system attribute queries MUST reflect the virtual disk and its enforced read-only scope. They MUST NOT expose host labels, serial numbers or capacity.
+Setting the file position MUST require an authorized buffered synchronous regular-file handle with data access. Invalid offsets or buffers MUST leave the cursor and outputs untouched. A seek MUST NOT alter file contents or extent.
 **Verification**: Test
 
 ### EXEC-AMD64-69 Win64 server synchronization objects

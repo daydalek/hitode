@@ -431,8 +431,13 @@ mod tests {
         write_u64(&mut m, unicode + 8, buffer).unwrap();
         write_u64(&mut m, attrs + 16, unicode).unwrap();
         assert_eq!(
-            nt.create_file(&mut m, &[out, 0x80000000, attrs, iosb, 0, 0, 0, 1], true)
-                .unwrap(),
+            nt.create_file(
+                &mut m,
+                &[out, 0x80000000, attrs, iosb, 0, 0, 0, 1],
+                true,
+                0x20
+            )
+            .unwrap(),
             STATUS_SUCCESS
         );
         let handle = read_u64(&m, out).unwrap();
@@ -493,15 +498,25 @@ mod tests {
         ] {
             name(&mut m, 0, directory);
             assert_eq!(
-                nt.create_file(&mut m, &[out, 0x80000000, attrs, iosb, 0, 0, 0, 1], true)
-                    .unwrap(),
+                nt.create_file(
+                    &mut m,
+                    &[out, 0x80000000, attrs, iosb, 0, 0, 0, 1],
+                    true,
+                    0x20
+                )
+                .unwrap(),
                 STATUS_SUCCESS
             );
             let dir = read_u64(&m, out).unwrap();
             name(&mut m, dir, "cHiLd.ini");
             assert_eq!(
-                nt.create_file(&mut m, &[out, 0x80000000, attrs, iosb, 0, 0, 0, 1], true)
-                    .unwrap(),
+                nt.create_file(
+                    &mut m,
+                    &[out, 0x80000000, attrs, iosb, 0, 0, 0, 1],
+                    true,
+                    0x20
+                )
+                .unwrap(),
                 STATUS_SUCCESS
             );
             let file = read_u64(&m, out).unwrap();
@@ -514,7 +529,12 @@ mod tests {
             assert_eq!(got, expected);
             name(&mut m, dir, "new.ini");
             let result = nt
-                .create_file(&mut m, &[out, 0x40000000, attrs, iosb, 0, 0, 0, 3], true)
+                .create_file(
+                    &mut m,
+                    &[out, 0x40000000, attrs, iosb, 0, 0, 0, 3],
+                    true,
+                    0x20,
+                )
                 .unwrap();
             if expected == "dist child" {
                 assert_ne!(result, STATUS_SUCCESS);
@@ -529,8 +549,13 @@ mod tests {
             }
             name(&mut m, dir, r"..\Other.ini");
             assert_eq!(
-                nt.create_file(&mut m, &[out, 0x80000000, attrs, iosb, 0, 0, 0, 1], true)
-                    .unwrap(),
+                nt.create_file(
+                    &mut m,
+                    &[out, 0x80000000, attrs, iosb, 0, 0, 0, 1],
+                    true,
+                    0x20
+                )
+                .unwrap(),
                 status::OBJECT_NAME_INVALID
             );
         }

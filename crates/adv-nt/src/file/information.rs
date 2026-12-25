@@ -44,7 +44,6 @@ static START_UMASK: std::sync::LazyLock<libc::mode_t> = std::sync::LazyLock::new
 });
 
 const BUFFER_OVERFLOW: u32 = 0x8000_0005;
-const INVALID_PARAMETER_3: u32 = 0xc000_00f1;
 
 pub(super) fn read_i64(env: &Env<'_>, address: u32) -> Result<i64, Error> {
     let mut bytes = [0; 8];
@@ -463,7 +462,7 @@ fn set_in(
         }
     };
     if length < size {
-        return Err(INVALID_PARAMETER_3.into());
+        return Err(status::INVALID_PARAMETER_3.into());
     }
     if !matches!(class, FILE_POSITION_INFORMATION | 30) {
         let fd = server::handle_fd(env, handle)?;

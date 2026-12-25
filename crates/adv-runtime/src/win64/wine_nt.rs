@@ -177,12 +177,26 @@ impl Nt {
                 }
                 SyscallEffect::Status(STATUS_SUCCESS)
             }
-            "NtCreateFile" => SyscallEffect::Status(self.create_file(memory, &args, true)?),
-            "NtOpenFile" => SyscallEffect::Status(self.create_file(memory, &args, false)?),
+            "NtCreateFile" => {
+                // CreateOptions is the ninth parameter, past the common
+                // eight-slot decoder. Record it for the buffered-seek gate,
+                // without changing how existing scoped opens are processed.
+                let options = state.regs[RSP]
+                    .checked_add(0x48)
+                    .and_then(|slot| read_u32(memory, slot).ok())
+                    .unwrap_or(0);
+                SyscallEffect::Status(self.create_file(memory, &args, true, options)?)
+            }
+            "NtOpenFile" => {
+                SyscallEffect::Status(self.create_file(memory, &args, false, args[5] as u32)?)
+            }
             "NtReadFile" => SyscallEffect::Status(self.read_file(memory, &args)?),
             "NtWriteFile" => SyscallEffect::Status(self.write_file(memory, &args)?),
             "NtQueryInformationFile" => {
                 SyscallEffect::Status(file_information::query(self, memory, &args))
+            }
+            "NtSetInformationFile" => {
+                SyscallEffect::Status(file_information::set(self, memory, &args))
             }
             "NtQueryVolumeInformationFile" => {
                 SyscallEffect::Status(file_information::query_volume(self, memory, &args))
@@ -757,6 +771,7 @@ impl Nt {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
         create_file: bool,
+        options: u32,
     ) -> Result<u32, String> {
         let path = object_name(memory, args[2])?;
         // Stack slots for ULONG arguments may keep unrelated high bits.
@@ -777,7 +792,7 @@ impl Nt {
                 self.file_names.insert(handle, path);
                 self.file_information.insert(
                     handle,
-                    file_information::OpenInformation::new(opened.name, args[1] as u32),
+                    file_information::OpenInformation::new(opened.name, args[1] as u32, options),
                 );
                 write_u64(memory, args[0], handle)?;
                 if args[3] != 0 {
