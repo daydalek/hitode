@@ -8,6 +8,7 @@ mod atom;
 mod data_reservations;
 mod file_information;
 mod mapped_files;
+mod resource_delete;
 mod resource_read;
 mod resource_write;
 mod scoped_directory;
@@ -226,6 +227,7 @@ impl Nt {
                     name == "NtQueryFullAttributesFile",
                 ))
             }
+            "NtDeleteFile" => SyscallEffect::Status(resource_delete::delete(self, memory, args[0])),
             "NtQueryInformationProcess" => {
                 SyscallEffect::Status(self.query_process(memory, &args)?)
             }

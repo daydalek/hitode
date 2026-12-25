@@ -420,6 +420,7 @@ Buffered synchronous resource reads MUST validate inputs and outputs before adva
 Buffered synchronous writes to non-system C: .ini, .log, .sav and .dat files MUST validate access, offset, payload and status output before seeking or writing. They MUST report the actual written count. Append-only handles, atomic append requests and writes creating holes are outside this subset.
 Explicit flushes in this save-data subset MUST check write or append access and the status block before syncing the existing regular-file descriptor. They MUST return the host sync result without changing the cursor or contents. Extended flushes are unsupported.
 End-of-file updates to non-system C: .ini, .log, .sav and .dat files MUST validate write access, size and status output before trimming. End-of-file updates MUST NOT move the cursor, change other handles or extend a file. Other set information classes MUST NOT report success.
+Deleting a non-system C: .ini, .log, .sav or .dat file MUST resolve through the scoped prefix or an existing directory handle without following links. Deletion MUST NOT remove distribution files, directories or links, and MUST NOT change anything on a failed request. Other deletion targets MUST NOT report success.
 **Verification**: Test
 
 ### EXEC-AMD64-69 Win64 server synchronization objects

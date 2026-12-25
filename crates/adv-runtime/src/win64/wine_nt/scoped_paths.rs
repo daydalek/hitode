@@ -6,7 +6,7 @@ use adv_nt::{
     status,
 };
 use rustix::{
-    fs::{self, Dir, Mode, OFlags},
+    fs::{self, AtFlags, Dir, FileType, Mode, OFlags},
     io::Errno,
 };
 use std::{ffi::OsString, fs::File, os::fd::OwnedFd, os::unix::ffi::OsStringExt, path::Path};
@@ -180,9 +180,12 @@ fn open_under(
     trailing: bool,
     spec: OpenSpec,
 ) -> Result<Resolved, u32> {
+    open_at_directory(root_directory(root)?, parts, trailing, spec)
+}
+
+fn root_directory(root: &Path) -> Result<OwnedFd, u32> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let directory = fs::open(root, flags, Mode::empty()).map_err(io_status)?;
-    open_at_directory(directory, parts, trailing, spec)
+    fs::open(root, flags, Mode::empty()).map_err(io_status)
 }
 
 fn open_at_directory(
@@ -316,6 +319,135 @@ pub(super) fn open(prefix: &Path, dist: &Path, guest: &str, spec: OpenSpec) -> R
         }
         open_under(prefix, &parts, trailing, spec).map(|opened| opened.opened(Scope::Prefix, "", 0))
     }
+}
+
+/// A scoped regular file resolved for deletion, anchored at its parent
+/// descriptor. Unlinking only names the captured entry in that directory.
+pub(super) struct Removable {
+    directory: OwnedFd,
+    leaf: OsString,
+    pub(super) scope: Scope,
+    /// Guest namespace spelling captured during the descriptor walk.
+    pub(super) name: Option<String>,
+}
+
+impl Removable {
+    pub(super) fn unlink(self) -> Result<(), u32> {
+        fs::unlinkat(&self.directory, &self.leaf, AtFlags::empty()).map_err(io_status)
+    }
+}
+
+fn removable_at(
+    mut directory: OwnedFd,
+    parts: &[&str],
+    trailing: bool,
+) -> Result<(OwnedFd, OsString, Vec<String>), u32> {
+    if trailing {
+        return Err(ACCESS_DENIED);
+    }
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Err(ACCESS_DENIED);
+    };
+    let mut components = Vec::with_capacity(parts.len());
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    for component in parents {
+        let name = entry(&directory, component)?.ok_or(status::OBJECT_PATH_NOT_FOUND)?;
+        directory = fs::openat(
+            &directory,
+            &name,
+            dir_flags | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(io_status)?;
+        components.push(
+            name.into_string()
+                .map_err(|_| status::OBJECT_NAME_INVALID)?,
+        );
+    }
+    let Some(name) = entry(&directory, leaf)? else {
+        return Err(status::OBJECT_NAME_NOT_FOUND);
+    };
+    let stat = fs::statat(&directory, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_status)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(ACCESS_DENIED);
+    }
+    components.push(
+        name.clone()
+            .into_string()
+            .map_err(|_| status::OBJECT_NAME_INVALID)?,
+    );
+    Ok((directory, name, components))
+}
+
+pub(super) fn removable(prefix: &Path, dist: &Path, guest: &str) -> Result<Removable, u32> {
+    let normalized = guest.replace('/', "\\");
+    let (drive, parts, trailing) = parse(&normalized)?;
+    if drive {
+        if parts.len() > 2 && parts[0].eq_ignore_ascii_case("windows") {
+            if parts[1].eq_ignore_ascii_case("system32")
+                || parts[1].eq_ignore_ascii_case("syswow64")
+            {
+                return Err(ACCESS_DENIED);
+            }
+        }
+        let mut scoped = vec!["drive_c"];
+        scoped.extend(parts.iter().copied());
+        let (directory, leaf, components) =
+            removable_at(root_directory(prefix)?, &scoped, trailing)?;
+        let suffix = components[1..].join("\\");
+        return Ok(Removable {
+            directory,
+            leaf,
+            scope: Scope::Prefix,
+            name: join_names(Some("\\"), Some(&suffix)),
+        });
+    }
+    if parts.len() == 1 && !trailing {
+        let dist_root = root_directory(dist)?;
+        if entry(&dist_root, parts[0])?.is_some() {
+            return Err(ACCESS_DENIED);
+        }
+    }
+    let (directory, leaf, components) = removable_at(root_directory(prefix)?, &parts, trailing)?;
+    let suffix = components.join("\\");
+    Ok(Removable {
+        directory,
+        leaf,
+        scope: Scope::Prefix,
+        name: join_names(Some(""), Some(&suffix)),
+    })
+}
+
+pub(super) fn removable_relative(
+    root: &File,
+    scope: Scope,
+    guest: &str,
+    parent: Option<&str>,
+) -> Result<Removable, u32> {
+    let normalized = guest.replace('/', "\\");
+    let (drive, parts, trailing) = parse(&normalized)?;
+    if drive {
+        return Err(status::OBJECT_NAME_INVALID);
+    }
+    if scope != Scope::Prefix {
+        return Err(ACCESS_DENIED);
+    }
+    if !root
+        .metadata()
+        .map_err(|_| status::INVALID_HANDLE)?
+        .is_dir()
+    {
+        return Err(status::OBJECT_TYPE_MISMATCH);
+    }
+    let directory: OwnedFd = root.try_clone().map_err(|_| status::INVALID_HANDLE)?.into();
+    let (directory, leaf, components) = removable_at(directory, &parts, trailing)?;
+    let suffix = components.join("\\");
+    Ok(Removable {
+        directory,
+        leaf,
+        scope,
+        name: join_names(parent, Some(&suffix)),
+    })
 }
 
 /// A RootDirectory handle carries the same scope as its original open. In

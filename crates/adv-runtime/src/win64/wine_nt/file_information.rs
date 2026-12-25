@@ -325,7 +325,7 @@ pub(super) fn query_attributes(
         memory
             .check(output, length, Access::Write)
             .map_err(|_| status::ACCESS_VIOLATION)?;
-        let name = attributes_name(memory, attributes)?;
+        let (name, _) = attributes_target(memory, attributes)?;
         let opened = nt.open_guest_path(
             memory,
             attributes,
@@ -353,7 +353,10 @@ pub(super) fn query_attributes(
     result.unwrap_or_else(|status| status)
 }
 
-fn attributes_name(memory: &GuestAddressSpace, attributes: u64) -> Result<String, u32> {
+pub(super) fn attributes_target(
+    memory: &GuestAddressSpace,
+    attributes: u64,
+) -> Result<(String, u64), u32> {
     // OBJECT_ATTRIBUTES and UNICODE_STRING both use native Win64 alignment.
     if attributes == 0 {
         return Err(status::ACCESS_VIOLATION);
@@ -365,6 +368,7 @@ fn attributes_name(memory: &GuestAddressSpace, attributes: u64) -> Result<String
     if u32::from_le_bytes(object[..4].try_into().unwrap()) != object.len() as u32 {
         return Err(status::INVALID_PARAMETER);
     }
+    let root = u64::from_le_bytes(object[8..16].try_into().unwrap());
     let name = u64::from_le_bytes(object[16..24].try_into().unwrap());
     if name == 0 {
         return Err(status::INVALID_PARAMETER);
@@ -393,7 +397,8 @@ fn attributes_name(memory: &GuestAddressSpace, attributes: u64) -> Result<String
         .copied()
         .map(u16::from_le_bytes)
         .collect();
-    String::from_utf16(&units).map_err(|_| status::OBJECT_NAME_INVALID)
+    let name = String::from_utf16(&units).map_err(|_| status::OBJECT_NAME_INVALID)?;
+    Ok((name, root))
 }
 
 fn information(
@@ -581,6 +586,11 @@ mod tests {
             self.memory.write(0x2042, &length).unwrap();
             self.memory.write(0x2048, &0x2060u64.to_le_bytes()).unwrap();
             self.memory.write(0x2060, &bytes).unwrap();
+        }
+
+        fn delete(&mut self, name: &str, root: u64) -> u32 {
+            self.set_attributes(name, root);
+            self.call("NtDeleteFile", &[0x2000])
         }
 
         fn open(&mut self, name: &str, access: u64, root: u64) -> u64 {
@@ -1663,6 +1673,125 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn delete_file_removes_only_authorized_save_data_in_scoped_prefix() {
+        let mut f = Fixture::new();
+        let save = f.dir.join("Save.SAV");
+        let config = f.dir.join("Config.ini");
+        let log = f.dir.join("Play.log");
+        let data = f.dir.join("Data.dat");
+        let sibling = f.dir.join("Keep.arc");
+        for (path, body) in [
+            (&save, &b"save"[..]),
+            (&config, &b"config"[..]),
+            (&log, b"log"),
+            (&data, b"data"),
+            (&sibling, b"keep"),
+        ] {
+            fs::write(path, body).unwrap();
+        }
+        assert_eq!(f.delete(r"\??\C:\RESOURCES\save.sav", 0), status::SUCCESS);
+        assert!(!save.exists());
+        assert!(config.exists() && log.exists() && data.exists() && sibling.exists());
+
+        let root = f.open(r"C:\resources", READ, 0);
+        assert_eq!(f.delete("CONFIG.INI", root), status::SUCCESS);
+        assert!(!config.exists());
+        assert_eq!(f.delete(r"C:\resources\data.dat", 0), status::SUCCESS);
+        assert!(!data.exists());
+        assert_eq!(f.delete("play.log", root), status::SUCCESS);
+        assert!(!log.exists());
+        assert!(sibling.exists());
+
+        assert_eq!(
+            f.delete(r"C:\resources\save.sav", 0),
+            status::OBJECT_NAME_NOT_FOUND
+        );
+        assert!(f.nt.files.contains_key(&root));
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn delete_file_keeps_rooted_scope_and_rejects_links_and_replaced_parents() {
+        let mut f = Fixture::new();
+        let real = f.dir.join("Save.sav");
+        let outside = f.root.join("Outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(&real, b"real save").unwrap();
+        fs::write(outside.join("Save.sav"), b"decoy").unwrap();
+        let root = f.open(r"C:\resources", READ, 0);
+        fs::rename(&f.dir, f.dir.with_file_name("Renamed")).unwrap();
+        symlink(&outside, &f.dir).unwrap();
+
+        assert_eq!(f.delete("SAVE.SAV", root), status::SUCCESS);
+        assert!(fs::read(f.dir.with_file_name("Renamed/Save.sav")).is_err());
+        assert_eq!(fs::read(outside.join("Save.sav")).unwrap(), b"decoy");
+
+        fs::write(f.dir.with_file_name("Renamed/Next.ini"), b"next").unwrap();
+        assert!(matches!(
+            f.delete(r"C:\resources\Next.ini", 0),
+            ACCESS_DENIED | status::OBJECT_PATH_NOT_FOUND
+        ));
+        assert!(f.dir.with_file_name("Renamed/Next.ini").exists());
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn delete_file_rejects_distribution_dirs_links_drives_and_unsupported_names() {
+        let mut f = Fixture::new();
+        let config = f.dir.join("Config.ini");
+        let asset = f.dir.join("Asset.arc");
+        let folder = f.dir.join("Folder.sav");
+        let outside = f.root.join("Outside");
+        fs::write(&config, b"config").unwrap();
+        fs::write(&asset, b"asset").unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("Target.sav"), b"outside").unwrap();
+        symlink(outside.join("Target.sav"), f.dir.join("Link.sav")).unwrap();
+        fs::create_dir_all(f.dist.join("Pack")).unwrap();
+        fs::write(f.dist.join("Pack/ReadOnly.sav"), b"readonly").unwrap();
+        fs::write(f.dist.join("Shared.sav"), b"shared").unwrap();
+
+        let root = f.open(r"C:\resources", READ, 0);
+        let root_file = f.open(r"C:\resources\config.ini", READ, 0);
+        let dist_root = f.open(r"C:\windows\system32\pack", READ, 0);
+
+        assert_eq!(f.call("NtDeleteFile", &[0]), status::ACCESS_VIOLATION);
+        f.set_attributes("config.ini", 0);
+        f.memory.write(0x2000, &40u32.to_le_bytes()).unwrap();
+        assert_eq!(f.call("NtDeleteFile", &[0x2000]), status::INVALID_PARAMETER);
+
+        let unmapped_drive = format!(r"{}:\Data.SAV", 'Z');
+        for (name, root, expected) in [
+            (r"C:\resources\asset.arc", 0, status::NOT_IMPLEMENTED),
+            ("folder.sav", root, ACCESS_DENIED),
+            ("link.sav", root, ACCESS_DENIED),
+            ("missing.sav", root, status::OBJECT_NAME_NOT_FOUND),
+            (r"C:\windows\system32\pack\readonly.sav", 0, ACCESS_DENIED),
+            ("readonly.sav", dist_root, ACCESS_DENIED),
+            ("shared.sav", 0, ACCESS_DENIED),
+            (unmapped_drive.as_str(), 0, status::OBJECT_NAME_INVALID),
+            (r"..\Outside\Target.sav", root, status::OBJECT_NAME_INVALID),
+            ("config.ini", root_file, status::OBJECT_TYPE_MISMATCH),
+            (r"C:\resources\config.ini\", 0, ACCESS_DENIED),
+            ("config.ini", u64::MAX - 1, status::INVALID_HANDLE),
+        ] {
+            assert_eq!(f.delete(name, root), expected);
+            assert!(config.exists());
+            assert!(asset.exists());
+            assert!(folder.is_dir());
+            assert!(f.dir.join("Link.sav").symlink_metadata().is_ok());
+            assert_eq!(fs::read(outside.join("Target.sav")).unwrap(), b"outside");
+            assert_eq!(
+                fs::read(f.dist.join("Pack/ReadOnly.sav")).unwrap(),
+                b"readonly"
+            );
+            assert_eq!(fs::read(f.dist.join("Shared.sav")).unwrap(), b"shared");
+        }
     }
 
     // spec: EXEC-AMD64-70
