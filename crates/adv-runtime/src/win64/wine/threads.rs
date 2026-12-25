@@ -488,16 +488,17 @@ impl ThreadTable {
                 .saturating_mul(PAGE)
                 .clamp(MIN_STACK_SIZE, MAX_STACK_SIZE)
         };
-        let total = stack_size + STACK_GUARD_GAP + 2 * PAGE;
+        let teb_size = 4 * PAGE;
+        let total = stack_size + STACK_GUARD_GAP + teb_size;
         let Some(region_bottom) = self.next_stack_top.checked_sub(total) else {
             return Ok(STATUS_NO_MEMORY);
         };
         let teb = region_bottom;
-        let stack_limit = teb + 2 * PAGE + STACK_GUARD_GAP;
+        let stack_limit = teb + teb_size + STACK_GUARD_GAP;
         let stack_base = stack_limit + stack_size;
         self.next_stack_top = region_bottom.saturating_sub(STACK_GUARD_GAP);
 
-        memory.map_zeroed(teb, 2 * PAGE, RW).map_err(map_error)?;
+        memory.map_zeroed(teb, teb_size, RW).map_err(map_error)?;
         memory
             .map_zeroed(stack_limit, stack_size, RW)
             .map_err(map_error)?;
@@ -525,7 +526,7 @@ impl ThreadTable {
                 }
                 Err(status) => {
                     let _ = memory.unmap(stack_limit, stack_size);
-                    let _ = memory.unmap(teb, 2 * PAGE);
+                    let _ = memory.unmap(teb, teb_size);
                     return Ok(status);
                 }
             }

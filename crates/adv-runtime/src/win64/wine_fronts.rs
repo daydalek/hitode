@@ -458,6 +458,7 @@ struct Window {
     width: u32,
     height: u32,
     wndproc: u64,
+    longs: HashMap<i32, u64>,
 }
 
 /// One software color buffer per device, retained from Clear through Present.
@@ -1558,11 +1559,67 @@ impl Fronts {
         Ok(Some(u64::from(message.id != WM_QUIT)))
     }
 
+    pub fn has_window(&self, hwnd: u64) -> bool {
+        hwnd != 0 && (hwnd == self.desktop || self.windows.contains_key(&hwnd))
+    }
+
     pub fn window_proc(&self, hwnd: u64) -> Option<u64> {
         self.windows
             .get(&hwnd)
             .map(|w| w.wndproc)
             .filter(|&p| p != 0)
+    }
+
+    pub fn set_window_long_ptr(&mut self, hwnd: u64, offset: i32, value: u64) -> u64 {
+        let Some(w) = self.windows.get_mut(&hwnd) else {
+            return 0;
+        };
+        if offset == -4 {
+            let prev = w.wndproc;
+            w.wndproc = value;
+            return prev;
+        }
+        w.longs.insert(offset, value).unwrap_or(0)
+    }
+
+    pub fn get_window_long_ptr(&self, hwnd: u64, offset: i32) -> u64 {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return 0;
+        };
+        if offset == -4 {
+            return w.wndproc;
+        }
+        w.longs.get(&offset).copied().unwrap_or(0)
+    }
+
+    pub fn client_to_screen(
+        &self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        pt_ptr: u64,
+        to_screen: bool,
+    ) -> Result<u64, String> {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        if pt_ptr == 0 {
+            return Ok(0);
+        }
+        let mut buf = [0u8; 8];
+        memory
+            .read(pt_ptr, &mut buf)
+            .map_err(|e| format!("{e:?}"))?;
+        let x = i32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let y = i32::from_le_bytes(buf[4..8].try_into().unwrap());
+        let (nx, ny) = if to_screen {
+            (x.saturating_add(w.x), y.saturating_add(w.y))
+        } else {
+            (x.saturating_sub(w.x), y.saturating_sub(w.y))
+        };
+        buf[0..4].copy_from_slice(&nx.to_le_bytes());
+        buf[4..8].copy_from_slice(&ny.to_le_bytes());
+        memory.write(pt_ptr, &buf).map_err(|e| format!("{e:?}"))?;
+        Ok(1)
     }
 
     pub fn post_quit_message(&mut self, exit_code: u64) {
@@ -1668,6 +1725,7 @@ impl Fronts {
                 width,
                 height,
                 wndproc,
+                longs: HashMap::new(),
             },
         );
         Ok(handle)

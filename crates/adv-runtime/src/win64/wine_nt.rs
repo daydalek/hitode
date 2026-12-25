@@ -155,6 +155,16 @@ impl Nt {
         self.game_root = Some(root);
     }
 
+    pub(super) fn module_for_address(&self, address: u64) -> Option<(&str, u64)> {
+        let mut best: Option<(u64, &str)> = None;
+        for (&base, name) in &self.mapped_names {
+            if base <= address && best.is_none_or(|(b, _)| base > b) {
+                best = Some((base, name.as_str()));
+            }
+        }
+        best.map(|(base, name)| (name, address - base))
+    }
+
     pub(super) fn has_sync_object(&self, handle: u64) -> bool {
         self.sync_objects.raw(handle).is_some()
     }

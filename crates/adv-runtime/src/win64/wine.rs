@@ -409,11 +409,12 @@ impl Session {
                 },
             )
             .map_err(map_error)?;
-        // TEB64 is 0x1838 bytes. Keep process parameters and the PEB off that range.
-        self.teb = stack_limit - 0x5000;
-        self.peb = self.teb + 0x2000;
-        let params = self.teb + 0x3000;
-        for (address, size) in [(self.teb, 0x2000), (self.peb, 0x1000), (params, 0x2000)] {
+        // TEB64 is 0x1838 bytes, and Wine keeps per-thread debug/aux state at TEB + 0x2000.
+        // Reserve 0x4000 bytes for the TEB before PEB and process parameters.
+        self.teb = stack_limit - 0x7000;
+        self.peb = self.teb + 0x4000;
+        let params = self.teb + 0x5000;
+        for (address, size) in [(self.teb, 0x4000), (self.peb, 0x1000), (params, 0x2000)] {
             self.memory
                 .map_zeroed(
                     address,
@@ -469,6 +470,24 @@ impl Session {
         write_u32(&mut self.memory, params, (data + 4 - params) as u32)?;
         self.nt.peb = self.peb;
         self.nt.teb = self.teb;
+        // Wine's gdi32 indexes PEB.GdiSharedHandleTable (PEB + 0xf8) by the low 16 bits
+        // of GDI handles (24 bytes per entry). Allocate a zeroed table so lookups never
+        // dereference NULL.
+        let gdi_table_size = 65536u64 * 24;
+        let gdi_table_base = self.nt.next_alloc;
+        self.nt.next_alloc = gdi_table_base.saturating_add(gdi_table_size);
+        self.memory
+            .map_zeroed(
+                gdi_table_base,
+                gdi_table_size,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .map_err(map_error)?;
+        write_u64(&mut self.memory, self.peb + 0xf8, gdi_table_base)?;
         Ok(())
     }
 
@@ -645,7 +664,9 @@ impl Session {
             client,
             pid,
             self.peb,
-            self.teb.saturating_sub(0x10_0000),
+            self.teb
+                .min(STACK_TOP - 0x40_0000)
+                .saturating_sub(0x10_0000),
             ldr,
             rtl,
         );
@@ -1314,11 +1335,20 @@ impl Session {
                         res.handler_data_va,
                     )?;
                     threads.current_mut().state.regs[RSP] = frame_base;
-                    let disp = self.invoke_guest_callback(
-                        threads,
-                        res.handler_va,
-                        [exc_rec_va, res.establisher_frame, ctx_va, disp_ctx_va],
-                    )?;
+                    let disp = self
+                        .invoke_guest_callback(
+                            threads,
+                            res.handler_va,
+                            [exc_rec_va, res.establisher_frame, ctx_va, disp_ctx_va],
+                        )
+                        .map_err(|error| {
+                            let loc = self
+                                .nt
+                                .module_for_address(fault_rip)
+                                .map(|(name, rva)| format!("{name}+{rva:#x}"))
+                                .unwrap_or_else(|| format!("{fault_rip:#x}"));
+                            io::Error::other(format!("{error} (fault {code:#x} at {loc})"))
+                        })?;
                     if disp as u32 == 0 {
                         let mut recovered = orig_state;
                         super::seh::read_context(&self.memory, ctx_va, &mut recovered)?;
@@ -1377,7 +1407,8 @@ impl Session {
         match result? {
             RunStop::HitStop(rax) => Ok(rax),
             RunStop::Exited(code) => Err(io::Error::other(format!(
-                "guest callback exited process with {code}"
+                "guest callback exited process with {code}; missing {:?}",
+                self.nt.missing
             ))),
         }
     }
@@ -1874,6 +1905,34 @@ impl Session {
                     args[2] as u32,
                 );
             }
+            "NtUserCallHwnd" => {
+                return Ok(win32k_call_hwnd(fronts, args[0], args[1] as u32));
+            }
+            "NtUserCallHwndParam" => {
+                return win32k_call_hwnd_param(
+                    fronts,
+                    &mut self.memory,
+                    args[0],
+                    args[1],
+                    args[2] as u32,
+                );
+            }
+            "NtUserSetWindowLongPtr" | "NtUserSetWindowLong" => {
+                return Ok(fronts.set_window_long_ptr(args[0], args[1] as i32, args[2]));
+            }
+            "NtUserEnumDisplayDevices" => {
+                return win32k_enum_display_devices(
+                    &mut self.memory,
+                    args[0],
+                    args[1] as u32,
+                    args[2],
+                );
+            }
+            "NtUserEnableWindow" => return Ok(0),
+            "NtUserRedrawWindow" => return Ok(1),
+            "NtUserModifyUserStartupInfoFlags" | "NtUserGetThreadState" => return Ok(0),
+            "NtGdiGetDCDword" => return Ok(1),
+            "NtGdiHfontCreate" => return Ok(0x000a_0001),
             "NtUserFindExistingCursorIcon" => return Ok(fronts.find_cursor(args[2])),
             "NtUserSetCursorIconData" => {
                 return fronts.set_cursor_data(&self.memory, args[0], args[3]);
@@ -2629,6 +2688,143 @@ fn win32k_call_two_param(
         8 => fronts.write_screen_rect(memory, arg1),
         _ => Ok(0),
     }
+}
+
+fn win32k_call_hwnd(fronts: &Fronts, hwnd: u64, code: u32) -> u64 {
+    let valid = fronts.has_window(hwnd);
+    match code {
+        // NtUserCallHwnd_GetDpiForWindow
+        2 => 96,
+        // NtUserCallHwnd_GetLastActivePopup / NtUserGetFullWindowHandle
+        3 | 15 => {
+            if valid {
+                hwnd
+            } else {
+                0
+            }
+        }
+        // NtUserCallHwnd_GetWindowDpiAwarenessContext
+        6 => u64::from(fronts.process_dpi(0)),
+        // IsWindow / IsWindowEnabled / IsWindowUnicode / IsWindowVisible /
+        // IsCurrentProcessWindow / IsCurrentThreadWindow
+        10 | 11 | 12 | 13 | 16 | 17 => u64::from(valid),
+        // SetForegroundWindowInternal
+        14 => u64::from(valid),
+        _ => 0,
+    }
+}
+
+fn win32k_call_hwnd_param(
+    fronts: &Fronts,
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    hwnd: u64,
+    param: u64,
+    code: u32,
+) -> Result<u64, String> {
+    match code {
+        // NtUserCallHwndParam_ClientToScreen
+        0 => fronts.client_to_screen(memory, hwnd, param, true),
+        // NtUserCallHwndParam_GetWindowLongA/W / GetWindowLongPtrA/W
+        9..=12 => Ok(fronts.get_window_long_ptr(hwnd, param as i32)),
+        // NtUserCallHwndParam_GetWindowRect
+        13 => fronts.get_window_rect(memory, hwnd, param),
+        // NtUserCallHwndParam_GetClientRect / GetPresentRect
+        14 | 15 => fronts.get_client_rect(memory, hwnd, param),
+        // NtUserCallHwndParam_GetWindowThread
+        17 => {
+            if param != 0 {
+                let _ = memory.write(param, &1u32.to_le_bytes());
+            }
+            Ok(1)
+        }
+        // NtUserCallHwndParam_MonitorFromWindow
+        22 => Ok(0x0001_0001),
+        // NtUserCallHwndParam_ScreenToClient
+        23 => fronts.client_to_screen(memory, hwnd, param, false),
+        // NtUserCallHwndParam_GetWinMonitorDpi
+        28 => Ok(96),
+        _ => Ok(0),
+    }
+}
+
+fn win32k_enum_display_devices(
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    device_us: u64,
+    index: u32,
+    info_ptr: u64,
+) -> Result<u64, String> {
+    const STATUS_UNSUCCESSFUL: u64 = 0xc000_0001;
+    if info_ptr == 0 || index != 0 {
+        return Ok(STATUS_UNSUCCESSFUL);
+    }
+    let mut cb_bytes = [0u8; 4];
+    if memory.read(info_ptr, &mut cb_bytes).is_err() {
+        return Ok(STATUS_UNSUCCESSFUL);
+    }
+    let cb = u32::from_le_bytes(cb_bytes) as usize;
+    if cb < 4 {
+        return Ok(STATUS_UNSUCCESSFUL);
+    }
+    let querying_monitor = if device_us != 0 {
+        let mut len_bytes = [0u8; 2];
+        memory.read(device_us, &mut len_bytes).is_ok() && u16::from_le_bytes(len_bytes) != 0
+    } else {
+        false
+    };
+    let write_utf16_field = |mem: &mut adv_cpu::amd64::GuestAddressSpace,
+                             offset: usize,
+                             byte_len: usize,
+                             text: &str|
+     -> Result<(), String> {
+        if cb < offset + byte_len {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; byte_len];
+        let max_units = (byte_len / 2).saturating_sub(1);
+        for (i, unit) in text.encode_utf16().take(max_units).enumerate() {
+            buf[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        mem.write(info_ptr + offset as u64, &buf)
+            .map_err(|error| format!("{error:?}"))
+    };
+    if querying_monitor {
+        write_utf16_field(memory, 4, 64, r"\\.\DISPLAY1\Monitor0")?;
+        write_utf16_field(memory, 68, 256, "Generic Non-PnP Monitor")?;
+        if cb >= 328 {
+            memory
+                .write(info_ptr + 324, &1u32.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        write_utf16_field(
+            memory,
+            328,
+            256,
+            r"MONITOR\Default_Monitor\{00000000-0000-0000-0000-000000000000}\0000",
+        )?;
+        write_utf16_field(
+            memory,
+            584,
+            256,
+            r"\Registry\Machine\System\CurrentControlSet\Control\Class\{4d36e96e-e325-11ce-bfc1-08002be10318}\0000",
+        )?;
+    } else {
+        write_utf16_field(memory, 4, 64, r"\\.\DISPLAY1")?;
+        write_utf16_field(memory, 68, 256, "Hitode Virtual Display")?;
+        if cb >= 328 {
+            // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE
+            memory
+                .write(info_ptr + 324, &5u32.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        write_utf16_field(memory, 328, 256, r"PCI\VEN_1234&DEV_1111")?;
+        write_utf16_field(
+            memory,
+            584,
+            256,
+            r"\Registry\Machine\System\CurrentControlSet\Control\Video\{00000000-0000-0000-0000-000000000000}\0000",
+        )?;
+    }
+    Ok(0)
 }
 
 fn win32k_system_parameters_info(
