@@ -802,7 +802,7 @@ impl Nt {
         let disposition = if create_file { args[7] as u32 } else { 1 };
         let spec = match scoped_paths::OpenSpec::from_disposition(create_file, disposition, args[1])
         {
-            Ok(spec) => spec,
+            Ok(spec) => spec.with_create_options(options),
             Err(status) => return Ok(status),
         };
         let file = self.open_guest_path(memory, args[2], &path, spec);

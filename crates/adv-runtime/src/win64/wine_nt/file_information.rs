@@ -925,6 +925,29 @@ mod tests {
             self.memory.write(0x2060, &bytes).unwrap();
         }
 
+        fn create_with_options(
+            &mut self,
+            name: &str,
+            access: u64,
+            disposition: u64,
+            options: u64,
+        ) -> (u32, u64) {
+            self.set_attributes(name, 0);
+            self.memory.write(IO, &[0xee; 16]).unwrap();
+            let status = self.call(
+                "NtCreateFile",
+                &[0x2080, access, 0x2000, IO, 0, 0, 0, disposition, options],
+            );
+            (
+                status,
+                if status == status::SUCCESS {
+                    self.qword(0x2080)
+                } else {
+                    0
+                },
+            )
+        }
+
         fn rename_bytes(&mut self, address: u64, flags: u32, root: u64, target: &str) -> u64 {
             let units: Vec<u16> = target.encode_utf16().collect();
             let name_len = units.len() * 2;
@@ -2865,6 +2888,51 @@ mod tests {
         assert_eq!(f.basic(valid, 0, first, 0, 0, 0), status::INVALID_HANDLE);
         assert_eq!(fs::read(&config).unwrap(), b"config");
         assert_eq!(fs::read(&asset).unwrap(), b"asset");
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn create_directory_handles_scoped_and_rejects_conflicts() {
+        let mut f = Fixture::new();
+        let access = READ | 0x4000_0000;
+        let options = 0x21;
+        let (status, handle) = f.create_with_options(r"C:\resources\NewDir", access, 2, options);
+        assert_eq!(status, status::SUCCESS);
+        assert!(f.dir.join("NewDir").is_dir());
+        assert_ne!(handle, 0);
+        assert_eq!(f.query(handle, 24, STANDARD), status::SUCCESS);
+        assert_eq!(f.get::<2>(RESULT + 20), [0, 1]);
+
+        let existing = f.open_with_options(r"C:\resources\newdir", READ, 0, options);
+        assert_ne!(existing, 0);
+        assert_eq!(f.query(existing, 24, STANDARD), status::SUCCESS);
+        assert_eq!(f.get::<2>(RESULT + 20), [0, 1]);
+
+        let (status, _) = f.create_with_options(r"C:\resources\NewDir", access, 2, options);
+        assert_eq!(status, 0xc000_0035);
+        let (status, open_if) = f.create_with_options(r"C:\resources\NewDir", access, 3, options);
+        assert_eq!(status, status::SUCCESS);
+        assert_ne!(open_if, 0);
+
+        let (status, trailing) =
+            f.create_with_options("C:\\resources\\Trailing\\", access, 2, options);
+        assert_eq!(status, status::SUCCESS);
+        assert_ne!(trailing, 0);
+        assert!(f.dir.join("Trailing").is_dir());
+
+        fs::write(f.dir.join("Config.ini"), b"config").unwrap();
+        let (status, _) = f.create_with_options(r"C:\resources\Config.ini", access, 3, options);
+        assert_eq!(status, ACCESS_DENIED);
+        let (status, _) = f.create_with_options(r"C:\resources\Missing", READ, 1, options);
+        assert_eq!(status, status::OBJECT_NAME_NOT_FOUND);
+        let (status, _) = f.create_with_options(r"C:\resources\Overwrite", access, 5, options);
+        assert_eq!(status, ACCESS_DENIED);
+        assert!(!f.dir.join("Overwrite").exists());
+
+        let (status, plain) = f.create_with_options(r"C:\resources\NewFile.sav", access, 2, 0x20);
+        assert_eq!(status, status::SUCCESS);
+        assert_ne!(plain, 0);
+        assert!(f.dir.join("NewFile.sav").is_file());
     }
 
     // spec: EXEC-AMD64-70

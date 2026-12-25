@@ -61,6 +61,7 @@ pub(super) struct OpenSpec {
     create: bool,
     exclusive: bool,
     truncate: bool,
+    directory: bool,
 }
 impl OpenSpec {
     pub(super) fn read_only() -> Self {
@@ -69,7 +70,12 @@ impl OpenSpec {
             create: false,
             exclusive: false,
             truncate: false,
+            directory: false,
         }
+    }
+    pub(super) fn with_create_options(mut self, options: u32) -> Self {
+        self.directory = options & 0x1 != 0;
+        self
     }
     pub(super) fn from_disposition(
         create_file: bool,
@@ -95,6 +101,7 @@ impl OpenSpec {
             create: matches!(disposition, 0 | 2 | 3 | 5),
             exclusive: disposition == 2,
             truncate,
+            directory: false,
         })
     }
     fn mutation(self) -> bool {
@@ -220,6 +227,45 @@ fn open_at_directory(
         );
     }
     let existing = entry(&directory, leaf)?;
+    if spec.directory {
+        if spec.truncate {
+            return Err(ACCESS_DENIED);
+        }
+        let name = match existing {
+            Some(name) => {
+                if spec.create && spec.exclusive {
+                    return Err(NAME_COLLISION);
+                }
+                name
+            }
+            None if spec.create => {
+                let name = OsString::from(leaf);
+                fs::mkdirat(&directory, &name, Mode::from_bits_truncate(0o777))
+                    .map_err(io_status)?;
+                name
+            }
+            None => return Err(status::OBJECT_NAME_NOT_FOUND),
+        };
+        let stat = fs::statat(&directory, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_status)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            return Err(ACCESS_DENIED);
+        }
+        let fd = fs::openat(
+            &directory,
+            &name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(io_status)?;
+        components.push(
+            name.into_string()
+                .map_err(|_| status::OBJECT_NAME_INVALID)?,
+        );
+        return Ok(Resolved {
+            file: File::from(fd),
+            components,
+        });
+    }
     let name = match existing {
         Some(name) => name,
         None if spec.create && !trailing => OsString::from(leaf),
