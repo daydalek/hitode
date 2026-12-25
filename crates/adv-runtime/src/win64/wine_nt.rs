@@ -59,6 +59,12 @@ pub enum SyscallEffect {
     Continue,
     Status(u32),
     Exit(u32),
+    Yield,
+    Sleep {
+        until: std::time::Instant,
+        alertable: bool,
+    },
+    ThreadOp(super::wine::ThreadOp),
 }
 
 pub struct Nt {
@@ -133,6 +139,24 @@ impl Nt {
         self.game_root = Some(root);
     }
 
+    pub(super) fn has_sync_object(&self, handle: u64) -> bool {
+        self.sync_objects.raw(handle).is_some()
+    }
+
+    pub(super) fn poll_sync_handle(
+        &self,
+        memory: &GuestAddressSpace,
+        handle: u64,
+        client: Option<&mut Client>,
+    ) -> Result<Option<u32>, String> {
+        self.sync_wait(
+            "NtWaitForSingleObject",
+            memory,
+            &[handle, 0, 0, 0, 0, 0, 0, 0],
+            client,
+        )
+    }
+
     pub fn syscall(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -170,7 +194,18 @@ impl Nt {
                 restore_context(memory, state, args[0])?;
                 SyscallEffect::Continue
             }
-            "NtTerminateProcess" | "NtTerminateThread" => SyscallEffect::Exit(args[1] as u32),
+            "NtTerminateProcess" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::TerminateProcess {
+                    handle: args[0],
+                    exit_code: args[1] as u32,
+                })
+            }
+            "NtTerminateThread" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::TerminateThread {
+                    handle: args[0],
+                    exit_code: args[1] as u32,
+                })
+            }
             "NtClose" => {
                 if let Some(raw) = self.sync_objects.raw(args[0]) {
                     let Some(client) = client else {
@@ -245,10 +280,21 @@ impl Nt {
             "NtQueryInformationProcess" => {
                 SyscallEffect::Status(self.query_process(memory, &args)?)
             }
-            "NtQueryInformationThread" | "NtSetInformationThread" => {
-                let _ = self.teb;
-                SyscallEffect::Status(STATUS_SUCCESS)
+            "NtQueryInformationThread" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::QueryInfo {
+                    handle: args[0],
+                    class: args[1] as u32,
+                    info_ptr: args[2],
+                    len: args[3] as u32,
+                    ret_len_ptr: args[4],
+                })
             }
+            "NtSetInformationThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::SetInfo {
+                handle: args[0],
+                class: args[1] as u32,
+                info_ptr: args[2],
+                len: args[3] as u32,
+            }),
             "NtQuerySystemInformation" => SyscallEffect::Status(self.query_system(memory, &args)?),
             "NtAddAtom" | "NtFindAtom" => {
                 let add = name == "NtAddAtom";
@@ -273,7 +319,18 @@ impl Nt {
             "NtQueryPerformanceCounter" => {
                 SyscallEffect::Status(self.query_counter(memory, &args)?)
             }
-            "NtDelayExecution" | "NtYieldExecution" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtDelayExecution" => {
+                let alertable = args[0] as u8 != 0;
+                let now_inst = std::time::Instant::now();
+                match super::wine::parse_nt_timeout(memory, args[1], now_inst, windows_time()) {
+                    Ok(Some(until)) if until > now_inst => {
+                        SyscallEffect::Sleep { until, alertable }
+                    }
+                    Ok(_) => SyscallEffect::Yield,
+                    Err(status) => SyscallEffect::Status(status),
+                }
+            }
+            "NtYieldExecution" => SyscallEffect::Yield,
             "NtCreateEvent" | "NtOpenEvent" | "NtCreateKeyedEvent" | "NtCreateDirectoryObject" => {
                 SyscallEffect::Status(self.dummy_handle(memory, args[0])?)
             }
@@ -290,7 +347,15 @@ impl Nt {
                 self.sync_wait(name, memory, &args, client)?
                     .unwrap_or(STATUS_SUCCESS),
             ),
-            "NtWaitForKeyedEvent" | "NtReleaseKeyedEvent" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtWaitForKeyedEvent" | "NtReleaseKeyedEvent" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::WaitKeyed {
+                    handle: args[0],
+                    key: args[1],
+                    alertable: args[2] as u8 != 0,
+                    timeout_ptr: args[3],
+                    is_release: name == "NtReleaseKeyedEvent",
+                })
+            }
             "NtOpenDirectoryObject"
             | "NtCreateMutant"
             | "NtReleaseMutant"
@@ -342,15 +407,75 @@ impl Nt {
             | "NtOpenThreadTokenEx" => {
                 SyscallEffect::Status(self.dummy_handle(memory, args[0].max(args[1]))?)
             }
-            "NtSetInformationProcess" | "NtFlushInstructionCache" | "NtTestAlert" => {
+            "NtSetInformationProcess" | "NtFlushInstructionCache" => {
                 SyscallEffect::Status(STATUS_SUCCESS)
             }
-            "NtGetContextThread" | "NtSetContextThread" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtTestAlert" => SyscallEffect::ThreadOp(super::wine::ThreadOp::TestAlert),
+            "NtAlertThread" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::AlertThread { handle: args[0] })
+            }
+            "NtQueueApcThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::QueueApc {
+                handle: args[0],
+                routine: args[1],
+                arg1: args[2],
+                arg2: args[3],
+                arg3: args[4],
+            }),
+            "NtWaitForAlertByThreadId" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::WaitAlertById {
+                    address: args[0],
+                    timeout_ptr: args[1],
+                })
+            }
+            "NtAlertThreadByThreadId" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::AlertById {
+                    tid: args[0] as u32,
+                })
+            }
+            "NtAlertMultipleThreadByThreadId" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::AlertMultipleById {
+                    tids_ptr: args[0],
+                    count: args[1] as u32,
+                })
+            }
+            "NtGetContextThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::GetContext {
+                handle: args[0],
+                ctx_ptr: args[1],
+            }),
+            "NtSetContextThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::SetContext {
+                handle: args[0],
+                ctx_ptr: args[1],
+            }),
             "NtInitializeNlsFiles" => SyscallEffect::Status(self.init_nls(memory, &args)?),
             "NtGetNlsSectionPtr" => SyscallEffect::Status(self.nls_section(memory, &args)?),
             "NtFsControlFile" => SyscallEffect::Status(STATUS_NOT_IMPLEMENTED),
-            "NtCreateThreadEx" => SyscallEffect::Status(STATUS_NOT_IMPLEMENTED),
-            "NtGetNextThread" => SyscallEffect::Status(STATUS_NO_MORE_ENTRIES),
+            "NtCreateThreadEx" => {
+                let mut full = [0u64; 11];
+                full[..8].copy_from_slice(&args);
+                for (i, slot) in full.iter_mut().enumerate().skip(8) {
+                    *slot = state.regs[RSP]
+                        .checked_add(0x28 + (i as u64 - 4) * 8)
+                        .and_then(|addr| read_u64(memory, addr).ok())
+                        .unwrap_or(0);
+                }
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::CreateThreadEx { args: full })
+            }
+            "NtOpenThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::OpenThread {
+                handle_out: args[0],
+                client_id_ptr: args[3],
+            }),
+            "NtSuspendThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::SuspendThread {
+                handle: args[0],
+                prev_count_ptr: args[1],
+            }),
+            "NtResumeThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::ResumeThread {
+                handle: args[0],
+                prev_count_ptr: args[1],
+            }),
+            "NtGetNextThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::GetNextThread {
+                prev: args[1],
+                out_handle: args[5],
+            }),
             _ => {
                 self.missing.push(name.to_string());
                 SyscallEffect::Status(STATUS_NOT_IMPLEMENTED)
@@ -1625,7 +1750,7 @@ fn system_time(memory: &mut GuestAddressSpace, args: u64) -> Result<u32, String>
     Ok(STATUS_SUCCESS)
 }
 
-fn windows_time() -> u64 {
+pub(super) fn windows_time() -> u64 {
     let unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64 / 100)

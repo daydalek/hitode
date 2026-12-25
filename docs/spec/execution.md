@@ -450,6 +450,11 @@ An unmapped C: read request MAY fall back to the executable's directory as a rea
 
 The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. Declined instructions fall back individually without disabling compiled execution.
 
+### EXEC-AMD64-73 Wine64 cooperative guest threads and sleep
+
+**Rule**: Wine64 MUST create, suspend, resume, query, and exit guest threads independently. Threads MUST schedule cooperatively with true sleep, keyed events, and alert-by-id waits. Waiting on a thread handle MUST wake upon exit.
+**Verification**: Test — `adv-runtime --lib -- win64::wine::threads::tests`
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

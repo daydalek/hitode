@@ -5,6 +5,9 @@
 //! from guest `win32u` use those same fronts.
 
 mod clock;
+mod threads;
+
+pub(in crate::win64) use threads::{ThreadOp, parse_nt_timeout};
 
 use super::win32k64::WIN32K;
 use super::wine_fronts::{FRONT_CALLS, FrontCall, Fronts};
@@ -159,10 +162,9 @@ pub fn run_wine(
     let ldr = session.export(ntdll_base, &ntdll_image, "LdrInitializeThunk")?;
     let rtl = session.export(ntdll_base, &ntdll_image, "RtlUserThreadStart")?;
     let entry = exe_base + u64::from(exe_image.headers().entry_rva);
-    let exit = session.start_thread(ldr, rtl, entry, client.as_mut())?;
+    let exit = session.start_thread(ldr, rtl, entry, client)?;
     let missing = session.nt.missing.clone();
     let presented = session.fronts.as_ref().map(Fronts::presented).unwrap_or(0);
-    drop(client);
     drop(server);
     Ok(WineOutcome {
         exit,
@@ -205,6 +207,12 @@ enum Thunk {
     UnixCall,
     Front(FrontCall),
     ReturnZero,
+}
+
+enum DispatchStep {
+    Continue,
+    Yield,
+    Exit(u32),
 }
 
 struct Thunks {
@@ -462,9 +470,10 @@ impl Session {
         ldr: u64,
         rtl: u64,
         entry: u64,
-        client: Option<&mut Client>,
+        client: Option<Client>,
     ) -> io::Result<u32> {
         let stack_base = STACK_TOP;
+        let stack_limit = stack_base - 0x20_0000;
         let context = stack_base - 0x600;
         // Wine starts RtlUserThreadStart at StackBase-0x28, so RSP is 8 mod 16.
         let rsp = stack_base - 0x28;
@@ -499,14 +508,77 @@ impl Session {
         state.regs[R9] = 0;
         state.gs_base = self.teb;
         write_u64(&mut self.memory, state.regs[RSP], 0)?;
-        self.run_until_exit(&mut state, client)
+        let pid = client.as_ref().map_or(1, |c| c.pid);
+        let mut threads = threads::ThreadTable::new(
+            state,
+            self.teb,
+            stack_base,
+            stack_limit,
+            entry,
+            client,
+            pid,
+            self.peb,
+            self.teb.saturating_sub(0x10_0000),
+            ldr,
+            rtl,
+        );
+        self.run_threads(&mut threads)
     }
 
-    fn run_until_exit(
-        &mut self,
-        state: &mut ScalarState,
-        mut client: Option<&mut Client>,
-    ) -> io::Result<u32> {
+    #[cfg(test)]
+    pub(super) fn for_unit_test(
+        memory: GuestAddressSpace,
+        nt: Nt,
+        thunk_base: u64,
+        peb: u64,
+        teb: u64,
+    ) -> Self {
+        Self {
+            memory,
+            thunks: Thunks::new(thunk_base),
+            modules: HashMap::new(),
+            windows: PathBuf::new(),
+            unix: PathBuf::new(),
+            nt,
+            fronts: None,
+            front_thunks: HashMap::new(),
+            syscall_thunk: 0,
+            unix_thunk: 0,
+            peb,
+            teb,
+            started: Instant::now(),
+            limit: Duration::from_secs(10),
+            retired: 0,
+            front_scan_at: u64::MAX,
+            elf_next: 0x0000_7f00_0000_0000,
+            host_sysv: HashMap::new(),
+            exe_name: "test.exe".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_unit_test(&mut self, entry: u64, stack_base: u64) -> io::Result<u32> {
+        let mut state = ScalarState::new(entry);
+        state.regs[RSP] = stack_base - 0x28;
+        state.gs_base = self.teb;
+        write_u64(&mut self.memory, state.regs[RSP], 0)?;
+        let mut threads = threads::ThreadTable::new(
+            state,
+            self.teb,
+            stack_base,
+            stack_base - 0x2_0000,
+            entry,
+            None,
+            1,
+            self.peb,
+            self.teb.saturating_sub(0x10_0000),
+            0,
+            0,
+        );
+        self.run_threads(&mut threads)
+    }
+
+    fn run_threads(&mut self, threads: &mut threads::ThreadTable) -> io::Result<u32> {
         let mut shared_clock = clock::SharedClock::default();
         loop {
             let elapsed = self.started.elapsed();
@@ -520,78 +592,200 @@ impl Session {
                 ));
             }
             shared_clock.refresh(&mut self.memory, elapsed)?;
-            self.patch_loaded_fronts().map_err(|error| {
-                io::Error::other(format!(
-                    "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
-                    state.rip, state.regs[RSP], self.retired, self.nt.missing
-                ))
-            })?;
-            if let Some(thunk) = self.thunks.lookup(state.rip) {
-                if let Some(code) =
-                    self.dispatch(thunk, state, client.as_deref_mut())
-                        .map_err(|error| {
-                            io::Error::other(format!(
-                                "{error} at {:#x}; retired {}; missing {:?}",
-                                state.rip, self.retired, self.nt.missing
-                            ))
-                        })?
-                {
-                    return Ok(code);
+            let now = Instant::now();
+            threads.wake_expired(now);
+            self.poll_waiting_threads(threads)?;
+
+            let next = if threads.current().is_runnable() {
+                Some(threads.current)
+            } else {
+                threads.pick_next_runnable()
+            };
+            let Some(active_idx) = next else {
+                if threads.live_count() == 0 {
+                    return Ok(threads.current().exit_code.unwrap_or(0));
+                }
+                let remaining_limit = self.limit.saturating_sub(elapsed);
+                let sleep_for = threads
+                    .nearest_deadline()
+                    .map_or(Duration::from_millis(1), |d| {
+                        d.saturating_duration_since(now)
+                            .min(Duration::from_millis(1))
+                    })
+                    .min(remaining_limit);
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
                 }
                 continue;
-            }
-            if is_syscall(&self.memory, state.rip) {
-                // Wine x64 stubs use the SYSCALL instruction. The dispatcher
-                // returns like the stub: NtContinue keeps the restored RIP,
-                // other calls pop the stub return address.
-                if let Some(code) = self
-                    .dispatch_syscall(state, client.as_deref_mut())
-                    .map_err(|error| {
+            };
+            threads.current = active_idx;
+            let mut quantum = 0u64;
+            let mut yield_turn = false;
+            while quantum < threads::QUANTUM_INSTRUCTIONS && !yield_turn {
+                let elapsed = self.started.elapsed();
+                if elapsed >= self.limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "AMD64 Wine guest reached the time limit; missing {:?}",
+                            self.nt.missing
+                        ),
+                    ));
+                }
+                shared_clock.refresh(&mut self.memory, elapsed)?;
+                self.patch_loaded_fronts().map_err(|error| {
+                    let cur = threads.current();
+                    io::Error::other(format!(
+                        "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
+                        cur.state.rip, cur.state.regs[RSP], self.retired, self.nt.missing
+                    ))
+                })?;
+                if !threads.current().is_runnable() {
+                    break;
+                }
+                let rip = threads.current().state.rip;
+                if let Some(thunk) = self.thunks.lookup(rip) {
+                    match self.dispatch(thunk, threads).map_err(|error| {
+                        io::Error::other(format!(
+                            "{error} at {:#x}; retired {}; missing {:?}",
+                            rip, self.retired, self.nt.missing
+                        ))
+                    })? {
+                        DispatchStep::Continue => {}
+                        DispatchStep::Yield => yield_turn = true,
+                        DispatchStep::Exit(code) => return Ok(code),
+                    }
+                    quantum += 1;
+                    continue;
+                }
+                if is_syscall(&self.memory, rip) {
+                    // Wine x64 stubs use the SYSCALL instruction. The dispatcher
+                    // returns like the stub: NtContinue keeps the restored RIP,
+                    // other calls pop or advance past the instruction.
+                    match self.dispatch_syscall(threads).map_err(|error| {
+                        let cur = threads.current();
                         io::Error::other(format!(
                             "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
-                            state.rip, state.regs[RSP], self.retired, self.nt.missing
+                            rip, cur.state.regs[RSP], self.retired, self.nt.missing
                         ))
-                    })?
-                {
-                    return Ok(code);
-                }
-                self.patch_loaded_fronts()?;
-                self.retired += 1;
-                continue;
-            }
-            match state.step(&mut self.memory) {
-                Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
+                    })? {
+                        DispatchStep::Continue => {}
+                        DispatchStep::Yield => yield_turn = true,
+                        DispatchStep::Exit(code) => return Ok(code),
+                    }
+                    self.patch_loaded_fronts()?;
                     self.retired += 1;
+                    quantum += 1;
+                    continue;
                 }
-                Err(error) => {
-                    return Err(io::Error::other(format!(
-                        "AMD64 Wine guest stopped: {error:?} at {:#x}; retired {}; missing {:?}",
-                        state.rip, self.retired, self.nt.missing
-                    )));
+                let step = threads.current_mut().state.step(&mut self.memory);
+                match step {
+                    Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
+                        self.retired += 1;
+                        quantum += 1;
+                    }
+                    Err(error) => {
+                        let cur = threads.current();
+                        return Err(io::Error::other(format!(
+                            "AMD64 Wine guest stopped: {error:?} at {:#x}; retired {}; missing {:?}",
+                            cur.state.rip, self.retired, self.nt.missing
+                        )));
+                    }
                 }
+            }
+            if threads.pick_next_runnable().is_none() {
+                threads.current = active_idx;
             }
         }
+    }
+
+    fn poll_waiting_threads(&mut self, threads: &mut threads::ThreadTable) -> io::Result<()> {
+        for idx in 0..threads.slots.len() {
+            if threads.slots[idx].suspend_count != 0 {
+                continue;
+            }
+            let wait = match &threads.slots[idx].status {
+                threads::ThreadStatus::Waiting(w) => w.clone(),
+                _ => continue,
+            };
+            if let Some(status) = self.evaluate_wait(threads, idx, &wait)? {
+                threads.slots[idx].state.regs[0] = u64::from(status);
+                threads.slots[idx].status = threads::ThreadStatus::Ready;
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate_wait(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        waiter_idx: usize,
+        wait: &threads::PendingWait,
+    ) -> io::Result<Option<u32>> {
+        if wait.handles.is_empty() {
+            return Ok(Some(threads::STATUS_INVALID_PARAMETER));
+        }
+        let mut all_ready = true;
+        let mut first_ready = None;
+        for (i, &h) in wait.handles.iter().enumerate() {
+            let signaled = if let Some(sig) = threads.is_signaled_handle(h) {
+                Ok(sig)
+            } else if self.nt.has_sync_object(h) {
+                let mut client = threads.slots[waiter_idx].client.take();
+                let res = self.nt.poll_sync_handle(&self.memory, h, client.as_mut());
+                threads.slots[waiter_idx].client = client;
+                match res {
+                    Ok(Some(0)) => Ok(true),
+                    Ok(Some(0x102)) => Ok(false),
+                    Ok(Some(other)) => Err(other),
+                    Ok(None) => Ok(true),
+                    Err(e) => return Err(io::Error::other(e)),
+                }
+            } else {
+                // Unknown / legacy dummy handle: treat as signaled to avoid
+                // regressing pre-Milestone-2 callers until Event objects land.
+                Ok(true)
+            };
+            match signaled {
+                Ok(true) => {
+                    if first_ready.is_none() {
+                        first_ready = Some(i as u32);
+                    }
+                    if !wait.wait_all {
+                        return Ok(Some(i as u32));
+                    }
+                }
+                Ok(false) => all_ready = false,
+                Err(code) => return Ok(Some(code)),
+            }
+        }
+        if wait.wait_all && all_ready && first_ready.is_some() {
+            return Ok(Some(0));
+        }
+        Ok(None)
     }
 
     fn dispatch(
         &mut self,
         thunk: Thunk,
-        state: &mut ScalarState,
-        client: Option<&mut Client>,
-    ) -> io::Result<Option<u32>> {
+        threads: &mut threads::ThreadTable,
+    ) -> io::Result<DispatchStep> {
         match thunk {
             Thunk::Syscall => {
-                return self.dispatch_syscall(state, client);
+                return self.dispatch_syscall(threads);
             }
             Thunk::UnixCall => {
+                let mut client = threads.current_mut().client.take();
+                let state = &threads.current().state;
                 let status = self
                     .nt
-                    .unix_call(&mut self.memory, state, client)
+                    .unix_call(&mut self.memory, state, client.as_mut())
                     .map_err(io::Error::other)?;
-                state.regs[0] = u64::from(status);
+                threads.current_mut().client = client;
+                threads.current_mut().state.regs[0] = u64::from(status);
             }
             Thunk::Front(call) => {
-                let args = win64_args(&self.memory, state);
+                let args = win64_args(&self.memory, &threads.current().state);
                 let fronts = self
                     .fronts
                     .as_mut()
@@ -601,12 +795,154 @@ impl Session {
                     Err(error) if guest_memory_fault(&error) => 0,
                     Err(error) => return Err(io::Error::other(error)),
                 };
-                state.regs[0] = value;
+                threads.current_mut().state.regs[0] = value;
             }
-            Thunk::ReturnZero => state.regs[0] = 0,
+            Thunk::ReturnZero => threads.current_mut().state.regs[0] = 0,
         }
-        ret_from_thunk(&self.memory, state);
-        Ok(None)
+        ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+        Ok(DispatchStep::Continue)
+    }
+
+    fn dispatch_thread_op(
+        &mut self,
+        op: threads::ThreadOp,
+        threads: &mut threads::ThreadTable,
+    ) -> io::Result<DispatchStep> {
+        let mut advance = true;
+        let status: u32 = match op {
+            ThreadOp::CreateThreadEx { args } => threads.create_worker(&mut self.memory, &args)?,
+            ThreadOp::OpenThread {
+                handle_out,
+                client_id_ptr,
+            } => threads.open_thread(&mut self.memory, handle_out, client_id_ptr)?,
+            ThreadOp::SuspendThread {
+                handle,
+                prev_count_ptr,
+            } => threads.suspend(&mut self.memory, handle, prev_count_ptr)?,
+            ThreadOp::ResumeThread {
+                handle,
+                prev_count_ptr,
+            } => threads.resume(&mut self.memory, handle, prev_count_ptr)?,
+            ThreadOp::TerminateThread { handle, exit_code } => {
+                match threads.terminate_thread(handle, exit_code)? {
+                    Ok(Some(code)) => return Ok(DispatchStep::Exit(code)),
+                    Ok(None) => {
+                        if !threads.current().is_alive() {
+                            return Ok(DispatchStep::Yield);
+                        }
+                        threads::STATUS_SUCCESS
+                    }
+                    Err(code) => code,
+                }
+            }
+            ThreadOp::TerminateProcess { handle, exit_code } => {
+                if let Some(code) = threads.terminate_process(handle, exit_code) {
+                    return Ok(DispatchStep::Exit(code));
+                }
+                threads::STATUS_SUCCESS
+            }
+            ThreadOp::GetContext { handle, ctx_ptr } => {
+                threads.get_context(&mut self.memory, handle, ctx_ptr)?
+            }
+            ThreadOp::SetContext { handle, ctx_ptr } => {
+                threads.set_context(&self.memory, handle, ctx_ptr)?
+            }
+            ThreadOp::QueryInfo {
+                handle,
+                class,
+                info_ptr,
+                len,
+                ret_len_ptr,
+            } => threads.query_info(&mut self.memory, handle, class, info_ptr, len, ret_len_ptr)?,
+            ThreadOp::SetInfo { .. } => threads::STATUS_SUCCESS,
+            ThreadOp::GetNextThread { prev, out_handle } => {
+                threads.get_next_thread(&mut self.memory, prev, out_handle)?
+            }
+            ThreadOp::AlertThread { handle } => threads.alert_thread(handle),
+            ThreadOp::TestAlert => threads.test_alert(),
+            ThreadOp::QueueApc {
+                handle,
+                routine,
+                arg1,
+                arg2,
+                arg3,
+            } => threads.queue_apc(
+                handle,
+                threads::QueuedApc {
+                    routine,
+                    arg1,
+                    arg2,
+                    arg3,
+                },
+            ),
+            ThreadOp::WaitKeyed {
+                handle,
+                key,
+                alertable,
+                timeout_ptr,
+                is_release,
+            } => {
+                let deadline =
+                    match threads::parse_nt_timeout(&self.memory, timeout_ptr, Instant::now(), 0) {
+                        Ok(d) => d,
+                        Err(code) => {
+                            threads.current_mut().state.regs[0] = u64::from(code);
+                            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                            return Ok(DispatchStep::Continue);
+                        }
+                    };
+                match threads.keyed_op(handle, key, alertable, deadline, is_release) {
+                    Some(code) => code,
+                    None => {
+                        advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                        return Ok(DispatchStep::Yield);
+                    }
+                }
+            }
+            ThreadOp::WaitAlertById {
+                address,
+                timeout_ptr,
+            } => {
+                let deadline =
+                    match threads::parse_nt_timeout(&self.memory, timeout_ptr, Instant::now(), 0) {
+                        Ok(d) => d,
+                        Err(code) => {
+                            threads.current_mut().state.regs[0] = u64::from(code);
+                            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                            return Ok(DispatchStep::Continue);
+                        }
+                    };
+                match threads.wait_alert_by_id(address, deadline) {
+                    Some(code) => code,
+                    None => {
+                        advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                        return Ok(DispatchStep::Yield);
+                    }
+                }
+            }
+            ThreadOp::AlertById { tid } => threads.alert_by_id(tid),
+            ThreadOp::AlertMultipleById { tids_ptr, count } => {
+                let mut res = threads::STATUS_SUCCESS;
+                for i in 0..count.min(64) {
+                    if let Ok(tid_val) = read_u64(&self.memory, tids_ptr + u64::from(i) * 8) {
+                        let s = threads.alert_by_id(tid_val as u32);
+                        if s != threads::STATUS_SUCCESS {
+                            res = s;
+                        }
+                    }
+                }
+                res
+            }
+            ThreadOp::DuplicateHandle { .. } => {
+                advance = true;
+                threads::STATUS_NOT_IMPLEMENTED
+            }
+        };
+        threads.current_mut().state.regs[0] = u64::from(status);
+        if advance {
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+        }
+        Ok(DispatchStep::Continue)
     }
 
     fn win32k(&mut self, state: &ScalarState) -> Result<u64, String> {
@@ -685,49 +1021,136 @@ impl Session {
         }
     }
 
-    fn dispatch_syscall(
-        &mut self,
-        state: &mut ScalarState,
-        client: Option<&mut Client>,
-    ) -> io::Result<Option<u32>> {
-        if state.regs[0] >= 0x1000 {
-            let status = self.win32k(state).map_err(|error| {
-                io::Error::other(format!("{error}; win32k rip={:#x}", state.rip))
+    fn dispatch_syscall(&mut self, threads: &mut threads::ThreadTable) -> io::Result<DispatchStep> {
+        let rax = threads.current().state.regs[0];
+        if rax >= 0x1000 {
+            let status = self.win32k(&threads.current().state).map_err(|error| {
+                io::Error::other(format!(
+                    "{error}; win32k rip={:#x}",
+                    threads.current().state.rip
+                ))
             })?;
-            state.regs[0] = status;
-            if is_syscall(&self.memory, state.rip) {
-                state.rip = state.rip.wrapping_add(2);
-                state.regs[RCX] = state.rip;
-            } else {
-                ret_from_thunk(&self.memory, state);
-            }
-            return Ok(None);
+            threads.current_mut().state.regs[0] = status;
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+            return Ok(DispatchStep::Continue);
         }
-        let effect = match self.nt.syscall(&mut self.memory, state, client) {
+        if let Some(&(name, _)) = super::syscalls64::SYSCALLS.get(rax as usize) {
+            if name == "NtClose" {
+                let handle = threads.current().state.regs[RCX];
+                if threads.close_handle(handle) {
+                    threads.current_mut().state.regs[0] = u64::from(threads::STATUS_SUCCESS);
+                    advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+            } else if matches!(name, "NtWaitForSingleObject" | "NtWaitForMultipleObjects") {
+                return self.dispatch_wait(name, threads);
+            }
+        }
+        let mut client = threads.current_mut().client.take();
+        let effect = {
+            let state = &mut threads.current_mut().state;
+            self.nt.syscall(&mut self.memory, state, client.as_mut())
+        };
+        threads.current_mut().client = client;
+        let effect = match effect {
             Err(error) if guest_memory_fault(&error) => SyscallEffect::Status(0xc000_0005),
             Err(error) => {
+                let cur = threads.current();
                 return Err(io::Error::other(format!(
                     "{error}; syscall rax={} rip={:#x}",
-                    state.regs[0], state.rip
+                    cur.state.regs[0], cur.state.rip
                 )));
             }
             Ok(effect) => effect,
         };
         match effect {
-            SyscallEffect::Continue => Ok(None),
-            SyscallEffect::Exit(code) => Ok(Some(code)),
+            SyscallEffect::Continue => Ok(DispatchStep::Continue),
+            SyscallEffect::Exit(code) => Ok(DispatchStep::Exit(code)),
+            SyscallEffect::Yield => {
+                threads.current_mut().state.regs[0] = u64::from(threads::STATUS_SUCCESS);
+                advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                Ok(DispatchStep::Yield)
+            }
+            SyscallEffect::Sleep { until, alertable } => {
+                advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                threads.current_mut().status = threads::ThreadStatus::Sleeping { until, alertable };
+                Ok(DispatchStep::Yield)
+            }
+            SyscallEffect::ThreadOp(op) => self.dispatch_thread_op(op, threads),
             SyscallEffect::Status(status) => {
-                state.regs[0] = u64::from(status);
-                // SYSCALL leaves the stub's RET; a patched CALL thunk needs a return.
-                if is_syscall(&self.memory, state.rip) {
-                    state.rip = state.rip.wrapping_add(2);
-                    state.regs[RCX] = state.rip;
-                } else {
-                    ret_from_thunk(&self.memory, state);
-                }
-                Ok(None)
+                threads.current_mut().state.regs[0] = u64::from(status);
+                advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                Ok(DispatchStep::Continue)
             }
         }
+    }
+
+    fn dispatch_wait(
+        &mut self,
+        name: &str,
+        threads: &mut threads::ThreadTable,
+    ) -> io::Result<DispatchStep> {
+        let args = win64_args(&self.memory, &threads.current().state);
+        let now_inst = Instant::now();
+        let now_ft = super::wine_nt::windows_time();
+        let (handles, wait_all, alertable, timeout_ptr) = if name == "NtWaitForSingleObject" {
+            (vec![args[0]], false, args[1] as u8 != 0, args[2])
+        } else {
+            let count = args[0] as usize;
+            if count == 0 || count > 64 || args[2] > 1 {
+                threads.current_mut().state.regs[0] = u64::from(threads::STATUS_INVALID_PARAMETER);
+                advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                return Ok(DispatchStep::Continue);
+            }
+            let mut list = Vec::with_capacity(count);
+            for i in 0..count {
+                match read_u64(&self.memory, args[1] + 8 * i as u64) {
+                    Ok(h) => list.push(h),
+                    Err(()) => {
+                        threads.current_mut().state.regs[0] =
+                            u64::from(threads::STATUS_ACCESS_VIOLATION);
+                        advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                        return Ok(DispatchStep::Continue);
+                    }
+                }
+            }
+            (list, args[2] == 0, args[3] as u8 != 0, args[4])
+        };
+        let deadline = match threads::parse_nt_timeout(&self.memory, timeout_ptr, now_inst, now_ft)
+        {
+            Ok(d) => d,
+            Err(code) => {
+                threads.current_mut().state.regs[0] = u64::from(code);
+                advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                return Ok(DispatchStep::Continue);
+            }
+        };
+        if alertable && (threads.current().alerted || !threads.current().apcs.is_empty()) {
+            threads.current_mut().alerted = false;
+            threads.current_mut().state.regs[0] = u64::from(threads::STATUS_ALERTED);
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+            return Ok(DispatchStep::Continue);
+        }
+        let pending = threads::PendingWait {
+            handles,
+            wait_all,
+            alertable,
+            deadline,
+        };
+        let cur = threads.current;
+        if let Some(status) = self.evaluate_wait(threads, cur, &pending)? {
+            threads.current_mut().state.regs[0] = u64::from(status);
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+            return Ok(DispatchStep::Continue);
+        }
+        if deadline.is_some_and(|d| now_inst >= d) {
+            threads.current_mut().state.regs[0] = u64::from(threads::STATUS_TIMEOUT);
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+            return Ok(DispatchStep::Continue);
+        }
+        advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+        threads.current_mut().status = threads::ThreadStatus::Waiting(pending);
+        Ok(DispatchStep::Yield)
     }
 
     fn patch_loaded_fronts(&mut self) -> io::Result<()> {
@@ -1036,6 +1459,15 @@ fn ret_from_thunk(memory: &GuestAddressSpace, state: &mut ScalarState) {
     let ret = read_u64(memory, state.regs[RSP]).unwrap_or(0);
     state.regs[RSP] = state.regs[RSP].wrapping_add(8);
     state.rip = ret;
+}
+
+fn advance_after_syscall(memory: &GuestAddressSpace, state: &mut ScalarState) {
+    if is_syscall(memory, state.rip) {
+        state.rip = state.rip.wrapping_add(2);
+        state.regs[RCX] = state.rip;
+    } else {
+        ret_from_thunk(memory, state);
+    }
 }
 
 fn win32k_call_no_param(
