@@ -671,7 +671,12 @@ fn propagate(func: &mut Func) -> bool {
                 *op = Op::Int(kind, b, a);
                 changed = true;
             }
-            if let Some(v) = identity(*op, &defs, &func.types) {
+            if let Some(v) = identity(
+                *op,
+                &defs,
+                &func.types,
+                func.guest_mode == adv_cpu_core::GuestMode::Amd64,
+            ) {
                 let v = resolve(v, &alias);
                 if r != v {
                     alias[r.0 as usize] = v;
@@ -832,7 +837,7 @@ fn significant(defs: &[Option<Op>], v: Value, depth: u8) -> u32 {
     }
 }
 
-fn identity(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<Value> {
+fn identity(op: Op, defs: &[Option<Op>], types: &[Type], amd64: bool) -> Option<Value> {
     // A mask or zero extension that keeps every bit its operand may set.
     let keeps = |a: Value, mask: u128| {
         let bits = significant(defs, a, 8);
@@ -877,6 +882,35 @@ fn identity(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<Value> {
         Op::IntUnary(IntUnary::ZeroExtend8, a) if keeps(a, 0xff) => Some(a),
         Op::IntUnary(IntUnary::ZeroExtend16, a) if keeps(a, 0xffff) => Some(a),
         Op::IntUnary(IntUnary::ZeroExtend32, a) if keeps(a, u128::from(u32::MAX)) => Some(a),
+        Op::IntUnary(IntUnary::ZeroExtend32, a)
+            if amd64
+                && types[a.0 as usize] == Type::I64
+                && matches!(
+                    defs[a.0 as usize],
+                    Some(Op::IntUnary(
+                        IntUnary::ZeroExtend32
+                            | IntUnary::Widen
+                            | IntUnary::ZeroExtend8
+                            | IntUnary::ZeroExtend16,
+                        _
+                    ))
+                ) =>
+        {
+            Some(a)
+        }
+        Op::IntUnary(IntUnary::Low32, a)
+            if amd64
+                && matches!(
+                    defs[a.0 as usize],
+                    Some(Op::IntUnary(IntUnary::ZeroExtend32, x))
+                        if types[x.0 as usize] == Type::I32
+                ) =>
+        {
+            match defs[a.0 as usize] {
+                Some(Op::IntUnary(IntUnary::ZeroExtend32, x)) => Some(x),
+                _ => None,
+            }
+        }
         Op::IntUnary(IntUnary::Low32, a)
             if matches!(
                 defs[a.0 as usize],

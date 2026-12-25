@@ -145,6 +145,17 @@ impl Amd64BlockCache {
         self.blocks.get(&id)
     }
 
+    pub fn find_unlinked_site(&self, block_id: u32, target_rip: u64) -> Option<usize> {
+        let block = self.blocks.get(&block_id)?;
+        block
+            .links
+            .iter()
+            .enumerate()
+            .find(|(i, s)| s.target_rip == target_rip && block.linked_targets[*i].is_none())
+            .map(|(i, _)| i)
+            .or_else(|| block.links.iter().position(|s| s.target_rip == target_rip))
+    }
+
     /// Insert a compiled block into `CodeCache`. Returns `(block_id, evicted)`
     /// where `evicted` is true if the cache had to clear due to pool exhaustion.
     pub fn insert(
@@ -244,7 +255,64 @@ impl Amd64BlockCache {
             self.code.sync();
         }
         rt.record_indirect(old.key.rip, new_exec);
+        self.remove_block(old_id);
         Ok((new_id, false))
+    }
+
+    fn remove_block(&mut self, id: u32) {
+        let Some(removed) = self.blocks.remove(&id) else {
+            return;
+        };
+        let lkey = (
+            removed.key.rip,
+            removed.key.address_space_id,
+            removed.key.config_flags,
+        );
+        if let Some(vec) = self.by_rip.get_mut(&lkey) {
+            vec.retain(|&b| b != id);
+            if vec.is_empty() {
+                self.by_rip.remove(&lkey);
+            }
+        }
+        for p in removed.pages {
+            if let Some(vec) = self.page_to_blocks.get_mut(&p) {
+                vec.retain(|&b| b != id);
+                if vec.is_empty() {
+                    self.page_to_blocks.remove(&p);
+                }
+            }
+        }
+        for target_id in removed.linked_targets.into_iter().flatten() {
+            if let Some(inc) = self.incoming_links.get_mut(&target_id) {
+                inc.retain(|link| link.from_block != id);
+                if inc.is_empty() {
+                    self.incoming_links.remove(&target_id);
+                }
+            }
+        }
+    }
+
+    /// Unpatch and drop every compiled block overlapping `[base, base + len)`.
+    pub fn invalidate_range(&mut self, base: u64, len: u64, rt: &mut Amd64Runtime) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        let start_page = base & !0xfffu64;
+        let end = base.saturating_add(len - 1);
+        let end_page = end & !0xfffu64;
+        let mut pages = Vec::new();
+        let mut cur = start_page;
+        loop {
+            pages.push(cur);
+            if cur == end_page {
+                break;
+            }
+            match cur.checked_add(4096) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        self.invalidate_pages(&pages, rt)
     }
 
     /// Patch a direct branch/jump/call site in `from_id` to target `to_id`.

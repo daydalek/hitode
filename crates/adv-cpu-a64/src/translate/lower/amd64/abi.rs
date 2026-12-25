@@ -150,6 +150,7 @@ pub struct Amd64Runtime {
     pub checked_writes: u64,
     pub executed_blocks: u64,
     pub block_link_hits: u64,
+    pub self_loop_iterations: u64,
     pub memory_slow_paths: u64,
 
     pub exit_trampoline: usize,
@@ -184,6 +185,7 @@ pub const RT_OFF_CHECKED_READS: u32 = offset_of!(Amd64Runtime, checked_reads) as
 pub const RT_OFF_CHECKED_WRITES: u32 = offset_of!(Amd64Runtime, checked_writes) as u32;
 pub const RT_OFF_EXECUTED_BLOCKS: u32 = offset_of!(Amd64Runtime, executed_blocks) as u32;
 pub const RT_OFF_BLOCK_LINK_HITS: u32 = offset_of!(Amd64Runtime, block_link_hits) as u32;
+pub const RT_OFF_SELF_LOOP_ITERS: u32 = offset_of!(Amd64Runtime, self_loop_iterations) as u32;
 pub const RT_OFF_EXIT_TRAMPOLINE: u32 = offset_of!(Amd64Runtime, exit_trampoline) as u32;
 pub const RT_OFF_MEM_READ_SLOW: u32 = offset_of!(Amd64Runtime, mem_read_slow) as u32;
 pub const RT_OFF_MEM_WRITE_SLOW: u32 = offset_of!(Amd64Runtime, mem_write_slow) as u32;
@@ -222,6 +224,7 @@ impl Amd64Runtime {
             checked_writes: 0,
             executed_blocks: 0,
             block_link_hits: 0,
+            self_loop_iterations: 0,
             memory_slow_paths: 0,
             exit_trampoline: 0,
             mem_read_slow: default_mem_read_slow,
@@ -253,6 +256,7 @@ impl Amd64Runtime {
         self.checked_writes = 0;
         self.executed_blocks = 0;
         self.block_link_hits = 0;
+        self.self_loop_iterations = 0;
         self.memory_slow_paths = 0;
     }
 

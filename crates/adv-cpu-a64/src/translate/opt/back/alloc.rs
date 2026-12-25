@@ -12,6 +12,7 @@ use super::{
     D, E, End, F, Func, Host, Op, RecordId, Reg, T, Type, VReg, Value, VecOp, W, X, int_immediate,
     loops,
 };
+use crate::translate::opt::ir::IntUnary;
 use std::collections::BTreeSet;
 
 pub(super) struct Allocation {
@@ -107,6 +108,19 @@ fn allocate_with(
                 if let Op::Constant(_, bits) = op {
                     constants[v.0 as usize] = Some(bits);
                 }
+                if is_amd64 {
+                    match op {
+                        Op::IntUnary(
+                            IntUnary::Low32 | IntUnary::ZeroExtend32 | IntUnary::Widen,
+                            a,
+                        )
+                        | Op::Int(_, a, _) => {
+                            hints[v.0 as usize].push(a);
+                            hints[a.0 as usize].push(v);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -188,11 +202,7 @@ fn allocate_with(
                 }
             }
         };
-        if is_amd64 {
-            for v in func.amd64_records[region.0 as usize].uses() {
-                read(v, position, false, false);
-            }
-        } else {
+        if !is_amd64 {
             for v in func.records[region.0 as usize].uses() {
                 read(v, position, false, false);
             }
@@ -259,6 +269,11 @@ fn allocate_with(
                 }
             }
             if let Op::Store { after, .. } = op {
+                if is_amd64 {
+                    for v in func.amd64_records[after.0 as usize].uses() {
+                        read(v, position + 1, false, false);
+                    }
+                }
                 region = *after;
             }
             // Definitions are added below, after collecting the block's uses.
@@ -349,13 +364,15 @@ fn allocate_with(
     order.sort_by_key(|&i| starts[i]);
     // Registers held until an end, and spill cells free from an end on.
     let mut active: Vec<(usize, Host, usize)> = Vec::new();
+    let mut aliased = vec![false; n];
+    let mut alias_root: Vec<usize> = (0..n).collect();
     let mut cells: Vec<(usize, u32)> = Vec::new();
     let mut locations = vec![Host::Constant(0); n];
     let mut flag_defs = Vec::new();
     let mut slots = 0;
     let mut spills = 0usize;
     let mut vector_spills = 0usize;
-    let mut spill = |i: usize, cells: &mut Vec<(usize, u32)>| {
+    let mut spill = |i: usize, val_end: usize, cells: &mut Vec<(usize, u32)>| {
         let cell = match cells.iter().position(|&(end, _)| end < starts[i]) {
             Some(k) => cells.swap_remove(k).1,
             None => {
@@ -363,13 +380,13 @@ fn allocate_with(
                 slots - 1
             }
         };
-        cells.push((ends[i], cell));
+        cells.push((val_end, cell));
         Host::Spill(cell, func.types[i])
     };
     for i in order {
         active.retain(|&(end, ..)| end >= starts[i]);
         if matches!(operations[i], Some(Op::Snapshot(_))) {
-            locations[i] = spill(i, &mut cells);
+            locations[i] = spill(i, ends[i], &mut cells);
             continue;
         }
         if matches!(operations[i], Some(Op::Flags { .. })) {
@@ -382,6 +399,35 @@ fn allocate_with(
         {
             locations[i] = Host::Constant(bits);
             continue;
+        }
+        if is_amd64 {
+            let alias_src = match operations[i] {
+                Some(Op::IntUnary(IntUnary::Low32, src)) if func.types[i] == Type::I32 => Some(src),
+                Some(Op::IntUnary(IntUnary::ZeroExtend32 | IntUnary::Widen, src))
+                    if func.types[src.0 as usize] == Type::I32
+                        && matches!(operations[src.0 as usize], Some(Op::Int(..))) =>
+                {
+                    Some(src)
+                }
+                _ => None,
+            };
+            if let Some(src) = alias_src
+                && let Host::Register(r) = locations[src.0 as usize]
+                && !reserved(r.number() as u8)
+                && let Some(pos) = active
+                    .iter()
+                    .position(|&(_, held, _)| held == Host::Register(r))
+                && alias_root[active[pos].2] == alias_root[src.0 as usize]
+            {
+                let holder = active[pos].2;
+                let new_end = active[pos].0.max(ends[i]);
+                active[pos].0 = new_end;
+                ends[holder] = ends[holder].max(new_end);
+                aliased[holder] = true;
+                alias_root[i] = alias_root[src.0 as usize];
+                locations[i] = Host::Register(r);
+                continue;
+            }
         }
         let vector = matches!(func.types[i], Type::F64 | Type::V128);
         let class = |loc: Host| matches!(loc, Host::Vector(_)) == vector;
@@ -428,20 +474,20 @@ fn allocate_with(
         let victim = active
             .iter()
             .enumerate()
-            .filter(|&(_, &(_, held, _))| class(held))
+            .filter(|&(_, &(_, held, h))| class(held) && !aliased[h])
             .min_by_key(|&(_, &(end, _, held))| (weight[held], std::cmp::Reverse(end)))
             .map(|(k, _)| k);
         match victim {
             Some(k) if (weight[active[k].2], ends[i]) < (weight[i], active[k].0) => {
                 let (_, loc, held) = active.swap_remove(k);
-                locations[held] = spill(held, &mut cells);
+                locations[held] = spill(held, ends[held], &mut cells);
                 spills += 1;
                 vector_spills += usize::from(vector);
                 locations[i] = loc;
                 active.push((ends[i], loc, i));
             }
             _ => {
-                locations[i] = spill(i, &mut cells);
+                locations[i] = spill(i, ends[i], &mut cells);
                 spills += 1;
                 vector_spills += usize::from(vector);
             }

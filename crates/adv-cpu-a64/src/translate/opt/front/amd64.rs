@@ -43,6 +43,25 @@ pub(crate) enum Amd64SsaExit {
     },
 }
 
+/// Reversible description of a self-loop `INC`/`DEC`/`ADD imm`/`SUB imm`
+/// whose flags can be reconstructed on exit from the post-op GPR value.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReversibleFlagOp {
+    pub dst_gpr: u8,
+    pub reconstruct_op: IntOp,
+    pub rhs: u64,
+    pub kind: FlagKind,
+    pub width: u8,
+}
+
+/// Cold flag reconstruction for self-loops whose loop body elides live `Op::Flags`
+/// chains (keeping only `ZF` for `Jcc(E|NE)`) and rebuilds full `RFLAGS` on exits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BackedgeFlagFixup {
+    pub cf_writer: Option<ReversibleFlagOp>,
+    pub last_writer: ReversibleFlagOp,
+}
+
 /// Optimized SSA representation of one validated AMD64 block or self-loop.
 #[derive(Clone, Debug)]
 pub(crate) struct Amd64SsaUnit {
@@ -60,6 +79,8 @@ pub(crate) struct Amd64SsaUnit {
     /// Exact state at `entry_rip` after completing one self-loop iteration
     /// (used when the backedge countdown check runs out of budget).
     pub backedge_record: Option<RecordId>,
+    /// Cold flag reconstruction for `BackedgeBudget` when loop body avoids keeping `old` live.
+    pub backedge_flag_fixup: Option<BackedgeFlagFixup>,
     /// True when a self-loop carries `RFLAGS` as an `I64` param in `Block(1)`
     /// for precise fault recovery on iteration 2+.
     pub loop_rflags_param: Option<usize>,
@@ -460,6 +481,7 @@ struct Lowerer<'a> {
     entry_flags: Value,
     loop_rflags: Option<Value>,
     flags_written_in_block: bool,
+    elide_flags: bool,
     gs_base: Option<Value>,
     kept_gpr: u16,
     kept_xmm: u16,
@@ -636,6 +658,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn set_flags(&mut self, kind: FlagKind, width: u8, a: Value, b: Value) {
+        if self.elide_flags {
+            return;
+        }
         let prior = Some(
             if matches!(
                 kind,
@@ -1655,6 +1680,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             }),
         );
 
+        let fixup = detect_backedge_flag_fixup(block, &usage);
         let mut low = Lowerer {
             block,
             func,
@@ -1665,6 +1691,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             entry_flags,
             loop_rflags,
             flags_written_in_block: false,
+            elide_flags: fixup.is_some(),
             gs_base,
             kept_gpr,
             kept_xmm,
@@ -1680,10 +1707,34 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
         else {
             unreachable!("self-loop terminator must be Branch");
         };
-        let cond = low.push(Op::Test {
-            flags: low.cur_flags,
-            cond: cond_to_cc(cc),
-        });
+        let cond = if let Some(fx) = fixup {
+            let w = if fx.last_writer.width == 8 {
+                OperandWidth::Bits64
+            } else {
+                OperandWidth::Bits32
+            };
+            let last_res = low.read_reg(Amd64Reg {
+                index: fx.last_writer.dst_gpr,
+                width: w,
+                high_byte: false,
+            });
+            let branch_flags = low.push(Op::Flags {
+                kind: FlagKind::Logic,
+                width: fx.last_writer.width,
+                a: last_res,
+                b: last_res,
+                prior: Some(entry_flags),
+            });
+            low.push(Op::Test {
+                flags: branch_flags,
+                cond: cond_to_cc(cc),
+            })
+        } else {
+            low.push(Op::Test {
+                flags: low.cur_flags,
+                cond: cond_to_cc(cc),
+            })
+        };
         let next_rflags = need_loop_rflags.then(|| {
             let f = low.cur_flags;
             low.push(Op::Bits {
@@ -1704,9 +1755,24 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             back_args.push(rf);
         }
 
+        // With `fixup`, `backedge_record` keeps `entry_flags` live for ColdStub reconstruction.
         backedge_record = Some(low.snapshot_record(block.entry_rip, 0, 0));
-        let fall_rec = low.snapshot_record(fallthrough, n, 0);
         let b_fall = low.func.block(None);
+        let fall_rec = if let Some(fx) = fixup {
+            low.cur_block = b_fall;
+            low.elide_flags = false;
+            let prior = if let Some(cfw) = fx.cf_writer {
+                emit_reconstructed_flags(&mut low, cfw, entry_flags)
+            } else {
+                entry_flags
+            };
+            let exit_flags = emit_reconstructed_flags(&mut low, fx.last_writer, prior);
+            low.cur_flags = exit_flags;
+            low.flags_written_in_block = true;
+            low.snapshot_record(fallthrough, n, 0)
+        } else {
+            low.snapshot_record(fallthrough, n, 0)
+        };
         low.func.end(b_fall, End::Exit(fall_rec));
         exits.insert(
             b_fall,
@@ -1733,7 +1799,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             },
         );
         func = low.func;
-        low.store_inst_indices
+        (low.store_inst_indices, fixup)
     } else {
         let mut low = Lowerer {
             block,
@@ -1745,6 +1811,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             entry_flags,
             loop_rflags: None,
             flags_written_in_block: false,
+            elide_flags: false,
             gs_base,
             kept_gpr,
             kept_xmm,
@@ -1859,8 +1926,9 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             _ => return None,
         }
         func = low.func;
-        low.store_inst_indices
+        (low.store_inst_indices, None)
     };
+    let (store_inst_indices, backedge_flag_fixup) = store_inst_indices;
 
     func.amd64_backedge_record = backedge_record;
     verify::verify(&func).expect("AMD64 SSA pre-opt verify");
@@ -1880,8 +1948,177 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
         prefix_counts: block.prefix_counts.clone(),
         exits,
         backedge_record,
+        backedge_flag_fixup,
         loop_rflags_param,
         store_inst_indices,
+    })
+}
+
+fn reversible_flag_op(op: Amd64Op) -> Option<ReversibleFlagOp> {
+    match op {
+        Amd64Op::IncR(dst) if matches!(dst.width, OperandWidth::Bits32 | OperandWidth::Bits64) => {
+            Some(ReversibleFlagOp {
+                dst_gpr: dst.index,
+                reconstruct_op: IntOp::Sub,
+                rhs: 1,
+                kind: FlagKind::Increment,
+                width: width_bytes(dst.width),
+            })
+        }
+        Amd64Op::DecR(dst) if matches!(dst.width, OperandWidth::Bits32 | OperandWidth::Bits64) => {
+            Some(ReversibleFlagOp {
+                dst_gpr: dst.index,
+                reconstruct_op: IntOp::Add,
+                rhs: 1,
+                kind: FlagKind::Decrement,
+                width: width_bytes(dst.width),
+            })
+        }
+        Amd64Op::AluRImm {
+            op: kind_op @ (Amd64Alu::Add | Amd64Alu::Sub),
+            dst,
+            imm,
+        } if matches!(dst.width, OperandWidth::Bits32 | OperandWidth::Bits64) => {
+            let rhs = if dst.width == OperandWidth::Bits64 {
+                imm
+            } else {
+                u64::from(imm as u32)
+            };
+            let (kind, reconstruct_op) = if kind_op == Amd64Alu::Add {
+                (FlagKind::Add, IntOp::Sub)
+            } else {
+                (FlagKind::Sub, IntOp::Add)
+            };
+            Some(ReversibleFlagOp {
+                dst_gpr: dst.index,
+                reconstruct_op,
+                rhs,
+                kind,
+                width: width_bytes(dst.width),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn detect_backedge_flag_fixup(block: &Amd64Block, usage: &RegUsage) -> Option<BackedgeFlagFixup> {
+    use crate::translate::front::amd64::block::{FLAG_CF, FLAG_ZF};
+    if !block.is_self_loop || usage.has_faulting_op || block.insts.len() < 2 {
+        return None;
+    }
+    let Amd64Terminator::Branch {
+        cc: Amd64Cond::E | Amd64Cond::NE,
+        ..
+    } = block.terminator
+    else {
+        return None;
+    };
+    let last_idx = block.insts.len() - 1;
+    if block.insts[..last_idx]
+        .iter()
+        .any(|i| i.reads_flags != 0 || i.can_fault)
+    {
+        return None;
+    }
+    let mut written_after = 0u16;
+    let mut last_writer = None;
+    let mut cf_writer = None;
+    for inst in block.insts[..last_idx].iter().rev() {
+        if last_writer.is_none() && inst.writes_flags != 0 {
+            if inst.writes_flags & FLAG_ZF == 0 {
+                return None;
+            }
+            let rev = reversible_flag_op(inst.op)?;
+            if (written_after >> rev.dst_gpr) & 1 != 0 {
+                return None;
+            }
+            last_writer = Some(rev);
+            if inst.writes_flags & FLAG_CF != 0 {
+                return Some(BackedgeFlagFixup {
+                    cf_writer: None,
+                    last_writer: rev,
+                });
+            }
+        } else if last_writer.is_some() && cf_writer.is_none() && inst.writes_flags & FLAG_CF != 0 {
+            let rev = reversible_flag_op(inst.op)?;
+            if (written_after >> rev.dst_gpr) & 1 != 0 {
+                return None;
+            }
+            cf_writer = Some(rev);
+            break;
+        }
+        // Track any GPR writes encountered after the candidate flag writers.
+        let mut step_usage = RegUsage::default();
+        match inst.op {
+            Amd64Op::MovRR { dst, .. }
+            | Amd64Op::MovRImm { dst, .. }
+            | Amd64Op::MovRM { dst, .. }
+            | Amd64Op::Movzx { dst, .. }
+            | Amd64Op::Movsx { dst, .. }
+            | Amd64Op::Lea { dst, .. }
+            | Amd64Op::CmovRR { dst, .. }
+            | Amd64Op::CmovRM { dst, .. }
+            | Amd64Op::SetccR { dst, .. }
+            | Amd64Op::AluRR { dst, .. }
+            | Amd64Op::AluRImm { dst, .. }
+            | Amd64Op::AluRM { dst, .. }
+            | Amd64Op::IncR(dst)
+            | Amd64Op::DecR(dst)
+            | Amd64Op::NegR(dst)
+            | Amd64Op::NotR(dst)
+            | Amd64Op::Imul2 { dst, .. }
+            | Amd64Op::Imul2M { dst, .. }
+            | Amd64Op::Imul3 { dst, .. }
+            | Amd64Op::Imul3M { dst, .. }
+            | Amd64Op::ShiftImm { dst, .. }
+            | Amd64Op::ShiftCl { dst, .. }
+            | Amd64Op::Bswap(dst) => step_usage.w_gpr(dst.index),
+            Amd64Op::XchgRR { dst, src } => {
+                step_usage.w_gpr(dst.index);
+                step_usage.w_gpr(src.index);
+            }
+            Amd64Op::SignExtendAcc(kind) => match kind {
+                Amd64SignExtend::Cbw | Amd64SignExtend::Cwde | Amd64SignExtend::Cdqe => {
+                    step_usage.w_gpr(0);
+                }
+                Amd64SignExtend::Cwd | Amd64SignExtend::Cdq | Amd64SignExtend::Cqo => {
+                    step_usage.w_gpr(2);
+                }
+            },
+            _ => {}
+        }
+        written_after |= step_usage.write_gpr;
+    }
+    Some(BackedgeFlagFixup {
+        cf_writer,
+        last_writer: last_writer?,
+    })
+}
+
+fn emit_reconstructed_flags(low: &mut Lowerer<'_>, op: ReversibleFlagOp, prior: Value) -> Value {
+    let w = if op.width == 8 {
+        OperandWidth::Bits64
+    } else {
+        OperandWidth::Bits32
+    };
+    let post = low.read_reg(Amd64Reg {
+        index: op.dst_gpr,
+        width: w,
+        high_byte: false,
+    });
+    let rhs = low.const_int(w, op.rhs);
+    let old = low.push(Op::Int(op.reconstruct_op, post, rhs));
+    let b = if matches!(op.kind, FlagKind::Increment | FlagKind::Decrement) {
+        old
+    } else {
+        rhs
+    };
+    low.push(Op::Flags {
+        kind: op.kind,
+        width: op.width,
+        a: old,
+        b,
+        prior: Some(prior),
     })
 }
 

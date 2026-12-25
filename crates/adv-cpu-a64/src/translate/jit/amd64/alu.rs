@@ -10,9 +10,9 @@ use super::abi::{
     ADDR_REG, Amd64Exit, COUNTDOWN_REG, INDIRECT_MASK, RFLAGS_REG, RT_OFF_BLOCK_LINK_HITS,
     RT_OFF_CHECKED_READS, RT_OFF_CHECKED_WRITES, RT_OFF_CPUID_HELPER, RT_OFF_DIV_HELPER,
     RT_OFF_EXECUTED_BLOCKS, RT_OFF_INDIRECT_TABLE, RT_OFF_PREV_RSP, RT_OFF_PURE_NATIVE,
-    RT_OFF_RDTSC_HELPER, RT_OFF_ROOT_RSP, RT_OFF_STACK_COMMITTED_LOW, RT_REG, SCRATCH, SP, VAL_REG,
-    emit_add_u32, emit_jump_exit, emit_jump_exit_dyn_rip, emit_ldr_x, emit_mov_imm64,
-    emit_save_and_call_helper, emit_str_x, gpr_reg,
+    RT_OFF_RDTSC_HELPER, RT_OFF_ROOT_RSP, RT_OFF_SELF_LOOP_ITERS, RT_OFF_STACK_COMMITTED_LOW,
+    RT_REG, SCRATCH, SP, VAL_REG, emit_add_u32, emit_jump_exit, emit_jump_exit_dyn_rip, emit_ldr_x,
+    emit_mov_imm64, emit_save_and_call_helper, emit_str_x, gpr_reg,
 };
 use super::mem::{emit_addr, emit_tlb_read, emit_tlb_write_smc};
 use super::simd;
@@ -337,6 +337,17 @@ impl BlockCompiler<'_> {
             let skip = self.a.label();
             self.a.cbz(Size::X, false, Reg::new(5), skip);
             emit_add_counter_scaled(&mut self.a, RT_OFF_EXECUTED_BLOCKS, Reg::new(5), 1);
+            let no_back = self.a.label();
+            self.a.emit(encode::subs_imm(
+                Size::X,
+                Reg::new(1),
+                Reg::new(5),
+                1,
+                false,
+            ));
+            self.a.b_cond(Cond::Eq, no_back);
+            emit_add_counter_scaled(&mut self.a, RT_OFF_SELF_LOOP_ITERS, Reg::new(1), 1);
+            self.a.bind(no_back);
             if total.native > 0 {
                 emit_add_counter_scaled(
                     &mut self.a,
@@ -392,15 +403,39 @@ impl BlockCompiler<'_> {
                     if self.loop_counter_active {
                         self.a
                             .emit(encode::add_imm(Size::X, Reg::new(5), Reg::new(5), 1, false));
+                        let head = self.loop_head.unwrap();
+                        if self.can_branch_from_nzcv(cc) {
+                            let cond = self.cond_from_nzcv(cc);
+                            self.a.b_cond(cond, head);
+                        } else {
+                            self.flush_pending_flags();
+                            self.emit_branch_from_rflags(cc, head);
+                        }
+                        self.flush_pending_flags();
+                        self.emit_flush_counts();
+                        self.emit_direct_link(next_rip, Amd64LinkKind::BranchFallthrough);
+                        return;
                     }
+                    let fall_lbl = self.a.label();
                     let head = self.loop_head.unwrap();
                     if self.can_branch_from_nzcv(cc) {
-                        let cond = self.cond_from_nzcv(cc);
-                        self.a.b_cond(cond, head);
+                        let cond = self.cond_from_nzcv(cc).invert();
+                        self.a.b_cond(cond, fall_lbl);
                     } else {
                         self.flush_pending_flags();
-                        self.emit_branch_from_rflags(cc, head);
+                        self.emit_cond_bit(cc, Reg::new(0));
+                        self.a.cbz(Size::W, false, Reg::new(0), fall_lbl);
                     }
+                    let saved_nzcv = self.nzcv;
+                    let saved_mask = self.pending_flags_mask;
+                    self.flush_pending_flags();
+                    self.emit_flush_counts();
+                    emit_inc_counter(&mut self.a, RT_OFF_SELF_LOOP_ITERS, 1);
+                    self.a.b(head);
+
+                    self.a.bind(fall_lbl);
+                    self.nzcv = saved_nzcv;
+                    self.pending_flags_mask = saved_mask;
                     self.flush_pending_flags();
                     self.emit_flush_counts();
                     self.emit_direct_link(next_rip, Amd64LinkKind::BranchFallthrough);

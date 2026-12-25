@@ -61,6 +61,19 @@ pub struct Amd64BlockEngine {
 impl Amd64BlockEngine {
     pub fn new() -> Result<Self, String> {
         let cache = Amd64BlockCache::new()?;
+        Self::from_cache(cache)
+    }
+
+    pub fn with_cache_limits(
+        initial: usize,
+        max_len: usize,
+        fallback_len: usize,
+    ) -> Result<Self, String> {
+        let cache = Amd64BlockCache::with_limits(initial, max_len, fallback_len)?;
+        Self::from_cache(cache)
+    }
+
+    fn from_cache(cache: Amd64BlockCache) -> Result<Self, String> {
         let mut runtime = Box::new(Amd64Runtime::new());
         runtime.exit_trampoline = cache.exit_addr();
         let entry_addr = cache.entry_addr();
@@ -94,6 +107,21 @@ impl Amd64BlockEngine {
     pub fn with_tier2_threshold(mut self, threshold: u32) -> Self {
         self.tier2_threshold = threshold;
         self
+    }
+
+    pub fn live_blocks(&self) -> usize {
+        self.cache.live_blocks()
+    }
+
+    pub fn invalidate_range(&mut self, base: u64, len: u64) -> u64 {
+        let count = self.cache.invalidate_range(base, len, &mut self.runtime);
+        if count > 0 {
+            self.decoded.retain(|id, _| self.cache.get(*id).is_some());
+            self.declined_tier2
+                .retain(|id| self.cache.get(*id).is_some());
+            self.stats.code_invalidations += count;
+        }
+        count
     }
 
     pub fn invalidate_all(&mut self, memory: &mut GuestAddressSpace) {
@@ -226,7 +254,14 @@ impl Amd64BlockEngine {
             self.stats.checked_read_instructions += self.runtime.checked_reads;
             self.stats.checked_write_instructions += self.runtime.checked_writes;
             self.stats.executed_blocks += self.runtime.executed_blocks;
-            self.stats.block_link_hits += self.runtime.block_link_hits;
+            let indirect_hits = self.runtime.block_link_hits;
+            let direct_hits = self
+                .runtime
+                .executed_blocks
+                .saturating_sub(1)
+                .saturating_sub(self.runtime.self_loop_iterations)
+                .saturating_sub(indirect_hits);
+            self.stats.block_link_hits += indirect_hits + direct_hits;
             self.stats.memory_slow_paths += self.runtime.memory_slow_paths;
 
             let exit_reason = self.runtime.exit_reason;
@@ -237,11 +272,8 @@ impl Amd64BlockEngine {
             match exit_reason {
                 r if r == Amd64Exit::LinkMiss as u32 => {
                     self.stats.block_link_misses += 1;
-                    // Identify which outgoing link site targets `exit_rip` so we patch it on next hit.
-                    if let Some(block) = self.cache.get(exit_block_id)
-                        && let Some(site_idx) =
-                            block.links.iter().position(|s| s.target_rip == exit_rip)
-                    {
+                    // Identify an unlinked outgoing site targeting `exit_rip` so we patch it on next hit.
+                    if let Some(site_idx) = self.cache.find_unlinked_site(exit_block_id, exit_rip) {
                         pending_link = Some((exit_block_id, site_idx, exit_rip));
                     }
                     state.rip = exit_rip;
@@ -930,5 +962,250 @@ mod tests {
             engine.stats.code_invalidations > inv_before,
             "expected SMC invalidation on push over watched code"
         );
+    }
+
+    #[test]
+    fn direct_branch_call_ret_and_indirect_blocks_link_and_reduce_dispatches() {
+        const ENTRY: u64 = 0x1_4000_8000;
+        const HELPER: u64 = 0x1_4000_9000;
+        const LOOP: u64 = 0x1_4000_a000;
+        const STACK: u64 = 0x2_0000_4000;
+        let mut mem = GuestAddressSpace::new(8);
+        // ENTRY: mov ecx, 50; jmp LOOP
+        map_rx(
+            &mut mem,
+            ENTRY,
+            &[0xb9, 50, 0, 0, 0, 0xe9, 0xf6, 0x1f, 0, 0],
+        );
+        // LOOP: call HELPER; dec ecx; jnz LOOP; ret  (separate blocks across call/ret!)
+        // call disp = HELPER - (LOOP + 5) = -0x1005 = 0xffffeffb
+        map_rx(
+            &mut mem,
+            LOOP,
+            &[
+                0xe8, 0xfb, 0xef, 0xff, 0xff, // call HELPER
+                0xff, 0xc9, // dec ecx
+                0x75, 0xf7, // jnz LOOP
+                0xc3, // ret
+            ],
+        );
+        // HELPER: add eax, 3; ret
+        map_rx(&mut mem, HELPER, &[0x83, 0xc0, 0x03, 0xc3]);
+        mem.map_zeroed(STACK, PAGE_SIZE as u64, RW).unwrap();
+
+        let root_rsp = STACK + 0x800;
+        let mut s = ScalarState::new(ENTRY);
+        s.regs[4] = root_rsp;
+        let mut engine = Amd64BlockEngine::new().unwrap();
+        let out = engine
+            .run_slice(
+                &mut s,
+                &mut mem,
+                100_000,
+                root_rsp,
+                STACK,
+                STACK + PAGE_SIZE as u64,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(out, Amd64SliceOutcome::RootReturn { .. }));
+        assert_eq!(s.regs[0], 150);
+        assert!(
+            engine.stats.block_link_hits > 0,
+            "expected direct/indirect block link hits, got {}",
+            engine.stats.block_link_hits
+        );
+        assert!(
+            engine.stats.dispatches < engine.stats.executed_blocks,
+            "expected dispatches ({}) < executed_blocks ({})",
+            engine.stats.dispatches,
+            engine.stats.executed_blocks
+        );
+    }
+
+    #[test]
+    fn promote_block_relinks_incoming_edge_and_retires_old_tier1_block() {
+        const ENTRY: u64 = 0x1_4000_b000;
+        const HOT: u64 = 0x1_4000_c000;
+        let mut mem = GuestAddressSpace::new(4);
+        // ENTRY: jmp HOT
+        map_rx(&mut mem, ENTRY, &[0xe9, 0xfb, 0x0f, 0x00, 0x00]);
+        // HOT: add eax, 7; ret
+        map_rx(&mut mem, HOT, &[0x83, 0xc0, 0x07, 0xc3]);
+
+        let mut engine = Amd64BlockEngine::new().unwrap().with_tier2_threshold(2);
+        let mut s = ScalarState::new(ENTRY);
+        assert!(matches!(
+            engine
+                .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                .unwrap(),
+            Amd64SliceOutcome::RootReturn { .. }
+        ));
+        assert_eq!(s.regs[0], 7);
+        let live_after_warmup = engine.live_blocks();
+
+        // Trigger Tier-2 promotion of HOT (and ENTRY) without leaking old Tier-1 blocks.
+        for _ in 0..5 {
+            let mut s = ScalarState::new(ENTRY);
+            assert!(matches!(
+                engine
+                    .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                    .unwrap(),
+                Amd64SliceOutcome::RootReturn { .. }
+            ));
+            assert_eq!(s.regs[0], 7);
+        }
+        assert!(engine.stats.optimized_blocks >= 1);
+        assert_eq!(
+            engine.live_blocks(),
+            live_after_warmup,
+            "promoted Tier-1 block should be retired"
+        );
+    }
+
+    #[test]
+    fn invalidate_range_unpatches_incoming_direct_links() {
+        const ENTRY: u64 = 0x1_4000_d000;
+        const TARGET: u64 = 0x1_4000_e000;
+        let mut mem = GuestAddressSpace::new(4);
+        // ENTRY: jmp TARGET
+        map_rx(&mut mem, ENTRY, &[0xe9, 0xfb, 0x0f, 0x00, 0x00]);
+        // TARGET: mov eax, 11; ret
+        map_rx(&mut mem, TARGET, &[0xb8, 11, 0, 0, 0, 0xc3]);
+
+        let mut engine = Amd64BlockEngine::new().unwrap().with_tier2(false);
+        for _ in 0..2 {
+            let mut s = ScalarState::new(ENTRY);
+            assert!(matches!(
+                engine
+                    .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                    .unwrap(),
+                Amd64SliceOutcome::RootReturn { .. }
+            ));
+            assert_eq!(s.regs[0], 11);
+        }
+        assert!(engine.stats.block_link_hits > 0);
+        assert_eq!(engine.live_blocks(), 2);
+
+        // Unmap/patch TARGET page via invalidate_range -> ENTRY link must be unpatched!
+        let dropped = engine.invalidate_range(TARGET, PAGE_SIZE as u64);
+        assert_eq!(dropped, 1);
+        assert_eq!(engine.live_blocks(), 1);
+        mem.protect(TARGET, PAGE_SIZE as u64, RW).unwrap();
+        mem.write(TARGET, &[0xb8, 22, 0, 0, 0, 0xc3]).unwrap();
+        mem.protect(TARGET, PAGE_SIZE as u64, RX).unwrap();
+        let mut s = ScalarState::new(ENTRY);
+        assert!(matches!(
+            engine
+                .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                .unwrap(),
+            Amd64SliceOutcome::RootReturn { .. }
+        ));
+        assert_eq!(s.regs[0], 22);
+    }
+
+    #[test]
+    fn small_code_cache_eviction_recovers_cleanly() {
+        const PAGE_BASE: u64 = 0x1_4001_0000;
+        const BLOCKS: u64 = 80;
+        let mut mem = GuestAddressSpace::new(BLOCKS as usize);
+        for i in 0..BLOCKS {
+            map_rx(
+                &mut mem,
+                PAGE_BASE + i * PAGE_SIZE as u64,
+                &[0xb8, i as u8 + 1, 0, 0, 0, 0xc3],
+            );
+        }
+        // Very small 8 KiB cache forces repeated eviction while trampolines remain intact.
+        let mut engine = Amd64BlockEngine::with_cache_limits(8 << 10, 8 << 10, 8 << 10).unwrap();
+        for round in 0..2 {
+            for i in 0..BLOCKS {
+                let mut s = ScalarState::new(PAGE_BASE + i * PAGE_SIZE as u64);
+                let out = engine
+                    .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                    .unwrap();
+                assert!(
+                    matches!(out, Amd64SliceOutcome::RootReturn { .. }),
+                    "round {round} page {i}: {out:?}"
+                );
+                assert_eq!(s.regs[0], i + 1);
+            }
+        }
+        assert!(
+            engine.stats.code_invalidations > 0,
+            "expected cache evictions on small 8 KiB pool"
+        );
+    }
+
+    #[test]
+    fn mid_loop_budget_interrupts_tier1_tier2_and_linked_two_block_loops() {
+        const SELF_LOOP: u64 = 0x1_4002_0000;
+        const BLK_A: u64 = 0x1_4002_1000;
+        const BLK_B: u64 = 0x1_4002_2000;
+        let mut mem = GuestAddressSpace::new(6);
+        // SELF_LOOP: add eax, 1; dec ecx; jnz SELF_LOOP; ret
+        map_rx(
+            &mut mem,
+            SELF_LOOP,
+            &[0x83, 0xc0, 0x01, 0xff, 0xc9, 0x75, 0xf9, 0xc3],
+        );
+        // BLK_A: add eax, 1; jmp BLK_B
+        map_rx(&mut mem, BLK_A, &[0x83, 0xc0, 0x01, 0xe9, 0xf8, 0x0f, 0, 0]);
+        // BLK_B: dec ecx; jnz BLK_A; ret  (disp = BLK_A - (BLK_B + 8) = -0x1008 = 0xffffeff8)
+        map_rx(
+            &mut mem,
+            BLK_B,
+            &[0xff, 0xc9, 0x0f, 0x85, 0xf8, 0xef, 0xff, 0xff, 0xc3],
+        );
+
+        for tier2 in [false, true] {
+            let mut engine = Amd64BlockEngine::new()
+                .unwrap()
+                .with_tier2(tier2)
+                .with_tier2_threshold(0);
+            // 1. Self-loop interrupted at budget 13 (4 full iters = 12 insts).
+            let mut s = ScalarState::new(SELF_LOOP);
+            s.regs[1] = 1000;
+            let out = engine
+                .run_slice(&mut s, &mut mem, 13, 0, 0, 0, None)
+                .unwrap();
+            assert!(
+                matches!(
+                    out,
+                    Amd64SliceOutcome::BudgetPartial {
+                        remaining: 1,
+                        retired: 12
+                    }
+                ),
+                "tier2={tier2}: {out:?}"
+            );
+            assert_eq!(s.regs[0], 4);
+            assert_eq!(s.regs[1], 996);
+
+            // 2. Two-block linked loop interrupted at budget 11 (2*2+2*2 + 2 = 10 insts).
+            let mut s2 = ScalarState::new(BLK_A);
+            s2.regs[1] = 1000;
+            let out2 = engine
+                .run_slice(&mut s2, &mut mem, 11, 0, 0, 0, None)
+                .unwrap();
+            assert!(
+                matches!(
+                    out2,
+                    Amd64SliceOutcome::BudgetPartial {
+                        remaining: 1,
+                        retired: 10
+                    }
+                ),
+                "tier2={tier2}: {out2:?}"
+            );
+            let mut interp = ScalarState::new(BLK_A);
+            interp.regs[1] = 1000;
+            for _ in 0..10 {
+                interp.step(&mut mem).unwrap();
+            }
+            assert_eq!(s2.regs, interp.regs);
+            assert_eq!(s2.rip, interp.rip);
+            assert_eq!(s2.rflags & 0x8d5, interp.rflags & 0x8d5);
+        }
     }
 }
