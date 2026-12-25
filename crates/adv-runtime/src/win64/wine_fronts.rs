@@ -293,10 +293,35 @@ impl PostedMessage {
     }
 }
 
+// Stock brush handles are stable, distinct from bitmap and DC identities.
+const STOCK_BRUSH_BASE: u64 = 0x300;
+const PATCOPY: u32 = 0x00f0_0021;
+const BLACKNESS: u32 = 0x0000_0042;
+const WHITENESS: u32 = 0x00ff_0062;
+fn stock_brush(index: u32) -> Option<u64> {
+    (index <= 5).then(|| STOCK_BRUSH_BASE + u64::from(index) * 4)
+}
+fn stock_color(handle: u64) -> Option<Option<u32>> {
+    let offset = handle.checked_sub(STOCK_BRUSH_BASE)?;
+    if offset % 4 != 0 {
+        return None;
+    }
+    match offset / 4 {
+        0 => Some(Some(0xffff_ffff)),
+        1 => Some(Some(0xffc0_c0c0)),
+        2 => Some(Some(0xff80_8080)),
+        3 => Some(Some(0xff40_4040)),
+        4 => Some(Some(0xff00_0000)),
+        5 => Some(None), // NULL_BRUSH (hollow)
+        _ => None,
+    }
+}
+
 struct Dc {
     surface: u32,
     default_bitmap: Option<u64>,
     selected_bitmap: Option<u64>,
+    selected_brush: u64,
 }
 
 struct Window {
@@ -563,8 +588,22 @@ impl Fronts {
             FrontCall::GdiBitBlt => self.bit_blt(memory, args),
             FrontCall::GdiPatBlt => self.pat_blt(memory, args),
             FrontCall::GdiFillRect => self.fill_rect(memory, args),
-            FrontCall::GdiGetStockObject => Ok(0x200),
-            FrontCall::GdiSelectObject => Ok(self.select_bitmap(args[0], args[1])),
+            FrontCall::GdiGetStockObject => {
+                let index = args[0] as u32;
+                // The other stock object families still use their legacy
+                // placeholder; they are not recognized as solid brushes.
+                Ok(stock_brush(index).unwrap_or(if (6..=19).contains(&index) { 0x200 } else { 0 }))
+            }
+            FrontCall::GdiSelectObject => {
+                if stock_color(args[1]).is_some() {
+                    Ok(self
+                        .dcs
+                        .get_mut(&args[0])
+                        .map_or(0, |dc| std::mem::replace(&mut dc.selected_brush, args[1])))
+                } else {
+                    Ok(self.select_bitmap(args[0], args[1]))
+                }
+            }
             FrontCall::GdiDeleteObject => Ok(self.delete_gdi_object(args[0])),
             FrontCall::UserRegisterClass => Ok(0xc1a5),
             FrontCall::UserCreateWindow => self.create_window(memory, args),
@@ -777,6 +816,7 @@ impl Fronts {
                 surface,
                 default_bitmap,
                 selected_bitmap: default_bitmap,
+                selected_brush: STOCK_BRUSH_BASE,
             },
         );
         Ok(handle)
@@ -808,6 +848,9 @@ impl Fronts {
     }
 
     fn delete_gdi_object(&mut self, handle: u64) -> u64 {
+        if stock_color(handle).is_some() {
+            return 1;
+        } // stock lifetime is session-wide
         if let Some(dc) = self.dcs.remove(&handle) {
             if let Some(bitmap) = dc.default_bitmap {
                 if let Some(surface) = self.dibs.remove(&bitmap) {
@@ -902,16 +945,35 @@ impl Fronts {
             return Ok(0);
         };
         let surface = dc.surface;
-        let rect = clip_rect(
-            self.store[surface].width,
-            self.store[surface].height,
-            args[1] as u32,
-            args[2] as u32,
-            args[3] as u32,
-            args[4] as u32,
+        let Some(bounds) = self.store.get(surface).map(|s| s.rect()) else {
+            return Ok(0);
+        };
+        let (x, y, w, h) = (
+            args[1] as i32 as i64,
+            args[2] as i32 as i64,
+            args[3] as i32 as i64,
+            args[4] as i32 as i64,
         );
-        self.store
-            .fill_raw(surface, rect, 0xff336699, &mut guest_memory(memory))?;
+        let Some(rect) = clip_gdi_rect(bounds, [x, y, x + w, y + h]) else {
+            return Ok(0);
+        };
+        let color = match args[5] as u32 {
+            PATCOPY => {
+                let Some(color) = stock_color(dc.selected_brush) else {
+                    return Ok(0);
+                };
+                color
+            }
+            BLACKNESS => Some(0xff00_0000),
+            WHITENESS => Some(0xffff_ffff),
+            _ => return Ok(0), // no substitution for an unimplemented raster operation
+        };
+        if let Some(color) = color
+            && !rect.empty()
+        {
+            self.store
+                .fill_raw(surface, rect, color, &mut guest_memory(memory))?;
+        }
         Ok(1)
     }
 
@@ -923,22 +985,24 @@ impl Fronts {
         let Some(dc) = self.dcs.get(&args[0]) else {
             return Ok(0);
         };
+        if args[1] == 0 {
+            return Ok(0);
+        }
+        let Some(color) = stock_color(args[2]) else {
+            return Ok(0);
+        };
         let surface = dc.surface;
-        if args[1] != 0 {
-            let left = read_i32(memory, args[1])? as u32;
-            let top = read_i32(memory, args[1] + 4)? as u32;
-            let right = read_i32(memory, args[1] + 8)? as u32;
-            let bottom = read_i32(memory, args[1] + 12)? as u32;
-            let rect = clip_rect(
-                self.store[surface].width,
-                self.store[surface].height,
-                left,
-                top,
-                right.saturating_sub(left),
-                bottom.saturating_sub(top),
-            );
+        let Some(bounds) = self.store.get(surface).map(|s| s.rect()) else {
+            return Ok(0);
+        };
+        let Some(rect) = clip_gdi_rect(bounds, rect_words(memory, args[1])?.map(i64::from)) else {
+            return Ok(0);
+        };
+        if let Some(color) = color
+            && !rect.empty()
+        {
             self.store
-                .fill_raw(surface, rect, 0xff336699, &mut guest_memory(memory))?;
+                .fill_raw(surface, rect, color, &mut guest_memory(memory))?;
         }
         Ok(1)
     }
@@ -1869,15 +1933,22 @@ const GRAPH_VTBL: &[FrontCall] = &[
     FrontCall::GraphRenderFile,
 ];
 
-fn clip_rect(width: u32, height: u32, x: u32, y: u32, w: u32, h: u32) -> adv_device::surface::Rect {
-    let x = x.min(width);
-    let y = y.min(height);
-    adv_device::surface::Rect {
+/// Clip signed GDI rectangle edges before converting to a surface region.
+fn clip_gdi_rect(bounds: Rect, edges: [i64; 4]) -> Option<Rect> {
+    let [l, t, r, b] = edges;
+    if r < l || b < t {
+        return None;
+    }
+    let x = l.clamp(0, i64::from(bounds.w)) as u32;
+    let y = t.clamp(0, i64::from(bounds.h)) as u32;
+    let right = r.clamp(0, i64::from(bounds.w)) as u32;
+    let bottom = b.clamp(0, i64::from(bounds.h)) as u32;
+    Some(Rect {
         x,
         y,
-        w: w.min(width.saturating_sub(x)),
-        h: h.min(height.saturating_sub(y)),
-    }
+        w: right.saturating_sub(x),
+        h: bottom.saturating_sub(y),
+    })
 }
 
 fn map_write(memory: &mut GuestAddressSpace, address: u64, len: u64) -> Result<(), String> {
@@ -1958,6 +2029,114 @@ mod tests {
         args
     }
 
+    // spec: DEV-FRAME-19
+    #[test]
+    fn gdi_stock_brushes_select_real_colors_and_clip_signed_rectangles() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let dc = f.create_dc(&mut m, 0).unwrap();
+        let surface = f.dcs[&dc].surface;
+        let white = f
+            .dispatch(FrontCall::GdiGetStockObject, &mut m, &args(&[0]))
+            .unwrap();
+        let gray = f
+            .dispatch(FrontCall::GdiGetStockObject, &mut m, &args(&[2]))
+            .unwrap();
+        let black = f
+            .dispatch(FrontCall::GdiGetStockObject, &mut m, &args(&[4]))
+            .unwrap();
+        let null = f
+            .dispatch(FrontCall::GdiGetStockObject, &mut m, &args(&[5]))
+            .unwrap();
+        assert_ne!(white, black);
+        assert_ne!(white, null);
+        assert_eq!(
+            f.dispatch(FrontCall::GdiSelectObject, &mut m, &args(&[dc, black]))
+                .unwrap(),
+            white
+        );
+        let pixels = |m: &GuestAddressSpace, f: &Fronts, x, y| {
+            let mut bytes = [0; 4];
+            m.read(f.store[surface].row(x, y), &mut bytes).unwrap();
+            u32::from_le_bytes(bytes)
+        };
+        assert_eq!(
+            f.dispatch(
+                FrontCall::GdiPatBlt,
+                &mut m,
+                &args(&[dc, (-2i32) as u64, (-1i32) as u64, 4, 3, PATCOPY as u64])
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(pixels(&m, &f, 0, 0), 0xff00_0000);
+        assert_eq!(pixels(&m, &f, 1, 1), 0xff00_0000);
+        assert_eq!(pixels(&m, &f, 2, 1), 0);
+        let rect = 0x2100;
+        for (i, value) in [-1i32, 1, 3, 3].into_iter().enumerate() {
+            m.write(rect + i as u64 * 4, &value.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            f.dispatch(FrontCall::GdiFillRect, &mut m, &args(&[dc, rect, gray]))
+                .unwrap(),
+            1
+        );
+        assert_eq!(pixels(&m, &f, 0, 1), 0xff80_8080);
+        assert_eq!(pixels(&m, &f, 2, 2), 0xff80_8080);
+        assert_eq!(pixels(&m, &f, 3, 2), 0);
+        assert_eq!(f.dcs[&dc].selected_brush, black);
+        assert_eq!(
+            f.dispatch(FrontCall::GdiSelectObject, &mut m, &args(&[dc, null]))
+                .unwrap(),
+            black
+        );
+        assert_eq!(
+            f.dispatch(
+                FrontCall::GdiPatBlt,
+                &mut m,
+                &args(&[dc, 0, 1, 3, 2, PATCOPY as u64])
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(pixels(&m, &f, 0, 1), 0xff80_8080);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::GdiPatBlt,
+                &mut m,
+                &args(&[dc, 0, 1, 1, 1, WHITENESS as u64])
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(pixels(&m, &f, 0, 1), 0xffff_ffff);
+        assert_eq!(
+            f.dispatch(FrontCall::GdiPatBlt, &mut m, &args(&[dc, 0, 1, 1, 1, 0]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(pixels(&m, &f, 0, 1), 0xffff_ffff);
+        assert_eq!(
+            f.dispatch(FrontCall::GdiDeleteObject, &mut m, &args(&[gray]))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::GdiGetStockObject, &mut m, &args(&[2]))
+                .unwrap(),
+            gray
+        );
+    }
+
     // spec: EXEC-AMD64-61
     #[test]
     fn gdi_memory_dc_selects_and_restores_actual_bitmap_pixels() {
@@ -1983,11 +2162,15 @@ mod tests {
                 .unwrap(),
             0
         );
-        f.dispatch(FrontCall::GdiPatBlt, &mut m, &args(&[a, 699, 19, 1, 1, 0]))
-            .unwrap();
+        f.dispatch(
+            FrontCall::GdiPatBlt,
+            &mut m,
+            &args(&[a, 699, 19, 1, 1, PATCOPY as u64]),
+        )
+        .unwrap();
         let mut pixel = [0; 4];
         m.read(f.store[id].row(699, 19), &mut pixel).unwrap();
-        assert_eq!(pixel, 0xff336699u32.to_le_bytes());
+        assert_eq!(pixel, 0xffff_ffffu32.to_le_bytes());
         assert_eq!(
             f.dispatch(FrontCall::GdiSelectObject, &mut m, &args(&[a, old]))
                 .unwrap(),
@@ -3405,7 +3588,7 @@ mod tests {
             .dispatch(
                 FrontCall::GdiPatBlt,
                 &mut memory,
-                &args(&[dc, 0, 0, 8, 8, 0]),
+                &args(&[dc, 0, 0, 8, 8, PATCOPY as u64]),
             )
             .unwrap();
         let surface = fronts.dcs.get(&dc).unwrap().surface;
@@ -3413,7 +3596,7 @@ mod tests {
         assert!(pixels >= 0x1_0000_0000);
         let memory_view = guest_memory(&mut memory);
         let sample = memory_view.read(pixels, 4).unwrap();
-        assert_eq!(&sample[..3], &[0x99, 0x66, 0x33]);
+        assert_eq!(&sample[..3], &[0xff, 0xff, 0xff]);
 
         let object = fronts
             .dispatch(FrontCall::DdCreate, &mut memory, &args(&[0, 0x2100, 0]))

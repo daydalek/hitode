@@ -68,6 +68,11 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 **Rule**: `ADV_VERIFY_SOFTWARE_FRAMES` MUST compare incremental software storage and conversion with full-frame references without changing displayed pixels.
 **Verification**: Test
 
+### DEV-FRAME-19 Win64 stock brush drawing
+
+**Rule**: Win64 solid stock brushes MUST keep distinct stable identities and draw their selected colors for supported raster operations. Signed coordinates MUST be clipped against the destination and hollow brushes MUST leave existing pixels unchanged. An unsupported raster operation MUST NOT draw a substitute color.
+**Verification**: Test
+
 ### DEV-FRAME-18 Windowed D3D9 COPY presentation
 
 **Rule**: Windowed COPY presentation MUST clip translated regions jointly against the backbuffer and window surface, preserving untouched window pixels. Scaled copies MUST use the shared linear sampler or report the unsupported operation.
