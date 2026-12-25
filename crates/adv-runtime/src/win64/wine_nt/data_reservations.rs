@@ -90,10 +90,12 @@ impl DataReservations {
         let Some(end) = base.checked_add(size) else {
             return true;
         };
-        self.0
-            .range(..end)
-            .next_back()
-            .is_some_and(|(_, r)| r.end > base)
+        self.overlap_end(base, end).is_some()
+    }
+
+    pub(super) fn overlap_end(&self, base: u64, end: u64) -> Option<u64> {
+        let (_, region) = self.0.range(..end).next_back()?;
+        (region.end > base).then_some(region.end)
     }
 
     fn reserve(&mut self, memory: &GuestAddressSpace, size: u64) -> Result<(u64, u64), u32> {

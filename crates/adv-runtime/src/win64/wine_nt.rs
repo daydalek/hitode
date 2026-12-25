@@ -250,14 +250,18 @@ impl Nt {
                 SyscallEffect::Status(STATUS_OBJECT_NAME_NOT_FOUND)
             }
             "NtCreateSection" => SyscallEffect::Status(self.create_section(memory, &args)?),
-            "NtMapViewOfSection" | "NtMapViewOfSectionEx" => {
-                SyscallEffect::Status(self.map_view(memory, &args)?)
-            }
+            "NtMapViewOfSection" | "NtMapViewOfSectionEx" => SyscallEffect::Status(self.map_view(
+                memory,
+                &args,
+                name == "NtMapViewOfSectionEx",
+            )?),
             "NtUnmapViewOfSection" | "NtUnmapViewOfSectionEx" => {
-                // The current unmap service does not release guest pages.
-                // Do not retain or infer a file identity for a logically retired view.
-                self.section_views.forget(args[1]);
-                SyscallEffect::Status(STATUS_SUCCESS)
+                let flags = if name == "NtUnmapViewOfSectionEx" {
+                    args[2] as u32
+                } else {
+                    0
+                };
+                SyscallEffect::Status(self.unmap_data_view(memory, args[0], args[1], flags))
             }
             "NtAreMappedFilesTheSame" => {
                 SyscallEffect::Status(self.are_mapped_files_same(memory, args[0], args[1]))
@@ -1121,15 +1125,33 @@ impl Nt {
         Ok(STATUS_SUCCESS)
     }
 
-    fn map_view(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u32, String> {
+    fn map_view(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        extended: bool,
+    ) -> Result<u32, String> {
         let Some(section) = self.sections.get(&args[0]) else {
             return Ok(STATUS_INVALID_HANDLE);
         };
-        let bytes = section.bytes.clone();
         let image = section.image;
+        let base_ptr = args[2];
+        if !image {
+            // Ex has a different argument layout and additional mapping modes.
+            // Do not create an owned data view from the standard call's slots.
+            if extended {
+                return Ok(STATUS_NOT_IMPLEMENTED);
+            }
+            if args[1] != u64::MAX {
+                return Ok(STATUS_INVALID_HANDLE);
+            }
+            let bytes = section.bytes.clone();
+            let backing = section.backing.clone();
+            return self.map_data_view(memory, base_ptr, args[6], args[5], &bytes, backing);
+        }
+        let bytes = section.bytes.clone();
         let section_name = section.name.clone();
         let backing = section.backing.clone();
-        let base_ptr = args[2];
         let size_ptr = args[6];
         let mut size = if size_ptr != 0 {
             read_u64(memory, size_ptr)?

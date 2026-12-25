@@ -172,7 +172,7 @@ success from them.
 
 ### WINE-SYS-18 Win64 section view provenance
 
-**Rule**: The Win64 section identity query MUST compare retained open-file identities instead of names and MUST NOT claim equality for missing provenance. It MUST report equality for addresses in one known view or in distinct recorded image views of the same file.
+**Rule**: The Win64 section identity query MUST compare retained open-file identities instead of names and MUST NOT claim equality for missing provenance. It MUST report equality for addresses in one known view or in distinct recorded image views of the same file. Ordinary zero-offset data views MUST reject overlap and retire only their own non-executable pages and provenance on unmap.
 **Verification**: Test
 
 ### WINE-SYS-9 Unix stack alignment
