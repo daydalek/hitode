@@ -26,9 +26,18 @@ const D3DERR_INVALIDDEVICE: u64 = 0x8876_086b;
 const D3DFMT_UNKNOWN: u32 = 0;
 const D3DFMT_A8R8G8B8: u32 = 21;
 const D3DFMT_X8R8G8B8: u32 = 22;
+const D3DFMT_R5G6B5: u32 = 23;
 
 fn d3d_color_format(format: u32) -> bool {
     matches!(format, D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8)
+}
+
+fn d3d_offscreen_format(format: u32) -> Option<PixelFormat> {
+    match format {
+        D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 => Some(PixelFormat::Bgra32),
+        D3DFMT_R5G6B5 => Some(PixelFormat::Rgb565),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1549,7 +1558,7 @@ impl Fronts {
                 word(3) == D3DFMT_X8R8G8B8
                     && word(4) == 0
                     && word(5) == 1
-                    && d3d_color_format(word(6))
+                    && d3d_offscreen_format(word(6)).is_some()
             }
             D3dCheckDeviceMultiSampleType => {
                 if word(5) > 16 {
@@ -1564,7 +1573,7 @@ impl Fronts {
             D3dCheckDepthStencilMatch => false,
             D3dCheckDeviceFormatConversion => {
                 // StretchRect supports same-format color copies, not conversion.
-                word(3) == word(4) && d3d_color_format(word(3))
+                word(3) == word(4) && d3d_offscreen_format(word(3)).is_some()
             }
             _ => unreachable!(),
         };
@@ -2973,6 +2982,9 @@ mod tests {
             (9, &[21, 22, 1], D3DERR_NOTAVAILABLE),
             (10, &[22, 0, 1, 21], 0),
             (10, &[22, 0, 1, 22], 0),
+            (10, &[22, 0, 1, 23], 0),
+            (10, &[22, 0, 1, 24], D3DERR_NOTAVAILABLE),
+            (10, &[22, 1, 1, 23], D3DERR_NOTAVAILABLE),
             (10, &[22, 0, 3, 21], D3DERR_NOTAVAILABLE),
             (10, &[22, 1, 1, 21], D3DERR_NOTAVAILABLE),
             (10, &[22, 2, 1, 75], D3DERR_NOTAVAILABLE),
@@ -2981,6 +2993,8 @@ mod tests {
             (11, &[21, 1, 0, 0], 0),
             (12, &[22, 22, 75], D3DERR_NOTAVAILABLE),
             (13, &[22, 22], 0),
+            (13, &[23, 23], 0),
+            (13, &[23, 22], D3DERR_NOTAVAILABLE),
             (13, &[21, 22], D3DERR_NOTAVAILABLE),
         ] {
             let mut arguments = args(&[factory, 0, 1]);
@@ -3035,12 +3049,160 @@ mod tests {
             f.dispatch(
                 FrontCall::DevCreateOffscreen,
                 &mut m,
-                &args(&[device, 20, 20, 23, 2, out, 0])
+                &args(&[device, 20, 20, 24, 2, out, 0])
             )
             .unwrap(),
             D3DERR_INVALIDCALL
         );
         assert_eq!(read_u64(&m, out).unwrap(), 0);
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn d3d9_rgb565_plain_surfaces_upload_fill_and_copy_real_packed_pixels() {
+        use d3d9_surface::VTABLE as SURF_VTBL;
+
+        let (mut m, mut f) = fronts();
+        let page = 0x2000;
+        m.map_zeroed(
+            page,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let factory = f
+            .dispatch(FrontCall::D3dCreate9, &mut m, &args(&[32]))
+            .unwrap();
+        let pp = page;
+        let out = page + 0x80;
+        for (offset, value) in [(0, 6u32), (4, 3), (40, 1)] {
+            m.write(pp + offset, &value.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            f.dispatch(D3D_VTBL[16], &mut m, &args(&[factory, 0, 1, 0, 0, pp, out]))
+                .unwrap(),
+            0
+        );
+        let dev = read_u64(&m, out).unwrap();
+
+        let fmt = u64::from(D3DFMT_R5G6B5);
+        let [upload, stage, final_surface] = [2u64, 0, 0].map(|pool| {
+            assert_eq!(
+                f.dispatch(DEV_VTBL[36], &mut m, &args(&[dev, 3, 2, fmt, pool, out, 0]))
+                    .unwrap(),
+                0
+            );
+            read_u64(&m, out).unwrap()
+        });
+        assert_eq!(
+            f.dispatch(SURF_VTBL[12], &mut m, &args(&[final_surface, out]))
+                .unwrap(),
+            0
+        );
+        for (i, field) in [D3DFMT_R5G6B5, 1, 0, 0, 0, 0, 3, 2].into_iter().enumerate() {
+            assert_eq!(read_i32(&m, out + i as u64 * 4).unwrap() as u32, field);
+        }
+
+        assert_eq!(
+            f.dispatch(SURF_VTBL[13], &mut m, &args(&[upload, out, 0, 0]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(read_i32(&m, out).unwrap(), 8); // Three 16-bit pixels + DWORD alignment.
+        let pixels = read_u64(&m, out + 8).unwrap();
+        let input = [
+            0x0123u16, 0x7bef, 0xbeef, 0xcafe, 0xf800, 0x07e0, 0x001f, 0xfeed,
+        ];
+        let raw: Vec<_> = input.iter().flat_map(|n| n.to_le_bytes()).collect();
+        m.write(pixels, &raw).unwrap();
+        assert_eq!(
+            f.dispatch(SURF_VTBL[14], &mut m, &args(&[upload])).unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[30], &mut m, &args(&[dev, upload, 0, stage, 0]))
+                .unwrap(),
+            0
+        );
+
+        // ARGB green becomes 0x07e0 in the middle column, not its low 16 bits.
+        let rect = page + 0xc0;
+        for (i, coordinate) in [1u32, 0, 2, 2].into_iter().enumerate() {
+            m.write(rect + i as u64 * 4, &coordinate.to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(
+            f.dispatch(
+                DEV_VTBL[35],
+                &mut m,
+                &args(&[dev, stage, rect, 0xff00_ff00])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(
+                DEV_VTBL[34],
+                &mut m,
+                &args(&[dev, stage, 0, final_surface, 0, 1]),
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(SURF_VTBL[13], &mut m, &args(&[final_surface, out, 0, 0x10]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(read_i32(&m, out).unwrap(), 8);
+        let mut bytes = [0; 16];
+        m.read(read_u64(&m, out + 8).unwrap(), &mut bytes).unwrap();
+        let actual: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes(pair.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            actual,
+            [0x0123, 0x07e0, 0xbeef, 0, 0xf800, 0x07e0, 0x001f, 0]
+        );
+        assert_eq!(
+            f.dispatch(SURF_VTBL[14], &mut m, &args(&[final_surface]))
+                .unwrap(),
+            0
+        );
+
+        assert_eq!(
+            f.dispatch(DEV_VTBL[18], &mut m, &args(&[dev, 0, 0, 0, out]))
+                .unwrap(),
+            0
+        );
+        let backbuffer = read_u64(&m, out).unwrap();
+        assert_eq!(
+            f.dispatch(
+                DEV_VTBL[34],
+                &mut m,
+                &args(&[dev, stage, 0, backbuffer, 0, 1])
+            )
+            .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[32], &mut m, &args(&[dev, stage, upload]))
+                .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        for surface in [backbuffer, final_surface, stage, upload] {
+            assert_eq!(
+                f.dispatch(SURF_VTBL[2], &mut m, &args(&[surface])).unwrap(),
+                0
+            );
+        }
+        assert_eq!(f.dispatch(DEV_VTBL[2], &mut m, &args(&[dev])).unwrap(), 0);
+        assert!(f.d3d_surfaces.is_empty() && f.d3d_devices.is_empty());
     }
 
     // spec: EXEC-AMD64-61

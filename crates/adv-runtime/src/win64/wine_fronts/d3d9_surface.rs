@@ -201,8 +201,10 @@ impl Fronts {
             (id, d.color_format)
         } else {
             let (w, h, format) = (a[1] as u32, a[2] as u32, a[3] as u32);
-            if !d3d_color_format(format)
-                || !matches!(a[4] as u32, 0 | 2)
+            let Some(pixel_format) = d3d_offscreen_format(format) else {
+                return Ok(D3DERR_INVALIDCALL);
+            };
+            if !matches!(a[4] as u32, 0 | 2)
                 || a[6] != 0
                 || adv_device::surface::size(w, h).is_err()
             {
@@ -210,7 +212,7 @@ impl Fronts {
             }
             let id = match self
                 .store
-                .create(w, h, false, PixelFormat::Bgra32, &mut guest_memory(m))
+                .create(w, h, false, pixel_format, &mut guest_memory(m))
             {
                 Ok(id) => id,
                 Err(e) if e == "surface arena exhausted" => return Ok(0x8876_017c),
@@ -268,8 +270,9 @@ impl Fronts {
             return Ok(D3DERR_INVALIDCALL);
         };
         if fill {
-            self.store
-                .fill_raw(dst.id, dr, a[3] as u32, &mut guest_memory(m))?;
+            let argb = a[3] as u32;
+            let raw = u32::from_le_bytes(self.store[dst.id].format.encode(argb.to_le_bytes()));
+            self.store.fill_raw(dst.id, dr, raw, &mut guest_memory(m))?;
         } else {
             let Some(src) = self.d3d_surfaces.get(&a[1]) else {
                 return Ok(D3DERR_INVALIDCALL);
