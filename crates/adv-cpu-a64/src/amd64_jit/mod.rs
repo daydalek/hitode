@@ -2,6 +2,7 @@
 //! `RegisterJit` alongside the new continuous block cache and tiered SSA engine.
 
 pub mod stats;
+pub use crate::translate::front::amd64::block::FallbackReason;
 pub use stats::Amd64Stats;
 
 #[cfg(native)]
