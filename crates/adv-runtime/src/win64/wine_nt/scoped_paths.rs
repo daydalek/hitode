@@ -9,7 +9,14 @@ use rustix::{
     fs::{self, AtFlags, Dir, FileType, Mode, OFlags},
     io::Errno,
 };
-use std::{ffi::OsString, fs::File, os::fd::OwnedFd, os::unix::ffi::OsStringExt, path::Path};
+use std::{
+    ffi::OsString,
+    fs::File,
+    io::{Seek, SeekFrom},
+    os::fd::OwnedFd,
+    os::unix::ffi::OsStringExt,
+    path::Path,
+};
 
 const ACCESS_DENIED: u32 = 0xc000_0022;
 const NAME_COLLISION: u32 = 0xc000_0035;
@@ -362,26 +369,14 @@ pub(super) fn open_with_game(
         }
         let mut scoped = vec!["drive_c"];
         scoped.extend(parts.iter().copied());
-        match open_under(prefix, &scoped, trailing, spec) {
-            Ok(opened) => Ok(opened.opened(Scope::Prefix, "\\", 1)),
-            Err(code)
-                if missing(code)
-                    && !spec.mutation()
-                    && !parts
-                        .first()
-                        .is_some_and(|part| part.eq_ignore_ascii_case("windows")) =>
-            {
-                let Some(game) = game else {
-                    return Err(code);
-                };
-                match open_under(game, &parts, trailing, OpenSpec::read_only()) {
-                    Ok(opened) => Ok(opened.opened(Scope::Game, "\\", 0)),
-                    Err(error) if missing(error) => Err(code),
-                    Err(error) => Err(error),
-                }
-            }
-            Err(code) => Err(code),
+        let windows_path = parts
+            .first()
+            .is_some_and(|part| part.eq_ignore_ascii_case("windows"));
+        if windows_path {
+            return open_under(prefix, &scoped, trailing, spec)
+                .map(|opened| opened.opened(Scope::Prefix, "\\", 1));
         }
+        open_prefixed(prefix, game, "\\", &scoped, &parts, trailing, 1, spec)
     } else {
         // Keep the existing prefix-relative namespace and bare DLL lookup.
         if parts.len() == 1 && !trailing {
@@ -391,21 +386,143 @@ pub(super) fn open_with_game(
                 Err(code) => return Err(code),
             }
         }
-        match open_under(prefix, &parts, trailing, spec) {
-            Ok(opened) => Ok(opened.opened(Scope::Prefix, "", 0)),
-            Err(code) if missing(code) && !spec.mutation() => {
-                let Some(game) = game else {
-                    return Err(code);
-                };
-                match open_under(game, &parts, trailing, OpenSpec::read_only()) {
-                    Ok(opened) => Ok(opened.opened(Scope::Game, "\\", 0)),
-                    Err(error) if missing(error) => Err(code),
-                    Err(error) => Err(error),
-                }
+        open_prefixed(prefix, game, "", &parts, &parts, trailing, 0, spec)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_prefixed(
+    prefix: &Path,
+    game: Option<&Path>,
+    prefix_spelling: &str,
+    prefix_parts: &[&str],
+    parts: &[&str],
+    trailing: bool,
+    prefix_omit: usize,
+    spec: OpenSpec,
+) -> Result<Opened, u32> {
+    if spec.create || spec.exclusive {
+        let probe = OpenSpec {
+            write: spec.write,
+            create: false,
+            exclusive: false,
+            truncate: false,
+            directory: spec.directory,
+        };
+        match open_under(prefix, prefix_parts, trailing, probe) {
+            Ok(_) => {
+                return open_under(prefix, prefix_parts, trailing, spec)
+                    .map(|opened| opened.opened(Scope::Prefix, prefix_spelling, prefix_omit));
             }
-            Err(code) => Err(code),
+            Err(code) if missing(code) => {
+                return open_missing(
+                    prefix,
+                    game,
+                    prefix_spelling,
+                    prefix_parts,
+                    parts,
+                    trailing,
+                    prefix_omit,
+                    spec,
+                    code,
+                    true,
+                );
+            }
+            Err(code) => return Err(code),
         }
     }
+    match open_under(prefix, prefix_parts, trailing, spec) {
+        Ok(opened) => Ok(opened.opened(Scope::Prefix, prefix_spelling, prefix_omit)),
+        Err(code) if missing(code) => open_missing(
+            prefix,
+            game,
+            prefix_spelling,
+            prefix_parts,
+            parts,
+            trailing,
+            prefix_omit,
+            spec,
+            code,
+            false,
+        ),
+        Err(code) => Err(code),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_missing(
+    prefix: &Path,
+    game: Option<&Path>,
+    prefix_spelling: &str,
+    prefix_parts: &[&str],
+    parts: &[&str],
+    trailing: bool,
+    prefix_omit: usize,
+    spec: OpenSpec,
+    missing_code: u32,
+    allow_create: bool,
+) -> Result<Opened, u32> {
+    let create_prefix = || {
+        open_under(prefix, prefix_parts, trailing, spec)
+            .map(|opened| opened.opened(Scope::Prefix, prefix_spelling, prefix_omit))
+    };
+    let Some(game) = game else {
+        return if allow_create && spec.create {
+            create_prefix()
+        } else {
+            Err(missing_code)
+        };
+    };
+    let game_opened = match open_under(game, parts, trailing, OpenSpec::read_only()) {
+        Ok(opened) => opened,
+        Err(error) if missing(error) => {
+            return if allow_create && spec.create {
+                create_prefix()
+            } else {
+                Err(missing_code)
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    if !spec.mutation() || (!spec.write && !spec.truncate) {
+        return Ok(game_opened.opened(Scope::Game, "\\", 0));
+    }
+    if spec.directory {
+        return Err(if spec.exclusive {
+            NAME_COLLISION
+        } else {
+            ACCESS_DENIED
+        });
+    }
+    if spec.exclusive {
+        return Err(NAME_COLLISION);
+    }
+    if missing_code != status::OBJECT_NAME_NOT_FOUND {
+        return Err(missing_code);
+    }
+    if !game_opened.file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(ACCESS_DENIED);
+    }
+    let copy_spec = OpenSpec {
+        write: spec.write,
+        create: true,
+        exclusive: false,
+        truncate: spec.truncate,
+        directory: false,
+    };
+    let mut opened = open_under(prefix, prefix_parts, trailing, copy_spec)
+        .map(|opened| opened.opened(Scope::Prefix, prefix_spelling, prefix_omit))?;
+    if !spec.truncate {
+        let mut source = game_opened.file;
+        let mut target = opened.file;
+        if std::io::copy(&mut source, &mut target).is_err()
+            || target.seek(SeekFrom::Start(0)).is_err()
+        {
+            return Err(ACCESS_DENIED);
+        }
+        opened.file = target;
+    }
+    Ok(opened)
 }
 
 /// A scoped regular file resolved for deletion, anchored at its parent

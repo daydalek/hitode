@@ -233,12 +233,13 @@ retain existing bytes and `MEM_RELEASE` frees the owned pages. Other allocation
 profiles, decommit and executable protection are not part of this data service;
 the existing committed-page quota is unchanged.
 Wine64 C: file lookup walks the configured prefix, the read-only Wine
-distribution and, for read-only reads, the executable's directory as a
-read-only game root, using case-insensitive name matching and
-directory-relative non-symlink opens. Relative names with a live file
-directory handle retain its scope; distribution and game roots remain
-read-only. Unrooted relative names still use the existing prefix
-namespace; this does not expose the host Z: drive.
+distribution and, for reads, the executable's directory as a read-only
+game root, using case-insensitive name matching and directory-relative
+non-symlink opens. Relative names with a live file directory handle
+retain its scope; distribution and game roots remain read-only, and a
+mutation of an existing game-root file copies it into the prefix first.
+Unrooted relative names still use the existing prefix namespace; this
+does not expose the host Z: drive.
 Wine64 synchronization uses named Wine server objects for mutexes, semaphores,
 ordinary non-APC timers and directory handles. Their non-alertable immediate
 and bounded relative waits consult the server; indefinite unsignaled waits,

@@ -3102,6 +3102,7 @@ mod tests {
         assert_eq!(f.disposition(config, false, 1), ACCESS_DENIED);
         assert_eq!(fget_config_prefix(&mut f), b"prefix-config");
 
+        let drive = f.dir.parent().unwrap().to_path_buf();
         f.set_attributes(r"C:\Write.ini", 0);
         f.memory.write(IO, &[0xee; 16]).unwrap();
         assert_eq!(
@@ -3109,9 +3110,12 @@ mod tests {
                 "NtOpenFile",
                 &[0x2080, READ | 0x4000_0000, 0x2000, IO, 0, 0x20]
             ),
-            status::OBJECT_NAME_NOT_FOUND
+            status::SUCCESS
         );
-        assert_eq!(f.get::<16>(IO), [0xee; 16]);
+        assert_eq!(fs::read(drive.join("Write.ini")).unwrap(), b"write-data");
+        assert_eq!(fs::read(game.join("Write.ini")).unwrap(), b"write-data");
+        let handle = f.qword(0x2080);
+        assert_eq!(f.call("NtClose", &[handle]), status::SUCCESS);
 
         f.set_attributes(r"C:\windows\system32\Fake.dll", 0);
         f.memory.write(IO, &[0; 16]).unwrap();
@@ -3131,6 +3135,54 @@ mod tests {
         );
         assert_eq!(f.get::<13>(RESULT), *b"prefix-config");
         fs::read(drive.join("Config.ini")).unwrap()
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn game_root_mutations_copy_on_write_and_preserve_original_assets() {
+        let mut f = Fixture::new();
+        let game = f.root.join("Game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("Config.ini"), b"game-config").unwrap();
+        fs::write(game.join("NewGame.ini"), b"new-game").unwrap();
+        fs::write(game.join("Overwrite.ini"), b"original").unwrap();
+        fs::write(game.join("ReadOnlyIf.ini"), b"ro").unwrap();
+        f.nt.set_game_root(game.clone());
+        let drive = f.dir.parent().unwrap().to_path_buf();
+
+        let handle = f.open(r"C:\Config.ini", READ | 0x4000_0000, 0);
+        let copied = drive.join("Config.ini");
+        assert_eq!(fs::read(&copied).unwrap(), b"game-config");
+        f.memory.write(0x3100, b"UP").unwrap();
+        assert_eq!(
+            f.call("NtWriteFile", &[handle, 0, 0, 0, IO, 0x3100, 2, 0, 0]),
+            status::SUCCESS
+        );
+        assert_eq!(fs::read(&copied).unwrap(), b"UPme-config");
+        assert_eq!(fs::read(game.join("Config.ini")).unwrap(), b"game-config");
+        assert_eq!(f.call("NtClose", &[handle]), status::SUCCESS);
+
+        let (status, _) = f.create_with_options(r"C:\NewGame.ini", READ | 0x4000_0000, 2, 0x20);
+        assert_eq!(status, 0xc000_0035);
+        assert!(!drive.join("NewGame.ini").exists());
+
+        let (status, overwrite_handle) =
+            f.create_with_options(r"C:\Overwrite.ini", READ | 0x4000_0000, 5, 0x20);
+        assert_eq!(status, status::SUCCESS);
+        assert_eq!(fs::read(drive.join("Overwrite.ini")).unwrap(), b"");
+        assert_eq!(fs::read(game.join("Overwrite.ini")).unwrap(), b"original");
+        assert_eq!(f.call("NtClose", &[overwrite_handle]), status::SUCCESS);
+
+        let (status, ro_handle) = f.create_with_options(r"C:\ReadOnlyIf.ini", READ, 3, 0x20);
+        assert_eq!(status, status::SUCCESS);
+        assert!(!drive.join("ReadOnlyIf.ini").exists());
+        assert_eq!(
+            f.call("NtReadFile", &[ro_handle, 0, 0, 0, IO, RESULT, 2, 0, 0]),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<2>(RESULT), *b"ro");
+        assert_eq!(f.disposition(ro_handle, false, 1), ACCESS_DENIED);
+        assert_eq!(f.call("NtClose", &[ro_handle]), status::SUCCESS);
     }
 
     // spec: EXEC-AMD64-70
