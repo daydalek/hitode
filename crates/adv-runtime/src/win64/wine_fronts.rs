@@ -133,6 +133,8 @@ pub enum FrontCall {
     SurfGetDesc,
     SurfLockRect,
     SurfUnlockRect,
+    DevBeginScene,
+    DevEndScene,
     DevClear,
     DevTestCooperativeLevel,
     DevReset,
@@ -269,6 +271,8 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::SurfGetDesc,
     FrontCall::SurfLockRect,
     FrontCall::SurfUnlockRect,
+    FrontCall::DevBeginScene,
+    FrontCall::DevEndScene,
     FrontCall::DevClear,
     FrontCall::DevTestCooperativeLevel,
     FrontCall::DevReset,
@@ -411,6 +415,7 @@ struct Window {
 
 /// One software color buffer per device, retained from Clear through Present.
 struct D3dDevice {
+    in_scene: bool,
     factory: u64,
     copy_swap: bool,
     focus: u64,
@@ -878,6 +883,20 @@ impl Fronts {
                 Some(_) => 0,
             }),
             FrontCall::DevReset => self.dev_reset(memory, args),
+            FrontCall::DevBeginScene | FrontCall::DevEndScene => {
+                let Some(device) = self.d3d_devices.get_mut(&args[0]) else {
+                    return Ok(D3DERR_INVALIDCALL);
+                };
+                if device.backbuffer.is_none() {
+                    return Ok(D3DERR_DEVICELOST);
+                }
+                let begin = call == FrontCall::DevBeginScene;
+                if device.in_scene == begin {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                device.in_scene = begin;
+                Ok(0)
+            }
             FrontCall::DevClear => self.dev_clear(memory, args),
             FrontCall::DevSetViewport | FrontCall::DevGetViewport => {
                 self.dev_viewport(memory, args, call)
@@ -1743,6 +1762,19 @@ impl Fronts {
         u64::from(refs)
     }
 
+    fn create_d3d9_device_object(&mut self, memory: &mut GuestAddressSpace) -> Result<u64, String> {
+        let object = self.create_object(memory, 0xd3de, DEV_VTBL)?;
+        let vtbl = read_u64(memory, object)?;
+        // The primary table ends at GetViewport. Install explicit rejection
+        // only for known HRESULT draw methods, leaving other unsupported ABI
+        // slots (including non-HRESULT return types) untouched.
+        let unsupported = self.thunk(FrontCall::NotImplemented);
+        for &slot in DEV_UNSUPPORTED_DRAW_SLOTS {
+            write_u64(memory, vtbl + 8 * slot, unsupported)?;
+        }
+        Ok(object)
+    }
+
     fn create_d3d_device(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -1799,7 +1831,7 @@ impl Fronts {
             PixelFormat::Bgra32,
             &mut guest_memory(memory),
         )?;
-        let object = match self.create_object(memory, 0xd3de, DEV_VTBL) {
+        let object = match self.create_d3d9_device_object(memory) {
             Ok(obj) => obj,
             Err(error) => {
                 self.store.delete(backbuffer);
@@ -1813,6 +1845,7 @@ impl Fronts {
         self.d3d_devices.insert(
             object,
             D3dDevice {
+                in_scene: false,
                 factory: args[0],
                 copy_swap,
                 focus: args[3],
@@ -1917,6 +1950,7 @@ impl Fronts {
         let d = self.d3d_devices.get_mut(&args[0]).unwrap();
         d.color_format = color_format;
         d.backbuffer = Some(buffer);
+        d.in_scene = false; // a successful Reset discards scene state
         d.viewport = self.store[buffer].rect();
         d.depth_range = [0f32.to_bits(), 1f32.to_bits()];
         d.hwnd = hwnd;
@@ -2034,6 +2068,12 @@ impl Fronts {
         let Some(device) = self.d3d_devices.get(&args[0]) else {
             return Ok(D3DERR_INVALIDCALL);
         };
+        // Device and implicit-chain Present both arrive here. Its single
+        // backbuffer is always the current render target, so the additional-
+        // chain exception to the D3D9 in-scene Present rule cannot apply.
+        if device.in_scene && device.backbuffer.is_some() {
+            return Ok(D3DERR_INVALIDCALL);
+        }
         if (args[3] != 0 && args[3] != device.hwnd) || args[4] != 0 {
             return Ok(D3DERR_INVALIDCALL);
         }
@@ -2203,6 +2243,8 @@ const D3D_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::D3dCreateDevice,
 ];
+// IDirect3DDevice9 slots in data/abi/com.tsv: primitive/UP draws and patch draws.
+const DEV_UNSUPPORTED_DRAW_SLOTS: &[u64] = &[81, 82, 83, 84, 115, 116];
 const DEV_VTBL: &[FrontCall] = &[
     FrontCall::DevQuery,
     FrontCall::DevAddRef,
@@ -2245,8 +2287,8 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::DevGetRenderTarget,
     FrontCall::DevSetDepthStencil,
     FrontCall::DevGetDepthStencil,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::DevBeginScene,
+    FrontCall::DevEndScene,
     FrontCall::DevClear,       // 43
     FrontCall::NotImplemented, // SetTransform
     FrontCall::NotImplemented, // GetTransform
@@ -2401,6 +2443,106 @@ mod tests {
         let mut args = [0u64; 8];
         args[..values.len()].copy_from_slice(values);
         args
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn scene_lifecycle_is_per_device_and_presentation_cannot_finish_it() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let (pp, out) = (0x2100, 0x2200);
+        let factory = f
+            .dispatch(FrontCall::D3dCreate9, &mut m, &args(&[32]))
+            .unwrap();
+        for (off, word) in [(0, 4u32), (4, 3), (24, 1), (40, 1)] {
+            m.write(pp + off, &word.to_le_bytes()).unwrap();
+        }
+        let call = |f: &mut Fronts, m: &mut GuestAddressSpace, c, a: &[u64]| {
+            f.dispatch(c, m, &args(a)).unwrap()
+        };
+        let create = |f: &mut Fronts, m: &mut GuestAddressSpace| {
+            assert_eq!(call(f, m, D3D_VTBL[16], &[factory, 0, 1, 0, 0, pp, out]), 0);
+            read_u64(m, out).unwrap()
+        };
+        let dev = create(&mut f, &mut m);
+        let other = create(&mut f, &mut m);
+        let table = read_u64(&m, dev).unwrap();
+        for (slot, entry) in [(41, FrontCall::DevBeginScene), (42, FrontCall::DevEndScene)] {
+            assert_eq!(read_u64(&m, table + 8 * slot).unwrap(), f.thunks[&entry]);
+            assert_eq!(call(&mut f, &mut m, entry, &[0]), D3DERR_INVALIDCALL);
+        }
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[14], &[dev, 0, out]), 0);
+        let chain = read_u64(&m, out).unwrap();
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[42], &[dev]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[41], &[dev]), 0);
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[41], &[dev]),
+            D3DERR_INVALIDCALL
+        );
+        for slot in [81, 82, 83, 84, 115, 116] {
+            let address = read_u64(&m, table + 8 * slot).unwrap();
+            let actual = f
+                .thunks
+                .iter()
+                .find_map(|(c, a)| (*a == address).then_some(*c))
+                .unwrap();
+            assert_eq!(call(&mut f, &mut m, actual, &[dev]), 0x8000_4001);
+        }
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[43], &[dev, 0, 0, 1, 0xff123456]),
+            0
+        );
+        let id = f.d3d_devices[&dev].backbuffer.unwrap();
+        assert_eq!(
+            read_i32(&m, f.store[id].row(3, 2)).unwrap() as u32,
+            0xff123456
+        );
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[17], &[other]), 0);
+        let frames = f.presented();
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[17], &[dev]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            call(&mut f, &mut m, FrontCall::ChainPresent, &[chain]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(f.presented(), frames);
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[42], &[dev]), 0);
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[42], &[dev]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[41], &[dev]), 0);
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[42], &[dev]), 0);
+        assert_eq!(call(&mut f, &mut m, FrontCall::ChainPresent, &[chain]), 0);
+        assert_eq!(f.presented(), frames + 1);
+
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[41], &[dev]), 0);
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[16], &[dev, pp]), 0);
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[42], &[dev]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[41], &[dev]), 0);
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[42], &[dev]), 0);
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[17], &[dev]), 0);
+        assert_eq!(call(&mut f, &mut m, FrontCall::ChainRelease, &[chain]), 0);
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[2], &[dev]), 0);
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[2], &[other]), 0);
+        assert_eq!(call(&mut f, &mut m, D3D_VTBL[2], &[factory]), 0);
     }
 
     // spec: DEV-FRAME-20
