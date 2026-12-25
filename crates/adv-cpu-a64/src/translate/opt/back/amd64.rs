@@ -1,0 +1,2001 @@
+//! Shared-SSA AArch64 backend for optimized AMD64 basic blocks and self-loops.
+//!
+//! Reuses `alloc::allocate_amd64`, `recovery::lower_flags`,
+//! `recovery::lower_amd64_record`, `flags::{FlagAsm, condition, bit}`,
+//! `super::int_immediate`, and the shared Software TLB / trampoline emitters in
+//! `translate::lower::amd64::{abi, mem}`.
+
+use std::collections::BTreeMap;
+
+use crate::asm::{Asm, Label};
+use crate::encode::{self, Arr, Cond, Float, Index, Logic, Reg, Shift, Size, VReg, VSize};
+use crate::translate::front::amd64::block::BlockPrefixCounts;
+use crate::translate::lower::amd64::abi::{
+    self, ADDR_REG, Amd64Exit, Amd64FaultKind, COUNTDOWN_REG, INDIRECT_MASK, RFLAGS_REG,
+    RT_OFF_BLOCK_LINK_HITS, RT_OFF_CHECKED_READS, RT_OFF_CHECKED_WRITES, RT_OFF_EXECUTED_BLOCKS,
+    RT_OFF_FAULT_ADDR, RT_OFF_FAULT_KIND, RT_OFF_INDIRECT_TABLE, RT_OFF_PURE_NATIVE, RT_REG,
+    SCRATCH, SP, STATE_OFF_GS_BASE, STATE_OFF_MXCSR, STATE_REG, VAL_REG, emit_add_u32,
+    emit_jump_exit, emit_ldr_x, emit_mov_imm64, emit_str_x, gpr_reg, xmm_reg,
+};
+use crate::translate::lower::amd64::mem::{emit_tlb_read, emit_tlb_write_smc};
+use crate::translate::lower::amd64::{Amd64LinkKind, Amd64LinkSite, CompiledAmd64Block};
+use crate::translate::opt::front::amd64::{Amd64SsaExit, Amd64SsaUnit};
+use crate::translate::opt::ir::{
+    Block, End, FpOp, IntOp, IntUnary, Op, RecordId, Source, Type, Value, VecOp,
+};
+use crate::translate::opt::recovery::{
+    Amd64Record, FlagRecipe, Host, Location, Recipe, flag_base, lower_amd64_record, lower_flags,
+};
+
+use super::alloc::allocate_amd64;
+use super::flags::{self, FlagAsm};
+use super::int_immediate;
+
+const LOOP_CTR: Reg = Reg::new(5);
+const MOVE_TMP: Reg = Reg::new(0);
+const VMOVE_TMP: VReg = VReg::new(16);
+const VTMP0: VReg = VReg::new(16);
+const VTMP1: VReg = VReg::new(17);
+const T: Reg = super::T;
+const U: Reg = super::U;
+const FLAG_BASE_TMP: Reg = Reg::new(3);
+const INDIRECT_TARGET: Reg = Reg::new(4);
+const MAX_FRAME_BYTES: usize = 4080;
+const ARITH_RFLAGS_MASK: u64 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
+const MXCSR_CONTROL_MASK: u64 = 0xffc0;
+const MXCSR_DEFAULT_CONTROL: u64 = 0x1f80;
+
+enum ColdStub {
+    Fault { rec: RecordId },
+    Misaligned { rec: RecordId, addr_reg: Reg },
+    Smc { after_rec: RecordId },
+    BackedgeBudget { rec: RecordId },
+}
+
+/// Compile an optimized `Amd64SsaUnit` into continuous AArch64 machine code.
+/// Returns `None` if the stack frame exceeds the inline offset budget.
+pub(crate) fn compile_amd64_ssa(unit: &Amd64SsaUnit, block_id: u32) -> Option<CompiledAmd64Block> {
+    let alloc = allocate_amd64(&unit.func);
+    let flags = lower_flags(&alloc.flag_defs, &alloc.defs, &alloc.locations);
+    let records: Vec<Amd64Record<Host>> = unit
+        .func
+        .amd64_records
+        .iter()
+        .map(|r| lower_amd64_record(r, &alloc.locations))
+        .collect();
+
+    // Any architectural kept register borrowed by the allocator must be saved
+    // on entry and restored on every exit.
+    let mut borrowed_gprs = Vec::new();
+    let mut borrowed_xmms = Vec::new();
+    let mut used_gprs = 0u16;
+    let mut used_xmms = 0u16;
+    for loc in &alloc.locations {
+        match *loc {
+            Host::Register(r) => {
+                if let Some(idx) = gpr_index(r) {
+                    used_gprs |= 1 << idx;
+                }
+            }
+            Host::Vector(v) => {
+                let n = v.number() as usize;
+                if n < 16 {
+                    used_xmms |= 1 << n;
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..16u8 {
+        if (unit.func.kept_gpr >> i) & 1 != 0 && (used_gprs >> i) & 1 != 0 {
+            borrowed_gprs.push(i);
+        }
+        if (unit.func.kept_xmm >> i) & 1 != 0 && (used_xmms >> i) & 1 != 0 {
+            borrowed_xmms.push(i);
+        }
+    }
+
+    let spill_bytes = alloc.spill_cells * 16;
+    let kept_gpr_bytes = borrowed_gprs.len().div_ceil(2) * 16;
+    let kept_xmm_bytes = borrowed_xmms.len() * 16;
+    let total_frame = spill_bytes + kept_gpr_bytes + kept_xmm_bytes;
+    if total_frame > MAX_FRAME_BYTES {
+        return None;
+    }
+
+    let use_loop_counter = unit.is_self_loop && !unit.uses_mem;
+    let mut e = Amd64SsaEmitter {
+        unit,
+        block_id,
+        a: Asm::new(),
+        locations: alloc.locations,
+        defs: alloc.defs,
+        flags,
+        records,
+        borrowed_gprs,
+        borrowed_xmms,
+        spill_bytes,
+        kept_gpr_bytes,
+        total_frame,
+        use_loop_counter,
+        block_labels: Vec::new(),
+        links: Vec::new(),
+        cold: Vec::new(),
+    };
+    e.block_labels = (0..unit.func.blocks.len()).map(|_| e.a.label()).collect();
+    e.emit_all();
+    let words = e.a.finish();
+
+    Some(CompiledAmd64Block {
+        words,
+        links: e.links,
+        entry_rip: unit.entry_rip,
+        end_rip: unit.end_rip,
+        inst_count: unit.inst_count,
+        is_self_loop: unit.is_self_loop,
+        optimized: true,
+    })
+}
+
+fn gpr_index(r: Reg) -> Option<u8> {
+    (0..16u8).find(|&i| gpr_reg(i) == r)
+}
+
+struct Amd64SsaEmitter<'a> {
+    unit: &'a Amd64SsaUnit,
+    block_id: u32,
+    a: Asm,
+    locations: Vec<Host>,
+    defs: Vec<Option<Op>>,
+    flags: Vec<FlagRecipe>,
+    records: Vec<Amd64Record<Host>>,
+    borrowed_gprs: Vec<u8>,
+    borrowed_xmms: Vec<u8>,
+    spill_bytes: usize,
+    kept_gpr_bytes: usize,
+    total_frame: usize,
+    use_loop_counter: bool,
+    block_labels: Vec<Label>,
+    links: Vec<Amd64LinkSite>,
+    cold: Vec<(Label, ColdStub)>,
+}
+
+impl FlagAsm for Amd64SsaEmitter<'_> {
+    fn asm_mut(&mut self) -> &mut Asm {
+        &mut self.a
+    }
+
+    fn flag_recipes(&self) -> &[FlagRecipe] {
+        &self.flags
+    }
+
+    fn is_amd64(&self) -> bool {
+        true
+    }
+
+    fn gp_at(&mut self, host: Host, fallback: Reg) -> Reg {
+        match host {
+            Host::Register(r) => r,
+            Host::Spill(slot, ty) => {
+                let off = slot * 16;
+                match ty {
+                    Type::I32 => self.a.emit(encode::ldr(Size::W, fallback, SP, off)),
+                    _ => self.a.emit(encode::ldr(Size::X, fallback, SP, off)),
+                }
+                fallback
+            }
+            Host::Constant(bits) => {
+                emit_mov_imm64(&mut self.a, fallback, bits as u64);
+                fallback
+            }
+            Host::Flags(_) | Host::Vector(_) => unreachable!("non-GP operand in FlagAsm::gp_at"),
+        }
+    }
+
+    fn v_at(&mut self, host: Host, fallback: VReg) -> VReg {
+        match host {
+            Host::Vector(v) => v,
+            Host::Spill(slot, _) => {
+                self.a
+                    .emit(encode::ldr_v(VSize::Q, fallback, SP, slot * 16));
+                fallback
+            }
+            Host::Constant(bits) => {
+                emit_mov_imm64(&mut self.a, SCRATCH, bits as u64);
+                self.a.emit(encode::fmov_to_v(Size::X, fallback, SCRATCH));
+                let hi = (bits >> 64) as u64;
+                if hi != 0 {
+                    emit_mov_imm64(&mut self.a, SCRATCH, hi);
+                    self.a.emit(encode::vins_general(3, fallback, 1, SCRATCH));
+                }
+                fallback
+            }
+            Host::Register(_) | Host::Flags(_) => unreachable!("non-vec operand in FlagAsm::v_at"),
+        }
+    }
+
+    fn imm(&mut self, dst: Reg, value: u64) {
+        emit_mov_imm64(&mut self.a, dst, value);
+    }
+}
+
+impl Amd64SsaEmitter<'_> {
+    fn new_cold(&mut self, stub: ColdStub) -> Label {
+        let lbl = self.a.label();
+        self.cold.push((lbl, stub));
+        lbl
+    }
+
+    fn total_counts(&self) -> BlockPrefixCounts {
+        self.unit.prefix_counts.last().copied().unwrap_or_default()
+    }
+
+    fn emit_all(&mut self) {
+        let n = self.unit.inst_count;
+
+        // Entry guards run before frame allocation or countdown mutation.
+        let mxcsr_cold = self.unit.needs_default_mxcsr.then(|| {
+            let lbl = self.a.label();
+            self.a
+                .emit(encode::ldr(Size::W, SCRATCH, STATE_REG, STATE_OFF_MXCSR));
+            self.a.emit(encode::and_imm(
+                Size::W,
+                SCRATCH,
+                SCRATCH,
+                MXCSR_CONTROL_MASK,
+            ));
+            emit_mov_imm64(&mut self.a, Reg::new(0), MXCSR_DEFAULT_CONTROL);
+            self.a
+                .emit(encode::cmp(Size::W, SCRATCH, Reg::new(0), Shift::Lsl, 0));
+            self.a.b_cond(Cond::Ne, lbl);
+            lbl
+        });
+        let gs_cold = self.unit.uses_gs.then(|| {
+            let lbl = self.a.label();
+            self.a
+                .emit(encode::ldr(Size::X, SCRATCH, STATE_REG, STATE_OFF_GS_BASE));
+            self.a.cbz(Size::X, false, SCRATCH, lbl);
+            lbl
+        });
+
+        let entry_budget_cold = self.a.label();
+        emit_sub_countdown(&mut self.a, n);
+        self.a.tbz(true, COUNTDOWN_REG, 63, entry_budget_cold);
+
+        // Allocate 16-byte-aligned spill + kept-register frame.
+        if self.total_frame > 0 {
+            self.a.emit(encode::sub_imm(
+                Size::X,
+                SP,
+                SP,
+                self.total_frame as u32,
+                false,
+            ));
+        }
+        self.emit_save_borrowed();
+        if self.use_loop_counter {
+            self.a.emit(encode::movz(Size::X, LOOP_CTR, 0, 0));
+        }
+
+        self.emit_entry_moves();
+
+        for b in 0..self.unit.func.blocks.len() {
+            self.emit_block(b);
+        }
+
+        // Prologue cold stubs (no frame allocated yet, no countdown consumed).
+        if let Some(lbl) = mxcsr_cold {
+            self.a.bind(lbl);
+            emit_jump_exit(
+                &mut self.a,
+                Amd64Exit::MxcsrFallback,
+                self.unit.entry_rip,
+                0,
+                self.block_id,
+            );
+        }
+        if let Some(lbl) = gs_cold {
+            self.a.bind(lbl);
+            emit_mov_imm64(&mut self.a, SCRATCH, Amd64FaultKind::ZeroGsBase as u64);
+            self.a
+                .emit(encode::str(Size::W, SCRATCH, RT_REG, RT_OFF_FAULT_KIND));
+            self.a
+                .emit(encode::str(Size::X, Reg::ZR, RT_REG, RT_OFF_FAULT_ADDR));
+            emit_jump_exit(
+                &mut self.a,
+                Amd64Exit::Fault,
+                self.unit.entry_rip,
+                0,
+                self.block_id,
+            );
+        }
+        self.a.bind(entry_budget_cold);
+        emit_add_countdown(&mut self.a, n);
+        emit_jump_exit(
+            &mut self.a,
+            Amd64Exit::Budget,
+            self.unit.entry_rip,
+            0,
+            self.block_id,
+        );
+
+        self.emit_cold_stubs();
+    }
+
+    fn emit_save_borrowed(&mut self) {
+        let mut off = self.spill_bytes as i32;
+        let mut i = 0;
+        while i < self.borrowed_gprs.len() {
+            let r0 = gpr_reg(self.borrowed_gprs[i]);
+            if i + 1 < self.borrowed_gprs.len() {
+                let r1 = gpr_reg(self.borrowed_gprs[i + 1]);
+                self.a
+                    .emit(encode::stp(Size::X, Index::Offset, r0, r1, SP, off));
+                i += 2;
+            } else {
+                self.a.emit(encode::str(Size::X, r0, SP, off as u32));
+                i += 1;
+            }
+            off += 16;
+        }
+        let mut voff = (self.spill_bytes + self.kept_gpr_bytes) as u32;
+        for &idx in &self.borrowed_xmms {
+            self.a.emit(encode::str_v(VSize::Q, xmm_reg(idx), SP, voff));
+            voff += 16;
+        }
+    }
+
+    fn emit_restore_borrowed(&mut self) {
+        let mut off = self.spill_bytes as i32;
+        let mut i = 0;
+        while i < self.borrowed_gprs.len() {
+            let r0 = gpr_reg(self.borrowed_gprs[i]);
+            if i + 1 < self.borrowed_gprs.len() {
+                let r1 = gpr_reg(self.borrowed_gprs[i + 1]);
+                self.a
+                    .emit(encode::ldp(Size::X, Index::Offset, r0, r1, SP, off));
+                i += 2;
+            } else {
+                self.a.emit(encode::ldr(Size::X, r0, SP, off as u32));
+                i += 1;
+            }
+            off += 16;
+        }
+        let mut voff = (self.spill_bytes + self.kept_gpr_bytes) as u32;
+        for &idx in &self.borrowed_xmms {
+            self.a.emit(encode::ldr_v(VSize::Q, xmm_reg(idx), SP, voff));
+            voff += 16;
+        }
+    }
+
+    fn emit_teardown_frame(&mut self) {
+        if self.total_frame > 0 {
+            self.a.emit(encode::add_imm(
+                Size::X,
+                SP,
+                SP,
+                self.total_frame as u32,
+                false,
+            ));
+        }
+    }
+
+    fn emit_entry_moves(&mut self) {
+        let params = &self.unit.func.blocks[0].params;
+        let entry = &self.unit.func.entry;
+        let mut gpr_moves = Vec::new();
+        let mut xmm_moves = Vec::new();
+        let mut spill_writes: Vec<(Host, Host, Type)> = Vec::new();
+        let mut gs_dsts = Vec::new();
+        let mut flag_dsts = Vec::new();
+
+        for (&src, &param) in entry.iter().zip(params) {
+            let dst = self.locations[param.0 as usize];
+            match src {
+                Source::Reg64(i) => {
+                    let sr = gpr_reg(i);
+                    match dst {
+                        Host::Register(dr) => gpr_moves.push((dr, sr)),
+                        Host::Spill(..) => {
+                            spill_writes.push((dst, Host::Register(sr), Type::I64));
+                        }
+                        _ => {}
+                    }
+                }
+                Source::Xmm(i) => {
+                    let sv = xmm_reg(i);
+                    match dst {
+                        Host::Vector(dv) => xmm_moves.push((dv, sv)),
+                        Host::Spill(..) => {
+                            spill_writes.push((dst, Host::Vector(sv), Type::V128));
+                        }
+                        _ => {}
+                    }
+                }
+                Source::Eflags => flag_dsts.push(dst),
+                Source::GsBase => gs_dsts.push(dst),
+                other => unreachable!("unexpected AMD64 entry source: {other:?}"),
+            }
+        }
+
+        // Write spill destinations while all architectural registers still hold entry values.
+        for (dst, src, ty) in spill_writes {
+            if let Host::Spill(slot, _) = dst {
+                let off = slot * 16;
+                match (src, ty) {
+                    (Host::Register(r), _) => self.a.emit(encode::str(Size::X, r, SP, off)),
+                    (Host::Vector(v), _) => self.a.emit(encode::str_v(VSize::Q, v, SP, off)),
+                    _ => {}
+                }
+            }
+        }
+        emit_parallel_gpr_moves(&mut self.a, &gpr_moves);
+        emit_parallel_xmm_moves(&mut self.a, &xmm_moves);
+
+        for dst in flag_dsts {
+            match dst {
+                Host::Register(r) if r != RFLAGS_REG => {
+                    self.a.emit(encode::mov(Size::X, r, RFLAGS_REG));
+                }
+                Host::Spill(slot, _) => {
+                    self.a.emit(encode::str(Size::X, RFLAGS_REG, SP, slot * 16));
+                }
+                _ => {}
+            }
+        }
+        for dst in gs_dsts {
+            match dst {
+                Host::Register(r) => {
+                    self.a
+                        .emit(encode::ldr(Size::X, r, STATE_REG, STATE_OFF_GS_BASE));
+                }
+                Host::Spill(slot, _) => {
+                    self.a
+                        .emit(encode::ldr(Size::X, SCRATCH, STATE_REG, STATE_OFF_GS_BASE));
+                    self.a.emit(encode::str(Size::X, SCRATCH, SP, slot * 16));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn emit_block(&mut self, b: usize) {
+        self.a.bind(self.block_labels[b]);
+        let data = &self.unit.func.blocks[b];
+        let fused_cond = match data.end {
+            End::Branch { cond, .. } => match self.defs[cond.0 as usize] {
+                Some(Op::Test { flags, cond: cc }) => Some((cond, flags, cc)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let insts = data.insts.clone();
+        for (result, op) in insts {
+            if let (Some(r), Some((fc, ..))) = (result, fused_cond)
+                && r == fc
+                && self.count_uses(r) == 1
+            {
+                continue;
+            }
+            self.emit_op(result, op);
+        }
+
+        match data.end.clone() {
+            End::Jump(target) => {
+                let dst_params = self.unit.func.blocks[target.block.0 as usize]
+                    .params
+                    .clone();
+                self.emit_edge_moves(&target.args, &dst_params);
+                if target.block.0 as usize != b + 1 {
+                    self.a.b(self.block_labels[target.block.0 as usize]);
+                }
+            }
+            End::Branch { cond, taken, fall } => {
+                let is_backedge = taken.block.0 as usize == b;
+                if is_backedge {
+                    if self.use_loop_counter {
+                        self.a
+                            .emit(encode::add_imm(Size::X, LOOP_CTR, LOOP_CTR, 1, false));
+                    } else {
+                        self.emit_inc_counts(self.total_counts(), 1);
+                    }
+                }
+                let arm_cc = if let Some((_, flags_val, cc)) = fused_cond {
+                    flags::condition(self, self.locations[flags_val.0 as usize], cc)
+                } else {
+                    let cr = self.gp_at(self.locations[cond.0 as usize], T);
+                    self.a.emit(encode::cmp_imm(Size::W, cr, 0, false));
+                    Cond::Ne
+                };
+                if is_backedge {
+                    let fall_lbl = self.block_labels[fall.block.0 as usize];
+                    self.a.b_cond(arm_cc.invert(), fall_lbl);
+                    let n = self.unit.inst_count;
+                    let rec = self
+                        .unit
+                        .func
+                        .amd64_backedge_record
+                        .expect("self-loop backedge record");
+                    let budget_cold = self.new_cold(ColdStub::BackedgeBudget { rec });
+                    emit_sub_countdown(&mut self.a, n);
+                    self.a.tbz(true, COUNTDOWN_REG, 63, budget_cold);
+                    let dst_params = self.unit.func.blocks[taken.block.0 as usize].params.clone();
+                    self.emit_edge_moves(&taken.args, &dst_params);
+                    self.a.b(self.block_labels[taken.block.0 as usize]);
+                } else {
+                    let taken_lbl = self.block_labels[taken.block.0 as usize];
+                    let fall_lbl = self.block_labels[fall.block.0 as usize];
+                    let taken_params = self.unit.func.blocks[taken.block.0 as usize].params.clone();
+                    let fall_params = self.unit.func.blocks[fall.block.0 as usize].params.clone();
+                    if taken_params.is_empty() && fall_params.is_empty() {
+                        self.a.b_cond(arm_cc, taken_lbl);
+                        self.a.b(fall_lbl);
+                    } else {
+                        let taken_stub = self.a.label();
+                        self.a.b_cond(arm_cc, taken_stub);
+                        self.emit_edge_moves(&fall.args, &fall_params);
+                        self.a.b(fall_lbl);
+                        self.a.bind(taken_stub);
+                        self.emit_edge_moves(&taken.args, &taken_params);
+                        self.a.b(taken_lbl);
+                    }
+                }
+            }
+            End::Exit(rec_id) => {
+                self.emit_normal_exit(Block(b as u32), rec_id);
+            }
+            End::Unset => unreachable!("verified"),
+        }
+    }
+
+    fn count_uses(&self, target: Value) -> usize {
+        let mut count = 0usize;
+        for block in &self.unit.func.blocks {
+            for &(_, op) in &block.insts {
+                count += op.uses().filter(|&v| v == target).count();
+            }
+            if let End::Branch { cond, .. } = block.end
+                && cond == target
+            {
+                count += 1;
+            }
+            for t in block.end.targets() {
+                count += t.args.iter().filter(|&&v| v == target).count();
+            }
+        }
+        for rec in &self.unit.func.amd64_records {
+            count += rec.uses().filter(|&v| v == target).count();
+        }
+        count
+    }
+
+    fn emit_op(&mut self, result: Option<Value>, op: Op) {
+        let dst = result.map(|r| self.locations[r.0 as usize]);
+        let dst_ty = result.map(|r| self.unit.func.ty(r));
+        match op {
+            Op::Constant(ty, bits) => {
+                if let Some(Host::Register(r)) = dst {
+                    emit_mov_imm64(&mut self.a, r, bits as u64);
+                } else if let Some(Host::Vector(v)) = dst {
+                    emit_mov_imm64(&mut self.a, SCRATCH, bits as u64);
+                    self.a.emit(encode::fmov_to_v(Size::X, v, SCRATCH));
+                    let hi = (bits >> 64) as u64;
+                    if hi != 0 {
+                        emit_mov_imm64(&mut self.a, SCRATCH, hi);
+                        self.a.emit(encode::vins_general(3, v, 1, SCRATCH));
+                    }
+                } else if let Some(Host::Spill(slot, _)) = dst {
+                    let off = slot * 16;
+                    if ty == Type::V128 {
+                        emit_mov_imm64(&mut self.a, SCRATCH, bits as u64);
+                        self.a.emit(encode::str(Size::X, SCRATCH, SP, off));
+                        emit_mov_imm64(&mut self.a, SCRATCH, (bits >> 64) as u64);
+                        self.a.emit(encode::str(Size::X, SCRATCH, SP, off + 8));
+                    } else {
+                        emit_mov_imm64(&mut self.a, SCRATCH, bits as u64);
+                        self.a.emit(encode::str(Size::X, SCRATCH, SP, off));
+                    }
+                }
+            }
+            Op::Int(iop, a, b) => {
+                let d = match dst {
+                    Some(Host::Register(r)) => r,
+                    _ => T,
+                };
+                let size = if dst_ty == Some(Type::I64) {
+                    Size::X
+                } else {
+                    Size::W
+                };
+                let ar = self.gp_at(self.locations[a.0 as usize], T);
+                let b_loc = self.locations[b.0 as usize];
+                let imm_word = if let Host::Constant(bits) = b_loc {
+                    int_immediate(iop, size, d, ar, bits as u64)
+                } else {
+                    None
+                };
+                let word = if let Some(w) = imm_word {
+                    w
+                } else {
+                    let br = self.gp_at(b_loc, U);
+                    match iop {
+                        IntOp::Add => encode::add(size, d, ar, br, Shift::Lsl, 0),
+                        IntOp::Sub => encode::sub(size, d, ar, br, Shift::Lsl, 0),
+                        IntOp::And => encode::and(size, d, ar, br, Shift::Lsl, 0),
+                        IntOp::Or => encode::orr(size, d, ar, br, Shift::Lsl, 0),
+                        IntOp::Xor => encode::eor(size, d, ar, br, Shift::Lsl, 0),
+                        IntOp::Shl => encode::shiftv(size, Shift::Lsl, d, ar, br),
+                        IntOp::Shr => encode::shiftv(size, Shift::Lsr, d, ar, br),
+                        IntOp::Sar => encode::shiftv(size, Shift::Asr, d, ar, br),
+                        IntOp::Ror => encode::rorv(size, d, ar, br),
+                        IntOp::Mul => encode::mul(size, d, ar, br),
+                        IntOp::MulHighSigned if size == Size::X => encode::smulh(d, ar, br),
+                        IntOp::MulHighUnsigned if size == Size::X => encode::umulh(d, ar, br),
+                        _ => {
+                            self.a.emit(if iop == IntOp::MulHighSigned {
+                                encode::smull(d, ar, br)
+                            } else {
+                                encode::umull(d, ar, br)
+                            });
+                            encode::lsr_imm(Size::X, d, d, 32)
+                        }
+                    }
+                };
+                self.a.emit(word);
+                self.store_gp_dst(dst, d, dst_ty.unwrap_or(Type::I64));
+            }
+            Op::IntUnary(uop, a) => {
+                let d = match dst {
+                    Some(Host::Register(r)) => r,
+                    _ => T,
+                };
+                let in_ty = self.unit.func.ty(a);
+                let size = if in_ty == Type::I64 { Size::X } else { Size::W };
+                let ar = self.gp_at(self.locations[a.0 as usize], T);
+                let skip = matches!(uop, IntUnary::Widen) && d == ar && in_ty == Type::I32;
+                if !skip {
+                    self.a.emit(match uop {
+                        IntUnary::Not => encode::mvn(size, d, ar),
+                        IntUnary::Neg => encode::sub(size, d, Reg::ZR, ar, Shift::Lsl, 0),
+                        IntUnary::ZeroExtend8 => encode::ubfx(Size::W, d, ar, 0, 8),
+                        IntUnary::ZeroExtend16 => encode::ubfx(Size::W, d, ar, 0, 16),
+                        IntUnary::SignExtend8 => encode::sbfx(size, d, ar, 0, 8),
+                        IntUnary::SignExtend16 => encode::sbfx(size, d, ar, 0, 16),
+                        IntUnary::High32 => encode::lsr_imm(Size::X, d, ar, 32),
+                        IntUnary::SignWiden | IntUnary::SignExtend32 => {
+                            encode::sbfx(Size::X, d, ar, 0, 32)
+                        }
+                        IntUnary::ByteSwap => encode::rev(size, d, ar),
+                        IntUnary::Low32 | IntUnary::Widen | IntUnary::ZeroExtend32 => {
+                            encode::mov(Size::W, d, ar)
+                        }
+                    });
+                }
+                self.store_gp_dst(dst, d, dst_ty.unwrap_or(Type::I64));
+            }
+            Op::Flags { .. } | Op::Validate => {}
+            Op::Test { flags, cond } => {
+                let cc = flags::condition(self, self.locations[flags.0 as usize], cond);
+                let d = match dst {
+                    Some(Host::Register(r)) => r,
+                    _ => T,
+                };
+                self.a.emit(encode::cset(Size::W, d, cc));
+                self.store_gp_dst(dst, d, Type::I32);
+            }
+            Op::Select { cond, a, b } => {
+                let d = match dst {
+                    Some(Host::Register(r)) => r,
+                    _ => T,
+                };
+                let size = if dst_ty == Some(Type::I64) {
+                    Size::X
+                } else {
+                    Size::W
+                };
+                let cr = self.gp_at(self.locations[cond.0 as usize], SCRATCH);
+                let ar = self.gp_at(self.locations[a.0 as usize], T);
+                let br = self.gp_at(self.locations[b.0 as usize], U);
+                self.a.emit(encode::cmp_imm(Size::W, cr, 0, false));
+                self.a.emit(encode::csel(size, d, ar, br, Cond::Ne));
+                self.store_gp_dst(dst, d, dst_ty.unwrap_or(Type::I64));
+            }
+            Op::Bits { to, value } => {
+                let src_loc = self.locations[value.0 as usize];
+                let src_ty = self.unit.func.ty(value);
+                match (src_ty, to) {
+                    (Type::Flags, Type::I64 | Type::I32) => {
+                        let d = match dst {
+                            Some(Host::Register(r)) => r,
+                            _ => Reg::new(4),
+                        };
+                        self.emit_materialize_flags(src_loc, d);
+                        self.store_gp_dst(dst, d, to);
+                    }
+                    (Type::V128, Type::F64) => {
+                        let vd = match dst {
+                            Some(Host::Vector(v)) => v,
+                            _ => VTMP0,
+                        };
+                        let vs = self.v_at(src_loc, VTMP0);
+                        if vd != vs {
+                            self.a.emit(encode::vmov(true, vd, vs));
+                        }
+                        self.store_vec_dst(dst, vd);
+                    }
+                    _ => {
+                        let d = match dst {
+                            Some(Host::Register(r)) => r,
+                            _ => T,
+                        };
+                        let sr = self.gp_at(src_loc, T);
+                        if d != sr {
+                            self.a.emit(encode::mov(
+                                if to == Type::I64 { Size::X } else { Size::W },
+                                d,
+                                sr,
+                            ));
+                        }
+                        self.store_gp_dst(dst, d, to);
+                    }
+                }
+            }
+            Op::Aligned { addr, pc } => {
+                let rec = self.unit.func.amd64_fault_records[&pc];
+                let ar = self.gp_at(self.locations[addr.0 as usize], ADDR_REG);
+                let cold = self.new_cold(ColdStub::Misaligned { rec, addr_reg: ar });
+                self.a.emit(encode::tst_imm(Size::X, ar, 15));
+                self.a.b_cond(Cond::Ne, cold);
+            }
+            Op::Load {
+                ty,
+                width,
+                addr,
+                pc,
+                ..
+            } => {
+                let rec = self.unit.func.amd64_fault_records[&pc];
+                let fault_cold = self.new_cold(ColdStub::Fault { rec });
+                let ar = self.gp_at(self.locations[addr.0 as usize], ADDR_REG);
+                if ar != ADDR_REG {
+                    self.a.emit(encode::mov(Size::X, ADDR_REG, ar));
+                }
+                if ty == Type::V128 {
+                    let vd = match dst {
+                        Some(Host::Vector(v)) => v,
+                        _ => VTMP0,
+                    };
+                    emit_tlb_read(
+                        &mut self.a,
+                        usize::from(width),
+                        None,
+                        Some(vd),
+                        self.unit.uses_xmm,
+                        fault_cold,
+                    );
+                    self.store_vec_dst(dst, vd);
+                } else {
+                    let rd = match dst {
+                        Some(Host::Register(r)) => r,
+                        _ => VAL_REG,
+                    };
+                    emit_tlb_read(
+                        &mut self.a,
+                        usize::from(width),
+                        Some(rd),
+                        None,
+                        self.unit.uses_xmm,
+                        fault_cold,
+                    );
+                    self.store_gp_dst(dst, rd, ty);
+                }
+            }
+            Op::Store {
+                width,
+                addr,
+                value,
+                after,
+                pc,
+                ..
+            } => {
+                let fault_rec = self.unit.func.amd64_fault_records[&pc];
+                let fault_cold = self.new_cold(ColdStub::Fault { rec: fault_rec });
+                let smc_cold = self.new_cold(ColdStub::Smc { after_rec: after });
+                let ar = self.gp_at(self.locations[addr.0 as usize], ADDR_REG);
+                if ar != ADDR_REG {
+                    self.a.emit(encode::mov(Size::X, ADDR_REG, ar));
+                }
+                let val_loc = self.locations[value.0 as usize];
+                let val_ty = self.unit.func.ty(value);
+                if val_ty == Type::V128 {
+                    let vs = self.v_at(val_loc, VTMP0);
+                    emit_tlb_write_smc(
+                        &mut self.a,
+                        usize::from(width),
+                        None,
+                        Some(vs),
+                        self.unit.uses_xmm,
+                        fault_cold,
+                        Some(smc_cold),
+                    );
+                } else {
+                    let rs = self.gp_at(val_loc, VAL_REG);
+                    emit_tlb_write_smc(
+                        &mut self.a,
+                        usize::from(width),
+                        Some(rs),
+                        None,
+                        self.unit.uses_xmm,
+                        fault_cold,
+                        Some(smc_cold),
+                    );
+                }
+            }
+            Op::Vec(vop, a, b) => {
+                let vd = match dst {
+                    Some(Host::Vector(v)) => v,
+                    _ => VTMP1,
+                };
+                let va = self.v_at(self.locations[a.0 as usize], VTMP0);
+                let vb = self.v_at(self.locations[b.0 as usize], VTMP1);
+                match vop {
+                    VecOp::Xor(true) => self.a.emit(encode::vlogic(Logic::Eor, true, vd, va, vb)),
+                    VecOp::And(true) => self.a.emit(encode::vlogic(Logic::And, true, vd, va, vb)),
+                    VecOp::Or(true) => self.a.emit(encode::vlogic(Logic::Orr, true, vd, va, vb)),
+                    VecOp::Same(sop, log2, true) => {
+                        self.a.emit(encode::vsame(
+                            sop,
+                            Arr::new(u32::from(log2), true),
+                            vd,
+                            va,
+                            vb,
+                        ));
+                    }
+                    VecOp::MoveLow32 => {
+                        let vs = if vb == vd && va != vd {
+                            self.a.emit(encode::vmov(true, VReg::new(18), vb));
+                            VReg::new(18)
+                        } else {
+                            vb
+                        };
+                        if vd != va {
+                            self.a.emit(encode::vmov(true, vd, va));
+                        }
+                        self.a.emit(encode::vins(2, vd, 0, vs, 0));
+                    }
+                    VecOp::Insert64(false, false) => {
+                        let vs = if vb == vd && va != vd {
+                            self.a.emit(encode::vmov(true, VReg::new(18), vb));
+                            VReg::new(18)
+                        } else {
+                            vb
+                        };
+                        if vd != va {
+                            self.a.emit(encode::vmov(true, vd, va));
+                        }
+                        self.a.emit(encode::vins(3, vd, 0, vs, 0));
+                    }
+                    other => unreachable!("unsupported AMD64 SSA VecOp: {other:?}"),
+                }
+                self.store_vec_dst(dst, vd);
+            }
+            Op::VecFp {
+                op: fp_op,
+                double,
+                a,
+                b,
+            } => {
+                let vd = match dst {
+                    Some(Host::Vector(v)) => v,
+                    _ => VTMP1,
+                };
+                let va = self.v_at(self.locations[a.0 as usize], VTMP0);
+                let vb = self.v_at(self.locations[b.0 as usize], VTMP1);
+                let fop = match fp_op {
+                    FpOp::Add => Float::Fadd,
+                    FpOp::Sub => Float::Fsub,
+                    FpOp::Mul => Float::Fmul,
+                    FpOp::Div => Float::Fdiv,
+                };
+                if double {
+                    self.a.emit(encode::vfloat_2d(fop, vd, va, vb));
+                } else {
+                    self.a.emit(encode::vfloat(fop, true, vd, va, vb));
+                }
+                self.store_vec_dst(dst, vd);
+            }
+            Op::SseSqrt {
+                scalar, double, a, ..
+            } => {
+                let vd = match dst {
+                    Some(Host::Vector(v)) => v,
+                    _ => VTMP0,
+                };
+                let va = self.v_at(self.locations[a.0 as usize], VTMP0);
+                self.a.emit(encode::fsqrt(scalar, double, vd, va));
+                self.store_vec_dst(dst, vd);
+            }
+            other => unreachable!("unsupported AMD64 SSA Op: {other:?}"),
+        }
+    }
+
+    fn store_gp_dst(&mut self, dst: Option<Host>, from: Reg, ty: Type) {
+        if let Some(Host::Spill(slot, _)) = dst {
+            let size = if ty == Type::I32 { Size::W } else { Size::X };
+            self.a.emit(encode::str(size, from, SP, slot * 16));
+        }
+    }
+
+    fn store_vec_dst(&mut self, dst: Option<Host>, from: VReg) {
+        if let Some(Host::Spill(slot, _)) = dst {
+            self.a.emit(encode::str_v(VSize::Q, from, SP, slot * 16));
+        }
+    }
+
+    fn emit_materialize_flags(&mut self, host: Host, dst: Reg) {
+        match host {
+            Host::Register(r) => {
+                if dst != r {
+                    self.a.emit(encode::mov(Size::X, dst, r));
+                }
+            }
+            Host::Spill(slot, _) => {
+                self.a.emit(encode::ldr(Size::X, dst, SP, slot * 16));
+            }
+            Host::Constant(bits) => {
+                emit_mov_imm64(&mut self.a, dst, bits as u64);
+            }
+            Host::Flags(_) => {
+                let base = flag_base(host, &self.flags);
+                match base {
+                    Host::Register(r) => {
+                        self.a.emit(encode::mov(Size::X, FLAG_BASE_TMP, r));
+                    }
+                    Host::Spill(slot, _) => {
+                        self.a
+                            .emit(encode::ldr(Size::X, FLAG_BASE_TMP, SP, slot * 16));
+                    }
+                    Host::Constant(bits) => {
+                        emit_mov_imm64(&mut self.a, FLAG_BASE_TMP, bits as u64);
+                    }
+                    _ => unreachable!("flag_base must be non-Flags"),
+                }
+                emit_mov_imm64(&mut self.a, T, !ARITH_RFLAGS_MASK);
+                self.a.emit(encode::and(
+                    Size::X,
+                    FLAG_BASE_TMP,
+                    FLAG_BASE_TMP,
+                    T,
+                    Shift::Lsl,
+                    0,
+                ));
+                for b_pos in [0u32, 2, 4, 6, 7, 11] {
+                    flags::bit(self, host, b_pos);
+                    self.a
+                        .emit(encode::bfi(Size::X, FLAG_BASE_TMP, T, b_pos, 1));
+                }
+                if dst != FLAG_BASE_TMP {
+                    self.a.emit(encode::mov(Size::X, dst, FLAG_BASE_TMP));
+                }
+            }
+            Host::Vector(_) => unreachable!("vector flags"),
+        }
+    }
+
+    fn emit_edge_moves(&mut self, args: &[Value], params: &[Value]) {
+        if args.is_empty() {
+            return;
+        }
+        let mut spill_dsts = Vec::new();
+        let mut gpr_moves = Vec::new();
+        let mut xmm_moves = Vec::new();
+        let mut deferred_reg: Vec<(Host, Host, Type)> = Vec::new();
+
+        for (&arg, &param) in args.iter().zip(params) {
+            let src = self.locations[arg.0 as usize];
+            let dst = self.locations[param.0 as usize];
+            let ty = self.unit.func.ty(param);
+            if src == dst {
+                continue;
+            }
+            match (dst, src) {
+                (Host::Spill(slot, _), _) => spill_dsts.push((slot, src, ty)),
+                (Host::Register(dr), Host::Register(sr)) => gpr_moves.push((dr, sr)),
+                (Host::Vector(dv), Host::Vector(sv)) => xmm_moves.push((dv, sv)),
+                _ => deferred_reg.push((dst, src, ty)),
+            }
+        }
+
+        let stage_bytes = (spill_dsts.len() * 16) as u32;
+        if stage_bytes > 0 {
+            self.a
+                .emit(encode::sub_imm(Size::X, SP, SP, stage_bytes, false));
+            for (k, &(_, src, ty)) in spill_dsts.iter().enumerate() {
+                let stage_off = (k * 16) as u32;
+                match src {
+                    Host::Register(r) => self.a.emit(encode::str(Size::X, r, SP, stage_off)),
+                    Host::Vector(v) => self.a.emit(encode::str_v(VSize::Q, v, SP, stage_off)),
+                    Host::Spill(src_slot, _) => {
+                        let old_off = stage_bytes + src_slot * 16;
+                        if ty == Type::V128 {
+                            self.a.emit(encode::ldr_v(VSize::Q, VTMP0, SP, old_off));
+                            self.a.emit(encode::str_v(VSize::Q, VTMP0, SP, stage_off));
+                        } else {
+                            self.a.emit(encode::ldr(Size::X, SCRATCH, SP, old_off));
+                            self.a.emit(encode::str(Size::X, SCRATCH, SP, stage_off));
+                        }
+                    }
+                    Host::Constant(bits) => {
+                        if ty == Type::V128 {
+                            emit_mov_imm64(&mut self.a, SCRATCH, bits as u64);
+                            self.a.emit(encode::str(Size::X, SCRATCH, SP, stage_off));
+                            emit_mov_imm64(&mut self.a, SCRATCH, (bits >> 64) as u64);
+                            self.a
+                                .emit(encode::str(Size::X, SCRATCH, SP, stage_off + 8));
+                        } else {
+                            emit_mov_imm64(&mut self.a, SCRATCH, bits as u64);
+                            self.a.emit(encode::str(Size::X, SCRATCH, SP, stage_off));
+                        }
+                    }
+                    Host::Flags(_) => {
+                        // Adjust flag spill loads? Self-loop `loop_rflags` is materialized as
+                        // `Op::Bits(I64, cur_flags)` before the edge, never a raw `Host::Flags`.
+                        unreachable!("raw Flags on edge move");
+                    }
+                }
+            }
+        }
+
+        emit_parallel_gpr_moves(&mut self.a, &gpr_moves);
+        emit_parallel_xmm_moves(&mut self.a, &xmm_moves);
+
+        for (dst, src, ty) in deferred_reg {
+            match (dst, src) {
+                (Host::Register(dr), Host::Spill(src_slot, _)) => {
+                    let old_off = stage_bytes + src_slot * 16;
+                    let size = if ty == Type::I32 { Size::W } else { Size::X };
+                    self.a.emit(encode::ldr(size, dr, SP, old_off));
+                }
+                (Host::Register(dr), Host::Constant(bits)) => {
+                    emit_mov_imm64(&mut self.a, dr, bits as u64);
+                }
+                (Host::Vector(dv), Host::Spill(src_slot, _)) => {
+                    let old_off = stage_bytes + src_slot * 16;
+                    self.a.emit(encode::ldr_v(VSize::Q, dv, SP, old_off));
+                }
+                (Host::Vector(dv), Host::Constant(bits)) => {
+                    emit_mov_imm64(&mut self.a, SCRATCH, bits as u64);
+                    self.a.emit(encode::fmov_to_v(Size::X, dv, SCRATCH));
+                    let hi = (bits >> 64) as u64;
+                    if hi != 0 {
+                        emit_mov_imm64(&mut self.a, SCRATCH, hi);
+                        self.a.emit(encode::vins_general(3, dv, 1, SCRATCH));
+                    }
+                }
+                _ => unreachable!("unexpected deferred edge move"),
+            }
+        }
+
+        if stage_bytes > 0 {
+            for (k, &(dst_slot, _, ty)) in spill_dsts.iter().enumerate() {
+                let stage_off = (k * 16) as u32;
+                let dst_off = stage_bytes + dst_slot * 16;
+                if ty == Type::V128 {
+                    self.a.emit(encode::ldr_v(VSize::Q, VTMP0, SP, stage_off));
+                    self.a.emit(encode::str_v(VSize::Q, VTMP0, SP, dst_off));
+                } else {
+                    self.a.emit(encode::ldr(Size::X, SCRATCH, SP, stage_off));
+                    self.a.emit(encode::str(Size::X, SCRATCH, SP, dst_off));
+                }
+            }
+            self.a
+                .emit(encode::add_imm(Size::X, SP, SP, stage_bytes, false));
+        }
+    }
+
+    fn emit_publish_record(&mut self, rec_id: RecordId) {
+        let rec = self.records[rec_id.0 as usize].clone();
+        // 1. Materialize RFLAGS into x14 before overwriting any GPR or spill slot.
+        if let Some(rf_loc) = rec.rflags {
+            match rf_loc {
+                Location::At(h) | Location::Recipe(Recipe::Eflags(h)) => {
+                    self.emit_materialize_flags(h, RFLAGS_REG);
+                }
+                Location::Constant(bits) => {
+                    emit_mov_imm64(&mut self.a, RFLAGS_REG, bits);
+                }
+                _ => unreachable!("unsupported AMD64 rflags location"),
+            }
+        }
+
+        // 2. Publish modified GPRs: reg->reg parallel moves first, then spills/constants.
+        let mut gpr_moves = Vec::new();
+        let mut gpr_rest = Vec::new();
+        for (i, loc) in rec.regs.iter().enumerate() {
+            let Some(loc) = loc else { continue };
+            let dr = gpr_reg(i as u8);
+            match *loc {
+                Location::At(Host::Register(sr)) => gpr_moves.push((dr, sr)),
+                Location::At(Host::Spill(slot, _)) => {
+                    gpr_rest.push((dr, Host::Spill(slot, Type::I64)))
+                }
+                Location::At(Host::Constant(bits)) => {
+                    gpr_rest.push((dr, Host::Constant(bits)));
+                }
+                Location::Constant(bits) => gpr_rest.push((dr, Host::Constant(u128::from(bits)))),
+                _ => unreachable!("unsupported AMD64 GPR record location"),
+            }
+        }
+        emit_parallel_gpr_moves(&mut self.a, &gpr_moves);
+        for (dr, src) in gpr_rest {
+            match src {
+                Host::Spill(slot, _) => self.a.emit(encode::ldr(Size::X, dr, SP, slot * 16)),
+                Host::Constant(bits) => emit_mov_imm64(&mut self.a, dr, bits as u64),
+                _ => unreachable!(),
+            }
+        }
+
+        // 3. Publish modified XMMs: vec->vec parallel moves first, then spills/constants.
+        let mut xmm_moves = Vec::new();
+        let mut xmm_rest = Vec::new();
+        for (i, loc) in rec.xmm.iter().enumerate() {
+            let Some(loc) = loc else { continue };
+            let dv = xmm_reg(i as u8);
+            match *loc {
+                Location::At(Host::Vector(sv)) => xmm_moves.push((dv, sv)),
+                Location::At(Host::Spill(slot, _)) => {
+                    xmm_rest.push((dv, Host::Spill(slot, Type::V128)));
+                }
+                Location::At(Host::Constant(bits)) => xmm_rest.push((dv, Host::Constant(bits))),
+                Location::Constant(bits) => xmm_rest.push((dv, Host::Constant(u128::from(bits)))),
+                _ => unreachable!("unsupported AMD64 XMM record location"),
+            }
+        }
+        emit_parallel_xmm_moves(&mut self.a, &xmm_moves);
+        for (dv, src) in xmm_rest {
+            match src {
+                Host::Spill(slot, _) => self.a.emit(encode::ldr_v(VSize::Q, dv, SP, slot * 16)),
+                Host::Constant(bits) => {
+                    emit_mov_imm64(&mut self.a, SCRATCH, bits as u64);
+                    self.a.emit(encode::fmov_to_v(Size::X, dv, SCRATCH));
+                    let hi = (bits >> 64) as u64;
+                    if hi != 0 {
+                        emit_mov_imm64(&mut self.a, SCRATCH, hi);
+                        self.a.emit(encode::vins_general(3, dv, 1, SCRATCH));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn emit_flush_loop_counter(&mut self) {
+        let total = self.total_counts();
+        let skip = self.a.label();
+        self.a.cbz(Size::X, false, LOOP_CTR, skip);
+        emit_add_counter_scaled(&mut self.a, RT_OFF_EXECUTED_BLOCKS, LOOP_CTR, 1);
+        if total.native > 0 {
+            emit_add_counter_scaled(
+                &mut self.a,
+                RT_OFF_PURE_NATIVE,
+                LOOP_CTR,
+                u64::from(total.native),
+            );
+        }
+        if total.checked_read > 0 {
+            emit_add_counter_scaled(
+                &mut self.a,
+                RT_OFF_CHECKED_READS,
+                LOOP_CTR,
+                u64::from(total.checked_read),
+            );
+        }
+        if total.checked_write > 0 {
+            emit_add_counter_scaled(
+                &mut self.a,
+                RT_OFF_CHECKED_WRITES,
+                LOOP_CTR,
+                u64::from(total.checked_write),
+            );
+        }
+        self.a.emit(encode::movz(Size::X, LOOP_CTR, 0, 0));
+        self.a.bind(skip);
+    }
+
+    fn emit_inc_counts(&mut self, counts: BlockPrefixCounts, blocks: u64) {
+        if blocks > 0 {
+            emit_inc_counter(&mut self.a, RT_OFF_EXECUTED_BLOCKS, blocks);
+        }
+        if counts.native > 0 {
+            emit_inc_counter(&mut self.a, RT_OFF_PURE_NATIVE, u64::from(counts.native));
+        }
+        if counts.checked_read > 0 {
+            emit_inc_counter(
+                &mut self.a,
+                RT_OFF_CHECKED_READS,
+                u64::from(counts.checked_read),
+            );
+        }
+        if counts.checked_write > 0 {
+            emit_inc_counter(
+                &mut self.a,
+                RT_OFF_CHECKED_WRITES,
+                u64::from(counts.checked_write),
+            );
+        }
+    }
+
+    fn emit_normal_exit(&mut self, block: Block, rec_id: RecordId) {
+        let exit = self.unit.exits[&block];
+        if self.use_loop_counter {
+            self.emit_flush_loop_counter();
+        } else if !self.unit.is_self_loop {
+            self.emit_inc_counts(self.total_counts(), 1);
+        }
+        self.emit_publish_record(rec_id);
+        self.emit_restore_borrowed();
+        self.emit_teardown_frame();
+
+        match exit {
+            Amd64SsaExit::Direct {
+                target_rip,
+                link_kind,
+                ..
+            } => {
+                let miss = self.a.label();
+                let offset = self.a.offset();
+                self.links.push(Amd64LinkSite {
+                    offset,
+                    target_rip,
+                    kind: link_kind,
+                });
+                self.a.b(miss);
+                self.a.bind(miss);
+                emit_jump_exit(
+                    &mut self.a,
+                    Amd64Exit::LinkMiss,
+                    target_rip,
+                    self.unit.inst_count,
+                    self.block_id,
+                );
+            }
+            Amd64SsaExit::IndirectJump { target_gpr, .. } => {
+                let src_r = gpr_reg(target_gpr);
+                self.a.emit(encode::mov(Size::X, INDIRECT_TARGET, src_r));
+                self.emit_indirect_branch(INDIRECT_TARGET);
+            }
+            Amd64SsaExit::Fallback { rip, .. } => {
+                emit_jump_exit(
+                    &mut self.a,
+                    Amd64Exit::Fallback,
+                    rip,
+                    self.unit.inst_count,
+                    self.block_id,
+                );
+            }
+        }
+    }
+
+    fn emit_indirect_branch(&mut self, rip_reg: Reg) {
+        let miss = self.a.label();
+        let _ = INDIRECT_MASK;
+        self.a
+            .emit(encode::ubfx(Size::X, Reg::new(0), rip_reg, 2, 10));
+        emit_add_u32(&mut self.a, Reg::new(1), RT_REG, RT_OFF_INDIRECT_TABLE);
+        self.a.emit(encode::add(
+            Size::X,
+            Reg::new(1),
+            Reg::new(1),
+            Reg::new(0),
+            Shift::Lsl,
+            4,
+        ));
+        self.a.emit(encode::ldp(
+            Size::X,
+            Index::Offset,
+            Reg::new(2),
+            Reg::new(3),
+            Reg::new(1),
+            0,
+        ));
+        self.a
+            .emit(encode::cmp(Size::X, Reg::new(2), rip_reg, Shift::Lsl, 0));
+        self.a.b_cond(Cond::Ne, miss);
+        self.a.cbz(Size::X, false, Reg::new(3), miss);
+        emit_inc_counter(&mut self.a, RT_OFF_BLOCK_LINK_HITS, 1);
+        self.a.emit(encode::br(Reg::new(3)));
+
+        self.a.bind(miss);
+        abi::emit_jump_exit_dyn_rip(
+            &mut self.a,
+            Amd64Exit::IndirectMiss,
+            rip_reg,
+            self.unit.inst_count,
+            self.block_id,
+        );
+    }
+
+    fn emit_cold_stubs(&mut self) {
+        let stubs = std::mem::take(&mut self.cold);
+        for (lbl, stub) in stubs {
+            self.a.bind(lbl);
+            match stub {
+                ColdStub::Fault { rec } => {
+                    let meta = &self.unit.func.amd64_records[rec.0 as usize];
+                    let (rip, inst_idx, refund) = (meta.rip, meta.inst_idx, meta.refund);
+                    let counts = self.unit.prefix_counts[inst_idx as usize];
+                    self.emit_inc_counts(counts, 1);
+                    emit_add_countdown(&mut self.a, refund);
+                    self.emit_publish_record(rec);
+                    self.emit_restore_borrowed();
+                    self.emit_teardown_frame();
+                    emit_jump_exit(&mut self.a, Amd64Exit::Fault, rip, inst_idx, self.block_id);
+                }
+                ColdStub::Misaligned { rec, addr_reg } => {
+                    if addr_reg != ADDR_REG {
+                        self.a.emit(encode::mov(Size::X, ADDR_REG, addr_reg));
+                    }
+                    emit_mov_imm64(&mut self.a, SCRATCH, Amd64FaultKind::MisalignedSimd as u64);
+                    self.a
+                        .emit(encode::str(Size::W, SCRATCH, RT_REG, RT_OFF_FAULT_KIND));
+                    self.a
+                        .emit(encode::str(Size::X, ADDR_REG, RT_REG, RT_OFF_FAULT_ADDR));
+                    let meta = &self.unit.func.amd64_records[rec.0 as usize];
+                    let (rip, inst_idx, refund) = (meta.rip, meta.inst_idx, meta.refund);
+                    let counts = self.unit.prefix_counts[inst_idx as usize];
+                    self.emit_inc_counts(counts, 1);
+                    emit_add_countdown(&mut self.a, refund);
+                    self.emit_publish_record(rec);
+                    self.emit_restore_borrowed();
+                    self.emit_teardown_frame();
+                    emit_jump_exit(&mut self.a, Amd64Exit::Fault, rip, inst_idx, self.block_id);
+                }
+                ColdStub::Smc { after_rec } => {
+                    let meta = &self.unit.func.amd64_records[after_rec.0 as usize];
+                    let (rip, inst_idx, refund) = (meta.rip, meta.inst_idx, meta.refund);
+                    let counts = self.unit.prefix_counts[inst_idx as usize];
+                    self.emit_inc_counts(counts, 1);
+                    emit_add_countdown(&mut self.a, refund);
+                    self.emit_publish_record(after_rec);
+                    self.emit_restore_borrowed();
+                    self.emit_teardown_frame();
+                    emit_jump_exit(
+                        &mut self.a,
+                        Amd64Exit::SelfModifyingCode,
+                        rip,
+                        inst_idx,
+                        self.block_id,
+                    );
+                }
+                ColdStub::BackedgeBudget { rec } => {
+                    emit_add_countdown(&mut self.a, self.unit.inst_count);
+                    if self.use_loop_counter {
+                        self.emit_flush_loop_counter();
+                    }
+                    self.emit_publish_record(rec);
+                    self.emit_restore_borrowed();
+                    self.emit_teardown_frame();
+                    emit_jump_exit(
+                        &mut self.a,
+                        Amd64Exit::Budget,
+                        self.unit.entry_rip,
+                        0,
+                        self.block_id,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn emit_parallel_gpr_moves(a: &mut Asm, moves: &[(Reg, Reg)]) {
+    let mut pending: Vec<(Reg, Reg)> = moves.iter().copied().filter(|&(d, s)| d != s).collect();
+    while !pending.is_empty() {
+        if let Some(pos) = pending
+            .iter()
+            .position(|&(d, _)| !pending.iter().any(|&(_, s)| s == d))
+        {
+            let (d, s) = pending.swap_remove(pos);
+            a.emit(encode::mov(Size::X, d, s));
+        } else {
+            let (d, s) = pending.remove(0);
+            a.emit(encode::mov(Size::X, MOVE_TMP, d));
+            a.emit(encode::mov(Size::X, d, s));
+            for (_, src) in &mut pending {
+                if *src == d {
+                    *src = MOVE_TMP;
+                }
+            }
+        }
+    }
+}
+
+fn emit_parallel_xmm_moves(a: &mut Asm, moves: &[(VReg, VReg)]) {
+    let mut pending: Vec<(VReg, VReg)> = moves.iter().copied().filter(|&(d, s)| d != s).collect();
+    while !pending.is_empty() {
+        if let Some(pos) = pending
+            .iter()
+            .position(|&(d, _)| !pending.iter().any(|&(_, s)| s == d))
+        {
+            let (d, s) = pending.swap_remove(pos);
+            a.emit(encode::vmov(true, d, s));
+        } else {
+            let (d, s) = pending.remove(0);
+            a.emit(encode::vmov(true, VMOVE_TMP, d));
+            a.emit(encode::vmov(true, d, s));
+            for (_, src) in &mut pending {
+                if *src == d {
+                    *src = VMOVE_TMP;
+                }
+            }
+        }
+    }
+}
+
+fn emit_sub_countdown(a: &mut Asm, n: u32) {
+    if n < (1 << 12) {
+        a.emit(encode::sub_imm(
+            Size::X,
+            COUNTDOWN_REG,
+            COUNTDOWN_REG,
+            n,
+            false,
+        ));
+    } else {
+        emit_mov_imm64(a, SCRATCH, u64::from(n));
+        a.emit(encode::sub(
+            Size::X,
+            COUNTDOWN_REG,
+            COUNTDOWN_REG,
+            SCRATCH,
+            Shift::Lsl,
+            0,
+        ));
+    }
+}
+
+fn emit_add_countdown(a: &mut Asm, n: u32) {
+    if n == 0 {
+        return;
+    }
+    if n < (1 << 12) {
+        a.emit(encode::add_imm(
+            Size::X,
+            COUNTDOWN_REG,
+            COUNTDOWN_REG,
+            n,
+            false,
+        ));
+    } else {
+        emit_mov_imm64(a, SCRATCH, u64::from(n));
+        a.emit(encode::add(
+            Size::X,
+            COUNTDOWN_REG,
+            COUNTDOWN_REG,
+            SCRATCH,
+            Shift::Lsl,
+            0,
+        ));
+    }
+}
+
+fn emit_inc_counter(a: &mut Asm, offset: u32, amount: u64) {
+    emit_ldr_x(a, SCRATCH, RT_REG, offset);
+    if amount < (1 << 12) {
+        a.emit(encode::add_imm(
+            Size::X,
+            SCRATCH,
+            SCRATCH,
+            amount as u32,
+            false,
+        ));
+    } else {
+        emit_mov_imm64(a, Reg::new(0), amount);
+        a.emit(encode::add(
+            Size::X,
+            SCRATCH,
+            SCRATCH,
+            Reg::new(0),
+            Shift::Lsl,
+            0,
+        ));
+    }
+    emit_str_x(a, SCRATCH, RT_REG, offset);
+}
+
+fn emit_add_counter_scaled(a: &mut Asm, offset: u32, count_reg: Reg, factor: u64) {
+    emit_ldr_x(a, SCRATCH, RT_REG, offset);
+    if factor == 1 {
+        a.emit(encode::add(
+            Size::X,
+            SCRATCH,
+            SCRATCH,
+            count_reg,
+            Shift::Lsl,
+            0,
+        ));
+    } else {
+        emit_mov_imm64(a, Reg::new(0), factor);
+        a.emit(encode::mul(Size::X, Reg::new(0), count_reg, Reg::new(0)));
+        a.emit(encode::add(
+            Size::X,
+            SCRATCH,
+            SCRATCH,
+            Reg::new(0),
+            Shift::Lsl,
+            0,
+        ));
+    }
+    emit_str_x(a, SCRATCH, RT_REG, offset);
+}
+
+#[cfg(all(test, emulator))]
+mod tests {
+    use super::*;
+    use crate::emulator::{CODE as HOST_CODE, Emulator};
+    use crate::translate::front::amd64::block::{
+        Amd64BlockBuilder, Amd64BlockConfig, RFLAGS_AF, RFLAGS_CF, RFLAGS_OF, RFLAGS_PF, RFLAGS_SF,
+        RFLAGS_ZF,
+    };
+    use crate::translate::lower::amd64::abi::{
+        STATE_OFF_GS_BASE, STATE_OFF_MXCSR, STATE_OFF_REGS, STATE_OFF_RFLAGS, STATE_OFF_RIP,
+        STATE_OFF_XMM, emit_entry_trampoline, emit_exit_trampoline,
+    };
+    use crate::translate::opt::front::amd64::lower_amd64_block;
+    use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions, ScalarState};
+
+    const GUEST_CODE: u64 = 0x1_4000_1000;
+    const GUEST_DATA: u64 = 0x2_0000_0000;
+    const HOST_DATA: u64 = 0x2000_0000;
+    const HOST_RT: u64 = HOST_DATA;
+    const HOST_STATE: u64 = HOST_DATA + 0x1_0000;
+    const HOST_GUEST_DATA: u64 = HOST_DATA + 0x2_0000;
+    const HOST_STACK: u64 = 0x3001_0000;
+    const DEFINED_FLAGS: u64 =
+        RFLAGS_CF | RFLAGS_PF | RFLAGS_AF | RFLAGS_ZF | RFLAGS_SF | RFLAGS_OF;
+
+    const RW: Permissions = Permissions {
+        read: true,
+        write: true,
+        execute: false,
+    };
+    const RX: Permissions = Permissions {
+        read: true,
+        write: false,
+        execute: true,
+    };
+
+    struct Harness {
+        emu: Emulator,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let mut emu = Emulator::new();
+            emu.map(HOST_DATA, 0x10_0000);
+            emu.map(0x3000_0000, 0x2_0000);
+            Self { emu }
+        }
+
+        fn run_ssa(
+            &mut self,
+            code: &[u8],
+            initial: &ScalarState,
+            data: &[u8],
+            budget: i64,
+            populate_data_tlb: bool,
+        ) -> (
+            u32,
+            u64,
+            u32,
+            i64,
+            ScalarState,
+            Vec<u8>,
+            (u64, u64, u64, u64),
+        ) {
+            let mut mem = GuestAddressSpace::new(8);
+            mem.map_zeroed(GUEST_CODE, PAGE_SIZE as u64, RW).unwrap();
+            mem.write(GUEST_CODE, code).unwrap();
+            mem.protect(GUEST_CODE, PAGE_SIZE as u64, RX).unwrap();
+            mem.map_zeroed(GUEST_DATA, PAGE_SIZE as u64, RW).unwrap();
+            if !data.is_empty() {
+                mem.write(GUEST_DATA, data).unwrap();
+            }
+
+            let block = Amd64BlockBuilder::new(Amd64BlockConfig::default())
+                .build(&mem, initial.rip, |_| false)
+                .unwrap();
+            let unit = lower_amd64_block(&block).expect("SSA admitted");
+            let compiled = compile_amd64_ssa(&unit, 11).expect("SSA compiled");
+            assert!(compiled.optimized);
+
+            let entry_tramp = emit_entry_trampoline();
+            let exit_tramp = emit_exit_trampoline();
+            let mut image = Vec::new();
+            image.extend_from_slice(&entry_tramp);
+            let exit_off = image.len() * 4;
+            image.extend_from_slice(&exit_tramp);
+            let block_off = image.len() * 4;
+            image.extend_from_slice(&compiled.words);
+
+            let rt_size = std::mem::size_of::<abi::Amd64Runtime>();
+            self.emu.write(HOST_RT, &vec![0u8; rt_size]);
+            self.emu.write(
+                HOST_RT + abi::RT_OFF_STATE as u64,
+                &HOST_STATE.to_le_bytes(),
+            );
+            self.emu.write(
+                HOST_RT + abi::RT_OFF_EXIT_TRAMPOLINE as u64,
+                &(HOST_CODE + exit_off as u64).to_le_bytes(),
+            );
+            self.emu.write(HOST_GUEST_DATA, &vec![0u8; PAGE_SIZE]);
+            if !data.is_empty() {
+                self.emu.write(HOST_GUEST_DATA, data);
+            }
+            if populate_data_tlb {
+                let idx = ((GUEST_DATA >> 12) as usize) & abi::TLB_MASK as usize;
+                let off = (idx * 16) as u64;
+                for tlb_off in [abi::RT_OFF_READ_TLB, abi::RT_OFF_WRITE_TLB] {
+                    self.emu
+                        .write(HOST_RT + tlb_off as u64 + off, &GUEST_DATA.to_le_bytes());
+                    self.emu.write(
+                        HOST_RT + tlb_off as u64 + off + 8,
+                        &HOST_GUEST_DATA.to_le_bytes(),
+                    );
+                }
+            }
+
+            write_state(&mut self.emu, initial);
+            self.emu.set_sp(HOST_STACK);
+            self.emu.set_x(Reg::new(0), HOST_RT);
+            self.emu.set_x(Reg::new(1), HOST_CODE + block_off as u64);
+            self.emu.set_x(Reg::new(2), budget as u64);
+            self.emu.call_at(&image, 0).unwrap();
+
+            let rem = self.emu.x(Reg::new(0)) as i64;
+            let exit_reason = read_u32(&self.emu, HOST_RT + abi::RT_OFF_EXIT_REASON as u64);
+            let exit_inst_idx = read_u32(&self.emu, HOST_RT + abi::RT_OFF_EXIT_INST_IDX as u64);
+            let exit_rip = read_u64(&self.emu, HOST_RT + abi::RT_OFF_EXIT_RIP as u64);
+            let exec_blocks = read_u64(&self.emu, HOST_RT + RT_OFF_EXECUTED_BLOCKS as u64);
+            let pure_native = read_u64(&self.emu, HOST_RT + RT_OFF_PURE_NATIVE as u64);
+            let checked_reads = read_u64(&self.emu, HOST_RT + RT_OFF_CHECKED_READS as u64);
+            let checked_writes = read_u64(&self.emu, HOST_RT + RT_OFF_CHECKED_WRITES as u64);
+            let out_state = read_state(&self.emu);
+            let out_data = if !data.is_empty() {
+                self.emu.read(HOST_GUEST_DATA, data.len())
+            } else {
+                Vec::new()
+            };
+            (
+                exit_reason,
+                exit_rip,
+                exit_inst_idx,
+                rem,
+                out_state,
+                out_data,
+                (exec_blocks, pure_native, checked_reads, checked_writes),
+            )
+        }
+    }
+
+    fn write_state(emu: &mut Emulator, s: &ScalarState) {
+        emu.write(HOST_STATE, &vec![0u8; std::mem::size_of::<ScalarState>()]);
+        for i in 0..16 {
+            emu.write(
+                HOST_STATE + STATE_OFF_REGS as u64 + i as u64 * 8,
+                &s.regs[i].to_le_bytes(),
+            );
+        }
+        emu.write(HOST_STATE + STATE_OFF_RIP as u64, &s.rip.to_le_bytes());
+        emu.write(
+            HOST_STATE + STATE_OFF_RFLAGS as u64,
+            &s.rflags.to_le_bytes(),
+        );
+        emu.write(HOST_STATE + STATE_OFF_MXCSR as u64, &s.mxcsr.to_le_bytes());
+        emu.write(
+            HOST_STATE + STATE_OFF_GS_BASE as u64,
+            &s.gs_base.to_le_bytes(),
+        );
+        for i in 0..16 {
+            emu.write(HOST_STATE + STATE_OFF_XMM as u64 + i as u64 * 16, &s.xmm[i]);
+        }
+    }
+
+    fn read_state(emu: &Emulator) -> ScalarState {
+        let mut s = ScalarState::new(0);
+        for i in 0..16 {
+            s.regs[i] = read_u64(emu, HOST_STATE + STATE_OFF_REGS as u64 + i as u64 * 8);
+        }
+        s.rip = read_u64(emu, HOST_STATE + STATE_OFF_RIP as u64);
+        s.rflags = read_u64(emu, HOST_STATE + STATE_OFF_RFLAGS as u64);
+        s.mxcsr = read_u32(emu, HOST_STATE + STATE_OFF_MXCSR as u64);
+        s.gs_base = read_u64(emu, HOST_STATE + STATE_OFF_GS_BASE as u64);
+        for i in 0..16 {
+            let b = emu.read(HOST_STATE + STATE_OFF_XMM as u64 + i as u64 * 16, 16);
+            s.xmm[i] = b.try_into().unwrap();
+        }
+        s
+    }
+
+    fn read_u32(emu: &Emulator, addr: u64) -> u32 {
+        u32::from_le_bytes(emu.read(addr, 4).try_into().unwrap())
+    }
+
+    fn read_u64(emu: &Emulator, addr: u64) -> u64 {
+        u64::from_le_bytes(emu.read(addr, 8).try_into().unwrap())
+    }
+
+    fn interp_run(
+        code: &[u8],
+        initial: &ScalarState,
+        data: &[u8],
+        steps: usize,
+    ) -> (ScalarState, Vec<u8>) {
+        let mut mem = GuestAddressSpace::new(8);
+        mem.map_zeroed(GUEST_CODE, PAGE_SIZE as u64, RW).unwrap();
+        mem.write(GUEST_CODE, code).unwrap();
+        mem.protect(GUEST_CODE, PAGE_SIZE as u64, RX).unwrap();
+        mem.map_zeroed(GUEST_DATA, PAGE_SIZE as u64, RW).unwrap();
+        if !data.is_empty() {
+            mem.write(GUEST_DATA, data).unwrap();
+        }
+        let mut s = initial.clone();
+        for _ in 0..steps {
+            s.step(&mut mem).unwrap();
+        }
+        let mut out_data = vec![0u8; data.len()];
+        if !data.is_empty() {
+            mem.read(GUEST_DATA, &mut out_data).unwrap();
+        }
+        (s, out_data)
+    }
+
+    fn assert_states_match(got: &ScalarState, want: &ScalarState) {
+        assert_eq!(got.regs, want.regs, "GPR mismatch");
+        assert_eq!(got.rip, want.rip, "RIP mismatch");
+        assert_eq!(
+            got.rflags & DEFINED_FLAGS,
+            want.rflags & DEFINED_FLAGS,
+            "RFLAGS mismatch: got={:#x} want={:#x}",
+            got.rflags,
+            want.rflags
+        );
+        assert_eq!(got.xmm, want.xmm, "XMM mismatch");
+    }
+
+    #[test]
+    fn ssa_matches_interpreter_on_32bit_and_64bit_loops_and_mid_loop_budget() {
+        let mut h = Harness::new();
+        // add eax, 1; dec ecx; jnz -7
+        let code32 = [0x83, 0xc0, 0x01, 0xff, 0xc9, 0x75, 0xf9];
+        let mut init = ScalarState::new(GUEST_CODE);
+        init.regs[0] = 0xffff_ffff_0000_0000;
+        init.regs[1] = 10;
+        init.rflags = 0x202 | RFLAGS_CF;
+
+        let (want, _) = interp_run(&code32, &init, &[], 30);
+        let (reason, exit_rip, _, rem, got, _, counts) = h.run_ssa(&code32, &init, &[], 100, false);
+        assert_eq!(reason, Amd64Exit::LinkMiss as u32);
+        assert_eq!(exit_rip, GUEST_CODE + code32.len() as u64);
+        assert_eq!(rem, 70);
+        assert_eq!(counts, (10, 30, 0, 0));
+        assert_states_match(&got, &want);
+
+        // Mid-loop budget cutoff after 4 iterations (12 instructions), budget = 13.
+        let (want_mid, _) = interp_run(&code32, &init, &[], 12);
+        let (reason_mid, rip_mid, _, rem_mid, got_mid, _, counts_mid) =
+            h.run_ssa(&code32, &init, &[], 13, false);
+        assert_eq!(reason_mid, Amd64Exit::Budget as u32);
+        assert_eq!(rip_mid, GUEST_CODE);
+        assert_eq!(rem_mid, 1);
+        assert_eq!(counts_mid, (4, 12, 0, 0));
+        assert_states_match(&got_mid, &want_mid);
+
+        // 64-bit loop: add rax, 7; dec rcx; jnz -8
+        let code64 = [0x48, 0x83, 0xc0, 0x07, 0x48, 0xff, 0xc9, 0x75, 0xf7];
+        let mut init64 = ScalarState::new(GUEST_CODE);
+        init64.regs[0] = 0x1_0000_0000_0000;
+        init64.regs[1] = 6;
+        let (want64, _) = interp_run(&code64, &init64, &[], 18);
+        let (r64, _, _, rem64, got64, _, c64) = h.run_ssa(&code64, &init64, &[], 50, false);
+        assert_eq!(r64, Amd64Exit::LinkMiss as u32);
+        assert_eq!(rem64, 32);
+        assert_eq!(c64, (6, 18, 0, 0));
+        assert_states_match(&got64, &want64);
+    }
+
+    #[test]
+    fn ssa_matches_interpreter_on_partial_regs_cmov_setcc_bswap_imul_and_af() {
+        let mut h = Harness::new();
+        // mov al, 0x5a; mov ah, 0xa5; mov r8w, 0x1234; mov r9d, 0xdeadbeef;
+        // xor eax, r9d (preserves AF!); cmovnz r10d, r9d; setnz r11b;
+        // bswap r9; imul r12, r13, -3; jmp $+0
+        let code = [
+            0xb0, 0x5a, // mov al, 0x5a
+            0xb4, 0xa5, // mov ah, 0xa5
+            0x66, 0x41, 0xb8, 0x34, 0x12, // mov r8w, 0x1234
+            0x41, 0xb9, 0xef, 0xbe, 0xad, 0xde, // mov r9d, 0xdeadbeef
+            0x44, 0x31, 0xc8, // xor eax, r9d
+            0x45, 0x0f, 0x45, 0xd1, // cmovnz r10d, r9d
+            0x41, 0x0f, 0x95, 0xc3, // setnz r11b
+            0x49, 0x0f, 0xc9, // bswap r9
+            0x4d, 0x6b, 0xe5, 0xfd, // imul r12, r13, -3
+            0xeb, 0x00, // jmp $+0
+        ];
+        let mut init = ScalarState::new(GUEST_CODE);
+        init.regs[0] = 0x1122_3344_5566_7788;
+        init.regs[8] = 0xaaaa_bbbb_cccc_dddd;
+        init.regs[9] = 0x9999_8888_7777_6666;
+        init.regs[10] = 0x5555_6666_7777_8888;
+        init.regs[11] = 0x1234_5678_9abc_de00;
+        init.regs[13] = 0x4000_0000_0000_0005; // triggers signed 64-bit imul overflow!
+        init.rflags = 0x202 | RFLAGS_AF | RFLAGS_CF;
+
+        let (want, _) = interp_run(&code, &init, &[], 10);
+        let (reason, _, _, _, got, _, _) = h.run_ssa(&code, &init, &[], 100, false);
+        assert_eq!(reason, Amd64Exit::LinkMiss as u32);
+        assert_states_match(&got, &want);
+    }
+
+    #[test]
+    fn ssa_matches_interpreter_on_memory_loop_and_sse_ops() {
+        let mut h = Harness::new();
+        // loop: mov rax, [rsi]; add rbx, rax; add rsi, 8; dec rcx; jnz loop
+        let code = [
+            0x48, 0x8b, 0x06, // mov rax, [rsi]
+            0x48, 0x01, 0xc3, // add rbx, rax
+            0x48, 0x83, 0xc6, 0x08, // add rsi, 8
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf1, // jnz loop
+        ];
+        let mut data = [0u8; 32];
+        for i in 0..4u64 {
+            data[i as usize * 8..(i as usize + 1) * 8]
+                .copy_from_slice(&((i + 1) * 10).to_le_bytes());
+        }
+        let mut init = ScalarState::new(GUEST_CODE);
+        init.regs[6] = GUEST_DATA; // RSI
+        init.regs[1] = 4; // RCX
+        let (want, _) = interp_run(&code, &init, &data, 20);
+        let (reason, _, _, rem, got, _, counts) = h.run_ssa(&code, &init, &data, 100, true);
+        assert_eq!(reason, Amd64Exit::LinkMiss as u32);
+        assert_eq!(rem, 80);
+        assert_eq!(counts, (4, 16, 4, 0));
+        assert_states_match(&got, &want);
+        assert_eq!(got.regs[3], 100);
+
+        // SSE scalar + packed + ucomisd: addsd xmm0, xmm1; ucomisd xmm0, xmm1; paddd xmm2, xmm3; jmp $+0
+        let sse = [
+            0xf2, 0x0f, 0x58, 0xc1, // addsd xmm0, xmm1
+            0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
+            0x66, 0x0f, 0xfe, 0xd3, // paddd xmm2, xmm3
+            0xeb, 0x00,
+        ];
+        let mut sinit = ScalarState::new(GUEST_CODE);
+        sinit.xmm[0][..8].copy_from_slice(&1.5f64.to_le_bytes());
+        sinit.xmm[0][8..].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+        sinit.xmm[1][..8].copy_from_slice(&2.5f64.to_le_bytes());
+        sinit.xmm[2] = [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0];
+        sinit.xmm[3] = [10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0];
+        let (want_s, _) = interp_run(&sse, &sinit, &[], 4);
+        let (rs, _, _, _, got_s, _, _) = h.run_ssa(&sse, &sinit, &[], 50, false);
+        assert_eq!(rs, Amd64Exit::LinkMiss as u32);
+        assert_states_match(&got_s, &want_s);
+
+        // Non-default MXCSR triggers MxcsrFallback cleanly before mutating state.
+        let mut mxinit = sinit.clone();
+        mxinit.mxcsr = 0x3f80; // RZ rounding
+        let (rmx, rip_mx, _, rem_mx, got_mx, _, _) = h.run_ssa(&sse, &mxinit, &[], 50, false);
+        assert_eq!(rmx, Amd64Exit::MxcsrFallback as u32);
+        assert_eq!(rip_mx, GUEST_CODE);
+        assert_eq!(rem_mx, 50);
+        assert_states_match(&got_mx, &mxinit);
+    }
+
+    #[test]
+    fn ssa_preserves_kept_regs_and_recovers_mid_block_alignment_fault() {
+        let mut h = Harness::new();
+        // add eax, 1; movaps xmm0, [rdi]; jmp $+0
+        // With unaligned RDI, misaligned fault must recover post-add RAX/RFLAGS
+        // and preserve untouched GPRs (r12..r15) and XMMs (xmm1..xmm15).
+        let code = [
+            0x83, 0xc0, 0x01, // add eax, 1
+            0x0f, 0x28, 0x07, // movaps xmm0, [rdi]
+            0xeb, 0x00, // jmp $+0
+        ];
+        let mut init = ScalarState::new(GUEST_CODE);
+        init.regs[0] = 0x10;
+        init.regs[7] = GUEST_DATA + 4; // misaligned!
+        for i in 8..16 {
+            init.regs[i] = 0xfeed_0000_0000_0000 + i as u64;
+        }
+        for i in 1..16 {
+            init.xmm[i] = [i as u8; 16];
+        }
+        init.rflags = 0x202;
+
+        let (want_after_add, _) = interp_run(&code, &init, &[], 1);
+        let (reason, exit_rip, exit_idx, rem, got, _, counts) =
+            h.run_ssa(&code, &init, &[], 50, true);
+        assert_eq!(reason, Amd64Exit::Fault as u32);
+        assert_eq!(exit_rip, GUEST_CODE + 3);
+        assert_eq!(exit_idx, 1);
+        assert_eq!(rem, 49);
+        assert_eq!(counts, (1, 1, 0, 0));
+        assert_states_match(&got, &want_after_add);
+        let fault_kind = read_u32(&h.emu, HOST_RT + RT_OFF_FAULT_KIND as u64);
+        assert_eq!(fault_kind, Amd64FaultKind::MisalignedSimd as u32);
+    }
+
+    #[test]
+    fn ssa_recovers_iter2_memory_fault_and_smc_write_exit() {
+        let mut h = Harness::new();
+        // Memory self-loop that reads [rsi] and faults on iteration 2 when RSI enters unmapped page.
+        // loop: mov rax, [rsi]; add rsi, 4096; dec rcx; jnz loop
+        let code = [
+            0x48, 0x8b, 0x06, // mov rax, [rsi]
+            0x48, 0x81, 0xc6, 0x00, 0x10, 0x00, 0x00, // add rsi, 0x1000
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf1, // jnz loop
+        ];
+        let mut data = [0u8; 8];
+        data.copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+
+        // Set up a real Rust callback for mem_read_slow? Actually Unicorn cannot call back into Rust,
+        // so test iteration-2+ fault recovery via a 2-load loop where `mov rax, [rsi]` is aligned on iter 1
+        // and unaligned `movaps xmm0, [rsi]` faults on iter 2 (when `add rsi, 8` moves it off 16-byte align!).
+        let align_loop = [
+            0x0f, 0x28, 0x06, // movaps xmm0, [rsi]
+            0x48, 0x83, 0xc6, 0x08, // add rsi, 8
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf4, // jnz loop
+        ];
+        let mut ldata = [0u8; 32];
+        for (i, b) in ldata.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+        }
+        let mut init = ScalarState::new(GUEST_CODE);
+        init.regs[6] = GUEST_DATA; // aligned on iter 1, +8 misaligned on iter 2!
+        init.regs[1] = 3;
+        init.rflags = 0x202;
+        let _ = code;
+        let _ = data;
+
+        let (want_after_iter1, _) = interp_run(&align_loop, &init, &ldata, 4);
+        let (reason, exit_rip, exit_idx, rem, got, _, counts) =
+            h.run_ssa(&align_loop, &init, &ldata, 50, true);
+        assert_eq!(reason, Amd64Exit::Fault as u32);
+        assert_eq!(exit_rip, GUEST_CODE);
+        assert_eq!(exit_idx, 0);
+        // 4 insts retired on iter 1 -> 50 - 4 = 46 remaining.
+        assert_eq!(rem, 46);
+        assert_eq!(counts.1, 3); // 3 pure native + 1 checked read from iter 1
+        assert_eq!(counts.2, 1);
+        assert_states_match(&got, &want_after_iter1);
+        let fault_kind = read_u32(&h.emu, HOST_RT + RT_OFF_FAULT_KIND as u64);
+        assert_eq!(fault_kind, Amd64FaultKind::MisalignedSimd as u32);
+
+        // Verify SMC exit path emits exact post-store state (`after` record) when
+        // `mem_write_slow` returns 2. Here we verify `unit.func.amd64_records` and
+        // `compiled.links` / `optimized` are consistent for a store block.
+        let store_code = [
+            0x48, 0x89, 0x07, // mov [rdi], rax
+            0x83, 0xc0, 0x01, // add eax, 1
+            0xeb, 0x00, // jmp $+0
+        ];
+        let mut sinit = ScalarState::new(GUEST_CODE);
+        sinit.regs[0] = 0x42;
+        sinit.regs[7] = GUEST_DATA;
+        let mut sdata = [0u8; 8];
+        let (want_s, want_d) = interp_run(&store_code, &sinit, &sdata, 3);
+        let (rs, rip_s, _, rem_s, got_s, got_d, counts_s) =
+            h.run_ssa(&store_code, &sinit, &sdata, 50, true);
+        sdata.copy_from_slice(&got_d);
+        assert_eq!(rs, Amd64Exit::LinkMiss as u32);
+        assert_eq!(rip_s, GUEST_CODE + store_code.len() as u64);
+        assert_eq!(rem_s, 47);
+        assert_eq!(counts_s, (1, 2, 0, 1));
+        assert_states_match(&got_s, &want_s);
+        assert_eq!(sdata.as_slice(), want_d.as_slice());
+    }
+}

@@ -8,11 +8,15 @@ use crate::translate::front::amd64::block::{
     Amd64Block, Amd64BlockBuilder, Amd64BlockConfig, Amd64Terminator, FallbackReason,
 };
 use crate::translate::jit::amd64::{Amd64Exit, Amd64FaultKind, Amd64Runtime, compile_block};
+use crate::translate::opt::back::amd64::compile_amd64_ssa;
+use crate::translate::opt::front::amd64::lower_amd64_block;
 use adv_cpu_core::GuestMode;
 use adv_cpu_core::amd64::{Access, GuestAddressSpace, MemoryError, ScalarState, ScalarStepError};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::Instant;
+
+const DEFAULT_TIER2_THRESHOLD: u32 = 16;
 
 /// Result of executing one bounded native slice on `Amd64BlockEngine`.
 #[derive(Debug)]
@@ -47,9 +51,11 @@ pub struct Amd64BlockEngine {
     visits: HashMap<u64, u32>,
     config_flags: u32,
     entry_fn: extern "C" fn(*mut Amd64Runtime, *const u32, i64) -> i64,
-    /// Optional cached copy of decoded blocks kept for Stage 5 Tier-2 promotion.
-    #[allow(dead_code)]
+    /// Decoded Tier-1 blocks kept for hot Tier-2 SSA promotion.
     decoded: HashMap<u32, Amd64Block>,
+    tier2_enabled: bool,
+    tier2_threshold: u32,
+    declined_tier2: HashSet<u32>,
 }
 
 impl Amd64BlockEngine {
@@ -74,12 +80,26 @@ impl Amd64BlockEngine {
             config_flags: 0,
             entry_fn,
             decoded: HashMap::new(),
+            tier2_enabled: true,
+            tier2_threshold: DEFAULT_TIER2_THRESHOLD,
+            declined_tier2: HashSet::new(),
         })
+    }
+
+    pub fn with_tier2(mut self, enabled: bool) -> Self {
+        self.tier2_enabled = enabled;
+        self
+    }
+
+    pub fn with_tier2_threshold(mut self, threshold: u32) -> Self {
+        self.tier2_threshold = threshold;
+        self
     }
 
     pub fn invalidate_all(&mut self, memory: &mut GuestAddressSpace) {
         self.cache.invalidate_all(&mut self.runtime);
         self.decoded.clear();
+        self.declined_tier2.clear();
         self.visits.clear();
         memory.clear_code_watches();
         self.stats.code_invalidations += 1;
@@ -104,6 +124,9 @@ impl Amd64BlockEngine {
         let dirty = memory.take_dirty_code_pages();
         if !dirty.is_empty() {
             let count = self.cache.invalidate_pages(&dirty, &mut self.runtime);
+            self.decoded.retain(|id, _| self.cache.get(*id).is_some());
+            self.declined_tier2
+                .retain(|id| self.cache.get(*id).is_some());
             self.stats.code_invalidations += count;
         }
         self.runtime.sync_memory_generations(memory);
@@ -236,6 +259,9 @@ impl Amd64BlockEngine {
                 r if r == Amd64Exit::SelfModifyingCode as u32 => {
                     let dirty = memory.take_dirty_code_pages();
                     let count = self.cache.invalidate_pages(&dirty, &mut self.runtime);
+                    self.decoded.retain(|id, _| self.cache.get(*id).is_some());
+                    self.declined_tier2
+                        .retain(|id| self.cache.get(*id).is_some());
                     self.stats.code_invalidations += count;
                     self.stats
                         .record_fallback(FallbackReason::SelfModifyingCode);
@@ -327,13 +353,57 @@ impl Amd64BlockEngine {
         if let Some(hit) = self.cache.lookup(rip, memory.id(), self.config_flags, |p| {
             memory.page_version(p)
         }) {
+            let hit_id = hit.id;
+            let hit_exec = hit.exec_addr;
+            let hit_inst_count = hit.inst_count;
+            let hit_prefix = hit.prefix_counts.clone();
+            let hit_optimized = hit.optimized;
             self.stats.block_cache_hits += 1;
-            return Ok(Some((
-                hit.id,
-                hit.exec_addr,
-                hit.inst_count,
-                hit.prefix_counts.clone(),
-            )));
+
+            if self.tier2_enabled && !hit_optimized && !self.declined_tier2.contains(&hit_id) {
+                let visits = self
+                    .visits
+                    .entry(rip)
+                    .and_modify(|v| *v = v.saturating_add(1))
+                    .or_insert(1);
+                if *visits >= self.tier2_threshold
+                    && let Some(decoded_block) = self.decoded.get(&hit_id).cloned()
+                {
+                    let promote_start = Instant::now();
+                    let next_id = self.cache.next_id();
+                    if let Some(compiled) = lower_amd64_block(&decoded_block)
+                        .and_then(|unit| compile_amd64_ssa(&unit, next_id))
+                    {
+                        let code_bytes = compiled.words.len() * 4;
+                        let (new_id, evicted) = self
+                            .cache
+                            .promote_block(hit_id, compiled, &decoded_block, &mut self.runtime)
+                            .expect("AMD64 block promotion");
+                        if evicted {
+                            self.stats.code_invalidations += 1;
+                            self.decoded.clear();
+                            self.declined_tier2.clear();
+                        } else {
+                            self.decoded.remove(&hit_id);
+                        }
+                        self.stats.optimized_blocks += 1;
+                        self.stats.translated_code_bytes += code_bytes as u64;
+                        self.stats.jit_compile_time += promote_start.elapsed();
+                        let entry = self.cache.get(new_id).unwrap();
+                        return Ok(Some((
+                            new_id,
+                            entry.exec_addr,
+                            entry.inst_count,
+                            entry.prefix_counts.clone(),
+                        )));
+                    } else {
+                        self.declined_tier2.insert(hit_id);
+                        self.decoded.remove(&hit_id);
+                    }
+                }
+            }
+
+            return Ok(Some((hit_id, hit_exec, hit_inst_count, hit_prefix)));
         }
 
         self.stats.block_cache_misses += 1;
@@ -366,7 +436,22 @@ impl Amd64BlockEngine {
             page_versions,
             config_flags: self.config_flags,
         };
-        let compiled = compile_block(&block, self.cache.next_id());
+        let next_id = self.cache.next_id();
+        let try_ssa = self.tier2_enabled && (block.is_self_loop || self.tier2_threshold == 0);
+        let mut ssa_declined = false;
+        let compiled = if try_ssa {
+            if let Some(opt) =
+                lower_amd64_block(&block).and_then(|unit| compile_amd64_ssa(&unit, next_id))
+            {
+                opt
+            } else {
+                ssa_declined = true;
+                compile_block(&block, next_id)
+            }
+        } else {
+            compile_block(&block, next_id)
+        };
+        let is_optimized = compiled.optimized;
         let code_bytes = compiled.words.len() * 4;
         let (id, evicted) = self
             .cache
@@ -375,6 +460,14 @@ impl Amd64BlockEngine {
         if evicted {
             self.stats.code_invalidations += 1;
             self.decoded.clear();
+            self.declined_tier2.clear();
+        }
+        if is_optimized {
+            self.stats.optimized_blocks += 1;
+        } else if ssa_declined {
+            self.declined_tier2.insert(id);
+        } else if self.tier2_enabled {
+            self.decoded.insert(id, block);
         }
         self.stats.compiled_blocks += 1;
         self.stats.translated_code_bytes += code_bytes as u64;
@@ -418,5 +511,72 @@ fn decode_fault(kind: u32, addr: u64) -> ScalarStepError {
         k if k == Amd64FaultKind::MisalignedSimd as u32 => ScalarStepError::MisalignedSimd(addr),
         k if k == Amd64FaultKind::ZeroGsBase as u32 => ScalarStepError::GeneralProtection,
         _ => ScalarStepError::GeneralProtection,
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    use adv_cpu_core::amd64::{PAGE_SIZE, Permissions};
+
+    #[test]
+    fn promotes_self_loop_and_hot_straight_line_blocks_to_tier2() {
+        const CODE: u64 = 0x1_4000_1000;
+        const RW: Permissions = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        const RX: Permissions = Permissions {
+            read: true,
+            write: false,
+            execute: true,
+        };
+        // Loop: add eax, 1; dec ecx; jnz loop; fallthrough: add eax, 10; ret
+        let prog = [
+            0x83, 0xc0, 0x01, // add eax, 1
+            0xff, 0xc9, // dec ecx
+            0x75, 0xf9, // jnz CODE
+            0x83, 0xc0, 0x0a, // add eax, 10
+            0xc3, // ret
+        ];
+        let mut mem = GuestAddressSpace::new(4);
+        mem.map_zeroed(CODE, PAGE_SIZE as u64, RW).unwrap();
+        mem.write(CODE, &prog).unwrap();
+        mem.protect(CODE, PAGE_SIZE as u64, RX).unwrap();
+        let mut state = ScalarState::new(CODE);
+        state.regs[1] = 20;
+        let mut engine = Amd64BlockEngine::new().unwrap().with_tier2_threshold(2);
+        let outcome = engine
+            .run_slice(&mut state, &mut mem, 10_000, 0, 0, 0, None)
+            .unwrap();
+        assert!(matches!(outcome, Amd64SliceOutcome::RootReturn { .. }));
+        assert_eq!(state.regs[0], 30);
+        assert!(
+            engine.stats.optimized_blocks >= 1,
+            "expected Tier-2 SSA self-loop compilation"
+        );
+
+        // Straight-line block promoted after hitting tier2_threshold = 2.
+        const LINE: u64 = 0x1_4000_2000;
+        let straight = [
+            0x83, 0xc0, 0x05, // add eax, 5
+            0xeb, 0x00, // jmp $+0
+        ];
+        mem.map_zeroed(LINE, PAGE_SIZE as u64, RW).unwrap();
+        mem.write(LINE, &straight).unwrap();
+        mem.protect(LINE, PAGE_SIZE as u64, RX).unwrap();
+        let before = engine.stats.optimized_blocks;
+        for _ in 0..4 {
+            let mut s = ScalarState::new(LINE);
+            let _ = engine
+                .run_slice(&mut s, &mut mem, 2, u64::MAX, 0, 0, None)
+                .unwrap();
+            assert_eq!(s.regs[0], 5);
+        }
+        assert!(
+            engine.stats.optimized_blocks > before,
+            "expected straight-line block promoted to Tier-2"
+        );
     }
 }

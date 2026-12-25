@@ -4,6 +4,7 @@
 //! Floating point runs under the canonical FPCR and validates by value
 //! (A64-OPT-4).
 mod alloc;
+pub(crate) mod amd64;
 mod batch;
 
 use super::computation::rows::Domain;

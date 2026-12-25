@@ -1,11 +1,49 @@
 //! Tests read lazy producers; only recovery constructs a guest EFLAGS word.
 use super::{
-    A, Asr, B, C, Cond, Emitter, FlagKind, FlagRecipe, Host, Lsl, Lsr, Reg, T, U, W, X, adcs,
+    A, Asr, B, C, Cond, Emitter, FlagKind, FlagRecipe, Host, Lsl, Lsr, Reg, T, U, VReg, W, X, adcs,
     add_imm, add_immediate, adds, adds_imm, and_imm, ands, cmp, cmp_imm, cset, eor, eor_imm,
     fmov_from_v, fmov_to_v, lsl_imm, lsr_imm, movz, mul, mvn, orr, orr_imm, sbcs, sbfx, shiftv,
     smulh, sub, sub_imm, subs, subs_imm, ubfx,
 };
+use crate::asm::Asm;
 use crate::translate::front::tags::ConditionCode as CC;
+
+/// Static-dispatch host interface shared by Win32 (`Emitter`) and AMD64
+/// (`Amd64SsaEmitter`) lazy-flag code generators.
+pub(super) trait FlagAsm {
+    fn asm_mut(&mut self) -> &mut Asm;
+    fn flag_recipes(&self) -> &[FlagRecipe];
+    fn is_amd64(&self) -> bool;
+    fn gp_at(&mut self, host: Host, fallback: Reg) -> Reg;
+    fn v_at(&mut self, host: Host, fallback: VReg) -> VReg;
+    fn imm(&mut self, dst: Reg, value: u64);
+}
+
+impl FlagAsm for Emitter<'_> {
+    fn asm_mut(&mut self) -> &mut Asm {
+        &mut self.asm
+    }
+
+    fn flag_recipes(&self) -> &[FlagRecipe] {
+        &self.flags
+    }
+
+    fn is_amd64(&self) -> bool {
+        self.func.guest_mode == adv_cpu_core::GuestMode::Amd64
+    }
+
+    fn gp_at(&mut self, host: Host, fallback: Reg) -> Reg {
+        Emitter::gp_at(self, host, fallback)
+    }
+
+    fn v_at(&mut self, host: Host, fallback: VReg) -> VReg {
+        Emitter::v_at(self, host, fallback)
+    }
+
+    fn imm(&mut self, dst: Reg, value: u64) {
+        Emitter::imm(self, dst, value);
+    }
+}
 
 // Positive conditions: O, B, E, BE, S, P, L, LE; their partners invert.
 // A cleared mask bit selects a recipe over just the needed guest status bits.
@@ -36,433 +74,445 @@ const CONDITIONS: [(u8, [Cond; 8]); 20] = {
 };
 
 impl Emitter<'_> {
-    fn compare_floats(&mut self, kind: FlagKind, width: u8, a: Host, b: Host) {
-        let a = self.v_at(a, A);
-        let single = kind != FlagKind::X87CompareFold && width == 32;
-        if let Host::Constant(bits) = b
-            && super::is_fp_zero_const(bits, single)
-        {
-            self.asm.emit(super::compare_zero(kind, width, a));
-            return;
-        }
-        let b = self.v_at(b, B);
-        self.asm.emit(super::compare(kind, width, a, b));
+    pub(super) fn condition(&mut self, flags: Host, cc: CC) -> Cond {
+        condition(self, flags, cc)
     }
 
-    pub(super) fn condition(&mut self, flags: Host, cc: CC) -> Cond {
-        if let Host::Flags(n) = flags
-            && let Some(cond) = self.native(self.flags[n as usize], cc)
-        {
+    pub(super) fn bit(&mut self, flags: Host, b: u32) {
+        bit(self, flags, b);
+    }
+
+    pub(super) fn recipe_bit(&mut self, r: FlagRecipe, b: u32) {
+        recipe_bit(self, r, b);
+    }
+}
+
+fn compare_floats<E: FlagAsm>(e: &mut E, kind: FlagKind, width: u8, a: Host, b: Host) {
+    let a = e.v_at(a, A);
+    let single = kind != FlagKind::X87CompareFold && width == 32;
+    if let Host::Constant(bits) = b
+        && super::is_fp_zero_const(bits, single)
+    {
+        e.asm_mut().emit(super::compare_zero(kind, width, a));
+        return;
+    }
+    let b = e.v_at(b, B);
+    e.asm_mut().emit(super::compare(kind, width, a, b));
+}
+
+pub(super) fn condition<E: FlagAsm>(e: &mut E, flags: Host, cc: CC) -> Cond {
+    if let Host::Flags(n) = flags {
+        let recipe = e.flag_recipes()[n as usize];
+        if let Some(cond) = native(e, recipe, cc) {
             return cond;
         }
-        let (bits, invert) = match cc {
-            CC::o | CC::no => (&[11][..], cc == CC::no),
-            CC::b | CC::ae => (&[0][..], cc == CC::ae),
-            CC::e | CC::ne => (&[6][..], cc == CC::ne),
-            CC::s | CC::ns => (&[7][..], cc == CC::ns),
-            CC::p | CC::np => (&[2][..], cc == CC::np),
-            CC::be | CC::a => (&[0, 6][..], cc == CC::a),
-            CC::l | CC::ge => (&[7, 11][..], cc == CC::ge),
-            CC::le | CC::g => (&[7, 11, 6][..], cc == CC::g),
-            CC::None => {
-                self.asm.emit(cmp(W, Reg::ZR, Reg::ZR, Lsl, 0));
-                return Cond::Ne;
-            }
-        };
-        self.bit(flags, bits[0]);
-        for (i, &bit) in bits[1..].iter().enumerate() {
-            self.asm.emit(fmov_to_v(X, C, T));
-            self.bit(flags, bit);
-            self.asm.emit(fmov_from_v(X, U, C));
-            self.asm.emit(if bits[0] == 7 && i == 0 {
-                eor(W, T, T, U, Lsl, 0)
-            } else {
-                orr(W, T, T, U, Lsl, 0)
-            });
-        }
-        self.asm.emit(cmp_imm(W, T, 0, false));
-        if invert { Cond::Eq } else { Cond::Ne }
     }
-
-    fn native(&mut self, r: FlagRecipe, cc: CC) -> Option<Cond> {
-        let FlagRecipe {
-            kind, width, a, b, ..
-        } = r;
-        if cc == CC::None {
-            return None;
+    let (bits, invert) = match cc {
+        CC::o | CC::no => (&[11][..], cc == CC::no),
+        CC::b | CC::ae => (&[0][..], cc == CC::ae),
+        CC::e | CC::ne => (&[6][..], cc == CC::ne),
+        CC::s | CC::ns => (&[7][..], cc == CC::ns),
+        CC::p | CC::np => (&[2][..], cc == CC::np),
+        CC::be | CC::a => (&[0, 6][..], cc == CC::a),
+        CC::l | CC::ge => (&[7, 11][..], cc == CC::ge),
+        CC::le | CC::g => (&[7, 11, 6][..], cc == CC::g),
+        CC::None => {
+            e.asm_mut().emit(cmp(W, Reg::ZR, Reg::ZR, Lsl, 0));
+            return Cond::Ne;
         }
-        let column = (cc as usize - 1) / 2;
-        let (mut mask, row) = CONDITIONS[kind as usize];
-        if width < 4 && matches!(kind, FlagKind::AddCarry | FlagKind::SubBorrow) {
-            mask &= 0x53;
-        }
-        if mask & (1 << column) == 0 {
-            return None;
-        }
-        if kind.floating() {
-            self.compare_floats(kind, width, a, b);
+    };
+    bit(e, flags, bits[0]);
+    for (i, &b) in bits[1..].iter().enumerate() {
+        e.asm_mut().emit(fmov_to_v(X, C, T));
+        bit(e, flags, b);
+        e.asm_mut().emit(fmov_from_v(X, U, C));
+        e.asm_mut().emit(if bits[0] == 7 && i == 0 {
+            eor(W, T, T, U, Lsl, 0)
         } else {
-            self.arithmetic(r, Reg::ZR);
-        }
-        Some(if cc as u8 & 1 == 0 {
-            row[column].invert()
-        } else {
-            row[column]
-        })
-    }
-
-    fn arithmetic(&mut self, r: FlagRecipe, d: Reg) {
-        use FlagKind::*;
-        let (kind, width, a, b, prior) = (r.kind, r.width, r.a, r.b, r.prior);
-        let immediate = r.immediate;
-        let subtract = matches!(kind, Sub | SubBorrow | Decrement | Negate);
-        let binary = [adds, subs][usize::from(subtract)];
-        let imm_op = [adds_imm, subs_imm][usize::from(subtract)];
-        if matches!(kind, AddCarry | SubBorrow) {
-            self.prior_bit(prior, 0);
-            self.asm.emit(if kind == AddCarry {
-                cmp_imm(W, T, 1, false)
-            } else {
-                cmp(W, Reg::ZR, T, Lsl, 0)
-            });
-        }
-        let size = if width == 8 { X } else { W };
-        let shift = if width == 8 {
-            0
-        } else {
-            32 - u32::from(width) * 8
-        };
-        let mut ar = self.gp_at(a, T);
-        if kind == Negate {
-            self.asm.emit(subs(size, d, Reg::ZR, ar, Lsl, shift));
-            if d == T && shift != 0 {
-                self.asm.emit(lsr_imm(W, T, T, shift));
-            }
-            return;
-        }
-        if shift != 0 {
-            self.asm.emit(lsl_imm(W, T, ar, shift));
-            ar = T;
-        }
-        match kind {
-            Logic => self.asm.emit(ands(size, d, ar, ar, Lsl, 0)),
-            Increment | Decrement => {
-                if shift == 0 {
-                    self.asm.emit(imm_op(size, d, ar, 1, false));
-                } else {
-                    self.imm(U, 1 << shift);
-                    self.asm.emit(binary(W, d, ar, U, Lsl, 0));
-                }
-            }
-            Add | Sub if shift == 0 && immediate.and_then(add_immediate).is_some() => {
-                let (n, shift) = add_immediate(immediate.unwrap()).unwrap();
-                self.asm.emit(imm_op(size, d, ar, n, shift));
-            }
-            _ => {
-                let mut br = self.gp_at(b, U);
-                if shift != 0 && matches!(kind, AddCarry | SubBorrow) {
-                    self.asm.emit(lsl_imm(W, U, br, shift));
-                    if kind == AddCarry {
-                        self.asm.emit(orr_imm(W, U, U, (1 << shift) - 1));
-                    }
-                    br = U;
-                }
-                self.asm.emit(match kind {
-                    AddCarry => adcs(size, d, ar, br),
-                    SubBorrow => sbcs(size, d, ar, br),
-                    _ => binary(size, d, ar, br, Lsl, shift),
-                });
-            }
-        }
-        if d == T && shift != 0 {
-            self.asm.emit(lsr_imm(W, T, T, shift));
-        }
-    }
-
-    fn prior_bit(&mut self, prior: Option<Host>, bit: u32) {
-        if let Some(p) = prior {
-            self.bit(p, bit);
-        } else {
-            self.asm.emit(movz(W, T, 0, 0));
-        }
-    }
-
-    pub(super) fn bit(&mut self, flags: Host, bit: u32) {
-        let Host::Flags(n) = flags else {
-            let r = self.gp_at(flags, T);
-            self.asm.emit(ubfx(W, T, r, bit, 1));
-            return;
-        };
-        self.recipe_bit(self.flags[n as usize], bit);
-    }
-
-    pub(super) fn recipe_bit(&mut self, r: FlagRecipe, bit: u32) {
-        let (kind, width, a, b, prior) = (r.kind, r.width, r.a, r.b, r.prior);
-        use FlagKind::*;
-        if matches!(kind, Increment | Decrement) && bit == 0
-            || matches!(kind, MulSigned | MulUnsigned | Rol | Ror) && !matches!(bit, 0 | 11)
-            || kind == CarryBit && bit != 0
-            || matches!(kind, Sahf | X87CompareFold) && bit == 11
-        {
-            self.prior_bit(prior, bit);
-            return;
-        }
-        if kind == Sahf {
-            let ar = self.gp_at(a, T);
-            self.asm.emit(ubfx(W, T, ar, bit, 1));
-            return;
-        }
-        if matches!(kind, CarryBit | MulUnsigned) {
-            let ar = self.gp_at(a, T);
-            if kind == CarryBit {
-                self.asm.emit(and_imm(W, T, ar, 1));
-            } else {
-                let size = if width == 8 { X } else { W };
-                self.asm
-                    .emit_all(&[cmp_imm(size, ar, 0, false), cset(W, T, Cond::Ne)]);
-            }
-            return;
-        }
-        if matches!(kind, Rol | Ror) {
-            self.rotate_bit(r, bit);
-            return;
-        }
-        if bit == 4 {
-            match kind {
-                Shl | Shr | Sar => self.prior_bit(prior, bit),
-                Logic if self.func.guest_mode == adv_cpu_core::GuestMode::Amd64 => {
-                    self.prior_bit(prior, bit)
-                }
-                Logic | UnorderedCompare | OrderedCompare => self.imm(T, 0),
-                X87CompareFold => self.imm(T, u64::from(width & 1)),
-                _ => {
-                    self.arithmetic(r, T);
-                    let ar = self.gp_at(a, U);
-                    self.asm.emit(eor(W, T, T, ar, Lsl, 0));
-                    match kind {
-                        Increment | Decrement => self.asm.emit(eor_imm(W, T, T, 1)),
-                        Negate => {}
-                        _ => {
-                            let br = self.gp_at(b, U);
-                            self.asm.emit(eor(W, T, T, br, Lsl, 0));
-                        }
-                    }
-                    self.asm.emit(ubfx(W, T, T, bit, 1));
-                }
-            }
-            return;
-        }
-        if matches!(kind, Shl | Shr | Sar) {
-            self.shift_bit(r, bit);
-            return;
-        }
-        let cc = match bit {
-            0 => CC::b,
-            6 => CC::e,
-            7 => CC::s,
-            11 => CC::o,
-            _ => CC::p,
-        };
-        if let Some(c) = self.native(r, cc) {
-            self.asm.emit(cset(W, T, c));
-            return;
-        }
-        let bits = u32::from(width) * 8;
-        if kind == MulSigned {
-            let ar = self.gp_at(a, T);
-            let br = self.gp_at(b, U);
-            if bits == 64 {
-                self.asm.emit_all(&[
-                    fmov_to_v(X, C, ar),
-                    mul(X, T, ar, br),
-                    sbfx(X, T, T, 63, 1),
-                    fmov_to_v(X, A, T),
-                    fmov_from_v(X, T, C),
-                    smulh(T, T, br),
-                    fmov_from_v(X, U, A),
-                    cmp(X, T, U, Lsl, 0),
-                    cset(W, T, Cond::Ne),
-                ]);
-            } else {
-                self.asm.emit_all(&[
-                    sbfx(X, T, ar, 0, bits),
-                    sbfx(X, U, br, 0, bits),
-                    mul(X, T, T, U),
-                    sbfx(X, U, T, 0, bits),
-                    cmp(X, T, U, Lsl, 0),
-                    cset(W, T, Cond::Ne),
-                ]);
-            }
-            return;
-        }
-        if kind.floating() {
-            if bit == 6 {
-                self.compare_floats(kind, width, a, b);
-                self.asm.emit_all(&[
-                    cset(W, T, Cond::Eq),
-                    cset(W, U, Cond::Vs),
-                    orr(W, T, T, U, Lsl, 0),
-                ]);
-            } else {
-                self.asm.emit(movz(W, T, 0, 0));
-            }
-            return;
-        }
-        // Arithmetic places the numeric result in T only for parity or a
-        // narrow carrying operation's zero test; no guest flags are assembled.
-        self.arithmetic(r, T);
-        self.result_bit(bits, bit);
-    }
-
-    fn result_bit(&mut self, bits: u32, bit: u32) {
-        let size = if bits == 64 { X } else { W };
-        match bit {
-            6 => {
-                if bits < 64 {
-                    self.asm.emit(ubfx(size, T, T, 0, bits));
-                }
-                self.asm
-                    .emit_all(&[cmp_imm(size, T, 0, false), cset(W, T, Cond::Eq)]);
-            }
-            7 => self.asm.emit(ubfx(size, T, T, bits - 1, 1)),
-            _ => self.asm.emit_all(&[
-                eor(W, T, T, T, Lsr, 4),
-                eor(W, T, T, T, Lsr, 2),
-                eor(W, T, T, T, Lsr, 1),
-                mvn(W, T, T),
-                and_imm(W, T, T, 1),
-            ]),
-        }
-    }
-
-    fn rotate_bit(&mut self, r: FlagRecipe, bit: u32) {
-        let size = if r.width == 8 { X } else { W };
-        let mask = if r.width == 8 { 63 } else { 31 };
-        let old = self.asm.label();
-        let done = self.asm.label();
-        if let Some(count) = r.immediate {
-            let count = count & mask;
-            if count == 0 || bit == 11 && count != 1 {
-                self.prior_bit(r.prior, bit);
-                return;
-            }
-        } else {
-            let count = self.gp_at(r.b, U);
-            self.asm.emit(and_imm(W, U, count, mask));
-            if bit == 11 {
-                self.asm.emit(cmp_imm(W, U, 1, false));
-                self.asm.b_cond(Cond::Ne, old);
-            } else {
-                self.asm.cbz(W, false, U, old);
-            }
-        }
-        let result = self.gp_at(r.a, T);
-        let carry = if r.kind == FlagKind::Rol {
-            0
-        } else {
-            mask as u32
-        };
-        self.asm.emit(if bit == 0 {
-            ubfx(size, T, result, carry, 1)
-        } else {
-            eor(
-                size,
-                T,
-                result,
-                result,
-                Lsr,
-                mask as u32 - if carry == 0 { 0 } else { mask as u32 - 1 },
-            )
+            orr(W, T, T, U, Lsl, 0)
         });
-        if bit == 11 {
-            self.asm.emit(ubfx(
-                size,
-                T,
-                T,
-                if carry == 0 { 0 } else { mask as u32 - 1 },
-                1,
-            ));
-        }
-        if r.immediate.is_none() {
-            self.asm.b(done);
-            self.asm.bind(old);
-            self.prior_bit(r.prior, bit);
-            self.asm.bind(done);
-        }
     }
+    e.asm_mut().emit(cmp_imm(W, T, 0, false));
+    if invert { Cond::Eq } else { Cond::Ne }
+}
 
-    fn shift_bit(&mut self, r: FlagRecipe, bit: u32) {
-        let (kind, width, a, b, prior) = (r.kind, r.width, r.a, r.b, r.prior);
-        use FlagKind::*;
-        let bits = u32::from(width) * 8;
-        let size = if width == 8 { X } else { W };
-        let mask = if width == 8 { 63 } else { 31 };
-        let old = self.asm.label();
-        let done = self.asm.label();
-        let count = self.gp_at(b, U);
-        self.asm.emit(and_imm(W, U, count, mask));
-        self.asm.cbz(W, false, U, old);
-        if bit == 11 {
-            self.asm.emit(cmp_imm(W, U, 1, false));
-            self.asm.b_cond(Cond::Ne, old);
-        }
-        if bit == 0 && kind != Sar {
-            self.asm.emit(cmp_imm(W, U, bits, false));
-            self.asm.b_cond(Cond::Hi, old);
-        }
-        let ar = self.gp_at(a, T);
-        if bits < 64 {
-            self.asm.emit(ubfx(X, T, ar, 0, bits));
-        } else if ar != T {
-            self.asm.emit(super::mov(X, T, ar));
-        }
-        match bit {
-            0 => {
-                if kind == Sar {
-                    let small = self.asm.label();
-                    self.asm.emit(cmp_imm(W, U, bits, false));
-                    self.asm.b_cond(Cond::Lo, small);
-                    self.asm.emit(ubfx(size, T, T, bits - 1, 1));
-                    self.asm.b(done);
-                    self.asm.bind(small);
-                }
-                if kind == Shl {
-                    self.asm
-                        .emit_all(&[sub(W, U, Reg::ZR, U, Lsl, 0), add_imm(W, U, U, bits, false)]);
-                } else {
-                    self.asm.emit(sub_imm(W, U, U, 1, false));
-                }
-                self.asm
-                    .emit_all(&[shiftv(X, Lsr, T, T, U), and_imm(W, T, T, 1)]);
-            }
-            11 => match kind {
-                Shl => self
-                    .asm
-                    .emit_all(&[eor(size, T, T, T, Lsr, 1), ubfx(size, T, T, bits - 2, 1)]),
-                Shr => self.asm.emit(ubfx(size, T, T, bits - 1, 1)),
-                _ => self.asm.emit(movz(W, T, 0, 0)),
-            },
-            _ => {
-                if kind == Sar && bits < 64 {
-                    self.asm.emit(sbfx(X, T, T, 0, bits));
-                }
-                self.asm.emit(shiftv(
-                    X,
-                    match kind {
-                        Shl => Lsl,
-                        Shr => Lsr,
-                        _ => Asr,
-                    },
-                    T,
-                    T,
-                    U,
-                ));
-                self.result_bit(bits, bit);
-            }
-        }
-        self.asm.b(done);
-        self.asm.bind(old);
-        self.prior_bit(prior, bit);
-        self.asm.bind(done);
+fn native<E: FlagAsm>(e: &mut E, r: FlagRecipe, cc: CC) -> Option<Cond> {
+    let FlagRecipe {
+        kind, width, a, b, ..
+    } = r;
+    if cc == CC::None {
+        return None;
     }
+    let column = (cc as usize - 1) / 2;
+    let (mut mask, row) = CONDITIONS[kind as usize];
+    if width < 4 && matches!(kind, FlagKind::AddCarry | FlagKind::SubBorrow) {
+        mask &= 0x53;
+    }
+    if mask & (1 << column) == 0 {
+        return None;
+    }
+    if kind.floating() {
+        compare_floats(e, kind, width, a, b);
+    } else {
+        arithmetic(e, r, Reg::ZR);
+    }
+    Some(if cc as u8 & 1 == 0 {
+        row[column].invert()
+    } else {
+        row[column]
+    })
+}
+
+fn arithmetic<E: FlagAsm>(e: &mut E, r: FlagRecipe, d: Reg) {
+    use FlagKind::*;
+    let (kind, width, a, b, prior) = (r.kind, r.width, r.a, r.b, r.prior);
+    let immediate = r.immediate;
+    let subtract = matches!(kind, Sub | SubBorrow | Decrement | Negate);
+    let binary = [adds, subs][usize::from(subtract)];
+    let imm_op = [adds_imm, subs_imm][usize::from(subtract)];
+    if matches!(kind, AddCarry | SubBorrow) {
+        prior_bit(e, prior, 0);
+        e.asm_mut().emit(if kind == AddCarry {
+            cmp_imm(W, T, 1, false)
+        } else {
+            cmp(W, Reg::ZR, T, Lsl, 0)
+        });
+    }
+    let size = if width == 8 { X } else { W };
+    let shift = if width == 8 {
+        0
+    } else {
+        32 - u32::from(width) * 8
+    };
+    let mut ar = e.gp_at(a, T);
+    if kind == Negate {
+        e.asm_mut().emit(subs(size, d, Reg::ZR, ar, Lsl, shift));
+        if d == T && shift != 0 {
+            e.asm_mut().emit(lsr_imm(W, T, T, shift));
+        }
+        return;
+    }
+    if shift != 0 {
+        e.asm_mut().emit(lsl_imm(W, T, ar, shift));
+        ar = T;
+    }
+    match kind {
+        Logic => e.asm_mut().emit(ands(size, d, ar, ar, Lsl, 0)),
+        Increment | Decrement => {
+            if shift == 0 {
+                e.asm_mut().emit(imm_op(size, d, ar, 1, false));
+            } else {
+                e.imm(U, 1 << shift);
+                e.asm_mut().emit(binary(W, d, ar, U, Lsl, 0));
+            }
+        }
+        Add | Sub if shift == 0 && immediate.and_then(add_immediate).is_some() => {
+            let (n, shift) = add_immediate(immediate.unwrap()).unwrap();
+            e.asm_mut().emit(imm_op(size, d, ar, n, shift));
+        }
+        _ => {
+            let mut br = e.gp_at(b, U);
+            if shift != 0 && matches!(kind, AddCarry | SubBorrow) {
+                e.asm_mut().emit(lsl_imm(W, U, br, shift));
+                if kind == AddCarry {
+                    e.asm_mut().emit(orr_imm(W, U, U, (1 << shift) - 1));
+                }
+                br = U;
+            }
+            e.asm_mut().emit(match kind {
+                AddCarry => adcs(size, d, ar, br),
+                SubBorrow => sbcs(size, d, ar, br),
+                _ => binary(size, d, ar, br, Lsl, shift),
+            });
+        }
+    }
+    if d == T && shift != 0 {
+        e.asm_mut().emit(lsr_imm(W, T, T, shift));
+    }
+}
+
+fn prior_bit<E: FlagAsm>(e: &mut E, prior: Option<Host>, b: u32) {
+    if let Some(p) = prior {
+        bit(e, p, b);
+    } else {
+        e.asm_mut().emit(movz(W, T, 0, 0));
+    }
+}
+
+pub(super) fn bit<E: FlagAsm>(e: &mut E, flags: Host, b: u32) {
+    let Host::Flags(n) = flags else {
+        let r = e.gp_at(flags, T);
+        e.asm_mut().emit(ubfx(W, T, r, b, 1));
+        return;
+    };
+    let recipe = e.flag_recipes()[n as usize];
+    recipe_bit(e, recipe, b);
+}
+
+pub(super) fn recipe_bit<E: FlagAsm>(e: &mut E, r: FlagRecipe, b: u32) {
+    let (kind, width, a, b_op, prior) = (r.kind, r.width, r.a, r.b, r.prior);
+    use FlagKind::*;
+    if matches!(kind, Increment | Decrement) && b == 0
+        || matches!(kind, MulSigned | MulUnsigned | Rol | Ror) && !matches!(b, 0 | 11)
+        || kind == CarryBit && b != 0
+        || matches!(kind, Sahf | X87CompareFold) && b == 11
+    {
+        prior_bit(e, prior, b);
+        return;
+    }
+    if kind == Sahf {
+        let ar = e.gp_at(a, T);
+        e.asm_mut().emit(ubfx(W, T, ar, b, 1));
+        return;
+    }
+    if matches!(kind, CarryBit | MulUnsigned) {
+        let ar = e.gp_at(a, T);
+        if kind == CarryBit {
+            e.asm_mut().emit(and_imm(W, T, ar, 1));
+        } else {
+            let size = if width == 8 { X } else { W };
+            e.asm_mut()
+                .emit_all(&[cmp_imm(size, ar, 0, false), cset(W, T, Cond::Ne)]);
+        }
+        return;
+    }
+    if matches!(kind, Rol | Ror) {
+        rotate_bit(e, r, b);
+        return;
+    }
+    if b == 4 {
+        match kind {
+            Shl | Shr | Sar => prior_bit(e, prior, b),
+            Logic if e.is_amd64() => prior_bit(e, prior, b),
+            Logic | UnorderedCompare | OrderedCompare => e.imm(T, 0),
+            X87CompareFold => e.imm(T, u64::from(width & 1)),
+            _ => {
+                arithmetic(e, r, T);
+                let ar = e.gp_at(a, U);
+                e.asm_mut().emit(eor(W, T, T, ar, Lsl, 0));
+                match kind {
+                    Increment | Decrement => e.asm_mut().emit(eor_imm(W, T, T, 1)),
+                    Negate => {}
+                    _ => {
+                        let br = e.gp_at(b_op, U);
+                        e.asm_mut().emit(eor(W, T, T, br, Lsl, 0));
+                    }
+                }
+                e.asm_mut().emit(ubfx(W, T, T, b, 1));
+            }
+        }
+        return;
+    }
+    if matches!(kind, Shl | Shr | Sar) {
+        shift_bit(e, r, b);
+        return;
+    }
+    let cc = match b {
+        0 => CC::b,
+        6 => CC::e,
+        7 => CC::s,
+        11 => CC::o,
+        _ => CC::p,
+    };
+    if let Some(c) = native(e, r, cc) {
+        e.asm_mut().emit(cset(W, T, c));
+        return;
+    }
+    let bits = u32::from(width) * 8;
+    if kind == MulSigned {
+        let ar = e.gp_at(a, T);
+        let br = e.gp_at(b_op, U);
+        if bits == 64 {
+            e.asm_mut().emit_all(&[
+                fmov_to_v(X, C, ar),
+                mul(X, T, ar, br),
+                sbfx(X, T, T, 63, 1),
+                fmov_to_v(X, A, T),
+                fmov_from_v(X, T, C),
+                smulh(T, T, br),
+                fmov_from_v(X, U, A),
+                cmp(X, T, U, Lsl, 0),
+                cset(W, T, Cond::Ne),
+            ]);
+        } else {
+            e.asm_mut().emit_all(&[
+                sbfx(X, T, ar, 0, bits),
+                sbfx(X, U, br, 0, bits),
+                mul(X, T, T, U),
+                sbfx(X, U, T, 0, bits),
+                cmp(X, T, U, Lsl, 0),
+                cset(W, T, Cond::Ne),
+            ]);
+        }
+        return;
+    }
+    if kind.floating() {
+        if b == 6 {
+            compare_floats(e, kind, width, a, b_op);
+            e.asm_mut().emit_all(&[
+                cset(W, T, Cond::Eq),
+                cset(W, U, Cond::Vs),
+                orr(W, T, T, U, Lsl, 0),
+            ]);
+        } else {
+            e.asm_mut().emit(movz(W, T, 0, 0));
+        }
+        return;
+    }
+    // Arithmetic places the numeric result in T only for parity or a
+    // narrow carrying operation's zero test; no guest flags are assembled.
+    arithmetic(e, r, T);
+    result_bit(e, bits, b);
+}
+
+fn result_bit<E: FlagAsm>(e: &mut E, bits: u32, b: u32) {
+    let size = if bits == 64 { X } else { W };
+    match b {
+        6 => {
+            if bits < 64 {
+                e.asm_mut().emit(ubfx(size, T, T, 0, bits));
+            }
+            e.asm_mut()
+                .emit_all(&[cmp_imm(size, T, 0, false), cset(W, T, Cond::Eq)]);
+        }
+        7 => e.asm_mut().emit(ubfx(size, T, T, bits - 1, 1)),
+        _ => e.asm_mut().emit_all(&[
+            eor(W, T, T, T, Lsr, 4),
+            eor(W, T, T, T, Lsr, 2),
+            eor(W, T, T, T, Lsr, 1),
+            mvn(W, T, T),
+            and_imm(W, T, T, 1),
+        ]),
+    }
+}
+
+fn rotate_bit<E: FlagAsm>(e: &mut E, r: FlagRecipe, b: u32) {
+    let size = if r.width == 8 { X } else { W };
+    let mask = if r.width == 8 { 63 } else { 31 };
+    let old = e.asm_mut().label();
+    let done = e.asm_mut().label();
+    if let Some(count) = r.immediate {
+        let count = count & mask;
+        if count == 0 || b == 11 && count != 1 {
+            prior_bit(e, r.prior, b);
+            return;
+        }
+    } else {
+        let count = e.gp_at(r.b, U);
+        e.asm_mut().emit(and_imm(W, U, count, mask));
+        if b == 11 {
+            e.asm_mut().emit(cmp_imm(W, U, 1, false));
+            e.asm_mut().b_cond(Cond::Ne, old);
+        } else {
+            e.asm_mut().cbz(W, false, U, old);
+        }
+    }
+    let result = e.gp_at(r.a, T);
+    let carry = if r.kind == FlagKind::Rol {
+        0
+    } else {
+        mask as u32
+    };
+    e.asm_mut().emit(if b == 0 {
+        ubfx(size, T, result, carry, 1)
+    } else {
+        eor(
+            size,
+            T,
+            result,
+            result,
+            Lsr,
+            mask as u32 - if carry == 0 { 0 } else { mask as u32 - 1 },
+        )
+    });
+    if b == 11 {
+        e.asm_mut().emit(ubfx(
+            size,
+            T,
+            T,
+            if carry == 0 { 0 } else { mask as u32 - 1 },
+            1,
+        ));
+    }
+    if r.immediate.is_none() {
+        e.asm_mut().b(done);
+        e.asm_mut().bind(old);
+        prior_bit(e, r.prior, b);
+        e.asm_mut().bind(done);
+    }
+}
+
+fn shift_bit<E: FlagAsm>(e: &mut E, r: FlagRecipe, b: u32) {
+    let (kind, width, a, b_op, prior) = (r.kind, r.width, r.a, r.b, r.prior);
+    use FlagKind::*;
+    let bits = u32::from(width) * 8;
+    let size = if width == 8 { X } else { W };
+    let mask = if width == 8 { 63 } else { 31 };
+    let old = e.asm_mut().label();
+    let done = e.asm_mut().label();
+    let count = e.gp_at(b_op, U);
+    e.asm_mut().emit(and_imm(W, U, count, mask));
+    e.asm_mut().cbz(W, false, U, old);
+    if b == 11 {
+        e.asm_mut().emit(cmp_imm(W, U, 1, false));
+        e.asm_mut().b_cond(Cond::Ne, old);
+    }
+    if b == 0 && kind != Sar {
+        e.asm_mut().emit(cmp_imm(W, U, bits, false));
+        e.asm_mut().b_cond(Cond::Hi, old);
+    }
+    let ar = e.gp_at(a, T);
+    if bits < 64 {
+        e.asm_mut().emit(ubfx(X, T, ar, 0, bits));
+    } else if ar != T {
+        e.asm_mut().emit(super::mov(X, T, ar));
+    }
+    match b {
+        0 => {
+            if kind == Sar {
+                let small = e.asm_mut().label();
+                e.asm_mut().emit(cmp_imm(W, U, bits, false));
+                e.asm_mut().b_cond(Cond::Lo, small);
+                e.asm_mut().emit(ubfx(size, T, T, bits - 1, 1));
+                e.asm_mut().b(done);
+                e.asm_mut().bind(small);
+            }
+            if kind == Shl {
+                e.asm_mut()
+                    .emit_all(&[sub(W, U, Reg::ZR, U, Lsl, 0), add_imm(W, U, U, bits, false)]);
+            } else {
+                e.asm_mut().emit(sub_imm(W, U, U, 1, false));
+            }
+            e.asm_mut()
+                .emit_all(&[shiftv(X, Lsr, T, T, U), and_imm(W, T, T, 1)]);
+        }
+        11 => match kind {
+            Shl => e
+                .asm_mut()
+                .emit_all(&[eor(size, T, T, T, Lsr, 1), ubfx(size, T, T, bits - 2, 1)]),
+            Shr => e.asm_mut().emit(ubfx(size, T, T, bits - 1, 1)),
+            _ => e.asm_mut().emit(movz(W, T, 0, 0)),
+        },
+        _ => {
+            if kind == Sar && bits < 64 {
+                e.asm_mut().emit(sbfx(X, T, T, 0, bits));
+            }
+            e.asm_mut().emit(shiftv(
+                X,
+                match kind {
+                    Shl => Lsl,
+                    Shr => Lsr,
+                    _ => Asr,
+                },
+                T,
+                T,
+                U,
+            ));
+            result_bit(e, bits, b);
+        }
+    }
+    e.asm_mut().b(done);
+    e.asm_mut().bind(old);
+    prior_bit(e, prior, b);
+    e.asm_mut().bind(done);
 }
