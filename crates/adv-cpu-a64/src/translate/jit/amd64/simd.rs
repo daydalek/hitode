@@ -6,7 +6,7 @@
 use super::abi::{
     ADDR_REG, RFLAGS_REG, SCRATCH, STATE_OFF_MXCSR, STATE_REG, emit_mov_imm64, xmm_reg,
 };
-use super::mem::{emit_addr, emit_align_check, emit_tlb_read, emit_tlb_write};
+use super::mem::{emit_addr, emit_align_check, emit_tlb_read, emit_tlb_write_smc};
 use crate::asm::{Asm, Label};
 use crate::encode::{self, Arr, Cond, Float, Logic, Reg, Same, Size, Unary, VReg};
 use crate::translate::front::amd64::block::{
@@ -44,6 +44,7 @@ pub fn emit_mxcsr_default_guard(a: &mut Asm, fallback: Label) {
     a.b_cond(Cond::Ne, fallback);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_sse_move(
     a: &mut Asm,
     kind: Amd64SseMoveKind,
@@ -54,6 +55,7 @@ pub fn emit_sse_move(
     gs_fault: Label,
     misalign_fault: Label,
     fault_exit: Label,
+    smc_exit: Label,
 ) {
     match (dst_xmm, src_xmm, addr) {
         (Some(d), Some(s), None) => {
@@ -98,7 +100,15 @@ pub fn emit_sse_move(
                 Amd64SseMoveKind::Movsd => 8,
                 _ => 16,
             };
-            emit_tlb_write(a, width, None, Some(xmm_reg(s)), true, fault_exit);
+            emit_tlb_write_smc(
+                a,
+                width,
+                None,
+                Some(xmm_reg(s)),
+                true,
+                fault_exit,
+                Some(smc_exit),
+            );
         }
         _ => unreachable!(),
     }

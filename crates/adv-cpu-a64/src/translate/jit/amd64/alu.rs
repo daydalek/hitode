@@ -14,7 +14,7 @@ use super::abi::{
     emit_add_u32, emit_jump_exit, emit_jump_exit_dyn_rip, emit_ldr_x, emit_mov_imm64,
     emit_save_and_call_helper, emit_str_x, gpr_reg,
 };
-use super::mem::{emit_addr, emit_tlb_read, emit_tlb_write, emit_tlb_write_smc};
+use super::mem::{emit_addr, emit_tlb_read, emit_tlb_write_smc};
 use super::simd;
 use super::{Amd64LinkKind, Amd64LinkSite, CompiledAmd64Block};
 use crate::asm::{Asm, Label};
@@ -462,10 +462,25 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc = self.a.label();
+                let ok = self.a.label();
                 self.a
                     .emit(encode::sub_imm(Size::X, ADDR_REG, gpr_reg(4), 8, false));
                 emit_mov_imm64(&mut self.a, SCRATCH, next_rip);
-                emit_tlb_write(&mut self.a, 8, Some(SCRATCH), None, true, fault);
+                emit_tlb_write_smc(&mut self.a, 8, Some(SCRATCH), None, true, fault, Some(smc));
+                self.a.b(ok);
+                self.a.bind(smc);
+                self.a
+                    .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), 8, false));
+                self.emit_flush_counts();
+                emit_jump_exit(
+                    &mut self.a,
+                    Amd64Exit::SelfModifyingCode,
+                    target,
+                    self.inst_count,
+                    self.block_id,
+                );
+                self.a.bind(ok);
                 self.a
                     .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), 8, false));
                 self.emit_stack_growth_guard(idx, target);
@@ -479,14 +494,45 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
-                self.a.emit(encode::mov(Size::X, Reg::new(5), gpr_reg(reg)));
+                let fault_pop = self.a.label();
+                let smc = self.a.label();
+                let ok = self.a.label();
+                self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                self.a.emit(encode::str(Size::X, gpr_reg(reg), SP, 0));
                 self.a
                     .emit(encode::sub_imm(Size::X, ADDR_REG, gpr_reg(4), 8, false));
                 emit_mov_imm64(&mut self.a, SCRATCH, next_rip);
-                emit_tlb_write(&mut self.a, 8, Some(SCRATCH), None, true, fault);
+                emit_tlb_write_smc(
+                    &mut self.a,
+                    8,
+                    Some(SCRATCH),
+                    None,
+                    true,
+                    fault_pop,
+                    Some(smc),
+                );
+                self.a.b(ok);
+                self.a.bind(fault_pop);
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(fault);
+                self.a.bind(smc);
+                self.a.emit(encode::ldr(Size::X, VAL_REG, SP, 0));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
                 self.a
                     .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), 8, false));
-                self.a.emit(encode::mov(Size::X, VAL_REG, Reg::new(5)));
+                self.emit_flush_counts();
+                emit_jump_exit_dyn_rip(
+                    &mut self.a,
+                    Amd64Exit::SelfModifyingCode,
+                    VAL_REG,
+                    self.inst_count,
+                    self.block_id,
+                );
+                self.a.bind(ok);
+                self.a.emit(encode::ldr(Size::X, VAL_REG, SP, 0));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a
+                    .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), 8, false));
                 self.emit_stack_growth_guard_dyn(idx, VAL_REG);
                 self.emit_flush_counts();
                 self.emit_indirect_branch(VAL_REG);
@@ -503,15 +549,47 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let fault_pop = self.a.label();
+                let smc = self.a.label();
+                let ok = self.a.label();
                 emit_addr(&mut self.a, addr, false, Some(gs));
                 emit_tlb_read(&mut self.a, 8, Some(Reg::new(5)), None, true, fault);
+                self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                self.a.emit(encode::str(Size::X, Reg::new(5), SP, 0));
                 self.a
                     .emit(encode::sub_imm(Size::X, ADDR_REG, gpr_reg(4), 8, false));
                 emit_mov_imm64(&mut self.a, SCRATCH, next_rip);
-                emit_tlb_write(&mut self.a, 8, Some(SCRATCH), None, true, fault);
+                emit_tlb_write_smc(
+                    &mut self.a,
+                    8,
+                    Some(SCRATCH),
+                    None,
+                    true,
+                    fault_pop,
+                    Some(smc),
+                );
+                self.a.b(ok);
+                self.a.bind(fault_pop);
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(fault);
+                self.a.bind(smc);
+                self.a.emit(encode::ldr(Size::X, VAL_REG, SP, 0));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
                 self.a
                     .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), 8, false));
-                self.a.emit(encode::mov(Size::X, VAL_REG, Reg::new(5)));
+                self.emit_flush_counts();
+                emit_jump_exit_dyn_rip(
+                    &mut self.a,
+                    Amd64Exit::SelfModifyingCode,
+                    VAL_REG,
+                    self.inst_count,
+                    self.block_id,
+                );
+                self.a.bind(ok);
+                self.a.emit(encode::ldr(Size::X, VAL_REG, SP, 0));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a
+                    .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), 8, false));
                 self.emit_stack_growth_guard_dyn(idx, VAL_REG);
                 self.emit_flush_counts();
                 self.emit_indirect_branch(VAL_REG);
@@ -2054,18 +2132,32 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc_cold = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
+                let smc = self.a.label();
+                let ok = self.a.label();
                 let w = src.width.bytes() as u32;
                 self.a
                     .emit(encode::sub_imm(Size::X, ADDR_REG, gpr_reg(4), w, false));
                 self.read_reg(src, Reg::new(5));
-                emit_tlb_write(
+                emit_tlb_write_smc(
                     &mut self.a,
                     w as usize,
                     Some(Reg::new(5)),
                     None,
                     true,
                     fault,
+                    Some(smc),
                 );
+                self.a.b(ok);
+                self.a.bind(smc);
+                self.a
+                    .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), w, false));
+                self.a.b(smc_cold);
+                self.a.bind(ok);
                 self.a
                     .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), w, false));
             }
@@ -2076,10 +2168,31 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc_cold = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
+                let smc = self.a.label();
+                let ok = self.a.label();
                 self.a
                     .emit(encode::sub_imm(Size::X, ADDR_REG, gpr_reg(4), 8, false));
                 emit_mov_imm64(&mut self.a, Reg::new(5), imm as u64);
-                emit_tlb_write(&mut self.a, 8, Some(Reg::new(5)), None, true, fault);
+                emit_tlb_write_smc(
+                    &mut self.a,
+                    8,
+                    Some(Reg::new(5)),
+                    None,
+                    true,
+                    fault,
+                    Some(smc),
+                );
+                self.a.b(ok);
+                self.a.bind(smc);
+                self.a
+                    .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), 8, false));
+                self.a.b(smc_cold);
+                self.a.bind(ok);
                 self.a
                     .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), 8, false));
             }
@@ -2095,6 +2208,13 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc_cold = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
+                let smc = self.a.label();
+                let ok = self.a.label();
                 let w = width.bytes() as u32;
                 emit_addr(&mut self.a, addr, false, Some(gs));
                 emit_tlb_read(
@@ -2107,14 +2227,21 @@ impl BlockCompiler<'_> {
                 );
                 self.a
                     .emit(encode::sub_imm(Size::X, ADDR_REG, gpr_reg(4), w, false));
-                emit_tlb_write(
+                emit_tlb_write_smc(
                     &mut self.a,
                     w as usize,
                     Some(Reg::new(5)),
                     None,
                     true,
                     fault,
+                    Some(smc),
                 );
+                self.a.b(ok);
+                self.a.bind(smc);
+                self.a
+                    .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), w, false));
+                self.a.b(smc_cold);
+                self.a.bind(ok);
                 self.a
                     .emit(encode::sub_imm(Size::X, gpr_reg(4), gpr_reg(4), w, false));
             }
@@ -2227,6 +2354,11 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
                 simd::emit_sse_move(
                     &mut self.a,
                     kind,
@@ -2237,6 +2369,7 @@ impl BlockCompiler<'_> {
                     gs,
                     mis,
                     fault,
+                    smc,
                 );
             }
             Amd64Op::SseArith {

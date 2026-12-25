@@ -93,6 +93,8 @@ pub enum Amd64FaultKind {
     AddressOverflow = 6,
     MisalignedSimd = 7,
     ZeroGsBase = 8,
+    WriteNonCanonical = 9,
+    WriteAddressOverflow = 10,
 }
 
 #[repr(C)]
@@ -296,11 +298,25 @@ fn record_memory_error(rt: &mut Amd64Runtime, err: MemoryError, access: Access) 
             },
             address,
         ),
-        MemoryError::NonCanonical(a) => (Amd64FaultKind::NonCanonical, a),
+        MemoryError::NonCanonical(a) => (
+            if access == Access::Write {
+                Amd64FaultKind::WriteNonCanonical
+            } else {
+                Amd64FaultKind::NonCanonical
+            },
+            a,
+        ),
         MemoryError::AddressOverflow
         | MemoryError::InvalidPageRange
         | MemoryError::PageLimit
-        | MemoryError::AlreadyMapped(_) => (Amd64FaultKind::AddressOverflow, 0),
+        | MemoryError::AlreadyMapped(_) => (
+            if access == Access::Write {
+                Amd64FaultKind::WriteAddressOverflow
+            } else {
+                Amd64FaultKind::AddressOverflow
+            },
+            0,
+        ),
     };
     rt.fault_kind = kind as u32;
     rt.fault_addr = addr;

@@ -505,8 +505,14 @@ fn decode_fault(kind: u32, addr: u64) -> ScalarStepError {
         k if k == Amd64FaultKind::NonCanonical as u32 => {
             ScalarStepError::Read(MemoryError::NonCanonical(addr))
         }
+        k if k == Amd64FaultKind::WriteNonCanonical as u32 => {
+            ScalarStepError::Write(MemoryError::NonCanonical(addr))
+        }
         k if k == Amd64FaultKind::AddressOverflow as u32 => {
             ScalarStepError::Read(MemoryError::AddressOverflow)
+        }
+        k if k == Amd64FaultKind::WriteAddressOverflow as u32 => {
+            ScalarStepError::Write(MemoryError::AddressOverflow)
         }
         k if k == Amd64FaultKind::MisalignedSimd as u32 => ScalarStepError::MisalignedSimd(addr),
         k if k == Amd64FaultKind::ZeroGsBase as u32 => ScalarStepError::GeneralProtection,
@@ -577,6 +583,352 @@ mod tests {
         assert!(
             engine.stats.optimized_blocks > before,
             "expected straight-line block promoted to Tier-2"
+        );
+    }
+
+    const RW: Permissions = Permissions {
+        read: true,
+        write: true,
+        execute: false,
+    };
+    const RO: Permissions = Permissions {
+        read: true,
+        write: false,
+        execute: false,
+    };
+    const RX: Permissions = Permissions {
+        read: true,
+        write: false,
+        execute: true,
+    };
+    const RWX: Permissions = Permissions {
+        read: true,
+        write: true,
+        execute: true,
+    };
+
+    fn map_rx(mem: &mut GuestAddressSpace, addr: u64, code: &[u8]) {
+        mem.map_zeroed(addr, PAGE_SIZE as u64, RW).unwrap();
+        mem.write(addr, code).unwrap();
+        mem.protect(addr, PAGE_SIZE as u64, RX).unwrap();
+    }
+
+    #[test]
+    fn high_sparse_addresses_hit_software_tlb() {
+        const CODE: u64 = 0x1_4000_3000;
+        let bases = [
+            0x0000_0001_4000_8000u64,
+            0x0000_7fff_0000_0000u64,
+            0xffff_8000_0000_0000u64,
+        ];
+        // loop: mov rdx, [rsi]; add rax, rdx; mov [rdi], rax; dec ecx; jnz loop; ret
+        let prog = [
+            0x48, 0x8b, 0x16, // mov rdx, [rsi]
+            0x48, 0x01, 0xd0, // add rax, rdx
+            0x48, 0x89, 0x07, // mov [rdi], rax
+            0xff, 0xc9, // dec ecx
+            0x75, 0xf3, // jnz CODE
+            0xc3, // ret
+        ];
+        for &data_base in &bases {
+            let mut mem = GuestAddressSpace::new(8);
+            map_rx(&mut mem, CODE, &prog);
+            mem.map_zeroed(data_base, 2 * PAGE_SIZE as u64, RW).unwrap();
+            mem.write(data_base, &7u64.to_le_bytes()).unwrap();
+            let dst = data_base + PAGE_SIZE as u64;
+            let mut state = ScalarState::new(CODE);
+            state.regs[1] = 200; // ecx
+            state.regs[6] = data_base; // rsi
+            state.regs[7] = dst; // rdi
+            let mut engine = Amd64BlockEngine::new().unwrap();
+            let outcome = engine
+                .run_slice(&mut state, &mut mem, 20_000, 0, 0, 0, None)
+                .unwrap();
+            assert!(matches!(outcome, Amd64SliceOutcome::RootReturn { .. }));
+            assert_eq!(state.regs[0], 1400);
+            let mut out = [0u8; 8];
+            mem.read(dst, &mut out).unwrap();
+            assert_eq!(u64::from_le_bytes(out), 1400);
+            assert_eq!(
+                engine.stats.memory_slow_paths, 2,
+                "expected 1 read TLB miss + 1 write TLB miss for base {data_base:#x}, got {}",
+                engine.stats.memory_slow_paths
+            );
+        }
+    }
+
+    #[test]
+    fn cross_page_reads_writes_and_ro_second_page_preserve_bytes() {
+        const CODE: u64 = 0x1_4000_4000;
+        const DATA: u64 = 0x2_0000_0000;
+        let edge = DATA + PAGE_SIZE as u64 - 4;
+        // mov rax, [rsi]; ret
+        let read_prog = [0x48, 0x8b, 0x06, 0xc3];
+        // mov [rsi], rax; ret
+        let write_prog = [0x48, 0x89, 0x06, 0xc3];
+        // movups xmm0, [rsi]; movups [rdi], xmm0; ret
+        let xmm_prog = [0x0f, 0x10, 0x06, 0x0f, 0x11, 0x07, 0xc3];
+
+        let mut mem = GuestAddressSpace::new(8);
+        map_rx(&mut mem, CODE, &read_prog);
+        map_rx(&mut mem, CODE + PAGE_SIZE as u64, &write_prog);
+        map_rx(&mut mem, CODE + 2 * PAGE_SIZE as u64, &xmm_prog);
+        mem.map_zeroed(DATA, 2 * PAGE_SIZE as u64, RW).unwrap();
+        let initial: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        mem.write(edge, &initial).unwrap();
+
+        let mut engine = Amd64BlockEngine::new().unwrap();
+        let mut s = ScalarState::new(CODE);
+        s.regs[6] = edge;
+        let out = engine
+            .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+            .unwrap();
+        assert!(matches!(out, Amd64SliceOutcome::RootReturn { .. }));
+        assert_eq!(
+            s.regs[0],
+            u64::from_le_bytes(initial[..8].try_into().unwrap())
+        );
+
+        // Cross-page 16-byte XMM read/write.
+        let mut s2 = ScalarState::new(CODE + 2 * PAGE_SIZE as u64);
+        s2.regs[6] = edge;
+        s2.regs[7] = edge - 0x40;
+        let out = engine
+            .run_slice(&mut s2, &mut mem, 100, 0, 0, 0, None)
+            .unwrap();
+        assert!(matches!(out, Amd64SliceOutcome::RootReturn { .. }));
+        let mut got16 = [0u8; 16];
+        mem.read(edge - 0x40, &mut got16).unwrap();
+        assert_eq!(got16, initial);
+
+        // Protect second page RO -> cross-page write MUST fail without mutating first page.
+        mem.protect(DATA + PAGE_SIZE as u64, PAGE_SIZE as u64, RO)
+            .unwrap();
+        let mut s3 = ScalarState::new(CODE + PAGE_SIZE as u64);
+        s3.regs[6] = edge;
+        s3.regs[0] = 0xdead_beef_cafe_babe;
+        let out = engine
+            .run_slice(&mut s3, &mut mem, 100, 0, 0, 0, None)
+            .unwrap();
+        assert!(
+            matches!(
+                out,
+                Amd64SliceOutcome::Fault {
+                    error: ScalarStepError::Write(MemoryError::PermissionDenied {
+                        address,
+                        access: Access::Write,
+                    }),
+                    ..
+                } if address == DATA + PAGE_SIZE as u64
+            ),
+            "unexpected outcome: {out:?}"
+        );
+        let mut check = [0u8; 8];
+        mem.read(edge, &mut check).unwrap();
+        assert_eq!(check, initial[..8]);
+
+        // Unmap second page -> cross-page read MUST fail with Read(Unmapped).
+        mem.unmap(DATA + PAGE_SIZE as u64, PAGE_SIZE as u64)
+            .unwrap();
+        let mut s4 = ScalarState::new(CODE);
+        s4.regs[6] = edge;
+        let out = engine
+            .run_slice(&mut s4, &mut mem, 100, 0, 0, 0, None)
+            .unwrap();
+        assert!(
+            matches!(
+                out,
+                Amd64SliceOutcome::Fault {
+                    error: ScalarStepError::Read(MemoryError::Unmapped(addr)),
+                    ..
+                } if addr == DATA + PAGE_SIZE as u64
+            ),
+            "unexpected outcome: {out:?}"
+        );
+    }
+
+    #[test]
+    fn non_canonical_and_overflow_faults_match_interpreter_read_and_write() {
+        const CODE: u64 = 0x1_4000_5000;
+        let read_prog = [0x48, 0x8b, 0x06, 0xc3]; // mov rax, [rsi]; ret
+        let write_prog = [0x48, 0x89, 0x06, 0xc3]; // mov [rsi], rax; ret
+        let mut mem = GuestAddressSpace::new(4);
+        map_rx(&mut mem, CODE, &read_prog);
+        map_rx(&mut mem, CODE + PAGE_SIZE as u64, &write_prog);
+        let mut engine = Amd64BlockEngine::new().unwrap();
+
+        for (rip, addr) in [
+            (CODE, 0x0000_8000_0000_0000u64),
+            (CODE + PAGE_SIZE as u64, 0x0000_8000_0000_0000u64),
+            (CODE, 0xffff_ffff_ffff_fffcu64),
+            (CODE + PAGE_SIZE as u64, 0xffff_ffff_ffff_fffcu64),
+        ] {
+            let mut interp = ScalarState::new(rip);
+            interp.regs[6] = addr;
+            let expected = interp.step(&mut mem).unwrap_err();
+
+            let mut jit = ScalarState::new(rip);
+            jit.regs[6] = addr;
+            let out = engine
+                .run_slice(&mut jit, &mut mem, 100, 0, 0, 0, None)
+                .unwrap();
+            match out {
+                Amd64SliceOutcome::Fault { error, .. } => assert_eq!(error, expected),
+                other => panic!("expected fault {expected:?}, got {other:?}"),
+            }
+            assert_eq!(jit.rip, rip);
+        }
+    }
+
+    #[test]
+    fn protect_and_unmap_remap_flush_tlb_and_invalidate_watched_code() {
+        const CODE: u64 = 0x1_4000_6000;
+        const DATA: u64 = 0x2_0000_2000;
+        // mov rax, [rsi]; ret  |  mov [rsi], rax; ret
+        let mut mem = GuestAddressSpace::new(6);
+        map_rx(&mut mem, CODE, &[0x48, 0x8b, 0x06, 0xc3]);
+        map_rx(&mut mem, CODE + PAGE_SIZE as u64, &[0x48, 0x89, 0x06, 0xc3]);
+        mem.map_zeroed(DATA, PAGE_SIZE as u64, RW).unwrap();
+        mem.write(DATA, &42u64.to_le_bytes()).unwrap();
+
+        let mut engine = Amd64BlockEngine::new().unwrap();
+        // Warm read and write TLBs.
+        let mut s = ScalarState::new(CODE);
+        s.regs[6] = DATA;
+        assert!(matches!(
+            engine
+                .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                .unwrap(),
+            Amd64SliceOutcome::RootReturn { .. }
+        ));
+        assert_eq!(s.regs[0], 42);
+        let mut s = ScalarState::new(CODE + PAGE_SIZE as u64);
+        s.regs[6] = DATA;
+        s.regs[0] = 99;
+        assert!(matches!(
+            engine
+                .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                .unwrap(),
+            Amd64SliceOutcome::RootReturn { .. }
+        ));
+
+        // Remove write permission -> write TLB must be flushed.
+        mem.protect(DATA, PAGE_SIZE as u64, RO).unwrap();
+        let mut s = ScalarState::new(CODE + PAGE_SIZE as u64);
+        s.regs[6] = DATA;
+        s.regs[0] = 123;
+        assert!(matches!(
+            engine
+                .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                .unwrap(),
+            Amd64SliceOutcome::Fault {
+                error: ScalarStepError::Write(MemoryError::PermissionDenied {
+                    address: DATA,
+                    access: Access::Write,
+                }),
+                ..
+            }
+        ));
+
+        // Unmap and remap zeroed at same VA -> read TLB must return 0, not stale 99.
+        mem.unmap(DATA, PAGE_SIZE as u64).unwrap();
+        mem.map_zeroed(DATA, PAGE_SIZE as u64, RW).unwrap();
+        let mut s = ScalarState::new(CODE);
+        s.regs[6] = DATA;
+        assert!(matches!(
+            engine
+                .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                .unwrap(),
+            Amd64SliceOutcome::RootReturn { .. }
+        ));
+        assert_eq!(s.regs[0], 0);
+    }
+
+    #[test]
+    fn smc_via_gpr_simd_and_push_invalidates_cached_code() {
+        const CODE: u64 = 0x1_4000_7000;
+        const TARGET: u64 = CODE + 0x40;
+        let mut mem = GuestAddressSpace::new(4);
+        mem.map_zeroed(CODE, PAGE_SIZE as u64, RWX).unwrap();
+        // TARGET initially: mov eax, 1; ret
+        let v1 = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        mem.write(TARGET, &v1).unwrap();
+
+        // Patcher A (GPR store): mov dword ptr [rsi], 2; jmp TARGET
+        // At CODE+0x00
+        let gpr_patch = [
+            0xc7, 0x06, 0x02, 0x00, 0x00, 0x00, // mov dword ptr [rsi], 2
+            0xeb, 0x38, // jmp +0x38 -> CODE+0x40 (TARGET)
+        ];
+        // Patcher B (SIMD store): movups [rsi], xmm0; jmp TARGET
+        // At CODE+0x10
+        let simd_patch = [
+            0x0f, 0x11, 0x06, // movups [rsi], xmm0
+            0xeb, 0x2b, // jmp +0x2b -> CODE+0x40 (TARGET)
+        ];
+        // Patcher C (PUSH onto watched code): push rax; jmp TARGET
+        // At CODE+0x20
+        let push_patch = [
+            0x50, // push rax
+            0xeb, 0x1d, // jmp +0x1d -> CODE+0x40 (TARGET)
+        ];
+        mem.write(CODE, &gpr_patch).unwrap();
+        mem.write(CODE + 0x10, &simd_patch).unwrap();
+        mem.write(CODE + 0x20, &push_patch).unwrap();
+
+        let mut engine = Amd64BlockEngine::new().unwrap();
+        // Warm TARGET cache -> returns 1.
+        let mut s = ScalarState::new(TARGET);
+        assert!(matches!(
+            engine
+                .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                .unwrap(),
+            Amd64SliceOutcome::RootReturn { .. }
+        ));
+        assert_eq!(s.regs[0], 1);
+
+        // 1. GPR store patches imm32 at TARGET+1 to 2.
+        let mut s = ScalarState::new(CODE);
+        s.regs[6] = TARGET + 1;
+        assert!(matches!(
+            engine
+                .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                .unwrap(),
+            Amd64SliceOutcome::RootReturn { .. }
+        ));
+        assert_eq!(s.regs[0], 2);
+
+        // 2. SIMD store writes `mov eax, 3; ret` directly over TARGET.
+        let mut s = ScalarState::new(CODE + 0x10);
+        s.regs[6] = TARGET;
+        let mut v3 = [0u8; 16];
+        v3[..6].copy_from_slice(&[0xb8, 0x03, 0x00, 0x00, 0x00, 0xc3]);
+        s.xmm[0] = v3;
+        assert!(matches!(
+            engine
+                .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                .unwrap(),
+            Amd64SliceOutcome::RootReturn { .. }
+        ));
+        assert_eq!(s.regs[0], 3);
+
+        // 3. PUSH writes `mov eax, 4; ret` directly over TARGET (rsp = TARGET + 8 -> TARGET).
+        let mut s = ScalarState::new(CODE + 0x20);
+        s.regs[4] = TARGET + 8;
+        s.regs[0] = u64::from_le_bytes([0xb8, 0x04, 0x00, 0x00, 0x00, 0xc3, 0x90, 0x90]);
+        let inv_before = engine.stats.code_invalidations;
+        let out = engine
+            .run_slice(&mut s, &mut mem, 100, TARGET, 0, 0, None)
+            .unwrap();
+        assert!(
+            matches!(out, Amd64SliceOutcome::RootReturn { .. }),
+            "unexpected outcome: {out:?}"
+        );
+        assert_eq!(s.regs[0], 4);
+        assert_eq!(s.regs[4], TARGET);
+        assert!(
+            engine.stats.code_invalidations > inv_before,
+            "expected SMC invalidation on push over watched code"
         );
     }
 }
