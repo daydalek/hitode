@@ -322,10 +322,14 @@ struct Dc {
     default_bitmap: Option<u64>,
     selected_bitmap: Option<u64>,
     selected_brush: u64,
+    window: Option<u64>,
 }
 
 struct Window {
     surface: u32,
+    visible: bool,
+    paint_pending: bool,
+    paint_dc: Option<u64>,
 }
 
 /// One software color buffer per device, retained from Clear through Present.
@@ -607,17 +611,22 @@ impl Fronts {
             FrontCall::GdiDeleteObject => Ok(self.delete_gdi_object(args[0])),
             FrontCall::UserRegisterClass => Ok(0xc1a5),
             FrontCall::UserCreateWindow => self.create_window(memory, args),
-            FrontCall::UserShowWindow => Ok(1),
-            FrontCall::UserGetDc => self.create_dc(memory, args[0]),
-            FrontCall::UserGetDesktopWindow => self.desktop_window(memory),
-            FrontCall::UserBeginPaint => {
-                let dc = self.create_dc(memory, args[0])?;
-                if args[1] != 0 {
-                    write_u64(memory, args[1], dc)?;
+            FrontCall::UserShowWindow => {
+                let Some(window) = self.windows.get_mut(&args[0]) else {
+                    return Ok(0);
+                };
+                let was_visible = window.visible;
+                window.visible = args[1] as i32 != 0;
+                if window.visible && !was_visible {
+                    window.paint_pending = true;
                 }
-                Ok(dc)
+                Ok(u64::from(was_visible))
             }
-            FrontCall::UserReleaseDc | FrontCall::UserEndPaint => Ok(1),
+            FrontCall::UserGetDc => self.get_window_dc(memory, args[0]),
+            FrontCall::UserGetDesktopWindow => self.desktop_window(memory),
+            FrontCall::UserBeginPaint => self.begin_paint(memory, args[0], args[1]),
+            FrontCall::UserReleaseDc => Ok(self.release_window_dc(args[0], args[1])),
+            FrontCall::UserEndPaint => self.end_paint(memory, args[0], args[1]),
             FrontCall::UserDefWindowProc | FrontCall::UserDispatchMessage => Ok(0),
             FrontCall::UserGetMessage | FrontCall::UserPeekMessage => {
                 let get = call == FrontCall::UserGetMessage;
@@ -658,13 +667,7 @@ impl Fronts {
                 Ok(1)
             }
             FrontCall::UserSendMessage => Ok(0),
-            FrontCall::UserDestroyWindow => {
-                self.windows.remove(&args[0]);
-                if args[0] != 0 {
-                    self.posted.retain(|msg| msg.hwnd != args[0]);
-                }
-                Ok(1)
-            }
+            FrontCall::UserDestroyWindow => Ok(self.destroy_window(args[0])),
             FrontCall::UserGetAsyncKeyState => {
                 Ok(u64::from(self.keys[(args[0] as usize) & 255] != 0) * 0x8000)
             }
@@ -817,6 +820,7 @@ impl Fronts {
                 default_bitmap,
                 selected_bitmap: default_bitmap,
                 selected_brush: STOCK_BRUSH_BASE,
+                window: self.windows.contains_key(&window).then_some(window),
             },
         );
         Ok(handle)
@@ -851,6 +855,9 @@ impl Fronts {
         if stock_color(handle).is_some() {
             return 1;
         } // stock lifetime is session-wide
+        if self.dcs.get(&handle).is_some_and(|dc| dc.window.is_some()) {
+            return 0;
+        }
         if let Some(dc) = self.dcs.remove(&handle) {
             if let Some(bitmap) = dc.default_bitmap {
                 if let Some(surface) = self.dibs.remove(&bitmap) {
@@ -1007,6 +1014,96 @@ impl Fronts {
         Ok(1)
     }
 
+    fn get_window_dc(&mut self, memory: &mut GuestAddressSpace, hwnd: u64) -> Result<u64, String> {
+        let hwnd = if hwnd == 0 {
+            self.desktop_window(memory)?
+        } else {
+            hwnd
+        };
+        if !self.windows.contains_key(&hwnd) {
+            return Ok(0);
+        }
+        self.create_dc(memory, hwnd)
+    }
+
+    fn release_window_dc(&mut self, hwnd: u64, dc: u64) -> u64 {
+        let owner = if hwnd == 0 { self.desktop } else { hwnd };
+        if owner == 0
+            || !self.windows.contains_key(&owner)
+            || self.dcs.get(&dc).is_none_or(|d| d.window != Some(owner))
+            || self.windows[&owner].paint_dc == Some(dc)
+        {
+            return 0;
+        }
+        self.dcs.remove(&dc);
+        1
+    }
+
+    fn begin_paint(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        out: u64,
+    ) -> Result<u64, String> {
+        use adv_cpu::amd64::Access as GuestAccess;
+        let Some(w) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        if w.paint_dc.is_some() || out == 0 || memory.check(out, 72, GuestAccess::Write).is_err() {
+            return Ok(0);
+        }
+        let bounds = self.store[w.surface].rect();
+        let dirty = w.paint_pending;
+        let dc = self.create_dc(memory, hwnd)?;
+        // PAINTSTRUCT on Win64: HDC, BOOL, RECT, two BOOLs, reserved bytes.
+        let mut paint = [0; 72];
+        paint[..8].copy_from_slice(&dc.to_le_bytes());
+        if dirty {
+            paint[20..24].copy_from_slice(&(bounds.w as i32).to_le_bytes());
+            paint[24..28].copy_from_slice(&(bounds.h as i32).to_le_bytes());
+        }
+        if let Err(e) = memory.write(out, &paint) {
+            self.dcs.remove(&dc);
+            return Err(format!("{e:?}"));
+        }
+        self.windows.get_mut(&hwnd).unwrap().paint_dc = Some(dc);
+        Ok(dc)
+    }
+
+    fn end_paint(
+        &mut self,
+        memory: &GuestAddressSpace,
+        hwnd: u64,
+        paint: u64,
+    ) -> Result<u64, String> {
+        let Some(w) = self.windows.get_mut(&hwnd) else {
+            return Ok(0);
+        };
+        let Some(dc) = w.paint_dc else {
+            return Ok(0);
+        };
+        if paint == 0 || read_u64(memory, paint).ok() != Some(dc) {
+            return Ok(0);
+        }
+        w.paint_dc = None;
+        w.paint_pending = false;
+        self.dcs.remove(&dc);
+        Ok(1)
+    }
+
+    fn destroy_window(&mut self, hwnd: u64) -> u64 {
+        if hwnd == self.desktop {
+            return 0;
+        }
+        let Some(window) = self.windows.remove(&hwnd) else {
+            return 0;
+        };
+        self.dcs.retain(|_, dc| dc.window != Some(hwnd));
+        self.posted.retain(|m| m.hwnd != hwnd);
+        self.store.delete(window.surface);
+        1
+    }
+
     fn create_window(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -1026,7 +1123,15 @@ impl Fronts {
             &mut guest_memory(memory),
         )?;
         let handle = self.handle();
-        self.windows.insert(handle, Window { surface });
+        self.windows.insert(
+            handle,
+            Window {
+                surface,
+                visible: false,
+                paint_pending: true,
+                paint_dc: None,
+            },
+        );
         Ok(handle)
     }
 
@@ -2027,6 +2132,130 @@ mod tests {
         let mut args = [0u64; 8];
         args[..values.len()].copy_from_slice(values);
         args
+    }
+
+    // spec: DEV-FRAME-20
+    #[test]
+    fn window_dc_and_paint_lifetimes_release_surfaces_and_messages() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let hwnd = f
+            .create_window(&mut m, &args(&[0, 0, 0, 0, 0, 0, 17, 13]))
+            .unwrap();
+        let other = f
+            .create_window(&mut m, &args(&[0, 0, 0, 0, 0, 0, 9, 9]))
+            .unwrap();
+        let surface = f.windows[&hwnd].surface;
+        let other_surface = f.windows[&other].surface;
+        assert_eq!(
+            f.dispatch(FrontCall::UserShowWindow, &mut m, &args(&[hwnd, 1]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::UserShowWindow, &mut m, &args(&[hwnd, 1]))
+                .unwrap(),
+            1
+        );
+        let dc = f
+            .dispatch(FrontCall::UserGetDc, &mut m, &args(&[hwnd]))
+            .unwrap();
+        assert_eq!(f.dcs[&dc].surface, surface);
+        assert_eq!(
+            f.dispatch(FrontCall::UserReleaseDc, &mut m, &args(&[other, dc]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::GdiDeleteObject, &mut m, &args(&[dc]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::UserReleaseDc, &mut m, &args(&[hwnd, dc]))
+                .unwrap(),
+            1
+        );
+        assert!(!f.dcs.contains_key(&dc));
+        assert!(f.store.get(surface).is_some());
+        assert_eq!(
+            f.dispatch(FrontCall::UserReleaseDc, &mut m, &args(&[hwnd, dc]))
+                .unwrap(),
+            0
+        );
+        let paint = 0x2100;
+        let p = f
+            .dispatch(FrontCall::UserBeginPaint, &mut m, &args(&[hwnd, paint]))
+            .unwrap();
+        assert_ne!(p, 0);
+        assert_eq!(read_u64(&m, paint).unwrap(), p);
+        assert_eq!(rect_words(&m, paint + 12).unwrap(), [0, 0, 17, 13]);
+        assert_eq!(
+            f.dispatch(FrontCall::UserBeginPaint, &mut m, &args(&[hwnd, paint]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::UserReleaseDc, &mut m, &args(&[hwnd, p]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::UserEndPaint, &mut m, &args(&[hwnd, paint + 80]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::UserEndPaint, &mut m, &args(&[hwnd, paint]))
+                .unwrap(),
+            1
+        );
+        assert!(!f.dcs.contains_key(&p));
+        let p = f
+            .dispatch(FrontCall::UserBeginPaint, &mut m, &args(&[hwnd, paint]))
+            .unwrap();
+        assert_eq!(rect_words(&m, paint + 12).unwrap(), [0, 0, 0, 0]);
+        let ordinary = f
+            .dispatch(FrontCall::UserGetDc, &mut m, &args(&[hwnd]))
+            .unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserPostMessage,
+                &mut m,
+                &args(&[hwnd, 0x401, 1, 2])
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::UserDestroyWindow, &mut m, &args(&[hwnd]))
+                .unwrap(),
+            1
+        );
+        assert!(!f.dcs.contains_key(&p));
+        assert!(!f.dcs.contains_key(&ordinary));
+        assert!(f.store.get(surface).is_none());
+        assert!(f.store.get(other_surface).is_some());
+        assert!(!f.posted.iter().any(|message| message.hwnd == hwnd));
+        assert_eq!(
+            f.dispatch(FrontCall::UserDestroyWindow, &mut m, &args(&[hwnd]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::UserGetDc, &mut m, &args(&[hwnd]))
+                .unwrap(),
+            0
+        );
     }
 
     // spec: DEV-FRAME-19

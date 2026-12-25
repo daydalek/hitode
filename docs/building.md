@@ -196,6 +196,9 @@ This does not implement arbitrary raster operations or physical-window presentat
 Solid GDI stock brushes use their actual colors for `PatBlt` and `FillRect`,
 including hollow brushes and signed clipping. Pattern brush creation and
 unsupported brush families and raster operations remain incomplete.
+Virtual window drawing contexts now have matching release and paint lifetimes.
+Destroying a window retires its contexts and software surface; this is not a
+physical window event pump or native window-procedure dispatch.
 The Wine64 Direct3D9 factory reports one virtual adapter and its current
 software desktop mode. It does not enumerate physical adapters or promise
 fullscreen display-mode switching.

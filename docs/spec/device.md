@@ -68,6 +68,11 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 **Rule**: `ADV_VERIFY_SOFTWARE_FRAMES` MUST compare incremental software storage and conversion with full-frame references without changing displayed pixels.
 **Verification**: Test
 
+### DEV-FRAME-20 Win64 virtual window drawing contexts
+
+**Rule**: A virtual window MUST keep its surface while ordinary drawing contexts are released. An active paint context MUST be released by the matching paint completion. Destruction MUST retire the window surface, its drawing contexts and its queued messages without retiring other windows.
+**Verification**: Test
+
 ### DEV-FRAME-19 Win64 stock brush drawing
 
 **Rule**: Win64 solid stock brushes MUST keep distinct stable identities and draw their selected colors for supported raster operations. Signed coordinates MUST be clipped against the destination and hollow brushes MUST leave existing pixels unchanged. An unsupported raster operation MUST NOT draw a substitute color.
