@@ -1,5 +1,7 @@
 //! Descriptor I/O and server file requests, after Wine's `unix/file.c`.
 
+use std::os::fd::{AsRawFd, BorrowedFd};
+
 use adv_cpu::backend::Prot;
 
 use super::information::read_i64;
@@ -612,6 +614,35 @@ fn fd_access(env: &mut Env<'_>, handle: u32, wanted: u32) -> Result<server::Hand
     Ok(fd)
 }
 
+/// Synchronize an already authorized open descriptor; the caller supplies its kind.
+pub fn sync_descriptor(fd: BorrowedFd<'_>, regular: bool) -> std::io::Result<()> {
+    let fd = fd.as_raw_fd();
+    // HOST-SAVE-3: an explicit flush of a regular file on macOS requests
+    // F_FULLFSYNC, falling back to fsync only when it is unsupported.
+    #[cfg(target_os = "macos")]
+    if regular {
+        // SAFETY: the descriptor remains live; this command takes no argument.
+        if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } != -1 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)
+        ) {
+            return Err(error);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = regular;
+    // SAFETY: the descriptor remains live until this call returns.
+    if unsafe { libc::fsync(fd) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// NtFlushBuffersFile(handle, *io).
 pub fn flush(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     flush_ex(env, &[args[0], 0, 0, 0, args[1]])
@@ -631,26 +662,10 @@ pub fn flush_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     };
     match fd {
         Ok(fd) if matches!(fd.kind, 1 | 2 | 5) => {
-            // HOST-SAVE-3: on macOS, explicit NtFlushBuffersFile on regular files
-            // requests F_FULLFSYNC (falling back to fsync only if unsupported).
-            #[cfg(target_os = "macos")]
-            let ok = if fd.kind == 1 {
-                // SAFETY: `fd.fd` is a live regular file descriptor; F_FULLFSYNC takes no arg.
-                if unsafe { libc::fcntl(fd.fd, libc::F_FULLFSYNC) } != -1 {
-                    true
-                } else {
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    matches!(err, Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY))
-                        && unsafe { libc::fsync(fd.fd) } == 0
-                }
-            } else {
-                // SAFETY: the server descriptor is live for this call.
-                unsafe { libc::fsync(fd.fd) == 0 }
-            };
-            #[cfg(not(target_os = "macos"))]
-            // SAFETY: the server descriptor is live for this call.
-            let ok = unsafe { libc::fsync(fd.fd) == 0 };
-            let code = if ok { 0 } else { write_error() };
+            // SAFETY: this live descriptor is borrowed only until sync returns.
+            let borrowed = unsafe { BorrowedFd::borrow_raw(fd.fd) };
+            let code = sync_descriptor(borrowed, fd.kind == 1)
+                .map_or_else(|error| host_file_error(&error), |()| status::SUCCESS);
             drop(fd);
             match set_iosb(env, io, code, 0) {
                 Ok(()) => Outcome::Return(code),

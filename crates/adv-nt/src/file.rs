@@ -12,7 +12,8 @@ pub mod volume;
 pub use information::{query, set};
 pub use io::{
     cancel, cancel_ex, cancel_sync, complete_async, create_mailslot, create_named_pipe,
-    device_control, flush, flush_ex, lock, notify_change, read, read_scatter, unlock, write_gather,
+    device_control, flush, flush_ex, lock, notify_change, read, read_scatter, sync_descriptor,
+    unlock, write_gather,
 };
 pub(crate) use probes::{invalidate_request, invalidate_syscall, revision as probe_revision};
 pub use recent::{ReadSource, RecentReads};

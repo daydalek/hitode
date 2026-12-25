@@ -141,6 +141,14 @@ impl Nt {
                 self, memory, state,
             )));
         }
+        if name == "NtFlushBuffersFile" {
+            return Ok(SyscallEffect::Status(resource_write::flush(
+                self,
+                memory,
+                state.regs[RCX],
+                state.regs[RDX],
+            )));
+        }
         let args = match syscall_args(memory, state) {
             Ok(args) => args,
             Err(_) => return Ok(SyscallEffect::Status(STATUS_ACCESS_VIOLATION)),

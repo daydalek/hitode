@@ -1626,4 +1626,136 @@ mod tests {
         assert_eq!(f.get::<16>(IO), [0xa9; 16]);
         assert_eq!(fs::read(path).unwrap(), b"012345");
     }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn resource_flush_preserves_file_bytes_and_cursors() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Save.SAV");
+        fs::write(&path, b"012345").unwrap();
+        let save = f.open(r"C:\resources\save.sav", 2, 0);
+        let append = f.open(r"C:\resources\save.sav", 4, 0);
+        assert_eq!(f.seek(save, 2), status::SUCCESS);
+        f.memory.write(RESULT, b"XY").unwrap();
+        assert_eq!(
+            f.call("NtWriteFile", &[save, 0, 0, 0, IO, RESULT, 2, 0, 0]),
+            status::SUCCESS
+        );
+        for handle in [save, append, save] {
+            f.memory.write(IO - 4, &[0xca; 24]).unwrap();
+            assert_eq!(f.call("NtFlushBuffersFile", &[handle, IO]), status::SUCCESS);
+            assert_eq!(f.get::<16>(IO), [0; 16]);
+            assert_eq!(f.get::<4>(IO - 4), [0xca; 4]);
+            assert_eq!(f.get::<4>(IO + 16), [0xca; 4]);
+            assert_eq!(fs::read(&path).unwrap(), b"01XY45");
+            assert_eq!(f.query(save, 8, POSITION), status::SUCCESS);
+            assert_eq!(f.qword(RESULT), 4);
+            assert_eq!(
+                f.nt.files
+                    .get_mut(&append)
+                    .unwrap()
+                    .stream_position()
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn refused_resource_flushes_retain_status_block_and_data() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Config.INI");
+        fs::write(&path, b"authored text").unwrap();
+        fs::write(f.dir.join("Other.txt"), b"other subset").unwrap();
+        fs::create_dir(f.dir.join("Folder.ini")).unwrap();
+        fs::write(f.dist.join("Builtin.dat"), b"distribution data").unwrap();
+        let save = f.open(r"C:\resources\config.ini", 2, 0);
+        let read_only = f.open(r"C:\resources\config.ini", READ, 0);
+        let async_open = f.open_with_options(r"C:\resources\config.ini", 2, 0, 0);
+        let unbuffered = f.open_with_options(r"C:\resources\config.ini", 2, 0, 0x28);
+        let exec_capable_request = f.open(r"C:\resources\config.ini", 0x22, 0);
+        let other = f.open(r"C:\resources\other.txt", 2, 0);
+        let distribution = f.open(r"C:\windows\system32\builtin.dat", READ, 0);
+        let unscoped = f.open(r"C:\resources\config.ini", 2, 0);
+        f.nt.file_scopes.remove(&unscoped);
+        let folder = f.open(r"C:\resources\folder.ini", READ, 0);
+        let closed = f.open(r"C:\resources\config.ini", 2, 0);
+        assert_eq!(f.call("NtClose", &[closed]), status::SUCCESS);
+        assert_eq!(f.seek(save, 3), status::SUCCESS);
+        f.memory.write(IO, &[0x84; 16]).unwrap();
+        f.memory.write(0x2ffc, &[0xcc; 16]).unwrap();
+        f.memory
+            .protect(
+                0x3000,
+                4096,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        for (handle, io, expected) in [
+            (save, 0, status::ACCESS_VIOLATION),
+            (save, 0x2ffc, status::ACCESS_VIOLATION),
+            (save, 0x3000, status::ACCESS_VIOLATION),
+            (save, u64::MAX - 8, status::ACCESS_VIOLATION),
+            (read_only, IO, ACCESS_DENIED),
+            (async_open, IO, status::NOT_IMPLEMENTED),
+            (unbuffered, IO, status::NOT_IMPLEMENTED),
+            (exec_capable_request, IO, status::NOT_IMPLEMENTED),
+            (other, IO, status::NOT_IMPLEMENTED),
+            (distribution, IO, ACCESS_DENIED),
+            (unscoped, IO, ACCESS_DENIED),
+            (folder, IO, ACCESS_DENIED),
+            (closed, IO, status::INVALID_HANDLE),
+        ] {
+            assert_eq!(f.call("NtFlushBuffersFile", &[handle, io]), expected);
+            assert_eq!(f.get::<16>(IO), [0x84; 16]);
+            assert_eq!(f.get::<16>(0x2ffc), [0xcc; 16]);
+            assert_eq!(
+                f.nt.files
+                    .get_mut(&save)
+                    .unwrap()
+                    .stream_position()
+                    .unwrap(),
+                3
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"authored text");
+        }
+        assert_eq!(
+            f.call("NtFlushBuffersFileEx", &[save, 0, 0, 0, IO]),
+            status::NOT_IMPLEMENTED
+        );
+        assert_eq!(f.get::<16>(IO), [0x84; 16]);
+        assert_eq!(
+            fs::read(f.dist.join("Builtin.dat")).unwrap(),
+            b"distribution data"
+        );
+    }
+
+    // spec: EXEC-AMD64-70
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resource_flush_reports_real_host_failure_in_status_block() {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let mut f = Fixture::new();
+        let path = f.dir.join("Save.sav");
+        fs::write(&path, b"fixture").unwrap();
+        let save = f.open(r"C:\resources\save.sav", 2, 0);
+        // On the same authored regular file, O_PATH permits fstat but not
+        // fsync. This exercises a real descriptor errno after preflight.
+        let fd = open(&path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        f.nt.files.insert(save, File::from(fd));
+        f.memory.write(IO, &[0xfb; 16]).unwrap();
+        assert_eq!(
+            f.call("NtFlushBuffersFile", &[save, IO]),
+            status::INVALID_HANDLE
+        );
+        assert_eq!(f.word(IO), status::INVALID_HANDLE);
+        assert_eq!(f.qword(IO + 8), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"fixture");
+    }
 }

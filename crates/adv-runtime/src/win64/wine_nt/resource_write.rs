@@ -1,22 +1,70 @@
-//! Buffered synchronous writes to ordinary scoped configuration/save data.
+//! Buffered synchronous writes and explicit flushes of scoped configuration/save data.
 //! Only the requested bytes on an existing writable descriptor may change.
 use super::{
     Nt,
-    file_information::write_io_status,
+    file_information::{OpenInformation, write_io_status},
     read_u64,
     resource_read::{overlap, range, scoped_data_name},
     scoped_paths::Scope,
 };
 use adv_cpu::amd64::{Access, GuestAddressSpace};
 use adv_nt::{
-    file::{FILE_USE_FILE_POINTER_POSITION, FILE_WRITE_TO_END_OF_FILE, host_file_error},
+    file::{
+        FILE_USE_FILE_POINTER_POSITION, FILE_WRITE_TO_END_OF_FILE, host_file_error, sync_descriptor,
+    },
     status,
 };
-use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::{
+    io::{ErrorKind, Seek, SeekFrom, Write},
+    os::fd::AsFd,
+};
 
 const ACCESS_DENIED: u32 = 0xc000_0022;
 const IO_DEVICE_ERROR: u32 = 0xc000_0185;
 const MAX_WRITE: usize = 16 * 1024 * 1024;
+
+fn save_data(info: &OpenInformation) -> bool {
+    // Suffixes select the ordinary API subset, not a security boundary. The
+    // authority comes only from the already-scoped, mode-checked descriptor.
+    info.resource_data_mode()
+        && info
+            .name()
+            .is_some_and(|name| scoped_data_name(name, &["ini", "log", "sav", "dat"]))
+}
+
+pub(super) fn flush(nt: &Nt, memory: &mut GuestAddressSpace, handle: u64, io: u64) -> u32 {
+    let result = (|| {
+        if io == 0 || memory.check(io, 16, Access::Write).is_err() {
+            return Err(status::ACCESS_VIOLATION);
+        }
+        let file = nt.files.get(&handle).ok_or(status::INVALID_HANDLE)?;
+        let info = nt
+            .file_information
+            .get(&handle)
+            .ok_or(status::INVALID_HANDLE)?;
+        if nt.file_scopes.get(&handle) != Some(&Scope::Prefix) {
+            return Err(ACCESS_DENIED);
+        }
+        if !save_data(info) {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        if !info.write_data_access() && !info.append_only_access() {
+            return Err(ACCESS_DENIED);
+        }
+        let metadata = file.metadata().map_err(|error| host_file_error(&error))?;
+        if !metadata.is_file() {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+
+        // The validated status block is the only guest output. Synchronizing
+        // the live descriptor does not seek, reopen, or edit file bytes.
+        let code = sync_descriptor(file.as_fd(), true)
+            .map_or_else(|error| host_file_error(&error), |()| status::SUCCESS);
+        write_io_status(memory, io, code, 0)?;
+        Ok(code)
+    })();
+    result.unwrap_or_else(|status| status)
+}
 
 pub(super) fn write(
     nt: &mut Nt,
@@ -27,14 +75,7 @@ pub(super) fn write(
     let [handle, event, apc, context, io, buffer, length, offset] = *args;
     let info = nt.file_information.get(&handle)?;
     let scope = nt.file_scopes.get(&handle);
-    // Suffixes select the ordinary API subset, not a security boundary. The
-    // authority comes only from the already-scoped, mode-checked descriptor.
-    if !info.resource_data_mode()
-        || !info
-            .name()
-            .is_some_and(|name| scoped_data_name(name, &["ini", "log", "sav", "dat"]))
-        || scope == Some(&Scope::Distribution)
-    {
+    if !save_data(info) || scope == Some(&Scope::Distribution) {
         return None;
     }
 
