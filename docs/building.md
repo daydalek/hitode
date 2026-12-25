@@ -212,7 +212,11 @@ PCM still uses the shared mixer; direct primary playback and writes remain
 unsupported.
 
 `adv-run --wine DIST` starts an AMD64 image when `DIST` is a Wine64
-distribution. The session relocates a builtin whose preferred base is
+distribution. It runs on the interpreter by default; `--backend jit` runs
+the session on the AArch64 AMD64 block engine where supported, with the
+interpreter retained for block-engine fallbacks, faults and re-entrant
+guest callbacks. SYSCALL and thunk entries still leave native slices
+through the session dispatchers. The session relocates a builtin whose preferred base is
 already taken and returns that module's Unix function table. Win32k
 system calls from guest `win32u` go through the same GDI, user and
 input fronts. The freestanding console path remains `--headless --backend interpreter`

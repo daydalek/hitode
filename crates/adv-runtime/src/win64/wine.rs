@@ -9,6 +9,7 @@ mod threads;
 
 pub(in crate::win64) use threads::{ThreadOp, parse_nt_timeout};
 
+use super::jit_console;
 use super::win32k64::WIN32K;
 use super::wine_fronts::{FRONT_CALLS, FrontCall, Fronts};
 use super::wine_nt::{Nt, SyscallEffect, map_pe_bytes};
@@ -42,6 +43,7 @@ pub struct WineOutcome {
     pub dist: PathBuf,
     pub presented: u64,
     pub missing: Vec<String>,
+    pub backend: &'static str,
 }
 
 pub fn dist_ready(dist: &Path) -> bool {
@@ -50,12 +52,56 @@ pub fn dist_ready(dist: &Path) -> bool {
         && dist.join("lib/wine/x86_64-unix/win32u.so").is_file()
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+fn new_jit_engine(jit: bool) -> io::Result<Option<adv_cpu::amd64_jit::Amd64BlockEngine>> {
+    if jit {
+        Ok(Some(jit_console::new_block_engine()?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(all(
+    target_arch = "aarch64",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+)))]
+fn new_jit_engine(jit: bool) -> io::Result<Option<()>> {
+    if jit {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Wine64 JIT requires a supported AArch64 host",
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn run_wine(
     exe: &Path,
     dist: &Path,
     prefix: &Path,
     limit: Duration,
+    jit: bool,
 ) -> io::Result<WineOutcome> {
+    let jit_engine = new_jit_engine(jit)?;
+    let backend = if jit_engine.is_some() {
+        "jit"
+    } else {
+        "interpreter"
+    };
     if !dist_ready(dist) {
         return Err(unsupported(
             "Wine64 distribution is missing PE modules or Unix libraries",
@@ -140,6 +186,17 @@ pub fn run_wine(
             .and_then(|name| name.to_str())
             .unwrap_or("app.exe")
             .to_string(),
+        backend,
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        ))]
+        jit: jit_engine,
     };
     session.syscall_thunk = session.thunks.alloc(Thunk::Syscall)?;
     session.unix_thunk = session.thunks.alloc(Thunk::UnixCall)?;
@@ -191,6 +248,7 @@ pub fn run_wine(
         dist: dist.to_path_buf(),
         presented,
         missing,
+        backend: session.backend,
     })
 }
 
@@ -216,6 +274,17 @@ struct Session {
     host_sysv: HashMap<u64, String>,
     seh: super::seh::FunctionTableRegistry,
     exe_name: String,
+    backend: &'static str,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    jit: Option<adv_cpu::amd64_jit::Amd64BlockEngine>,
 }
 
 struct Module {
@@ -613,6 +682,17 @@ impl Session {
             host_sysv: HashMap::new(),
             seh: super::seh::FunctionTableRegistry::default(),
             exe_name: "test.exe".to_string(),
+            backend: "interpreter",
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                )
+            ))]
+            jit: None,
         }
     }
 
@@ -777,6 +857,239 @@ impl Session {
                     self.retired += 1;
                     quantum += 1;
                     continue;
+                }
+                if stop.is_none() {
+                    #[cfg(all(
+                        target_arch = "aarch64",
+                        any(
+                            target_os = "linux",
+                            target_os = "android",
+                            target_os = "macos",
+                            target_os = "ios"
+                        )
+                    ))]
+                    if self.jit.is_some() {
+                        let budget = 65_536u64;
+                        let outcome = {
+                            let jit = self.jit.as_mut().expect("jit checked");
+                            let (stack_limit, stack_base, root_rsp) = {
+                                let slot = threads.current();
+                                (slot.stack_limit, slot.stack_base, slot.state.regs[RSP])
+                            };
+                            let thunk_range = self.thunks.base..self.thunks.base + 0x10_0000;
+                            jit_console::run_slice(
+                                jit,
+                                &mut self.memory,
+                                &mut threads.current_mut().state,
+                                budget,
+                                root_rsp,
+                                stack_limit,
+                                stack_base,
+                                Some(thunk_range),
+                            )?
+                        };
+                        use adv_cpu::amd64_jit::Amd64SliceOutcome;
+                        let slice_retired = match outcome {
+                            Amd64SliceOutcome::BudgetExhausted { retired }
+                            | Amd64SliceOutcome::BudgetPartial { retired, .. }
+                            | Amd64SliceOutcome::ThunkEntry { retired }
+                            | Amd64SliceOutcome::RootReturn { retired }
+                            | Amd64SliceOutcome::StackGrowth { retired, .. }
+                            | Amd64SliceOutcome::Fallback { retired, .. }
+                            | Amd64SliceOutcome::Fault { retired, .. } => retired,
+                        };
+                        self.retired += slice_retired;
+                        quantum += slice_retired;
+                        match outcome {
+                            Amd64SliceOutcome::BudgetExhausted { .. } => {}
+                            Amd64SliceOutcome::BudgetPartial { remaining, .. } => {
+                                // The next block did not fit the slice budget.
+                                // Finish the remaining instructions with the
+                                // interpreter so the guest makes progress
+                                // instead of re-entering the same partial block.
+                                for _ in 0..remaining {
+                                    if quantum >= threads::QUANTUM_INSTRUCTIONS {
+                                        break;
+                                    }
+                                    let cur_rip = threads.current().state.rip;
+                                    if is_syscall(&self.memory, cur_rip) {
+                                        match self.dispatch_syscall(threads).map_err(|error| {
+                                            let cur = threads.current();
+                                            io::Error::other(format!(
+                                                "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
+                                                cur_rip,
+                                                cur.state.regs[RSP],
+                                                self.retired,
+                                                self.nt.missing
+                                            ))
+                                        })? {
+                                            DispatchStep::Continue => {}
+                                            DispatchStep::Yield => yield_turn = true,
+                                            DispatchStep::Exit(code) => {
+                                                return Ok(RunStop::Exited(code));
+                                            }
+                                        }
+                                        self.drain_pending_pdata();
+                                        self.patch_loaded_fronts()?;
+                                        self.retired += 1;
+                                        quantum += 1;
+                                        if yield_turn {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    let step = threads.current_mut().state.step(&mut self.memory);
+                                    match step {
+                                        Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
+                                            self.retired += 1;
+                                            quantum += 1;
+                                        }
+                                        Err(error) => {
+                                            if let Some((code, params)) =
+                                                scalar_error_to_exception(error)
+                                                && self.dispatch_exception(
+                                                    threads, code, 0, cur_rip, &params,
+                                                )?
+                                            {
+                                                self.retired += 1;
+                                                quantum += 1;
+                                            } else {
+                                                let cur = threads.current();
+                                                return Err(io::Error::other(format!(
+                                                    "AMD64 Wine guest stopped: {error:?} at {:#x}; retired {}; missing {:?}",
+                                                    cur.state.rip, self.retired, self.nt.missing
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    if yield_turn {
+                                        break;
+                                    }
+                                }
+                            }
+                            Amd64SliceOutcome::ThunkEntry { .. } => {
+                                let thunk_rip = threads.current().state.rip;
+                                if stop == Some((threads.current, thunk_rip)) {
+                                    return Ok(RunStop::HitStop(threads.current().state.regs[0]));
+                                }
+                                if let Some(thunk) = self.thunks.lookup(thunk_rip) {
+                                    match self.dispatch(thunk, threads).map_err(|error| {
+                                        io::Error::other(format!(
+                                            "{error} at {:#x}; retired {}; missing {:?}",
+                                            thunk_rip, self.retired, self.nt.missing
+                                        ))
+                                    })? {
+                                        DispatchStep::Continue => {}
+                                        DispatchStep::Yield => yield_turn = true,
+                                        DispatchStep::Exit(code) => {
+                                            return Ok(RunStop::Exited(code));
+                                        }
+                                    }
+                                    quantum += 1;
+                                } else if slice_retired == 0 {
+                                    // The engine stopped at the thunk-range
+                                    // entry without retiring; step the entry
+                                    // once so the guest keeps making progress.
+                                    let step = threads.current_mut().state.step(&mut self.memory);
+                                    match step {
+                                        Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
+                                            self.retired += 1;
+                                            quantum += 1;
+                                        }
+                                        Err(error) => {
+                                            if let Some((code, params)) =
+                                                scalar_error_to_exception(error)
+                                                && self.dispatch_exception(
+                                                    threads, code, 0, thunk_rip, &params,
+                                                )?
+                                            {
+                                                self.retired += 1;
+                                                quantum += 1;
+                                            } else {
+                                                let cur = threads.current();
+                                                return Err(io::Error::other(format!(
+                                                    "AMD64 Wine guest stopped: {error:?} at {:#x}; retired {}; missing {:?}",
+                                                    cur.state.rip, self.retired, self.nt.missing
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Amd64SliceOutcome::RootReturn { .. }
+                            | Amd64SliceOutcome::Fallback { .. } => {
+                                let cur_rip = threads.current().state.rip;
+                                if is_syscall(&self.memory, cur_rip) {
+                                    match self.dispatch_syscall(threads).map_err(|error| {
+                                        let cur = threads.current();
+                                        io::Error::other(format!(
+                                            "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
+                                            cur_rip,
+                                            cur.state.regs[RSP],
+                                            self.retired,
+                                            self.nt.missing
+                                        ))
+                                    })? {
+                                        DispatchStep::Continue => {}
+                                        DispatchStep::Yield => yield_turn = true,
+                                        DispatchStep::Exit(code) => {
+                                            return Ok(RunStop::Exited(code));
+                                        }
+                                    }
+                                    self.drain_pending_pdata();
+                                    self.patch_loaded_fronts()?;
+                                    self.retired += 1;
+                                    quantum += 1;
+                                } else {
+                                    let step = threads.current_mut().state.step(&mut self.memory);
+                                    match step {
+                                        Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
+                                            self.retired += 1;
+                                            quantum += 1;
+                                        }
+                                        Err(error) => {
+                                            if let Some((code, params)) =
+                                                scalar_error_to_exception(error)
+                                                && self.dispatch_exception(
+                                                    threads, code, 0, cur_rip, &params,
+                                                )?
+                                            {
+                                                self.retired += 1;
+                                                quantum += 1;
+                                            } else {
+                                                let cur = threads.current();
+                                                return Err(io::Error::other(format!(
+                                                    "AMD64 Wine guest stopped: {error:?} at {:#x}; retired {}; missing {:?}",
+                                                    cur.state.rip, self.retired, self.nt.missing
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Amd64SliceOutcome::Fault { error, .. } => {
+                                let fault_rip = threads.current().state.rip;
+                                if let Some((code, params)) = scalar_error_to_exception(error)
+                                    && self
+                                        .dispatch_exception(threads, code, 0, fault_rip, &params)?
+                                {
+                                } else {
+                                    return Err(io::Error::other(format!(
+                                        "AMD64 Wine guest stopped: {error:?} at {:#x}; retired {}; missing {:?}",
+                                        fault_rip, self.retired, self.nt.missing
+                                    )));
+                                }
+                            }
+                            Amd64SliceOutcome::StackGrowth { prev_rsp, .. } => {
+                                let cur = threads.current();
+                                return Err(io::Error::other(format!(
+                                    "AMD64 Wine guest stack growth at rsp={:#x} (prev {:#x}); retired {}; missing {:?}",
+                                    cur.state.regs[RSP], prev_rsp, self.retired, self.nt.missing
+                                )));
+                            }
+                        }
+                        continue;
+                    }
                 }
                 let step = threads.current_mut().state.step(&mut self.memory);
                 match step {
@@ -2421,7 +2734,7 @@ mod tests {
         assert_eq!(digest.len(), 64);
         eprintln!("win64_wine.exe sha256 {digest}");
         let prefix = dir.join("prefix");
-        let outcome = run_wine(&exe, &dist, &prefix, Duration::from_secs(180))
+        let outcome = run_wine(&exe, &dist, &prefix, Duration::from_secs(180), false)
             .unwrap_or_else(|error| panic!("Wine64 session failed: {error}"));
         assert!(outcome.instructions > 0);
         assert_eq!(outcome.dist, dist);
@@ -2466,7 +2779,7 @@ mod tests {
         assert_eq!(digest.len(), 64);
         eprintln!("{exe_name} sha256 {digest}");
         let prefix = dir.join("prefix");
-        let outcome = run_wine(&exe, dist, &prefix, Duration::from_secs(180))
+        let outcome = run_wine(&exe, dist, &prefix, Duration::from_secs(180), false)
             .unwrap_or_else(|error| panic!("Wine64 session failed for {exe_name}: {error}"));
         let written = [
             prefix.join("drive_c").join(marker),
@@ -2667,6 +2980,82 @@ mod tests {
         let mut session = Session::for_unit_test(memory, nt, thunk_base, peb, teb);
         session.install_fronts().unwrap();
         (session, code_base, data_base, stack_base)
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn wine_session_jit_matches_interpreter_on_raw_syscall_and_loop() {
+        fn run_case(use_jit: bool) -> (u32, u64, u64) {
+            let (mut session, code_base, data_base, stack_base) = m2_fixture();
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                )
+            ))]
+            if use_jit {
+                session.jit = Some(jit_console::new_block_engine().unwrap());
+                session.backend = "jit";
+            }
+            let _ = use_jit;
+            // Guest: 1000-iteration ALU loop, store accumulator, then
+            // NtTerminateProcess(-1, 42) via a raw SYSCALL. This exercises the
+            // JIT slice, the Fallback-to-raw-syscall arm, and exit accounting.
+            let mut code = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp, 0x28
+            code.extend_from_slice(&[0xb9, 0xe8, 0x03, 0x00, 0x00]); // mov ecx, 1000
+            code.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
+            let loop_off = code.len();
+            code.extend_from_slice(&[0xff, 0xc0]); // inc eax
+            code.extend_from_slice(&[0xff, 0xc9]); // dec ecx
+            let jne_disp = (loop_off as i64) - ((code.len() as i64) + 2);
+            code.extend_from_slice(&[0x75, jne_disp as u8]); // jne loop
+            // store accumulator
+            emit_mov_mem_rax(&mut code, data_base + 0x08);
+            // NtTerminateProcess(current process handle = u64::MAX, exit = 42)
+            emit_mov_imm64(&mut code, 1, u64::MAX);
+            emit_mov_imm64(&mut code, 2, 42);
+            emit_syscall(&mut code, nt_nr("NtTerminateProcess"));
+            // unreachable ret
+            code.push(0xc3);
+            session.memory.write(code_base, &code).unwrap();
+            session
+                .memory
+                .protect(
+                    code_base,
+                    0x4000,
+                    Permissions {
+                        read: true,
+                        write: false,
+                        execute: true,
+                    },
+                )
+                .unwrap();
+            let exit = session.run_unit_test(code_base, stack_base).unwrap();
+            let mut acc = [0u8; 8];
+            session.memory.read(data_base + 0x08, &mut acc).unwrap();
+            (exit, session.retired, u64::from_le_bytes(acc))
+        }
+        let (interp_exit, interp_retired, interp_acc) = run_case(false);
+        assert_eq!(interp_exit, 42);
+        assert_eq!(interp_acc, 1000);
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        ))]
+        {
+            let (jit_exit, jit_retired, jit_acc) = run_case(true);
+            assert_eq!(jit_exit, 42);
+            assert_eq!(jit_acc, 1000);
+            assert_eq!(jit_retired, interp_retired);
+        }
     }
 
     // spec: EXEC-AMD64-74

@@ -487,7 +487,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --program PATH          start PATH instead, on the EXE's drives: a DOS path on a\n\
                           --cdrom disc, or a host file; the EXE may then be left out\n\
   --arguments TEXT        the program's command line after its path\n\
-  --backend jit|interpreter   shared guest backend (default: jit; Wine64 sessions use interpreter only)\n\
+  --backend jit|interpreter   shared guest backend (default: jit; Wine64 uses the block engine when jit is requested)\n\
   --row-workers N         additional row helpers, 0 runs batches inline (default: up to 3)\n\
   --no-row-batching       disable proven row batches for comparison\n\
   --no-time-skip           disable startup clock-poll and Ctrl time skipping\n\

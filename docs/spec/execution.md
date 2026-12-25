@@ -369,7 +369,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-60 Win64 Wine session start
 
-**Rule**: An AMD64 image MUST start through the normal CLI when `--wine` names a Wine64 distribution with PE modules and Unix libraries. The session MUST map those modules, bind ntdll dispatchers, and run the guest, and a missing distribution MUST fail the start. A skipped Wine64 run MUST NOT count as a pass.
+**Rule**: An AMD64 image MUST start through the normal CLI when `--wine` names a Wine64 distribution with PE modules and Unix libraries. The session MUST map those modules, bind ntdll dispatchers, and run the guest, with a missing distribution failing the start. Explicit `--backend jit` MUST use the block engine with interpreter fallback where supported, and reports MUST name the actual backend.
 **Verification**: Test
 
 ### EXEC-AMD64-71 Local Wine64 package manifest

@@ -51,23 +51,6 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
         .map(|path| Report::open(path, &source.metadata()?))
         .transpose()
         .map_err(|e| e.to_string())?;
-    // Applies only after AMD64 classification: the Win32 Wine backend stays independent.
-    if options.wine.is_some() && options.win64_jit_requested {
-        if let Some(report) = &mut report {
-            // Replace any prior run's report without claiming that a backend ran.
-            report
-                .write(concat!(
-                    "{\"backend\":null,\"requested_backend\":\"jit\",\"guest_arch\":\"amd64\",",
-                    "\"personality\":\"wine64\",\"stop_reason\":\"unsupported_backend\",",
-                    "\"guest_exit_code\":null}\n"
-                ))
-                .map_err(|e| e.to_string())?;
-        }
-        return Err(
-            "Wine64 does not support --backend jit; use --backend interpreter or omit --backend"
-                .into(),
-        );
-    }
     if let Some(report) = &mut report {
         // Clear any older guest status before a classified startup can fail.
         report
@@ -113,11 +96,11 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
 fn wine_report(outcome: &adv_runtime::win64::WineOutcome) -> String {
     format!(
         concat!(
-            "{{\"backend\":\"interpreter\",\"guest_arch\":\"amd64\",",
+            "{{\"backend\":\"{}\",\"guest_arch\":\"amd64\",",
             "\"personality\":\"wine64\",\"stop_reason\":\"guest_exit\",",
             "\"guest_exit_code\":{},\"instructions\":{},\"presented\":{}}}\n"
         ),
-        outcome.exit, outcome.instructions, outcome.presented
+        outcome.backend, outcome.exit, outcome.instructions, outcome.presented
     )
 }
 
@@ -142,7 +125,7 @@ fn run_wine_session(options: &Options, exe: &Path) -> io::Result<adv_runtime::wi
         .transpose()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?
         .unwrap_or(Duration::from_secs(30));
-    run_wine(exe, dist, &prefix, limit)
+    run_wine(exe, dist, &prefix, limit, options.win64_jit_requested)
 }
 
 /// Preformatted numeric telemetry from a completed console JIT call. Only
@@ -311,7 +294,7 @@ mod tests {
 
     // spec: EXEC-AMD64-60
     #[test]
-    fn wine64_rejects_explicit_jit_without_claiming_a_run() {
+    fn wine64_jit_request_enters_the_wine_session() {
         let dir = temp_dir("wine-backend");
         let exe = dir.join("probe.exe");
         let report = dir.join("report.json");
@@ -333,14 +316,16 @@ mod tests {
                 .unwrap()
         };
         std::fs::write(&report, "previous-run").unwrap();
+
+        // Explicit jit now enters the normal Wine64 distribution check instead
+        // of being rejected before any session can start.
         let err = run(&parse(Some("jit"))).unwrap_err();
-        assert!(err.contains("Wine64 does not support --backend jit"));
-        let rejected = std::fs::read_to_string(&report).unwrap();
-        assert!(!rejected.contains("previous-run"));
-        assert!(rejected.contains("\"backend\":null"));
-        assert!(rejected.contains("\"requested_backend\":\"jit\""));
-        assert!(rejected.contains("\"stop_reason\":\"unsupported_backend\""));
-        assert!(rejected.contains("\"guest_exit_code\":null"));
+        assert!(err.contains("Wine64 distribution"), "{err}");
+        let failure = std::fs::read_to_string(&report).unwrap();
+        assert!(!failure.contains("previous-run"));
+        assert!(failure.contains("\"backend\":\"jit\""), "{failure}");
+        assert!(!failure.contains("unsupported_backend"), "{failure}");
+        assert!(!failure.contains("\"backend\":null"), "{failure}");
 
         // Both supported spellings proceed to the normal Wine64 distribution check.
         for backend in [None, Some("interpreter")] {
@@ -445,8 +430,18 @@ mod tests {
             dist: PathBuf::new(),
             presented: 2,
             missing: Vec::new(),
+            backend: "interpreter",
         });
         assert!(wine.contains("\"backend\":\"interpreter\""));
+        let wine_jit = wine_report(&adv_runtime::win64::WineOutcome {
+            exit: 7,
+            instructions: 4,
+            dist: PathBuf::new(),
+            presented: 2,
+            missing: Vec::new(),
+            backend: "jit",
+        });
+        assert!(wine_jit.contains("\"backend\":\"jit\""));
         assert!(wine.contains("\"personality\":\"wine64\""));
         for report in [wine, report_without_exit(true, "unsupported_host")] {
             assert!(!report.contains("jit_stats") && !report.contains("native_instructions"));
