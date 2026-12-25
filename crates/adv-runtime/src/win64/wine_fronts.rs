@@ -7,6 +7,7 @@ mod d3d9_surface;
 mod dsound_buffer;
 
 use super::surface::guest_memory;
+use adv_abi::types::D3DCAPS9;
 use adv_cpu::amd64::GuestAddressSpace;
 use adv_device::AudioControl;
 use adv_device::surface::{
@@ -83,11 +84,13 @@ pub enum FrontCall {
     D3dCheckDeviceMultiSampleType,
     D3dCheckDepthStencilMatch,
     D3dCheckDeviceFormatConversion,
+    D3dGetDeviceCaps,
     D3dCreateDevice,
     DevQuery,
     DevAddRef,
     DevRelease,
     DevGetDirect3D,
+    DevGetDeviceCaps,
     DevGetDisplayMode,
     DevGetCreationParameters,
     DevGetBackBuffer,
@@ -199,11 +202,13 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::D3dCheckDeviceMultiSampleType,
     FrontCall::D3dCheckDepthStencilMatch,
     FrontCall::D3dCheckDeviceFormatConversion,
+    FrontCall::D3dGetDeviceCaps,
     FrontCall::D3dCreateDevice,
     FrontCall::DevQuery,
     FrontCall::DevAddRef,
     FrontCall::DevRelease,
     FrontCall::DevGetDirect3D,
+    FrontCall::DevGetDeviceCaps,
     FrontCall::DevGetDisplayMode,
     FrontCall::DevGetCreationParameters,
     FrontCall::DevGetBackBuffer,
@@ -721,7 +726,8 @@ impl Fronts {
             | FrontCall::D3dAdapterCount
             | FrontCall::D3dAdapterModeCount
             | FrontCall::D3dEnumAdapterModes
-            | FrontCall::D3dAdapterDisplayMode => self.d3d_factory_call(call, memory, args),
+            | FrontCall::D3dAdapterDisplayMode
+            | FrontCall::D3dGetDeviceCaps => self.d3d_factory_call(call, memory, args),
             FrontCall::D3dCheckDeviceType
             | FrontCall::D3dCheckDeviceFormat
             | FrontCall::D3dCheckDeviceMultiSampleType
@@ -781,6 +787,7 @@ impl Fronts {
             })),
             FrontCall::DevRelease => Ok(self.release_device(args[0])),
             FrontCall::DevGetDirect3D
+            | FrontCall::DevGetDeviceCaps
             | FrontCall::DevGetDisplayMode
             | FrontCall::DevGetCreationParameters => self.dev_metadata(call, memory, args),
             FrontCall::DevGetBackBuffer
@@ -1467,6 +1474,12 @@ impl Fronts {
                 }
                 self.write_virtual_display_mode(memory, out)
             }
+            D3dGetDeviceCaps => {
+                if !live || a[1] as u32 != 0 || a[2] as u32 != 1 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                Ok(Self::write_d3d_device_caps(memory, a[3]))
+            }
             D3dQuery => {
                 if !live || a[1] == 0 || a[2] == 0 {
                     return Ok(0x8000_4003);
@@ -1555,6 +1568,29 @@ impl Fronts {
         if supported { 0 } else { D3DERR_NOTAVAILABLE }
     }
 
+    // Both interfaces report the same single adapter. Reuse the shared ABI
+    // layout, but do not copy the Win32 renderer's texture/draw/shader caps.
+    fn write_d3d_device_caps(memory: &mut GuestAddressSpace, out: u64) -> u64 {
+        use std::mem::{offset_of, size_of};
+        let mut caps = [0u8; size_of::<D3DCAPS9>()];
+        let fields = [
+            (offset_of!(D3DCAPS9, DeviceType), 1u32), // D3DDEVTYPE_HAL
+            (offset_of!(D3DCAPS9, NumberOfAdaptersInGroup), 1),
+            // The virtual surface presents without refresh pacing.
+            (offset_of!(D3DCAPS9, PresentationIntervals), 0x8000_0000),
+            // MINFPOINT | MAGFPOINT: nearest-neighbor StretchRect.
+            (offset_of!(D3DCAPS9, StretchRectFilterCaps), 0x0100_0100),
+        ];
+        for (offset, value) in fields {
+            caps[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        if out == 0 || memory.write(out, &caps).is_err() {
+            D3DERR_INVALIDCALL
+        } else {
+            0
+        }
+    }
+
     fn write_virtual_display_mode(
         &self,
         memory: &mut GuestAddressSpace,
@@ -1591,6 +1627,7 @@ impl Fronts {
                 *refs = refs.saturating_add(1);
                 Ok(0)
             }
+            FrontCall::DevGetDeviceCaps => Ok(Self::write_d3d_device_caps(memory, a[1])),
             FrontCall::DevGetDisplayMode => {
                 if a[1] as u32 != 0 || a[2] == 0 {
                     return Ok(D3DERR_INVALIDCALL);
@@ -2082,7 +2119,7 @@ const D3D_VTBL: &[FrontCall] = &[
     FrontCall::D3dCheckDeviceMultiSampleType,
     FrontCall::D3dCheckDepthStencilMatch,
     FrontCall::D3dCheckDeviceFormatConversion,
-    FrontCall::ReturnZero,
+    FrontCall::D3dGetDeviceCaps,
     FrontCall::ReturnZero,
     FrontCall::D3dCreateDevice,
 ];
@@ -2094,7 +2131,7 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::DevGetDirect3D,
-    FrontCall::ReturnZero,
+    FrontCall::DevGetDeviceCaps,
     FrontCall::DevGetDisplayMode,
     FrontCall::DevGetCreationParameters,
     FrontCall::ReturnZero,
@@ -3001,6 +3038,105 @@ mod tests {
             D3DERR_INVALIDCALL
         );
         assert_eq!(read_u64(&m, out).unwrap(), 0);
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn d3d9_caps_write_the_shared_abi_layout_without_unimplemented_features() {
+        let (mut m, mut f) = fronts();
+        let page = 0x1_0020_0000;
+        m.map_zeroed(
+            page,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        m.map_zeroed(
+            page + PAGE,
+            PAGE,
+            Permissions {
+                read: true,
+                write: false,
+                execute: false,
+            },
+        )
+        .unwrap();
+
+        let factory = f
+            .dispatch(FrontCall::D3dCreate9, &mut m, &args(&[32]))
+            .unwrap();
+        let pp = page;
+        let device_out = page + 0x48;
+        for (offset, value) in [(0, 20u32), (4, 20), (40, 1)] {
+            m.write(pp + offset, &value.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            f.dispatch(
+                D3D_VTBL[16],
+                &mut m,
+                &args(&[factory, 0, 1, 0, 0, pp, device_out])
+            )
+            .unwrap(),
+            0
+        );
+        let device = read_u64(&m, device_out).unwrap();
+        for (object, slot, call) in [
+            (factory, 14, FrontCall::D3dGetDeviceCaps),
+            (device, 7, FrontCall::DevGetDeviceCaps),
+        ] {
+            let vtbl = read_u64(&m, object).unwrap();
+            assert_eq!(read_u64(&m, vtbl + slot * 8).unwrap(), f.thunks[&call]);
+        }
+
+        let caps0 = page + 0x100;
+        let caps1 = page + 0x300;
+        let mut expected = [0u8; 304];
+        for (offset, value) in [(0, 1u32), (20, 0x8000_0000), (232, 1), (244, 0x0100_0100)] {
+            expected[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (slot, arguments, out) in [
+            (D3D_VTBL[14], args(&[factory, 0, 1, caps0]), caps0),
+            (DEV_VTBL[7], args(&[device, caps1]), caps1),
+        ] {
+            m.write(out - 1, &[0xa5; 306]).unwrap();
+            assert_eq!(f.dispatch(slot, &mut m, &arguments).unwrap(), 0);
+            let mut actual = [0; 306];
+            m.read(out - 1, &mut actual).unwrap();
+            assert_eq!(actual[0], 0xa5);
+            assert_eq!(actual[1..305], expected);
+            assert_eq!(actual[305], 0xa5);
+        }
+
+        let short = page + PAGE - 12;
+        m.write(short, &[0x5a; 12]).unwrap();
+        for (slot, arguments) in [
+            (D3D_VTBL[14], args(&[factory, 0, 1, 0])),
+            (D3D_VTBL[14], args(&[factory, 1, 1, caps0])),
+            (D3D_VTBL[14], args(&[factory, 0, 2, caps0])),
+            (D3D_VTBL[14], args(&[0, 0, 1, caps0])),
+            (D3D_VTBL[14], args(&[factory, 0, 1, short])),
+            (DEV_VTBL[7], args(&[device, short])),
+            (DEV_VTBL[7], args(&[device, page + PAGE])),
+            (DEV_VTBL[7], args(&[device, u64::MAX - 15])),
+            (DEV_VTBL[7], args(&[0, caps1])),
+        ] {
+            assert_eq!(
+                f.dispatch(slot, &mut m, &arguments).unwrap(),
+                D3DERR_INVALIDCALL
+            );
+        }
+        let mut actual = [0; 12];
+        m.read(short, &mut actual).unwrap();
+        assert_eq!(actual, [0x5a; 12]);
+        for out in [caps0, caps1] {
+            let mut actual = [0; 304];
+            m.read(out, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 
     // spec: EXEC-AMD64-61
