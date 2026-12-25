@@ -20,6 +20,7 @@ const ALLOCATED: u64 = 0x8878_000a;
 const NORMAL: u32 = 1;
 const DEVICE_CAPS_SIZE: usize = 24 * size_of::<u32>();
 const DSCAPS_CONTINUOUSRATE: u32 = 0x10;
+const DSSPEAKER_STEREO: u32 = 4;
 const SECONDARY_RATE_MIN: u32 = 100;
 const SECONDARY_RATE_MAX: u32 = 200_000;
 
@@ -233,6 +234,23 @@ impl Fronts {
                 Ok(u64::from(refs))
             }
             DsGetCaps => Ok(write_device_caps(m, a[1])),
+            DsGetSpeakerConfig => {
+                // The DirectSound mixer exposes a virtual L/R pair; the host
+                // stream may downmix or route those channels to its device.
+                if a[1] == 0 || m.write(a[1], &DSSPEAKER_STEREO.to_le_bytes()).is_err() {
+                    return Ok(INVALID);
+                }
+                Ok(0)
+            }
+            DsSetSpeakerConfig => {
+                // Only the existing layout is supported. Do not advertise a
+                // host reconfiguration, surround mix, or speaker geometry.
+                Ok(if a[1] as u32 == DSSPEAKER_STEREO {
+                    0
+                } else {
+                    UNSUPPORTED
+                })
+            }
             DsSetCooperativeLevel => {
                 let level = a[2] as u32;
                 if level == 4 {
@@ -854,6 +872,83 @@ impl Fronts {
 mod tests {
     use super::*;
     use adv_cpu::amd64::Permissions;
+
+    // spec: DEV-AUDIO-9 DEV-AUDIO-13
+    #[test]
+    fn speaker_config_exposes_only_the_virtual_stereo_mix() {
+        let mut m = GuestAddressSpace::new(8192);
+        let thunks: HashMap<_, _> = FRONT_CALLS
+            .iter()
+            .enumerate()
+            .map(|(i, call)| (*call, 0x1000 + 8 * i as u64))
+            .collect();
+        let get = thunks[&FrontCall::DsGetSpeakerConfig];
+        let set = thunks[&FrontCall::DsSetSpeakerConfig];
+        let mut f = Fronts::new(&mut m, 0x1_0000_0000, 1 << 20, thunks).unwrap();
+        let base = 0x2_0000_0000;
+        m.map_zeroed(
+            base,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            f.dispatch(FrontCall::DsCreate, &mut m, &[0, base, 0, 0, 0, 0, 0, 0])
+                .unwrap(),
+            0
+        );
+        let dev = read_u64(&m, base).unwrap();
+        let vtbl = read_u64(&m, dev).unwrap();
+        assert_eq!(read_u64(&m, vtbl + 8 * 8).unwrap(), get);
+        assert_eq!(read_u64(&m, vtbl + 9 * 8).unwrap(), set);
+        let mut cfg = |f: &mut Fronts, slot, arg| {
+            f.dispatch(DS_VTBL[slot], &mut m, &[dev, arg, 0, 0, 0, 0, 0, 0])
+                .unwrap()
+        };
+        assert_eq!(cfg(&mut f, 9, 0xa5a5_5a5a_0000_0004), 0); // DWORD, ignore upper register half
+        for unsupported in [0, 2, 5, 6, 0x140004] {
+            // direct-out, mono, surround, 5.1, stereo geometry
+            assert_eq!(cfg(&mut f, 9, unsupported), UNSUPPORTED);
+        }
+        for bad_out in [0, base + PAGE, base + PAGE - 2] {
+            assert_eq!(cfg(&mut f, 8, bad_out), INVALID);
+        }
+        let out = base + PAGE - 4;
+        assert_eq!(cfg(&mut f, 8, out), 0); // exactly one DWORD at the page end
+        assert_eq!(read_i32(&m, out).unwrap(), 4);
+        m.protect(
+            base,
+            PAGE,
+            Permissions {
+                read: true,
+                write: false,
+                execute: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            f.dispatch(DS_VTBL[8], &mut m, &[dev, out, 0, 0, 0, 0, 0, 0])
+                .unwrap(),
+            INVALID
+        );
+        assert_eq!(read_i32(&m, out).unwrap(), 4);
+        assert_eq!(
+            f.dispatch(DS_VTBL[2], &mut m, &[dev, 0, 0, 0, 0, 0, 0, 0])
+                .unwrap(),
+            0
+        );
+        for (slot, arg) in [(8, out), (9, 4)] {
+            assert_eq!(
+                f.dispatch(DS_VTBL[slot], &mut m, &[dev, arg, 0, 0, 0, 0, 0, 0])
+                    .unwrap(),
+                INVALID
+            );
+        }
+    }
 
     // spec: DEV-AUDIO-9 DEV-AUDIO-13
     #[test]

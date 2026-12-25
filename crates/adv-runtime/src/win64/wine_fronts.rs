@@ -151,6 +151,8 @@ pub enum FrontCall {
     DsDuplicateBuffer,
     DsSetCooperativeLevel,
     DsCompact,
+    DsGetSpeakerConfig,
+    DsSetSpeakerConfig,
     DsBufQuery,
     DsBufAddRef,
     DsBufRelease,
@@ -289,6 +291,8 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DsDuplicateBuffer,
     FrontCall::DsSetCooperativeLevel,
     FrontCall::DsCompact,
+    FrontCall::DsGetSpeakerConfig,
+    FrontCall::DsSetSpeakerConfig,
     FrontCall::DsBufQuery,
     FrontCall::DsBufAddRef,
     FrontCall::DsBufRelease,
@@ -796,6 +800,8 @@ impl Fronts {
             | FrontCall::DsRelease
             | FrontCall::DsGetCaps
             | FrontCall::DsSetCooperativeLevel
+            | FrontCall::DsGetSpeakerConfig
+            | FrontCall::DsSetSpeakerConfig
             | FrontCall::DsCompact => self.sound_device_call(call, memory, args),
             FrontCall::DsDuplicateBuffer => self.duplicate_sound_buffer(memory, args),
             FrontCall::CoInitialize | FrontCall::CoUninitialize => Ok(0),
@@ -2305,8 +2311,8 @@ const DS_VTBL: &[FrontCall] = &[
     FrontCall::DsDuplicateBuffer,
     FrontCall::DsSetCooperativeLevel,
     FrontCall::DsCompact,
-    FrontCall::NotImplemented, // GetSpeakerConfig
-    FrontCall::NotImplemented, // SetSpeakerConfig
+    FrontCall::DsGetSpeakerConfig,
+    FrontCall::DsSetSpeakerConfig,
     FrontCall::NotImplemented, // Initialize
     FrontCall::NotImplemented, // VerifyCertification (8)
 ];
