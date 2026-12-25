@@ -49,6 +49,15 @@ impl OpenInformation {
         self.desired_access & 0xd000_0003 != 0
     }
 
+    pub(super) fn read_data_access(&self) -> bool {
+        self.desired_access & 0x8000_0001 != 0 // GENERIC_READ or FILE_READ_DATA
+    }
+
+    pub(super) fn resource_read_mode(&self) -> bool {
+        // Do not route code-capable or unknown-access opens here.
+        self.desired_access & 0x3200_0020 == 0 && self.buffered_synchronous()
+    }
+
     fn buffered_synchronous(&self) -> bool {
         const NO_INTERMEDIATE_BUFFERING: u32 = 0x08;
         const SYNCHRONOUS_IO_ALERT: u32 = 0x10;
@@ -219,7 +228,7 @@ fn finish_query(
     write_io_status(memory, io, code, bytes.len()).map_or_else(|status| status, |()| code)
 }
 
-fn write_io_status(
+pub(super) fn write_io_status(
     memory: &mut GuestAddressSpace,
     address: u64,
     code: u32,
@@ -612,7 +621,7 @@ mod tests {
         assert_eq!(f.query(handle, 8, POSITION), status::SUCCESS);
         assert_eq!(f.qword(RESULT), 0);
         assert_eq!(
-            f.call("NtReadFile", &[handle, 0, 0, 0, IO, RESULT, 3, 0]),
+            f.call("NtReadFile", &[handle, 0, 0, 0, IO, RESULT, 3, 0, 0]),
             status::SUCCESS
         );
         assert_eq!(f.get::<3>(RESULT), *b"res");
@@ -1041,7 +1050,7 @@ mod tests {
         assert_eq!(f.query(file, 8, POSITION), status::SUCCESS);
         assert_eq!(f.qword(RESULT), 3);
         assert_eq!(
-            f.call("NtReadFile", &[file, 0, 0, 0, IO, RESULT, 3, 0]),
+            f.call("NtReadFile", &[file, 0, 0, 0, IO, RESULT, 3, 0, 0]),
             status::SUCCESS
         );
         assert_eq!(f.get::<3>(RESULT), *b"345");
@@ -1066,7 +1075,7 @@ mod tests {
         let builtin = f.open("readonly.dat", READ, root);
         assert_eq!(f.seek(builtin, 1), status::SUCCESS);
         assert_eq!(
-            f.call("NtReadFile", &[builtin, 0, 0, 0, IO, RESULT, 3, 0]),
+            f.call("NtReadFile", &[builtin, 0, 0, 0, IO, RESULT, 3, 0, 0]),
             status::SUCCESS
         );
         assert_eq!(f.get::<3>(RESULT), *b"bcd");
@@ -1217,5 +1226,200 @@ mod tests {
             5
         );
         assert_eq!(f.get::<16>(IO), [0; 16]);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn resource_reads_use_explicit_and_current_offsets_and_report_eof() {
+        let mut f = Fixture::new();
+        fs::write(f.dir.join("Data.ARC"), b"abcdefgh").unwrap();
+        let handle = f.open(r"C:\resources\data.arc", READ, 0);
+        let other = f.open(r"C:\resources\data.arc", READ, 0);
+        let pointer = 0x2360;
+        for (position, length, expected, next) in [
+            (None, 3, &b"abc"[..], 3),
+            (Some(2i64), 3, &b"cde"[..], 5),
+            (
+                Some(adv_nt::file::FILE_USE_FILE_POINTER_POSITION),
+                2,
+                &b"fg"[..],
+                7,
+            ),
+            (None, 3, &b"h"[..], 8),
+        ] {
+            let offset = position.map_or(0, |offset| {
+                f.memory.write(pointer, &offset.to_le_bytes()).unwrap();
+                pointer
+            });
+            f.memory.write(RESULT, &[0x6e; 8]).unwrap();
+            f.memory.write(IO, &[0x7a; 16]).unwrap();
+            assert_eq!(
+                f.call(
+                    "NtReadFile",
+                    &[
+                        handle,
+                        0,
+                        0,
+                        0,
+                        IO,
+                        RESULT,
+                        0xdead_beef_0000_0000 | length,
+                        offset,
+                        0
+                    ]
+                ),
+                status::SUCCESS
+            );
+            assert_eq!(&f.get::<8>(RESULT)[..expected.len()], expected);
+            assert!(
+                f.get::<8>(RESULT)[expected.len()..]
+                    .iter()
+                    .all(|&b| b == 0x6e)
+            );
+            assert_eq!(f.word(IO), status::SUCCESS);
+            assert_eq!(f.qword(IO + 8), expected.len() as u64);
+            assert_eq!(f.query(handle, 8, POSITION), status::SUCCESS);
+            assert_eq!(f.qword(RESULT), next);
+        }
+
+        f.memory.write(RESULT, &[0x61; 8]).unwrap();
+        assert_eq!(
+            f.call("NtReadFile", &[handle, 0, 0, 0, IO, RESULT, 2, 0, 0]),
+            status::END_OF_FILE
+        );
+        assert_eq!(f.word(IO), status::END_OF_FILE);
+        assert_eq!(f.qword(IO + 8), 0);
+        assert_eq!(f.get::<8>(RESULT), [0x61; 8]);
+        assert_eq!(
+            f.nt.files
+                .get_mut(&handle)
+                .unwrap()
+                .stream_position()
+                .unwrap(),
+            8
+        );
+
+        f.memory.write(pointer, &16i64.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.call("NtReadFile", &[handle, 0, 0, 0, IO, RESULT, 2, pointer, 0]),
+            status::END_OF_FILE
+        );
+        assert_eq!(f.word(IO), status::END_OF_FILE);
+        assert_eq!(f.qword(IO + 8), 0);
+        assert_eq!(f.get::<8>(RESULT), [0x61; 8]);
+        assert_eq!(
+            f.nt.files
+                .get_mut(&handle)
+                .unwrap()
+                .stream_position()
+                .unwrap(),
+            16
+        );
+
+        f.memory.write(pointer, &4i64.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.call("NtReadFile", &[handle, 0, 0, 0, IO, 0, 0, pointer, 0]),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        assert_eq!(f.query(handle, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 4);
+        assert_eq!(f.query(other, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 0);
+        assert_eq!(fs::read(f.dir.join("Data.ARC")).unwrap(), b"abcdefgh");
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn resource_read_rejection_does_not_touch_data_iosb_or_file_cursor() {
+        let mut f = Fixture::new();
+        fs::write(f.dir.join("Data.ARC"), b"0123456789").unwrap();
+        let handle = f.open(r"C:\resources\data.arc", READ, 0);
+        let no_read_access = f.open(r"C:\resources\data.arc", 0x80, 0);
+        let unscoped = f.open(r"C:\resources\data.arc", READ, 0);
+        f.nt.file_scopes.remove(&unscoped);
+        let pointer = 0x2360;
+        assert_eq!(f.seek(handle, 3), status::SUCCESS);
+        f.memory.write(pointer, &1i64.to_le_bytes()).unwrap();
+        f.memory.write(RESULT, &[0xbb; 16]).unwrap();
+        f.memory.write(IO, &[0xe3; 16]).unwrap();
+        f.memory.write(0x3ffc, &[0xf8; 4]).unwrap();
+        f.memory.write(0x2ffc, &[0xc7; 4]).unwrap();
+        f.memory
+            .protect(
+                0x3000,
+                4096,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        let base = [handle, 0, 0, 0, IO, RESULT, 8, pointer, 0];
+        for (slot, value, expected) in [
+            (0, no_read_access, ACCESS_DENIED),
+            (0, unscoped, ACCESS_DENIED),
+            (1, 1, status::NOT_IMPLEMENTED),
+            (2, 1, status::NOT_IMPLEMENTED),
+            (3, 1, status::NOT_IMPLEMENTED),
+            (4, 0, status::ACCESS_VIOLATION),
+            (4, 0x3ffc, status::ACCESS_VIOLATION),
+            (5, 0, status::ACCESS_VIOLATION),
+            (5, 0x2ffc, status::ACCESS_VIOLATION),
+            (5, 0x3ffc, status::ACCESS_VIOLATION),
+            (5, IO + 4, status::INVALID_PARAMETER),
+            (6, (16 << 20) + 1, status::INVALID_PARAMETER),
+            (7, 0x3ffc, status::ACCESS_VIOLATION),
+            (7, u64::MAX - 3, status::ACCESS_VIOLATION),
+            (7, RESULT + 1, status::INVALID_PARAMETER),
+            (8, 1, status::NOT_IMPLEMENTED),
+        ] {
+            let mut args = base;
+            args[slot] = value;
+            assert_eq!(f.call("NtReadFile", &args), expected);
+            assert_eq!(f.get::<16>(IO), [0xe3; 16]);
+            assert_eq!(f.get::<16>(RESULT), [0xbb; 16]);
+            assert_eq!(f.get::<4>(0x2ffc), [0xc7; 4]);
+            assert_eq!(f.get::<4>(0x3ffc), [0xf8; 4]);
+            assert_eq!(
+                f.nt.files
+                    .get_mut(&handle)
+                    .unwrap()
+                    .stream_position()
+                    .unwrap(),
+                3
+            );
+        }
+        for offset in [-1i64, i64::MIN, i64::MAX] {
+            f.memory.write(pointer, &offset.to_le_bytes()).unwrap();
+            assert_eq!(f.call("NtReadFile", &base), status::INVALID_PARAMETER);
+            assert_eq!(f.get::<16>(IO), [0xe3; 16]);
+            assert_eq!(f.get::<16>(RESULT), [0xbb; 16]);
+            assert_eq!(
+                f.nt.files
+                    .get_mut(&handle)
+                    .unwrap()
+                    .stream_position()
+                    .unwrap(),
+                3
+            );
+        }
+        assert_eq!(
+            f.nt.files
+                .get_mut(&no_read_access)
+                .unwrap()
+                .stream_position()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.nt.files
+                .get_mut(&unscoped)
+                .unwrap()
+                .stream_position()
+                .unwrap(),
+            0
+        );
     }
 }

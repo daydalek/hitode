@@ -11,7 +11,6 @@ use crate::protocol::{
 };
 
 const PENDING: u32 = 0x103;
-const END_OF_FILE: u32 = 0xc000_0011;
 
 /// NtReadFile(handle, event, apc, context, *io, *buffer, length, *offset, *key).
 pub fn read(env: &mut Env<'_>, args: &[u32]) -> Outcome {
@@ -186,7 +185,7 @@ pub fn read(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         let status = if count != 0 || length == 0 {
             status::SUCCESS
         } else if matches!(kind, FD_TYPE_FILE | 5 | 6) {
-            END_OF_FILE
+            status::END_OF_FILE
         } else {
             return Err(0xc000_014bu32.into());
         }; // STATUS_PIPE_BROKEN
@@ -1056,7 +1055,7 @@ fn segmented_io(env: &mut Env<'_>, args: &[u32], writing: bool) -> Outcome {
             }
         }
         if !writing && total == 0 {
-            code = END_OF_FILE;
+            code = status::END_OF_FILE;
         }
         let wrote_regular = writing && total > 0 && fd.kind == FD_TYPE_FILE;
         drop(fd);

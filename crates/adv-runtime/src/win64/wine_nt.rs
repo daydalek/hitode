@@ -8,6 +8,7 @@ mod atom;
 mod data_reservations;
 mod file_information;
 mod mapped_files;
+mod resource_read;
 mod scoped_directory;
 mod scoped_paths;
 mod sync_objects;
@@ -190,7 +191,10 @@ impl Nt {
             "NtOpenFile" => {
                 SyscallEffect::Status(self.create_file(memory, &args, false, args[5] as u32)?)
             }
-            "NtReadFile" => SyscallEffect::Status(self.read_file(memory, &args)?),
+            "NtReadFile" => match resource_read::read(self, memory, &args, state.regs[RSP]) {
+                Some(status) => SyscallEffect::Status(status),
+                None => SyscallEffect::Status(self.read_file(memory, &args)?),
+            },
             "NtWriteFile" => SyscallEffect::Status(self.write_file(memory, &args)?),
             "NtQueryInformationFile" => {
                 SyscallEffect::Status(file_information::query(self, memory, &args))

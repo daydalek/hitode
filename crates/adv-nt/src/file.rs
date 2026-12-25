@@ -46,7 +46,7 @@ pub struct Files {
 
 const FILE_SYNCHRONOUS_IO: u32 = 0x30;
 const FD_TYPE_FILE: i32 = 1;
-const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
+pub const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
 const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
 
 /// NtWriteFile(handle, event, apc, apc_context, *io, *buffer, length,
