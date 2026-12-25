@@ -1,0 +1,1340 @@
+//! Win64 D3D9 3D/textured-quad pipeline on the shared `SurfaceStore`:
+//! textures, vertex/index buffers, render/stage/sampler states, transforms,
+//! shader/declaration handles, and software triangle rasterization.
+use super::*;
+
+pub(super) struct Texture {
+    pub(super) device: u64,
+    pub(super) surface_id: u32,
+    pub(super) format: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) usage: u32,
+    pub(super) pool: u32,
+    pub(super) refs: u32,
+}
+
+pub(super) struct Buffer {
+    pub(super) device: u64,
+    pub(super) addr: u64,
+    pub(super) length: u32,
+    pub(super) usage: u32,
+    pub(super) fvf: u32,
+    pub(super) format: u32,
+    pub(super) pool: u32,
+    pub(super) is_index: bool,
+    pub(super) refs: u32,
+}
+
+pub(super) struct DummyObject {
+    pub(super) device: u64,
+    pub(super) refs: u32,
+}
+
+pub(super) const TEX_VTBL: &[FrontCall] = &[
+    FrontCall::TexQuery,           // 0 QueryInterface
+    FrontCall::TexAddRef,          // 1 AddRef
+    FrontCall::TexRelease,         // 2 Release
+    FrontCall::TexGetDevice,       // 3 GetDevice
+    FrontCall::ReturnZero,         // 4 SetPrivateData
+    FrontCall::ReturnZero,         // 5 GetPrivateData
+    FrontCall::ReturnZero,         // 6 FreePrivateData
+    FrontCall::ReturnZero,         // 7 SetPriority
+    FrontCall::ReturnZero,         // 8 GetPriority
+    FrontCall::ReturnZero,         // 9 PreLoad
+    FrontCall::TexGetType,         // 10 GetType
+    FrontCall::ReturnZero,         // 11 SetLOD
+    FrontCall::ReturnZero,         // 12 GetLOD
+    FrontCall::TexGetLevelCount,   // 13 GetLevelCount
+    FrontCall::ReturnZero,         // 14 SetAutoGenFilterType
+    FrontCall::ReturnZero,         // 15 GetAutoGenFilterType
+    FrontCall::ReturnZero,         // 16 GenerateMipSubLevels
+    FrontCall::TexGetLevelDesc,    // 17 GetLevelDesc
+    FrontCall::TexGetSurfaceLevel, // 18 GetSurfaceLevel
+    FrontCall::TexLockRect,        // 19 LockRect
+    FrontCall::TexUnlockRect,      // 20 UnlockRect
+    FrontCall::ReturnZero,         // 21 AddDirtyRect
+];
+
+pub(super) const BUF_VTBL: &[FrontCall] = &[
+    FrontCall::BufQuery,     // 0 QueryInterface
+    FrontCall::BufAddRef,    // 1 AddRef
+    FrontCall::BufRelease,   // 2 Release
+    FrontCall::BufGetDevice, // 3 GetDevice
+    FrontCall::ReturnZero,   // 4 SetPrivateData
+    FrontCall::ReturnZero,   // 5 GetPrivateData
+    FrontCall::ReturnZero,   // 6 FreePrivateData
+    FrontCall::ReturnZero,   // 7 SetPriority
+    FrontCall::ReturnZero,   // 8 GetPriority
+    FrontCall::ReturnZero,   // 9 PreLoad
+    FrontCall::BufGetType,   // 10 GetType
+    FrontCall::BufLock,      // 11 Lock
+    FrontCall::BufUnlock,    // 12 Unlock
+    FrontCall::BufGetDesc,   // 13 GetDesc
+];
+
+pub(super) const DUMMY_COM_VTBL: &[FrontCall] = &[
+    FrontCall::DummyComQuery,   // 0 QueryInterface
+    FrontCall::DummyComAddRef,  // 1 AddRef
+    FrontCall::DummyComRelease, // 2 Release
+    FrontCall::DummyComDevice,  // 3 GetDevice
+    FrontCall::ReturnZero,      // 4 GetDeclaration / GetFunction
+];
+
+#[derive(Clone, Copy)]
+struct RasterVertex {
+    x: f32,
+    y: f32,
+    u: f32,
+    v: f32,
+    color: [u8; 4], // BGRA
+}
+
+impl Fronts {
+    pub(super) fn d3d_pipeline_call(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        use FrontCall::*;
+        match call {
+            DevCreateTexture => self.dev_create_texture(m, a),
+            DevCreateVertexBuffer => self.dev_create_buffer(m, a, false),
+            DevCreateIndexBuffer => self.dev_create_buffer(m, a, true),
+            DevCreateRenderTarget => self.dev_create_render_target(m, a),
+            DevSetTransform => self.dev_set_transform(m, a),
+            DevGetTransform => self.dev_get_transform(m, a),
+            DevSetTexture => self.dev_set_texture(a),
+            DevGetTexture => self.dev_get_texture(m, a),
+            DevSetTextureStageState => self.dev_set_stage_state(a),
+            DevGetTextureStageState => self.dev_get_stage_state(m, a),
+            DevSetSamplerState => self.dev_set_sampler_state(a),
+            DevGetSamplerState => self.dev_get_sampler_state(m, a),
+            DevSetFvf => self.dev_set_fvf(a),
+            DevGetFvf => self.dev_get_fvf(m, a),
+            DevSetStreamSource => self.dev_set_stream_source(a),
+            DevGetStreamSource => self.dev_get_stream_source(m, a),
+            DevSetIndices => self.dev_set_indices(a),
+            DevGetIndices => self.dev_get_indices(m, a),
+            DevCreateVertexDeclaration | DevCreateVertexShader | DevCreatePixelShader => {
+                self.dev_create_dummy_obj(m, a)
+            }
+            DevSetVertexDeclaration => {
+                let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+                    return Ok(D3DERR_INVALIDCALL);
+                };
+                d.vertex_decl = a[1];
+                Ok(0)
+            }
+            DevGetVertexDeclaration => {
+                let Some(d) = self.d3d_devices.get(&a[0]) else {
+                    return Ok(D3DERR_INVALIDCALL);
+                };
+                if a[1] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                write_u64(m, a[1], d.vertex_decl)?;
+                Ok(0)
+            }
+            DevSetVertexShader => {
+                let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+                    return Ok(D3DERR_INVALIDCALL);
+                };
+                d.vertex_shader = a[1];
+                Ok(0)
+            }
+            DevGetVertexShader => {
+                let Some(d) = self.d3d_devices.get(&a[0]) else {
+                    return Ok(D3DERR_INVALIDCALL);
+                };
+                if a[1] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                write_u64(m, a[1], d.vertex_shader)?;
+                Ok(0)
+            }
+            DevSetPixelShader => {
+                let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+                    return Ok(D3DERR_INVALIDCALL);
+                };
+                d.pixel_shader = a[1];
+                Ok(0)
+            }
+            DevGetPixelShader => {
+                let Some(d) = self.d3d_devices.get(&a[0]) else {
+                    return Ok(D3DERR_INVALIDCALL);
+                };
+                if a[1] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                write_u64(m, a[1], d.pixel_shader)?;
+                Ok(0)
+            }
+            DevDrawPrimitive => self.dev_draw_primitive(m, a),
+            DevDrawIndexedPrimitive => self.dev_draw_indexed_primitive(m, a),
+            DevDrawPrimitiveUp => self.dev_draw_primitive_up(m, a),
+            DevDrawIndexedPrimitiveUp => self.dev_draw_indexed_primitive_up(m, a),
+            TexQuery | TexAddRef | TexRelease | TexGetDevice | TexGetType | TexGetLevelCount
+            | TexGetLevelDesc | TexGetSurfaceLevel | TexLockRect | TexUnlockRect => {
+                self.tex_call(call, m, a)
+            }
+            BufQuery | BufAddRef | BufRelease | BufGetDevice | BufGetType | BufLock | BufUnlock
+            | BufGetDesc => self.buf_call(call, m, a),
+            DummyComQuery | DummyComAddRef | DummyComRelease | DummyComDevice => {
+                self.dummy_com_call(call, m, a)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn dev_create_texture(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        // CreateTexture(this, Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle)
+        let out_ptr = a[7];
+        if out_ptr == 0 || !self.d3d_devices.contains_key(&a[0]) {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        write_u64(m, out_ptr, 0)?;
+        let width = (a[1] as u32).max(1);
+        let height = (a[2] as u32).max(1);
+        let usage = a[4] as u32;
+        let format = a[5] as u32;
+        let pool = a[6] as u32;
+        let pixel_format = match format {
+            21 | 22 => PixelFormat::Bgra32,
+            23 => PixelFormat::Rgb565,
+            25 => PixelFormat::Rgb555,
+            28 => PixelFormat::Indexed8,
+            _ => PixelFormat::Bgra32,
+        };
+        let surface_id =
+            match self
+                .store
+                .create(width, height, false, pixel_format, &mut guest_memory(m))
+            {
+                Ok(id) => id,
+                Err(e) if e == "surface arena exhausted" => return Ok(0x8876_017c),
+                Err(e) => return Err(e),
+            };
+        let obj = self.create_object(m, 0xd37e, TEX_VTBL)?;
+        self.d3d_textures.insert(
+            obj,
+            Texture {
+                device: a[0],
+                surface_id,
+                format,
+                width,
+                height,
+                usage,
+                pool,
+                refs: 1,
+            },
+        );
+        if let Some(d) = self.d3d_devices.get_mut(&a[0]) {
+            d.refs = d.refs.saturating_add(1);
+        }
+        write_u64(m, out_ptr, obj)?;
+        Ok(0)
+    }
+
+    fn dev_create_buffer(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+        is_index: bool,
+    ) -> Result<u64, String> {
+        // VB: (this, Length, Usage, FVF, Pool, ppVB, pSharedHandle)
+        // IB: (this, Length, Usage, Format, Pool, ppIB, pSharedHandle)
+        let out_ptr = a[5];
+        if out_ptr == 0 || !self.d3d_devices.contains_key(&a[0]) {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        write_u64(m, out_ptr, 0)?;
+        let length = (a[1] as u32).max(16);
+        let usage = a[2] as u32;
+        let fvf_or_fmt = a[3] as u32;
+        let pool = a[4] as u32;
+        let pages = u64::from(length).div_ceil(PAGE).max(1) * PAGE;
+        let addr = self.d3d_buf_cursor;
+        self.d3d_buf_cursor = addr.saturating_add(pages);
+        map_write(m, addr, pages)?;
+        let obj = self.create_object(m, 0xd3bf, BUF_VTBL)?;
+        self.d3d_buffers.insert(
+            obj,
+            Buffer {
+                device: a[0],
+                addr,
+                length,
+                usage,
+                fvf: if is_index { 0 } else { fvf_or_fmt },
+                format: if is_index { fvf_or_fmt } else { 0 },
+                pool,
+                is_index,
+                refs: 1,
+            },
+        );
+        if let Some(d) = self.d3d_devices.get_mut(&a[0]) {
+            d.refs = d.refs.saturating_add(1);
+        }
+        write_u64(m, out_ptr, obj)?;
+        Ok(0)
+    }
+
+    fn dev_create_render_target(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        // CreateRenderTarget(this, Width, Height, Format, MultiSample, MultisampleQuality, Lockable, ppSurface, pSharedHandle)
+        let out_ptr = a[7];
+        if out_ptr == 0 || !self.d3d_devices.contains_key(&a[0]) {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        write_u64(m, out_ptr, 0)?;
+        let width = (a[1] as u32).max(1);
+        let height = (a[2] as u32).max(1);
+        let format = a[3] as u32;
+        let surface_id = match self.store.create(
+            width,
+            height,
+            false,
+            PixelFormat::Bgra32,
+            &mut guest_memory(m),
+        ) {
+            Ok(id) => id,
+            Err(e) if e == "surface arena exhausted" => return Ok(0x8876_017c),
+            Err(e) => return Err(e),
+        };
+        let obj = self.create_d3d_surface_wrapper(m, a[0], surface_id, format, false, 0)?;
+        write_u64(m, out_ptr, obj)?;
+        Ok(0)
+    }
+
+    fn dev_create_dummy_obj(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        // (this, pDeclOrFunction, ppOut)
+        if a[2] == 0 || !self.d3d_devices.contains_key(&a[0]) {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let obj = self.create_object(m, 0xd30b, DUMMY_COM_VTBL)?;
+        self.d3d_dummies.insert(
+            obj,
+            DummyObject {
+                device: a[0],
+                refs: 1,
+            },
+        );
+        if let Some(d) = self.d3d_devices.get_mut(&a[0]) {
+            d.refs = d.refs.saturating_add(1);
+        }
+        write_u64(m, a[2], obj)?;
+        Ok(0)
+    }
+
+    fn dev_set_transform(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if a[2] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let mut raw = [0u8; 64];
+        m.read(a[2], &mut raw).map_err(|e| format!("{e:?}"))?;
+        let mut mat = [0.0f32; 16];
+        for (i, slot) in mat.iter_mut().enumerate() {
+            *slot = f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        d.transforms.insert(a[1] as u32, mat);
+        Ok(0)
+    }
+
+    fn dev_get_transform(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if a[2] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let mat = d
+            .transforms
+            .get(&(a[1] as u32))
+            .copied()
+            .unwrap_or(IDENTITY_4X4);
+        let mut raw = [0u8; 64];
+        for (i, val) in mat.iter().enumerate() {
+            raw[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        m.write(a[2], &raw).map_err(|e| format!("{e:?}"))?;
+        Ok(0)
+    }
+
+    fn dev_set_texture(&mut self, a: &[u64; 8]) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let stage = a[1] as usize;
+        if stage < d.textures.len() {
+            d.textures[stage] = (a[2] != 0).then_some(a[2]);
+        }
+        Ok(0)
+    }
+
+    fn dev_get_texture(&mut self, m: &mut GuestAddressSpace, a: &[u64; 8]) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let stage = a[1] as usize;
+        if a[2] == 0 || stage >= d.textures.len() {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let tex = d.textures[stage].unwrap_or(0);
+        if tex != 0
+            && let Some(t) = self.d3d_textures.get_mut(&tex)
+        {
+            t.refs = t.refs.saturating_add(1);
+        }
+        write_u64(m, a[2], tex)?;
+        Ok(0)
+    }
+
+    fn dev_set_stage_state(&mut self, a: &[u64; 8]) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        d.stage_states
+            .insert((a[1] as u32, a[2] as u32), a[3] as u32);
+        Ok(0)
+    }
+
+    fn dev_get_stage_state(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if a[3] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let val = d
+            .stage_states
+            .get(&(a[1] as u32, a[2] as u32))
+            .copied()
+            .unwrap_or(0);
+        m.write(a[3], &val.to_le_bytes())
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(0)
+    }
+
+    fn dev_set_sampler_state(&mut self, a: &[u64; 8]) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        d.sampler_states
+            .insert((a[1] as u32, a[2] as u32), a[3] as u32);
+        Ok(0)
+    }
+
+    fn dev_get_sampler_state(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if a[3] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let val = d
+            .sampler_states
+            .get(&(a[1] as u32, a[2] as u32))
+            .copied()
+            .unwrap_or(0);
+        m.write(a[3], &val.to_le_bytes())
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(0)
+    }
+
+    fn dev_set_fvf(&mut self, a: &[u64; 8]) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        d.fvf = a[1] as u32;
+        Ok(0)
+    }
+
+    fn dev_get_fvf(&mut self, m: &mut GuestAddressSpace, a: &[u64; 8]) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if a[1] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        m.write(a[1], &d.fvf.to_le_bytes())
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(0)
+    }
+
+    fn dev_set_stream_source(&mut self, a: &[u64; 8]) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let stream = a[1] as usize;
+        if stream < d.streams.len() {
+            d.streams[stream] = (a[2], a[3] as u32, a[4] as u32);
+        }
+        Ok(0)
+    }
+
+    fn dev_get_stream_source(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let stream = a[1] as usize;
+        if stream >= d.streams.len() || a[2] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let (vb, offset, stride) = d.streams[stream];
+        write_u64(m, a[2], vb)?;
+        if a[3] != 0 {
+            m.write(a[3], &offset.to_le_bytes())
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        if a[4] != 0 {
+            m.write(a[4], &stride.to_le_bytes())
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(0)
+    }
+
+    fn dev_set_indices(&mut self, a: &[u64; 8]) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        d.indices = a[1];
+        Ok(0)
+    }
+
+    fn dev_get_indices(&mut self, m: &mut GuestAddressSpace, a: &[u64; 8]) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if a[1] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        write_u64(m, a[1], d.indices)?;
+        Ok(0)
+    }
+
+    fn tex_call(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        use FrontCall::*;
+        let Some(tex) = self.d3d_textures.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        match call {
+            TexQuery => {
+                if a[1] == 0 || a[2] == 0 {
+                    return Ok(0x8000_4003);
+                }
+                write_u64(m, a[2], a[0])?;
+                tex.refs = tex.refs.saturating_add(1);
+                Ok(0)
+            }
+            TexAddRef => {
+                tex.refs = tex.refs.saturating_add(1);
+                Ok(u64::from(tex.refs))
+            }
+            TexRelease => {
+                tex.refs = tex.refs.saturating_sub(1);
+                let refs = tex.refs;
+                if refs == 0 {
+                    let removed = self.d3d_textures.remove(&a[0]).unwrap();
+                    self.store.delete(removed.surface_id);
+                    self.release_device(removed.device);
+                }
+                Ok(u64::from(refs))
+            }
+            TexGetDevice => {
+                if a[1] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                let dev = tex.device;
+                if let Some(d) = self.d3d_devices.get_mut(&dev) {
+                    d.refs = d.refs.saturating_add(1);
+                }
+                write_u64(m, a[1], dev)?;
+                Ok(0)
+            }
+            TexGetType => Ok(3), // D3DRTYPE_TEXTURE
+            TexGetLevelCount => Ok(1),
+            TexGetLevelDesc => {
+                if a[1] as u32 != 0 || a[2] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                let fields = [
+                    tex.format, 1u32, tex.usage, tex.pool, 0, 0, tex.width, tex.height,
+                ];
+                let mut raw = [0u8; 32];
+                for (i, v) in fields.iter().enumerate() {
+                    raw[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                m.write(a[2], &raw).map_err(|e| format!("{e:?}"))?;
+                Ok(0)
+            }
+            TexGetSurfaceLevel => {
+                if a[1] as u32 != 0 || a[2] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                let (dev, sid, fmt, pool) = (tex.device, tex.surface_id, tex.format, tex.pool);
+                let surf = self.create_d3d_surface_wrapper(m, dev, sid, fmt, true, pool)?;
+                write_u64(m, a[2], surf)?;
+                Ok(0)
+            }
+            TexLockRect => {
+                // LockRect(this, Level, pLockedRect, pRect, Flags)
+                if a[1] as u32 != 0 || a[2] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                let sid = tex.surface_id;
+                let s = &self.store[sid];
+                let (rx, ry) = if a[3] != 0 {
+                    let mut r = [0u8; 16];
+                    m.read(a[3], &mut r).map_err(|e| format!("{e:?}"))?;
+                    let l = i32::from_le_bytes(r[0..4].try_into().unwrap()).max(0) as u32;
+                    let t = i32::from_le_bytes(r[4..8].try_into().unwrap()).max(0) as u32;
+                    (
+                        l.min(s.width.saturating_sub(1)),
+                        t.min(s.height.saturating_sub(1)),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let bits = s.row(0, ry) + u64::from(s.format.byte_offset(rx));
+                let mut out = [0u8; 16];
+                out[0..4].copy_from_slice(&(s.pitch as i32).to_le_bytes());
+                out[8..16].copy_from_slice(&bits.to_le_bytes());
+                m.write(a[2], &out).map_err(|e| format!("{e:?}"))?;
+                Ok(0)
+            }
+            TexUnlockRect => Ok(0),
+            _ => unreachable!(),
+        }
+    }
+
+    fn buf_call(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        use FrontCall::*;
+        let Some(buf) = self.d3d_buffers.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        match call {
+            BufQuery => {
+                if a[1] == 0 || a[2] == 0 {
+                    return Ok(0x8000_4003);
+                }
+                write_u64(m, a[2], a[0])?;
+                buf.refs = buf.refs.saturating_add(1);
+                Ok(0)
+            }
+            BufAddRef => {
+                buf.refs = buf.refs.saturating_add(1);
+                Ok(u64::from(buf.refs))
+            }
+            BufRelease => {
+                buf.refs = buf.refs.saturating_sub(1);
+                let refs = buf.refs;
+                if refs == 0 {
+                    let removed = self.d3d_buffers.remove(&a[0]).unwrap();
+                    self.release_device(removed.device);
+                }
+                Ok(u64::from(refs))
+            }
+            BufGetDevice => {
+                if a[1] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                let dev = buf.device;
+                if let Some(d) = self.d3d_devices.get_mut(&dev) {
+                    d.refs = d.refs.saturating_add(1);
+                }
+                write_u64(m, a[1], dev)?;
+                Ok(0)
+            }
+            BufGetType => Ok(if buf.is_index { 7 } else { 6 }),
+            BufLock => {
+                // Lock(this, OffsetToLock, SizeToLock, ppbData, Flags)
+                if a[3] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                let offset = a[1] as u32;
+                if offset >= buf.length {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                write_u64(m, a[3], buf.addr + u64::from(offset))?;
+                Ok(0)
+            }
+            BufUnlock => Ok(0),
+            BufGetDesc => {
+                if a[1] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                let fields = if buf.is_index {
+                    [buf.format, 7u32, buf.usage, buf.pool, buf.length, 0]
+                } else {
+                    [100u32, 6u32, buf.usage, buf.pool, buf.length, buf.fvf]
+                };
+                let mut raw = [0u8; 24];
+                for (i, v) in fields.iter().enumerate() {
+                    raw[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                m.write(a[1], &raw).map_err(|e| format!("{e:?}"))?;
+                Ok(0)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn dummy_com_call(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        use FrontCall::*;
+        let Some(obj) = self.d3d_dummies.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        match call {
+            DummyComQuery => {
+                if a[1] == 0 || a[2] == 0 {
+                    return Ok(0x8000_4003);
+                }
+                write_u64(m, a[2], a[0])?;
+                obj.refs = obj.refs.saturating_add(1);
+                Ok(0)
+            }
+            DummyComAddRef => {
+                obj.refs = obj.refs.saturating_add(1);
+                Ok(u64::from(obj.refs))
+            }
+            DummyComRelease => {
+                obj.refs = obj.refs.saturating_sub(1);
+                let refs = obj.refs;
+                if refs == 0 {
+                    let removed = self.d3d_dummies.remove(&a[0]).unwrap();
+                    self.release_device(removed.device);
+                }
+                Ok(u64::from(refs))
+            }
+            DummyComDevice => {
+                if a[1] == 0 {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                let dev = obj.device;
+                if let Some(d) = self.d3d_devices.get_mut(&dev) {
+                    d.refs = d.refs.saturating_add(1);
+                }
+                write_u64(m, a[1], dev)?;
+                Ok(0)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn dev_draw_primitive(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        // DrawPrimitive(this, PrimitiveType, StartVertex, PrimitiveCount)
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let (vb_handle, stream_off, stride) = d.streams[0];
+        let Some(vb) = self.d3d_buffers.get(&vb_handle) else {
+            return Ok(0);
+        };
+        let prim_type = a[1] as u32;
+        let start = a[2] as u32;
+        let prim_count = a[3] as u32;
+        let vcount = primitive_vertex_count(prim_type, prim_count);
+        if vcount == 0 || stride == 0 {
+            return Ok(0);
+        }
+        let base = vb.addr + u64::from(stream_off) + u64::from(start) * u64::from(stride);
+        self.rasterize_primitives(m, a[0], prim_type, prim_count, base, stride, None)
+    }
+
+    fn dev_draw_indexed_primitive(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        // DrawIndexedPrimitive(this, Type, BaseVertexIndex, MinIndex, NumVertices, StartIndex, PrimitiveCount)
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let (vb_handle, stream_off, stride) = d.streams[0];
+        let Some(vb) = self.d3d_buffers.get(&vb_handle) else {
+            return Ok(0);
+        };
+        let Some(ib) = self.d3d_buffers.get(&d.indices) else {
+            return Ok(0);
+        };
+        let prim_type = a[1] as u32;
+        let base_vertex = a[2] as i32;
+        let start_index = a[5] as u32;
+        let prim_count = a[6] as u32;
+        let is_u32 = ib.format == 102; // D3DFMT_INDEX32
+        let idx_size = if is_u32 { 4u64 } else { 2u64 };
+        let ib_base = ib.addr + u64::from(start_index) * idx_size;
+        let vb_base = vb.addr + u64::from(stream_off);
+        self.rasterize_primitives(
+            m,
+            a[0],
+            prim_type,
+            prim_count,
+            vb_base,
+            stride,
+            Some((ib_base, is_u32, base_vertex)),
+        )
+    }
+
+    fn dev_draw_primitive_up(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        // DrawPrimitiveUP(this, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride)
+        let prim_type = a[1] as u32;
+        let prim_count = a[2] as u32;
+        let vptr = a[3];
+        let stride = a[4] as u32;
+        if vptr == 0 || stride == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        self.rasterize_primitives(m, a[0], prim_type, prim_count, vptr, stride, None)
+    }
+
+    fn dev_draw_indexed_primitive_up(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        // DrawIndexedPrimitiveUP(this, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount,
+        //                        pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride)
+        let prim_type = a[1] as u32;
+        let prim_count = a[4] as u32;
+        let iptr = a[5];
+        let is_u32 = (a[6] as u32) == 102;
+        let vptr = a[7];
+        if vptr == 0 || iptr == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let Some(d) = self.d3d_devices.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let stride = fvf_stride(d.fvf).max(16);
+        self.rasterize_primitives(
+            m,
+            a[0],
+            prim_type,
+            prim_count,
+            vptr,
+            stride,
+            Some((iptr, is_u32, 0)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_primitives(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        dev_handle: u64,
+        prim_type: u32,
+        prim_count: u32,
+        vbase: u64,
+        stride: u32,
+        indexed: Option<(u64, bool, i32)>,
+    ) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get(&dev_handle) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let Some(rt_id) = d.current_rt.or(d.backbuffer) else {
+            return Ok(D3DERR_DEVICELOST);
+        };
+        let vcount = primitive_vertex_count(prim_type, prim_count);
+        if vcount == 0 || stride == 0 {
+            return Ok(0);
+        }
+        let fvf = if d.fvf != 0 { d.fvf } else { 0x144 }; // default XYZRHW|DIFFUSE|TEX1
+        let vp = d.viewport;
+        let clip = if d.scissor_enabled {
+            intersect_rect(vp, d.scissor)
+        } else {
+            vp
+        };
+        if clip.w == 0 || clip.h == 0 {
+            return Ok(0);
+        }
+        let alpha_blend = d.render_states.get(&27).copied().unwrap_or(0) != 0;
+        let src_blend = d.render_states.get(&19).copied().unwrap_or(5); // D3DBLEND_SRCALPHA
+        let dst_blend = d.render_states.get(&20).copied().unwrap_or(6); // D3DBLEND_INVSRCALPHA
+        let tex_surface_id = d.textures[0]
+            .and_then(|h| self.d3d_textures.get(&h))
+            .map(|t| t.surface_id);
+        let world = d.transforms.get(&256).copied().unwrap_or(IDENTITY_4X4);
+        let view = d.transforms.get(&2).copied().unwrap_or(IDENTITY_4X4);
+        let proj = d.transforms.get(&3).copied().unwrap_or(IDENTITY_4X4);
+        let wvp = mat_mul(&mat_mul(&world, &view), &proj);
+
+        // Decode needed vertices.
+        let mut verts = Vec::with_capacity(vcount.min(4096) as usize);
+        let limit = vcount.min(4096);
+        for i in 0..limit {
+            let vidx = if let Some((ibase, is_u32, base_v)) = indexed {
+                let raw_i = if is_u32 {
+                    let mut b = [0u8; 4];
+                    if m.read(ibase + u64::from(i) * 4, &mut b).is_err() {
+                        return Ok(0);
+                    }
+                    u32::from_le_bytes(b) as i32
+                } else {
+                    let mut b = [0u8; 2];
+                    if m.read(ibase + u64::from(i) * 2, &mut b).is_err() {
+                        return Ok(0);
+                    }
+                    u16::from_le_bytes(b) as i32
+                };
+                (raw_i + base_v).max(0) as u32
+            } else {
+                i
+            };
+            let addr = vbase + u64::from(vidx) * u64::from(stride);
+            let Some(v) = decode_vertex(m, addr, fvf, &wvp, vp) else {
+                return Ok(0);
+            };
+            verts.push(v);
+        }
+
+        // Snapshot texture pixels if bound (for fast inner-loop sampling).
+        let tex_snap = tex_surface_id.and_then(|tid| {
+            let s = self.store.get(tid)?;
+            let row_bytes = (s.width as usize).checked_mul(4)?;
+            let mut buf = vec![0u8; row_bytes.checked_mul(s.height as usize)?];
+            for y in 0..s.height {
+                let dst = (y as usize) * row_bytes;
+                if m.read(s.row(0, y), &mut buf[dst..dst + row_bytes]).is_err() {
+                    return None;
+                }
+            }
+            Some((s.width, s.height, buf))
+        });
+
+        let Some(rt) = self.store.get(rt_id) else {
+            return Ok(0);
+        };
+        let (rt_w, rt_h) = (rt.width, rt.height);
+        let rt_rows: Vec<u64> = (0..rt_h).map(|y| rt.row(0, y)).collect();
+
+        // Build triangle list from primitive topology.
+        let mut tris: Vec<[RasterVertex; 3]> = Vec::new();
+        match prim_type {
+            4 => {
+                // D3DPT_TRIANGLELIST
+                for tri in verts.as_chunks::<3>().0 {
+                    tris.push([tri[0], tri[1], tri[2]]);
+                }
+            }
+            5 => {
+                // D3DPT_TRIANGLESTRIP
+                for i in 0..verts.len().saturating_sub(2) {
+                    if i % 2 == 0 {
+                        tris.push([verts[i], verts[i + 1], verts[i + 2]]);
+                    } else {
+                        tris.push([verts[i + 1], verts[i], verts[i + 2]]);
+                    }
+                }
+            }
+            6 => {
+                // D3DPT_TRIANGLEFAN
+                for i in 1..verts.len().saturating_sub(1) {
+                    tris.push([verts[0], verts[i], verts[i + 1]]);
+                }
+            }
+            _ => {}
+        }
+
+        let x_min_clip = clip.x.min(rt_w) as i32;
+        let y_min_clip = clip.y.min(rt_h) as i32;
+        let x_max_clip = (clip.x + clip.w).min(rt_w) as i32;
+        let y_max_clip = (clip.y + clip.h).min(rt_h) as i32;
+
+        for [v0, v1, v2] in tris {
+            let min_x = (v0.x.min(v1.x).min(v2.x).floor() as i32).max(x_min_clip);
+            let max_x = (v0.x.max(v1.x).max(v2.x).ceil() as i32).min(x_max_clip - 1);
+            let min_y = (v0.y.min(v1.y).min(v2.y).floor() as i32).max(y_min_clip);
+            let max_y = (v0.y.max(v1.y).max(v2.y).ceil() as i32).min(y_max_clip - 1);
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
+            let area = edge(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
+            if area.abs() < 1e-6 {
+                continue;
+            }
+            let inv_area = 1.0 / area;
+            let row_w = (max_x - min_x + 1) as usize;
+            let mut row_buf = vec![0u8; row_w * 4];
+            for py in min_y..=max_y {
+                let row_addr = rt_rows[py as usize] + (min_x as u64) * 4;
+                if m.read(row_addr, &mut row_buf).is_err() {
+                    continue;
+                }
+                let fy = py as f32 + 0.5;
+                let mut touched = false;
+                for px in min_x..=max_x {
+                    let fx = px as f32 + 0.5;
+                    let w0 = edge(v1.x, v1.y, v2.x, v2.y, fx, fy) * inv_area;
+                    let w1 = edge(v2.x, v2.y, v0.x, v0.y, fx, fy) * inv_area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                        continue;
+                    }
+                    let mut src = [
+                        (v0.color[0] as f32 * w0
+                            + v1.color[0] as f32 * w1
+                            + v2.color[0] as f32 * w2)
+                            .clamp(0.0, 255.0) as u8,
+                        (v0.color[1] as f32 * w0
+                            + v1.color[1] as f32 * w1
+                            + v2.color[1] as f32 * w2)
+                            .clamp(0.0, 255.0) as u8,
+                        (v0.color[2] as f32 * w0
+                            + v1.color[2] as f32 * w1
+                            + v2.color[2] as f32 * w2)
+                            .clamp(0.0, 255.0) as u8,
+                        (v0.color[3] as f32 * w0
+                            + v1.color[3] as f32 * w1
+                            + v2.color[3] as f32 * w2)
+                            .clamp(0.0, 255.0) as u8,
+                    ];
+                    if let Some((tw, th, ref tbuf)) = tex_snap {
+                        let u = (v0.u * w0 + v1.u * w1 + v2.u * w2).clamp(0.0, 1.0);
+                        let v = (v0.v * w0 + v1.v * w1 + v2.v * w2).clamp(0.0, 1.0);
+                        let tx = ((u * (tw as f32 - 1.0)).round() as u32).min(tw - 1);
+                        let ty = ((v * (th as f32 - 1.0)).round() as u32).min(th - 1);
+                        let off = ((ty * tw + tx) * 4) as usize;
+                        for c in 0..4 {
+                            src[c] = ((u16::from(src[c]) * u16::from(tbuf[off + c])) / 255) as u8;
+                        }
+                    }
+                    let idx = ((px - min_x) as usize) * 4;
+                    if alpha_blend {
+                        let dst = [
+                            row_buf[idx],
+                            row_buf[idx + 1],
+                            row_buf[idx + 2],
+                            row_buf[idx + 3],
+                        ];
+                        let blended = blend_pixel(src, dst, src_blend, dst_blend);
+                        row_buf[idx..idx + 4].copy_from_slice(&blended);
+                    } else {
+                        row_buf[idx..idx + 4].copy_from_slice(&src);
+                    }
+                    touched = true;
+                }
+                if touched {
+                    let _ = m.write(row_addr, &row_buf);
+                }
+            }
+        }
+        Ok(0)
+    }
+}
+
+const IDENTITY_4X4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+fn mat_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r * 4 + c] = a[r * 4] * b[c]
+                + a[r * 4 + 1] * b[4 + c]
+                + a[r * 4 + 2] * b[8 + c]
+                + a[r * 4 + 3] * b[12 + c];
+        }
+    }
+    out
+}
+
+fn edge(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.x.saturating_add(a.w).min(b.x.saturating_add(b.w));
+    let y1 = a.y.saturating_add(a.h).min(b.y.saturating_add(b.h));
+    Rect {
+        x: x0,
+        y: y0,
+        w: x1.saturating_sub(x0),
+        h: y1.saturating_sub(y0),
+    }
+}
+
+fn primitive_vertex_count(prim_type: u32, count: u32) -> u32 {
+    match prim_type {
+        1 => count,                       // POINTLIST
+        2 => count.saturating_mul(2),     // LINELIST
+        3 => count.saturating_add(1),     // LINESTRIP
+        4 => count.saturating_mul(3),     // TRIANGLELIST
+        5 | 6 => count.saturating_add(2), // TRIANGLESTRIP / TRIANGLEFAN
+        _ => 0,
+    }
+}
+
+fn fvf_stride(fvf: u32) -> u32 {
+    let mut s = match fvf & 0x0e {
+        0x04 => 16, // XYZRHW
+        0x02 => 12, // XYZ
+        _ => 16,
+    };
+    if fvf & 0x10 != 0 {
+        s += 12; // NORMAL
+    }
+    if fvf & 0x40 != 0 {
+        s += 4; // DIFFUSE
+    }
+    if fvf & 0x80 != 0 {
+        s += 4; // SPECULAR
+    }
+    let tex_count = (fvf >> 8) & 0x0f;
+    s + tex_count * 8
+}
+
+fn decode_vertex(
+    m: &GuestAddressSpace,
+    base: u64,
+    fvf: u32,
+    wvp: &[f32; 16],
+    vp: Rect,
+) -> Option<RasterVertex> {
+    let read_f32 = |off: u64| -> Option<f32> {
+        let mut b = [0u8; 4];
+        m.read(base + off, &mut b).ok()?;
+        Some(f32::from_le_bytes(b))
+    };
+    let (x, y, mut off) = if fvf & 0x0e == 0x02 {
+        // D3DFVF_XYZ: transform via WVP + viewport
+        let px = read_f32(0)?;
+        let py = read_f32(4)?;
+        let pz = read_f32(8)?;
+        let cx = px * wvp[0] + py * wvp[4] + pz * wvp[8] + wvp[12];
+        let cy = px * wvp[1] + py * wvp[5] + pz * wvp[9] + wvp[13];
+        let cw = (px * wvp[3] + py * wvp[7] + pz * wvp[11] + wvp[15]).max(1e-6);
+        let nx = cx / cw;
+        let ny = cy / cw;
+        (
+            vp.x as f32 + (nx * 0.5 + 0.5) * vp.w as f32,
+            vp.y as f32 + (0.5 - ny * 0.5) * vp.h as f32,
+            12u64,
+        )
+    } else {
+        // D3DFVF_XYZRHW
+        let px = read_f32(0)?;
+        let py = read_f32(4)?;
+        (px, py, 16u64)
+    };
+    if fvf & 0x10 != 0 {
+        off += 12; // NORMAL
+    }
+    let color = if fvf & 0x40 != 0 {
+        let mut b = [0u8; 4];
+        m.read(base + off, &mut b).ok()?;
+        off += 4;
+        b
+    } else {
+        [255, 255, 255, 255]
+    };
+    if fvf & 0x80 != 0 {
+        off += 4; // SPECULAR
+    }
+    let (u, v) = if ((fvf >> 8) & 0x0f) > 0 {
+        (read_f32(off)?, read_f32(off + 4)?)
+    } else {
+        (0.0, 0.0)
+    };
+    Some(RasterVertex { x, y, u, v, color })
+}
+
+fn blend_pixel(src: [u8; 4], dst: [u8; 4], src_mode: u32, dst_mode: u32) -> [u8; 4] {
+    let factor = |mode: u32, c: usize| -> u16 {
+        match mode {
+            1 => 0,                        // ZERO
+            2 => 255,                      // ONE
+            3 => u16::from(src[c]),        // SRCCOLOR
+            4 => 255 - u16::from(src[c]),  // INVSRCCOLOR
+            5 => u16::from(src[3]),        // SRCALPHA
+            6 => 255 - u16::from(src[3]),  // INVSRCALPHA
+            7 => u16::from(dst[3]),        // DESTALPHA
+            8 => 255 - u16::from(dst[3]),  // INVDESTALPHA
+            9 => u16::from(dst[c]),        // DESTCOLOR
+            10 => 255 - u16::from(dst[c]), // INVDESTCOLOR
+            _ => 255,
+        }
+    };
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        let s = (u16::from(src[c]) * factor(src_mode, c)) / 255;
+        let d = (u16::from(dst[c]) * factor(dst_mode, c)) / 255;
+        out[c] = (s + d).min(255) as u8;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win64::wine_fronts::tests::{args, fronts};
+    use crate::win64::wine_fronts::{D3D_VTBL, DEV_VTBL};
+    use adv_cpu::amd64::{PAGE_SIZE, Permissions};
+
+    #[test]
+    fn textured_quad_draw_primitive_up_rasterizes_into_backbuffer() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE_SIZE as u64,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let pp = 0x2000u64;
+        let out = 0x2200u64;
+        let locked = 0x2300u64;
+        let verts = 0x2400u64;
+        // Backbuffer 4x4, D3DFMT_X8R8G8B8 (22)
+        m.write(pp, &4u32.to_le_bytes()).unwrap();
+        m.write(pp + 4, &4u32.to_le_bytes()).unwrap();
+        m.write(pp + 8, &22u32.to_le_bytes()).unwrap();
+        m.write(pp + 24, &1u32.to_le_bytes()).unwrap();
+        m.write(pp + 40, &1u32.to_le_bytes()).unwrap();
+        let factory = f
+            .dispatch(FrontCall::D3dCreate9, &mut m, &args(&[32]))
+            .unwrap();
+        assert_eq!(
+            f.dispatch(D3D_VTBL[16], &mut m, &args(&[factory, 0, 1, 0, 0, pp, out]))
+                .unwrap(),
+            0
+        );
+        let dev = read_u64(&m, out).unwrap();
+        // CreateTexture(this, 2, 2, 1, 0, A8R8G8B8=21, POOL_MANAGED=1, out, 0)
+        assert_eq!(
+            f.dispatch(DEV_VTBL[23], &mut m, &args(&[dev, 2, 2, 1, 0, 21, 1, out]))
+                .unwrap(),
+            0
+        );
+        let tex = read_u64(&m, out).unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::TexLockRect,
+                &mut m,
+                &args(&[tex, 0, locked, 0, 0])
+            )
+            .unwrap(),
+            0
+        );
+        let bits = read_u64(&m, locked + 8).unwrap();
+        // Fill 2x2 texture with solid BGRA (0x11, 0x22, 0x33, 0xff)
+        let pixel = [0x11u8, 0x22, 0x33, 0xff];
+        for i in 0..4u64 {
+            m.write(bits + i * 4, &pixel).unwrap();
+        }
+        assert_eq!(
+            f.dispatch(FrontCall::TexUnlockRect, &mut m, &args(&[tex, 0]))
+                .unwrap(),
+            0
+        );
+        // SetTexture(0, tex) & SetFVF(XYZRHW | DIFFUSE | TEX1 = 0x144)
+        assert_eq!(
+            f.dispatch(FrontCall::DevSetTexture, &mut m, &args(&[dev, 0, tex]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::DevSetFvf, &mut m, &args(&[dev, 0x144]))
+                .unwrap(),
+            0
+        );
+        // Triangle strip covering (0,0)-(4,4), stride = 28 bytes
+        let write_vert = |m: &mut GuestAddressSpace, idx: u64, x: f32, y: f32, u: f32, v: f32| {
+            let base = verts + idx * 28;
+            m.write(base, &x.to_le_bytes()).unwrap();
+            m.write(base + 4, &y.to_le_bytes()).unwrap();
+            m.write(base + 8, &0.0f32.to_le_bytes()).unwrap();
+            m.write(base + 12, &1.0f32.to_le_bytes()).unwrap();
+            m.write(base + 16, &0xffff_ffffu32.to_le_bytes()).unwrap();
+            m.write(base + 20, &u.to_le_bytes()).unwrap();
+            m.write(base + 24, &v.to_le_bytes()).unwrap();
+        };
+        write_vert(&mut m, 0, 0.0, 0.0, 0.0, 0.0);
+        write_vert(&mut m, 1, 4.0, 0.0, 1.0, 0.0);
+        write_vert(&mut m, 2, 0.0, 4.0, 0.0, 1.0);
+        write_vert(&mut m, 3, 4.0, 4.0, 1.0, 1.0);
+        // DrawPrimitiveUP(TRIANGLESTRIP=5, prim_count=2, verts, 28)
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DevDrawPrimitiveUp,
+                &mut m,
+                &args(&[dev, 5, 2, verts, 28])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[17], &mut m, &args(&[dev, 0, 0, 0, 0]))
+                .unwrap(),
+            0
+        );
+        let (w, h, px) = f.read_primary_bgra(&m).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(&px[0..4], &pixel);
+    }
+}

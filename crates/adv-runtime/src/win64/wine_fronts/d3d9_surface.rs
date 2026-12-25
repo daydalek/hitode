@@ -7,6 +7,7 @@ pub(super) struct Resource {
     id: u32,
     format: u32,
     implicit: bool,
+    render_target: bool,
     dc: Option<u64>,
     pool: u32,
     refs: u32,
@@ -246,8 +247,36 @@ impl Fronts {
         Ok(0)
     }
 
-    // The device owns a single implicit color buffer. Queried
-    // interfaces borrow the existing surface_object lifetime, not a new store.
+    pub(super) fn create_d3d_surface_wrapper(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        device: u64,
+        id: u32,
+        format: u32,
+        implicit: bool,
+        pool: u32,
+    ) -> Result<u64, String> {
+        let obj = self.create_object(m, 0xd35f, VTABLE)?;
+        self.d3d_surfaces.insert(
+            obj,
+            Resource {
+                device,
+                id,
+                format,
+                implicit,
+                render_target: true,
+                dc: None,
+                pool,
+                refs: 1,
+            },
+        );
+        if let Some(d) = self.d3d_devices.get_mut(&device) {
+            d.refs = d.refs.saturating_add(1);
+        }
+        Ok(obj)
+    }
+
+    // The device owns a single implicit color buffer, plus any explicit render targets.
     fn target_call(
         &mut self,
         call: FrontCall,
@@ -266,26 +295,37 @@ impl Fronts {
         {
             return Ok(D3DERR_INVALIDCALL);
         }
-        let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+        if !self.d3d_devices.contains_key(&a[0]) {
             return Ok(D3DERR_INVALIDCALL);
-        };
+        }
         match call {
-            // Neither a separate render target nor a depth surface can be created.
             DevCreateUnsupportedTarget => Ok(D3DERR_NOTAVAILABLE),
             DevGetDepthStencil => Ok(0x8876_0866), // D3DERR_NOTFOUND, no depth bound
             DevSetDepthStencil => Ok(if a[1] == 0 { 0 } else { D3DERR_INVALIDCALL }),
             DevGetRenderTarget if a[1] as u32 == 0 => {
                 self.surface_object(DevGetBackBuffer, m, &[a[0], 0, 0, 0, a[2], 0, 0, 0])
             }
-            DevSetRenderTarget if a[1] as u32 == 0 && d.backbuffer_object == Some(a[2]) => {
-                let Some(id) = d.backbuffer else {
-                    return Ok(D3DERR_DEVICELOST);
+            DevSetRenderTarget if a[1] as u32 == 0 => {
+                let target_id = if self.d3d_devices[&a[0]].backbuffer_object == Some(a[2]) {
+                    let Some(id) = self.d3d_devices[&a[0]].backbuffer else {
+                        return Ok(D3DERR_DEVICELOST);
+                    };
+                    self.d3d_devices.get_mut(&a[0]).unwrap().current_rt = None;
+                    id
+                } else if let Some(surf) = self.d3d_surfaces.get(&a[2]) {
+                    if surf.device != a[0] || !surf.render_target {
+                        return Ok(D3DERR_INVALIDCALL);
+                    }
+                    let id = surf.id;
+                    self.d3d_devices.get_mut(&a[0]).unwrap().current_rt = Some(id);
+                    id
+                } else {
+                    return Ok(D3DERR_INVALIDCALL);
                 };
-                // Match Win32 target_changed even when the same target is rebound:
-                // reset the viewport rectangle and depth range. The device already
-                // owns the implicit pixel storage, so no external reference is held.
-                d.viewport = self.store[id].rect();
-                d.scissor = d.viewport; // target_changed resets the rectangle but not its enable bit
+                let rect = self.store[target_id].rect();
+                let d = self.d3d_devices.get_mut(&a[0]).unwrap();
+                d.viewport = rect;
+                d.scissor = rect;
                 d.depth_range = [0f32.to_bits(), 1f32.to_bits()];
                 Ok(0)
             }
@@ -363,6 +403,7 @@ impl Fronts {
                 id,
                 format,
                 implicit,
+                render_target: implicit,
                 dc: None,
                 pool: if implicit { 0 } else { a[4] as u32 },
                 refs: 1,
@@ -935,7 +976,7 @@ mod target_tests {
             f.dispatch(DEV_VTBL[slot], m, &args(values)).unwrap()
         };
         for (slot, entry) in [
-            (28, FrontCall::DevCreateUnsupportedTarget),
+            (28, FrontCall::DevCreateRenderTarget),
             (29, FrontCall::DevCreateUnsupportedTarget),
             (37, FrontCall::DevSetRenderTarget),
             (38, FrontCall::DevGetRenderTarget),
@@ -947,14 +988,12 @@ mod target_tests {
                 f.thunks[&entry]
             );
         }
-        for slot in [28, 29] {
-            m.write(out, &u64::MAX.to_le_bytes()).unwrap();
-            assert_eq!(
-                call(&mut f, &mut m, slot, &[dev, 4, 3, 22, 0, 0, 0, out]),
-                D3DERR_NOTAVAILABLE
-            );
-            assert_eq!(read_u64(&m, out).unwrap(), 0);
-        }
+        m.write(out, &u64::MAX.to_le_bytes()).unwrap();
+        assert_eq!(
+            call(&mut f, &mut m, 29, &[dev, 4, 3, 22, 0, 0, 0, out]),
+            D3DERR_NOTAVAILABLE
+        );
+        assert_eq!(read_u64(&m, out).unwrap(), 0);
         assert_eq!(
             call(&mut f, &mut m, 38, &[dev, 0xaaaa_0000_0000_0000, out]),
             0

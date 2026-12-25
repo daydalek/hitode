@@ -3,6 +3,7 @@
 //! These fronts decode the Microsoft x64 ABI and draw, mix and decode through
 //! the shared `adv-device` store. They do not add a second device stack.
 
+mod d3d9_pipeline;
 mod d3d9_surface;
 mod d3d9_swapchain;
 mod dsound_buffer;
@@ -166,6 +167,59 @@ pub enum FrontCall {
     DevReset,
     DevSetViewport,
     DevGetViewport,
+    DevCreateTexture,
+    DevCreateVertexBuffer,
+    DevCreateIndexBuffer,
+    DevCreateRenderTarget,
+    DevSetTransform,
+    DevGetTransform,
+    DevSetTexture,
+    DevGetTexture,
+    DevSetTextureStageState,
+    DevGetTextureStageState,
+    DevSetSamplerState,
+    DevGetSamplerState,
+    DevSetFvf,
+    DevGetFvf,
+    DevSetStreamSource,
+    DevGetStreamSource,
+    DevSetIndices,
+    DevGetIndices,
+    DevCreateVertexDeclaration,
+    DevSetVertexDeclaration,
+    DevGetVertexDeclaration,
+    DevCreateVertexShader,
+    DevSetVertexShader,
+    DevGetVertexShader,
+    DevCreatePixelShader,
+    DevSetPixelShader,
+    DevGetPixelShader,
+    DevDrawPrimitive,
+    DevDrawIndexedPrimitive,
+    DevDrawPrimitiveUp,
+    DevDrawIndexedPrimitiveUp,
+    TexQuery,
+    TexAddRef,
+    TexRelease,
+    TexGetDevice,
+    TexGetType,
+    TexGetLevelCount,
+    TexGetLevelDesc,
+    TexGetSurfaceLevel,
+    TexLockRect,
+    TexUnlockRect,
+    BufQuery,
+    BufAddRef,
+    BufRelease,
+    BufGetDevice,
+    BufGetType,
+    BufLock,
+    BufUnlock,
+    BufGetDesc,
+    DummyComQuery,
+    DummyComAddRef,
+    DummyComRelease,
+    DummyComDevice,
     NotImplemented,
     DevPresent,
     DsCreate,
@@ -322,6 +376,59 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DevReset,
     FrontCall::DevSetViewport,
     FrontCall::DevGetViewport,
+    FrontCall::DevCreateTexture,
+    FrontCall::DevCreateVertexBuffer,
+    FrontCall::DevCreateIndexBuffer,
+    FrontCall::DevCreateRenderTarget,
+    FrontCall::DevSetTransform,
+    FrontCall::DevGetTransform,
+    FrontCall::DevSetTexture,
+    FrontCall::DevGetTexture,
+    FrontCall::DevSetTextureStageState,
+    FrontCall::DevGetTextureStageState,
+    FrontCall::DevSetSamplerState,
+    FrontCall::DevGetSamplerState,
+    FrontCall::DevSetFvf,
+    FrontCall::DevGetFvf,
+    FrontCall::DevSetStreamSource,
+    FrontCall::DevGetStreamSource,
+    FrontCall::DevSetIndices,
+    FrontCall::DevGetIndices,
+    FrontCall::DevCreateVertexDeclaration,
+    FrontCall::DevSetVertexDeclaration,
+    FrontCall::DevGetVertexDeclaration,
+    FrontCall::DevCreateVertexShader,
+    FrontCall::DevSetVertexShader,
+    FrontCall::DevGetVertexShader,
+    FrontCall::DevCreatePixelShader,
+    FrontCall::DevSetPixelShader,
+    FrontCall::DevGetPixelShader,
+    FrontCall::DevDrawPrimitive,
+    FrontCall::DevDrawIndexedPrimitive,
+    FrontCall::DevDrawPrimitiveUp,
+    FrontCall::DevDrawIndexedPrimitiveUp,
+    FrontCall::TexQuery,
+    FrontCall::TexAddRef,
+    FrontCall::TexRelease,
+    FrontCall::TexGetDevice,
+    FrontCall::TexGetType,
+    FrontCall::TexGetLevelCount,
+    FrontCall::TexGetLevelDesc,
+    FrontCall::TexGetSurfaceLevel,
+    FrontCall::TexLockRect,
+    FrontCall::TexUnlockRect,
+    FrontCall::BufQuery,
+    FrontCall::BufAddRef,
+    FrontCall::BufRelease,
+    FrontCall::BufGetDevice,
+    FrontCall::BufGetType,
+    FrontCall::BufLock,
+    FrontCall::BufUnlock,
+    FrontCall::BufGetDesc,
+    FrontCall::DummyComQuery,
+    FrontCall::DummyComAddRef,
+    FrontCall::DummyComRelease,
+    FrontCall::DummyComDevice,
     FrontCall::NotImplemented,
     FrontCall::DevPresent,
     FrontCall::DsCreate,
@@ -377,6 +484,10 @@ pub struct Fronts {
     d3d_devices: HashMap<u64, D3dDevice>,
     d3d_surfaces: HashMap<u64, d3d9_surface::Resource>,
     d3d_chains: HashMap<u64, d3d9_swapchain::Chain>,
+    d3d_textures: HashMap<u64, d3d9_pipeline::Texture>,
+    d3d_buffers: HashMap<u64, d3d9_pipeline::Buffer>,
+    d3d_dummies: HashMap<u64, d3d9_pipeline::DummyObject>,
+    d3d_buf_cursor: u64,
     desktop: u64,
     dibs: HashMap<u64, u32>,
     pattern_brushes: HashMap<u64, u32>,
@@ -484,10 +595,22 @@ struct D3dDevice {
     swap_chain: Option<u64>,
     present_parameters: Option<[u8; 64]>,
     backbuffer: Option<u32>,
+    current_rt: Option<u32>,
     viewport: Rect,
     depth_range: [u32; 2],
     hwnd: u64,
     refs: u32,
+    render_states: HashMap<u32, u32>,
+    textures: [Option<u64>; 8],
+    stage_states: HashMap<(u32, u32), u32>,
+    sampler_states: HashMap<(u32, u32), u32>,
+    transforms: HashMap<u32, [f32; 16]>,
+    fvf: u32,
+    vertex_decl: u64,
+    streams: [(u64, u32, u32); 4],
+    indices: u64,
+    vertex_shader: u64,
+    pixel_shader: u64,
 }
 
 impl Fronts {
@@ -529,6 +652,10 @@ impl Fronts {
             d3d_devices: HashMap::new(),
             d3d_surfaces: HashMap::new(),
             d3d_chains: HashMap::new(),
+            d3d_textures: HashMap::new(),
+            d3d_buffers: HashMap::new(),
+            d3d_dummies: HashMap::new(),
+            d3d_buf_cursor: 0x0000_7e00_0000_0000,
             desktop: 0,
             dibs: HashMap::new(),
             pattern_brushes: HashMap::new(),
@@ -586,13 +713,17 @@ impl Fronts {
     }
 
     pub fn read_primary_bgra(&self, memory: &GuestAddressSpace) -> Option<(u32, u32, Vec<u8>)> {
-        let surface_id = self.store.primary_id().or_else(|| {
-            self.windows
-                .values()
-                .find(|w| w.visible)
-                .or_else(|| self.windows.values().next())
-                .map(|w| w.surface)
-        })?;
+        let surface_id = self
+            .store
+            .primary_id()
+            .or_else(|| {
+                self.windows
+                    .values()
+                    .find(|w| w.visible)
+                    .or_else(|| self.windows.values().next())
+                    .map(|w| w.surface)
+            })
+            .or_else(|| self.d3d_devices.values().find_map(|d| d.backbuffer))?;
         let surface = self.store.get(surface_id)?;
         let (width, height) = (surface.width, surface.height);
         if width == 0 || height == 0 {
@@ -1106,6 +1237,59 @@ impl Fronts {
             FrontCall::DevSetViewport | FrontCall::DevGetViewport => {
                 self.dev_viewport(memory, args, call)
             }
+            FrontCall::DevCreateTexture
+            | FrontCall::DevCreateVertexBuffer
+            | FrontCall::DevCreateIndexBuffer
+            | FrontCall::DevCreateRenderTarget
+            | FrontCall::DevSetTransform
+            | FrontCall::DevGetTransform
+            | FrontCall::DevSetTexture
+            | FrontCall::DevGetTexture
+            | FrontCall::DevSetTextureStageState
+            | FrontCall::DevGetTextureStageState
+            | FrontCall::DevSetSamplerState
+            | FrontCall::DevGetSamplerState
+            | FrontCall::DevSetFvf
+            | FrontCall::DevGetFvf
+            | FrontCall::DevSetStreamSource
+            | FrontCall::DevGetStreamSource
+            | FrontCall::DevSetIndices
+            | FrontCall::DevGetIndices
+            | FrontCall::DevCreateVertexDeclaration
+            | FrontCall::DevSetVertexDeclaration
+            | FrontCall::DevGetVertexDeclaration
+            | FrontCall::DevCreateVertexShader
+            | FrontCall::DevSetVertexShader
+            | FrontCall::DevGetVertexShader
+            | FrontCall::DevCreatePixelShader
+            | FrontCall::DevSetPixelShader
+            | FrontCall::DevGetPixelShader
+            | FrontCall::DevDrawPrimitive
+            | FrontCall::DevDrawIndexedPrimitive
+            | FrontCall::DevDrawPrimitiveUp
+            | FrontCall::DevDrawIndexedPrimitiveUp
+            | FrontCall::TexQuery
+            | FrontCall::TexAddRef
+            | FrontCall::TexRelease
+            | FrontCall::TexGetDevice
+            | FrontCall::TexGetType
+            | FrontCall::TexGetLevelCount
+            | FrontCall::TexGetLevelDesc
+            | FrontCall::TexGetSurfaceLevel
+            | FrontCall::TexLockRect
+            | FrontCall::TexUnlockRect
+            | FrontCall::BufQuery
+            | FrontCall::BufAddRef
+            | FrontCall::BufRelease
+            | FrontCall::BufGetDevice
+            | FrontCall::BufGetType
+            | FrontCall::BufLock
+            | FrontCall::BufUnlock
+            | FrontCall::BufGetDesc
+            | FrontCall::DummyComQuery
+            | FrontCall::DummyComAddRef
+            | FrontCall::DummyComRelease
+            | FrontCall::DummyComDevice => self.d3d_pipeline_call(call, memory, args),
             FrontCall::NotImplemented => Ok(0x8000_4001),
             FrontCall::DevPresent => self.dev_present(memory, args),
             FrontCall::DsCreateBuffer => self.create_sound_buffer(memory, args),
@@ -2204,19 +2388,22 @@ impl Fronts {
         let supported = match call {
             D3dCheckDeviceType => {
                 word(3) == D3DFMT_X8R8G8B8
-                    && word(5) != 0
-                    && (word(4) == D3DFMT_UNKNOWN || d3d_color_format(word(4)))
+                    && ((word(5) != 0 && (word(4) == D3DFMT_UNKNOWN || d3d_color_format(word(4))))
+                        || (word(5) == 0 && word(4) == D3DFMT_X8R8G8B8))
             }
             D3dCheckDeviceFormat => {
                 if word(6) == D3DFMT_UNKNOWN {
                     return D3DERR_INVALIDCALL;
                 }
-                // D3DRTYPE_SURFACE (1), plain usage only. Neither a texture nor a
-                // usage-specific render-target or depth surface can be created.
+                let usage = word(4);
+                let rtype = word(5);
+                let fmt = word(6);
+                let usage_ok = usage & !(1 | 0x200) == 0; // plain, RENDERTARGET, DYNAMIC
                 word(3) == D3DFMT_X8R8G8B8
-                    && word(4) == 0
-                    && word(5) == 1
-                    && d3d_offscreen_format(word(6)).is_some()
+                    && usage_ok
+                    && matches!(rtype, 1 | 3)
+                    && (d3d_offscreen_format(fmt).is_some()
+                        || matches!(fmt, 21 | 22 | 23 | 25 | 28))
             }
             D3dCheckDeviceMultiSampleType => {
                 if word(5) > 16 {
@@ -2241,12 +2428,45 @@ impl Fronts {
         use std::mem::{offset_of, size_of};
         let mut caps = [0u8; size_of::<D3DCAPS9>()];
         let fields = [
-            (offset_of!(D3DCAPS9, DeviceType), 1u32), // D3DDEVTYPE_HAL
+            (offset_of!(D3DCAPS9, DeviceType), 1u32),   // D3DDEVTYPE_HAL
+            (offset_of!(D3DCAPS9, Caps2), 0x2000_0000), // D3DCAPS2_DYNAMICTEXTURES
+            (offset_of!(D3DCAPS9, PresentationIntervals), 0x8000_0001),
+            (
+                offset_of!(D3DCAPS9, DevCaps),
+                0x0001_0000 | 0x0000_0040 | 0x0000_0800,
+            ), // HWTRANSFORMANDLIGHT | DRAWPRIMTLVERTEX | TEXTURENONLOCALVIDMEM
+            (
+                offset_of!(D3DCAPS9, PrimitiveMiscCaps),
+                0x0000_0010 | 0x0000_0020 | 0x0000_0040,
+            ),
+            (offset_of!(D3DCAPS9, RasterCaps), 0x0100_0000), // SCISSORTEST
+            (offset_of!(D3DCAPS9, SrcBlendCaps), 0x0000_1fff),
+            (offset_of!(D3DCAPS9, DestBlendCaps), 0x0000_1fff),
+            (offset_of!(D3DCAPS9, AlphaCmpCaps), 0x0000_00ff),
+            (
+                offset_of!(D3DCAPS9, TextureCaps),
+                0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0040,
+            ), // PERSPECTIVE | POW2 | ALPHA | NONPOW2CONDITIONAL
+            (offset_of!(D3DCAPS9, TextureFilterCaps), 0x0303_0300),
+            (offset_of!(D3DCAPS9, TextureAddressCaps), 0x0000_003f),
+            (offset_of!(D3DCAPS9, MaxTextureWidth), 4096),
+            (offset_of!(D3DCAPS9, MaxTextureHeight), 4096),
+            (offset_of!(D3DCAPS9, MaxTextureRepeat), 4096),
+            (offset_of!(D3DCAPS9, MaxTextureAspectRatio), 4096),
+            (offset_of!(D3DCAPS9, MaxAnisotropy), 1),
+            (offset_of!(D3DCAPS9, MaxTextureBlendStages), 8),
+            (offset_of!(D3DCAPS9, MaxSimultaneousTextures), 8),
+            (offset_of!(D3DCAPS9, MaxActiveLights), 8),
+            (offset_of!(D3DCAPS9, MaxVertexBlendMatrices), 4),
+            (offset_of!(D3DCAPS9, MaxPrimitiveCount), 65535),
+            (offset_of!(D3DCAPS9, MaxVertexIndex), 65535),
+            (offset_of!(D3DCAPS9, MaxStreams), 4),
+            (offset_of!(D3DCAPS9, MaxStreamStride), 256),
+            (offset_of!(D3DCAPS9, VertexShaderVersion), 0xfffe_0200),
+            (offset_of!(D3DCAPS9, MaxVertexShaderConst), 256),
+            (offset_of!(D3DCAPS9, PixelShaderVersion), 0xffff_0200),
             (offset_of!(D3DCAPS9, NumberOfAdaptersInGroup), 1),
-            (offset_of!(D3DCAPS9, NumSimultaneousRTs), 1), // implicit color target only
-            // The virtual surface presents without refresh pacing.
-            (offset_of!(D3DCAPS9, PresentationIntervals), 0x8000_0000),
-            // MINFPOINT | MAGFPOINT: nearest-neighbor StretchRect.
+            (offset_of!(D3DCAPS9, NumSimultaneousRTs), 1),
             (offset_of!(D3DCAPS9, StretchRectFilterCaps), 0x0100_0100),
         ];
         for (offset, value) in fields {
@@ -2350,8 +2570,35 @@ impl Fronts {
         for (slot, call) in [
             (57, FrontCall::DevSetRenderState),
             (58, FrontCall::DevGetRenderState),
+            (64, FrontCall::DevGetTexture),
+            (65, FrontCall::DevSetTexture),
+            (66, FrontCall::DevGetTextureStageState),
+            (67, FrontCall::DevSetTextureStageState),
+            (68, FrontCall::DevGetSamplerState),
+            (69, FrontCall::DevSetSamplerState),
             (75, FrontCall::DevSetScissor),
             (76, FrontCall::DevGetScissor),
+            (81, FrontCall::DevDrawPrimitive),
+            (82, FrontCall::DevDrawIndexedPrimitive),
+            (83, FrontCall::DevDrawPrimitiveUp),
+            (84, FrontCall::DevDrawIndexedPrimitiveUp),
+            (86, FrontCall::DevCreateVertexDeclaration),
+            (87, FrontCall::DevSetVertexDeclaration),
+            (88, FrontCall::DevGetVertexDeclaration),
+            (89, FrontCall::DevSetFvf),
+            (90, FrontCall::DevGetFvf),
+            (91, FrontCall::DevCreateVertexShader),
+            (92, FrontCall::DevSetVertexShader),
+            (93, FrontCall::DevGetVertexShader),
+            (94, FrontCall::ReturnZero),
+            (100, FrontCall::DevSetStreamSource),
+            (101, FrontCall::DevGetStreamSource),
+            (104, FrontCall::DevSetIndices),
+            (105, FrontCall::DevGetIndices),
+            (106, FrontCall::DevCreatePixelShader),
+            (107, FrontCall::DevSetPixelShader),
+            (108, FrontCall::DevGetPixelShader),
+            (109, FrontCall::ReturnZero),
             (121, FrontCall::DevPresent),
             (125, FrontCall::ReturnZero),
             (126, FrontCall::ReturnZero),
@@ -2453,12 +2700,24 @@ impl Fronts {
                 swap_chain: None,
                 present_parameters,
                 backbuffer: Some(backbuffer),
+                current_rt: None,
                 viewport: self.store[backbuffer].rect(),
                 scissor: self.store[backbuffer].rect(),
                 scissor_enabled: false,
                 depth_range: [0.0f32.to_bits(), 1.0f32.to_bits()],
                 hwnd,
                 refs: 1,
+                render_states: HashMap::new(),
+                textures: [None; 8],
+                stage_states: HashMap::new(),
+                sampler_states: HashMap::new(),
+                transforms: HashMap::new(),
+                fvf: 0,
+                vertex_decl: 0,
+                streams: [(0, 0, 0); 4],
+                indices: 0,
+                vertex_shader: 0,
+                pixel_shader: 0,
             },
         );
         let refs = self.d3d_factories.get_mut(&args[0]).unwrap();
@@ -2634,21 +2893,30 @@ impl Fronts {
         };
         match call {
             FrontCall::DevSetRenderState | FrontCall::DevGetRenderState => {
-                if a[1] as u32 != 174 {
-                    return Ok(D3DERR_NOTAVAILABLE);
-                } // D3DRS_SCISSORTESTENABLE
-                if call == FrontCall::DevSetRenderState {
-                    d.scissor_enabled = match a[2] as u32 {
-                        0 => false,
-                        1 => true,
-                        _ => return Ok(D3DERR_INVALIDCALL),
-                    };
-                } else if a[2] == 0
-                    || memory
-                        .write(a[2], &u32::from(d.scissor_enabled).to_le_bytes())
-                        .is_err()
-                {
-                    return Ok(D3DERR_INVALIDCALL);
+                let state = a[1] as u32;
+                if state == 174 {
+                    // D3DRS_SCISSORTESTENABLE
+                    if call == FrontCall::DevSetRenderState {
+                        d.scissor_enabled = match a[2] as u32 {
+                            0 => false,
+                            1 => true,
+                            _ => return Ok(D3DERR_INVALIDCALL),
+                        };
+                        d.render_states.insert(state, a[2] as u32);
+                    } else if a[2] == 0
+                        || memory
+                            .write(a[2], &u32::from(d.scissor_enabled).to_le_bytes())
+                            .is_err()
+                    {
+                        return Ok(D3DERR_INVALIDCALL);
+                    }
+                } else if call == FrontCall::DevSetRenderState {
+                    d.render_states.insert(state, a[2] as u32);
+                } else {
+                    let val = d.render_states.get(&state).copied().unwrap_or(0);
+                    if a[2] == 0 || memory.write(a[2], &val.to_le_bytes()).is_err() {
+                        return Ok(D3DERR_INVALIDCALL);
+                    }
                 }
             }
             FrontCall::DevSetScissor => {
@@ -2958,8 +3226,8 @@ const D3D9EX_VTBL: &[FrontCall] = &[
     FrontCall::D3dCreateDeviceEx,
     FrontCall::D3dGetAdapterLuid,
 ];
-// IDirect3DDevice9 slots in data/abi/com.tsv: primitive/UP draws and patch draws.
-const DEV_UNSUPPORTED_DRAW_SLOTS: &[u64] = &[81, 82, 83, 84, 115, 116];
+// IDirect3DDevice9 patch draw slots remain unsupported.
+const DEV_UNSUPPORTED_DRAW_SLOTS: &[u64] = &[115, 116];
 const DEV_VTBL: &[FrontCall] = &[
     FrontCall::DevQuery,
     FrontCall::DevAddRef,
@@ -2984,12 +3252,12 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
+    FrontCall::DevCreateTexture,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::DevCreateUnsupportedTarget,
+    FrontCall::DevCreateVertexBuffer,
+    FrontCall::DevCreateIndexBuffer,
+    FrontCall::DevCreateRenderTarget,
     FrontCall::DevCreateUnsupportedTarget,
     FrontCall::DevUpdateSurface,
     FrontCall::ReturnZero,
@@ -3004,9 +3272,9 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::DevGetDepthStencil,
     FrontCall::DevBeginScene,
     FrontCall::DevEndScene,
-    FrontCall::DevClear,       // 43
-    FrontCall::NotImplemented, // SetTransform
-    FrontCall::NotImplemented, // GetTransform
+    FrontCall::DevClear, // 43
+    FrontCall::DevSetTransform,
+    FrontCall::DevGetTransform,
     FrontCall::NotImplemented, // MultiplyTransform
     FrontCall::DevSetViewport,
     FrontCall::DevGetViewport,
@@ -3238,7 +3506,7 @@ mod tests {
             call(&mut f, &mut m, DEV_VTBL[41], &[dev]),
             D3DERR_INVALIDCALL
         );
-        for slot in [81, 82, 83, 84, 115, 116] {
+        for slot in [115, 116] {
             let address = read_u64(&m, table + 8 * slot).unwrap();
             let actual = f
                 .thunks
@@ -3350,7 +3618,9 @@ mod tests {
         assert_eq!(slot(&mut f, &mut m, 43, &[0, 0, 1, u64::from(a)]), 0);
         assert_eq!(slot(&mut f, &mut m, 57, &[174, 1]), 0);
         assert_eq!(slot(&mut f, &mut m, 57, &[174, 2]), D3DERR_INVALIDCALL);
-        assert_eq!(slot(&mut f, &mut m, 57, &[99, 1]), D3DERR_NOTAVAILABLE);
+        assert_eq!(slot(&mut f, &mut m, 57, &[99, 1]), 0);
+        assert_eq!(slot(&mut f, &mut m, 58, &[99, out]), 0);
+        assert_eq!(read_i32(&m, out).unwrap(), 1);
         assert_eq!(slot(&mut f, &mut m, 58, &[174, out]), 0);
         assert_eq!(read_i32(&m, out).unwrap(), 1);
         put(&mut m, vp, &[2, 0, 4, 3, 0, 1f32.to_bits()]);
@@ -4068,9 +4338,9 @@ mod tests {
             (10, &[22, 0, 1, 22], 0),
             (10, &[22, 0, 1, 23], 0),
             (10, &[22, 0, 1, 24], D3DERR_NOTAVAILABLE),
-            (10, &[22, 1, 1, 23], D3DERR_NOTAVAILABLE),
-            (10, &[22, 0, 3, 21], D3DERR_NOTAVAILABLE),
-            (10, &[22, 1, 1, 21], D3DERR_NOTAVAILABLE),
+            (10, &[22, 1, 1, 23], 0),
+            (10, &[22, 0, 3, 21], 0),
+            (10, &[22, 1, 1, 21], 0),
             (10, &[22, 2, 1, 75], D3DERR_NOTAVAILABLE),
             (10, &[22, 0, 1, 0], D3DERR_INVALIDCALL),
             (11, &[22, 1, 0, quality], 0),
@@ -4552,14 +4822,52 @@ mod tests {
         let caps0 = page + 0x100;
         let caps1 = page + 0x300;
         let mut expected = [0u8; 304];
-        for (offset, value) in [
-            (0, 1u32),
-            (20, 0x8000_0000),
-            (232, 1),
-            (240, 1),
-            (244, 0x0100_0100),
-        ] {
-            expected[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        {
+            use std::mem::offset_of;
+            for (offset, value) in [
+                (offset_of!(D3DCAPS9, DeviceType), 1u32),
+                (offset_of!(D3DCAPS9, Caps2), 0x2000_0000),
+                (offset_of!(D3DCAPS9, PresentationIntervals), 0x8000_0001),
+                (
+                    offset_of!(D3DCAPS9, DevCaps),
+                    0x0001_0000 | 0x0000_0040 | 0x0000_0800,
+                ),
+                (
+                    offset_of!(D3DCAPS9, PrimitiveMiscCaps),
+                    0x0000_0010 | 0x0000_0020 | 0x0000_0040,
+                ),
+                (offset_of!(D3DCAPS9, RasterCaps), 0x0100_0000),
+                (offset_of!(D3DCAPS9, SrcBlendCaps), 0x0000_1fff),
+                (offset_of!(D3DCAPS9, DestBlendCaps), 0x0000_1fff),
+                (offset_of!(D3DCAPS9, AlphaCmpCaps), 0x0000_00ff),
+                (
+                    offset_of!(D3DCAPS9, TextureCaps),
+                    0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0040,
+                ),
+                (offset_of!(D3DCAPS9, TextureFilterCaps), 0x0303_0300),
+                (offset_of!(D3DCAPS9, TextureAddressCaps), 0x0000_003f),
+                (offset_of!(D3DCAPS9, MaxTextureWidth), 4096),
+                (offset_of!(D3DCAPS9, MaxTextureHeight), 4096),
+                (offset_of!(D3DCAPS9, MaxTextureRepeat), 4096),
+                (offset_of!(D3DCAPS9, MaxTextureAspectRatio), 4096),
+                (offset_of!(D3DCAPS9, MaxAnisotropy), 1),
+                (offset_of!(D3DCAPS9, MaxTextureBlendStages), 8),
+                (offset_of!(D3DCAPS9, MaxSimultaneousTextures), 8),
+                (offset_of!(D3DCAPS9, MaxActiveLights), 8),
+                (offset_of!(D3DCAPS9, MaxVertexBlendMatrices), 4),
+                (offset_of!(D3DCAPS9, MaxPrimitiveCount), 65535),
+                (offset_of!(D3DCAPS9, MaxVertexIndex), 65535),
+                (offset_of!(D3DCAPS9, MaxStreams), 4),
+                (offset_of!(D3DCAPS9, MaxStreamStride), 256),
+                (offset_of!(D3DCAPS9, VertexShaderVersion), 0xfffe_0200),
+                (offset_of!(D3DCAPS9, MaxVertexShaderConst), 256),
+                (offset_of!(D3DCAPS9, PixelShaderVersion), 0xffff_0200),
+                (offset_of!(D3DCAPS9, NumberOfAdaptersInGroup), 1),
+                (offset_of!(D3DCAPS9, NumSimultaneousRTs), 1),
+                (offset_of!(D3DCAPS9, StretchRectFilterCaps), 0x0100_0100),
+            ] {
+                expected[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
         }
         for (slot, arguments, out) in [
             (D3D_VTBL[14], args(&[factory, 0, 1, caps0]), caps0),

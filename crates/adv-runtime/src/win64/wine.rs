@@ -562,13 +562,21 @@ impl Session {
 
     fn install_fronts(&mut self) -> io::Result<()> {
         let arena = 0x0000_0002_0000_0000;
-        let fronts = Fronts::new(
+        let fronts = match Fronts::new(
             &mut self.memory,
             arena,
-            16 * 1024 * 1024,
+            256 * 1024 * 1024,
             self.front_thunks.clone(),
-        )
-        .map_err(io::Error::other)?;
+        ) {
+            Ok(fronts) => fronts,
+            Err(_) => Fronts::new(
+                &mut self.memory,
+                arena,
+                16 * 1024 * 1024,
+                self.front_thunks.clone(),
+            )
+            .map_err(io::Error::other)?,
+        };
         self.fronts = Some(fronts);
         Ok(())
     }

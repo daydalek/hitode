@@ -76,6 +76,10 @@ pub(super) enum Op {
         width: usize,
         packed: bool,
     },
+    Recip {
+        rsqrt: bool,
+        packed: bool,
+    },
     MinMax {
         max: bool,
         width: usize,
@@ -129,7 +133,10 @@ impl Op {
             | Code::Movapd_xmm_xmmm128
             | Code::Movapd_xmmm128_xmm
             | Code::Movdqa_xmm_xmmm128
-            | Code::Movdqa_xmmm128_xmm => Self::MoveAligned,
+            | Code::Movdqa_xmmm128_xmm
+            | Code::Movntps_m128_xmm
+            | Code::Movntpd_m128_xmm
+            | Code::Movntdq_m128_xmm => Self::MoveAligned,
             Code::Movups_xmm_xmmm128
             | Code::Movups_xmmm128_xmm
             | Code::Movupd_xmm_xmmm128
@@ -178,6 +185,22 @@ impl Op {
                 op: SseArithmetic::Sqrt,
                 width: 4,
                 packed: false,
+            },
+            Code::Rcpss_xmm_xmmm32 => Self::Recip {
+                rsqrt: false,
+                packed: false,
+            },
+            Code::Rcpps_xmm_xmmm128 => Self::Recip {
+                rsqrt: false,
+                packed: true,
+            },
+            Code::Rsqrtss_xmm_xmmm32 => Self::Recip {
+                rsqrt: true,
+                packed: false,
+            },
+            Code::Rsqrtps_xmm_xmmm128 => Self::Recip {
+                rsqrt: true,
+                packed: true,
             },
             Code::Addsd_xmm_xmmm64 => Self::Arithmetic {
                 op: SseArithmetic::Add,
@@ -622,6 +645,28 @@ impl Op {
                     out[off..off + width].copy_from_slice(&lane.result.to_le_bytes()[..width]);
                 }
                 commit_mxcsr(state, pre, post)?;
+                state.xmm[index] = out;
+                Ok(())
+            }
+            Self::Recip { rsqrt, packed } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let input = if packed {
+                    read(state, insn, 16, true, space.as_deref())?
+                } else {
+                    read(state, insn, 4, false, space.as_deref())?
+                };
+                let lanes = if packed { 4 } else { 1 };
+                let mut out = state.xmm[index];
+                for lane_idx in 0..lanes {
+                    let off = lane_idx * 4;
+                    let val = f32::from_le_bytes(input[off..off + 4].try_into().unwrap());
+                    let res = if rsqrt {
+                        1.0f32 / val.sqrt()
+                    } else {
+                        1.0f32 / val
+                    };
+                    out[off..off + 4].copy_from_slice(&res.to_le_bytes());
+                }
                 state.xmm[index] = out;
                 Ok(())
             }
@@ -1834,5 +1879,67 @@ mod tests {
         s.step(&mut space).unwrap(); // cvttpd2dq
         assert_eq!(lane_at(&s.xmm[6], 0, 4) as i32, 1);
         assert_eq!(lane_at(&s.xmm[6], 4, 4) as i32, -1);
+    }
+
+    #[test]
+    fn reciprocal_and_non_temporal_stores() {
+        let code = 0x1000u64;
+        let data = 0x2000u64;
+        let page = PAGE_SIZE as u64;
+        let mut space = GuestAddressSpace::new(4);
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        space.map_zeroed(code, page, rw).unwrap();
+        space.map_zeroed(data, page, rw).unwrap();
+        let bytes: Vec<u8> = [
+            // rcpss xmm0, xmm1
+            &[0xf3, 0x0f, 0x53, 0xc1][..],
+            // rcpps xmm2, xmm1
+            &[0x0f, 0x53, 0xd1][..],
+            // rsqrtss xmm3, xmm1
+            &[0xf3, 0x0f, 0x52, 0xd9][..],
+            // rsqrtps xmm4, xmm1
+            &[0x0f, 0x52, 0xe1][..],
+            // movntps [rcx], xmm1
+            &[0x0f, 0x2b, 0x09][..],
+            // movntdq [rcx+16], xmm1
+            &[0x66, 0x0f, 0xe7, 0x49, 0x10][..],
+        ]
+        .concat();
+        space.write(code, &bytes).unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+
+        let mut s = ScalarState::new(code);
+        s.regs[1] = data;
+        for (lane, value) in [4.0f32, 16.0, 0.25, 1.0].into_iter().enumerate() {
+            s.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        s.step(&mut space).unwrap(); // rcpss
+        assert_eq!(f32::from_bits(lane_at(&s.xmm[0], 0, 4) as u32), 0.25);
+        s.step(&mut space).unwrap(); // rcpps
+        assert_eq!(f32::from_bits(lane_at(&s.xmm[2], 4, 4) as u32), 0.0625);
+        s.step(&mut space).unwrap(); // rsqrtss
+        assert_eq!(f32::from_bits(lane_at(&s.xmm[3], 0, 4) as u32), 0.5);
+        s.step(&mut space).unwrap(); // rsqrtps
+        assert_eq!(f32::from_bits(lane_at(&s.xmm[4], 4, 4) as u32), 0.25);
+        s.step(&mut space).unwrap(); // movntps
+        s.step(&mut space).unwrap(); // movntdq
+        let mut buf = [0u8; 32];
+        space.read(data, &mut buf).unwrap();
+        assert_eq!(&buf[0..16], &s.xmm[1]);
+        assert_eq!(&buf[16..32], &s.xmm[1]);
     }
 }
