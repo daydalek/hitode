@@ -2,8 +2,8 @@
 use super::{
     A, Asr, B, C, Cond, Emitter, FlagKind, FlagRecipe, Host, Lsl, Lsr, Reg, T, U, W, X, adcs,
     add_imm, add_immediate, adds, adds_imm, and_imm, ands, cmp, cmp_imm, cset, eor, eor_imm,
-    fmov_from_v, fmov_to_v, lsl_imm, lsr_imm, movz, mul, mvn, orr, orr_imm, sbcs, sbfx, shiftv,
-    sub, sub_imm, subs, subs_imm, ubfx,
+    fmov_from_v, fmov_to_v, lsl_imm, lsr_imm, mov, movz, mul, mvn, orr, orr_imm, sbcs, sbfx,
+    shiftv, smulh, sub, sub_imm, subs, subs_imm, ubfx,
 };
 use crate::translate::front::tags::ConditionCode as CC;
 
@@ -93,7 +93,7 @@ impl Emitter<'_> {
         }
         let column = (cc as usize - 1) / 2;
         let (mut mask, row) = CONDITIONS[kind as usize];
-        if width != 4 && matches!(kind, FlagKind::AddCarry | FlagKind::SubBorrow) {
+        if width < 4 && matches!(kind, FlagKind::AddCarry | FlagKind::SubBorrow) {
             mask &= 0x53;
         }
         if mask & (1 << column) == 0 {
@@ -126,10 +126,15 @@ impl Emitter<'_> {
                 cmp(W, Reg::ZR, T, Lsl, 0)
             });
         }
-        let shift = 32 - u32::from(width) * 8;
+        let size = if width == 8 { X } else { W };
+        let shift = if width == 8 {
+            0
+        } else {
+            32 - u32::from(width) * 8
+        };
         let mut ar = self.gp_at(a, T);
         if kind == Negate {
-            self.asm.emit(subs(W, d, Reg::ZR, ar, Lsl, shift));
+            self.asm.emit(subs(size, d, Reg::ZR, ar, Lsl, shift));
             if d == T && shift != 0 {
                 self.asm.emit(lsr_imm(W, T, T, shift));
             }
@@ -140,10 +145,10 @@ impl Emitter<'_> {
             ar = T;
         }
         match kind {
-            Logic => self.asm.emit(ands(W, d, ar, ar, Lsl, 0)),
+            Logic => self.asm.emit(ands(size, d, ar, ar, Lsl, 0)),
             Increment | Decrement => {
                 if shift == 0 {
-                    self.asm.emit(imm_op(W, d, ar, 1, false));
+                    self.asm.emit(imm_op(size, d, ar, 1, false));
                 } else {
                     self.imm(U, 1 << shift);
                     self.asm.emit(binary(W, d, ar, U, Lsl, 0));
@@ -151,7 +156,7 @@ impl Emitter<'_> {
             }
             Add | Sub if shift == 0 && immediate.and_then(add_immediate).is_some() => {
                 let (n, shift) = add_immediate(immediate.unwrap()).unwrap();
-                self.asm.emit(imm_op(W, d, ar, n, shift));
+                self.asm.emit(imm_op(size, d, ar, n, shift));
             }
             _ => {
                 let mut br = self.gp_at(b, U);
@@ -163,9 +168,9 @@ impl Emitter<'_> {
                     br = U;
                 }
                 self.asm.emit(match kind {
-                    AddCarry => adcs(W, d, ar, br),
-                    SubBorrow => sbcs(W, d, ar, br),
-                    _ => binary(W, d, ar, br, Lsl, shift),
+                    AddCarry => adcs(size, d, ar, br),
+                    SubBorrow => sbcs(size, d, ar, br),
+                    _ => binary(size, d, ar, br, Lsl, shift),
                 });
             }
         }
@@ -212,8 +217,9 @@ impl Emitter<'_> {
             if kind == CarryBit {
                 self.asm.emit(and_imm(W, T, ar, 1));
             } else {
+                let size = if width == 8 { X } else { W };
                 self.asm
-                    .emit_all(&[cmp_imm(W, ar, 0, false), cset(W, T, Cond::Ne)]);
+                    .emit_all(&[cmp_imm(size, ar, 0, false), cset(W, T, Cond::Ne)]);
             }
             return;
         }
@@ -224,6 +230,9 @@ impl Emitter<'_> {
         if bit == 4 {
             match kind {
                 Shl | Shr | Sar => self.prior_bit(prior, bit),
+                Logic if self.func.guest_mode == adv_cpu_core::GuestMode::Amd64 => {
+                    self.prior_bit(prior, bit)
+                }
                 Logic | UnorderedCompare | OrderedCompare => self.imm(T, 0),
                 X87CompareFold => self.imm(T, u64::from(width & 1)),
                 _ => {
@@ -260,16 +269,30 @@ impl Emitter<'_> {
         }
         let bits = u32::from(width) * 8;
         if kind == MulSigned {
-            let a = self.gp_at(a, T);
-            let b = self.gp_at(b, U);
-            self.asm.emit_all(&[
-                sbfx(X, T, a, 0, bits),
-                sbfx(X, U, b, 0, bits),
-                mul(X, T, T, U),
-                sbfx(X, U, T, 0, bits),
-                cmp(X, T, U, Lsl, 0),
-                cset(W, T, Cond::Ne),
-            ]);
+            let ar = self.gp_at(a, T);
+            let br = self.gp_at(b, U);
+            if bits == 64 {
+                self.asm.emit_all(&[
+                    fmov_to_v(X, C, ar),
+                    mul(X, T, ar, br),
+                    sbfx(X, T, T, 63, 1),
+                    fmov_to_v(X, A, T),
+                    fmov_from_v(X, T, C),
+                    smulh(T, T, br),
+                    fmov_from_v(X, U, A),
+                    cmp(X, T, U, Lsl, 0),
+                    cset(W, T, Cond::Ne),
+                ]);
+            } else {
+                self.asm.emit_all(&[
+                    sbfx(X, T, ar, 0, bits),
+                    sbfx(X, U, br, 0, bits),
+                    mul(X, T, T, U),
+                    sbfx(X, U, T, 0, bits),
+                    cmp(X, T, U, Lsl, 0),
+                    cset(W, T, Cond::Ne),
+                ]);
+            }
             return;
         }
         if kind.floating() {
@@ -292,13 +315,16 @@ impl Emitter<'_> {
     }
 
     fn result_bit(&mut self, bits: u32, bit: u32) {
+        let size = if bits == 64 { X } else { W };
         match bit {
-            6 => self.asm.emit_all(&[
-                ubfx(W, T, T, 0, bits),
-                cmp_imm(W, T, 0, false),
-                cset(W, T, Cond::Eq),
-            ]),
-            7 => self.asm.emit(ubfx(W, T, T, bits - 1, 1)),
+            6 => {
+                if bits < 64 {
+                    self.asm.emit(ubfx(size, T, T, 0, bits));
+                }
+                self.asm
+                    .emit_all(&[cmp_imm(size, T, 0, false), cset(W, T, Cond::Eq)]);
+            }
+            7 => self.asm.emit(ubfx(size, T, T, bits - 1, 1)),
             _ => self.asm.emit_all(&[
                 eor(W, T, T, T, Lsr, 4),
                 eor(W, T, T, T, Lsr, 2),
@@ -310,17 +336,19 @@ impl Emitter<'_> {
     }
 
     fn rotate_bit(&mut self, r: FlagRecipe, bit: u32) {
+        let size = if r.width == 8 { X } else { W };
+        let mask = if r.width == 8 { 63 } else { 31 };
         let old = self.asm.label();
         let done = self.asm.label();
         if let Some(count) = r.immediate {
-            let count = count & 31;
+            let count = count & mask;
             if count == 0 || bit == 11 && count != 1 {
                 self.prior_bit(r.prior, bit);
                 return;
             }
         } else {
             let count = self.gp_at(r.b, U);
-            self.asm.emit(and_imm(W, U, count, 31));
+            self.asm.emit(and_imm(W, U, count, mask));
             if bit == 11 {
                 self.asm.emit(cmp_imm(W, U, 1, false));
                 self.asm.b_cond(Cond::Ne, old);
@@ -329,22 +357,31 @@ impl Emitter<'_> {
             }
         }
         let result = self.gp_at(r.a, T);
-        let carry = if r.kind == FlagKind::Rol { 0 } else { 31 };
+        let carry = if r.kind == FlagKind::Rol {
+            0
+        } else {
+            mask as u32
+        };
         self.asm.emit(if bit == 0 {
-            ubfx(W, T, result, carry, 1)
+            ubfx(size, T, result, carry, 1)
         } else {
             eor(
-                W,
+                size,
                 T,
                 result,
                 result,
                 Lsr,
-                31 - if carry == 0 { 0 } else { 30 },
+                mask as u32 - if carry == 0 { 0 } else { mask as u32 - 1 },
             )
         });
         if bit == 11 {
-            self.asm
-                .emit(ubfx(W, T, T, if carry == 0 { 0 } else { 30 }, 1));
+            self.asm.emit(ubfx(
+                size,
+                T,
+                T,
+                if carry == 0 { 0 } else { mask as u32 - 1 },
+                1,
+            ));
         }
         if r.immediate.is_none() {
             self.asm.b(done);
@@ -358,10 +395,12 @@ impl Emitter<'_> {
         let (kind, width, a, b, prior) = (r.kind, r.width, r.a, r.b, r.prior);
         use FlagKind::*;
         let bits = u32::from(width) * 8;
+        let size = if width == 8 { X } else { W };
+        let mask = if width == 8 { 63 } else { 31 };
         let old = self.asm.label();
         let done = self.asm.label();
         let count = self.gp_at(b, U);
-        self.asm.emit(and_imm(W, U, count, 31));
+        self.asm.emit(and_imm(W, U, count, mask));
         self.asm.cbz(W, false, U, old);
         if bit == 11 {
             self.asm.emit(cmp_imm(W, U, 1, false));
@@ -372,14 +411,18 @@ impl Emitter<'_> {
             self.asm.b_cond(Cond::Hi, old);
         }
         let ar = self.gp_at(a, T);
-        self.asm.emit(ubfx(W, T, ar, 0, bits));
+        if bits < 64 {
+            self.asm.emit(ubfx(X, T, ar, 0, bits));
+        } else if ar != T {
+            self.asm.emit(super::mov(X, T, ar));
+        }
         match bit {
             0 => {
                 if kind == Sar {
                     let small = self.asm.label();
                     self.asm.emit(cmp_imm(W, U, bits, false));
                     self.asm.b_cond(Cond::Lo, small);
-                    self.asm.emit(ubfx(W, T, T, bits - 1, 1));
+                    self.asm.emit(ubfx(size, T, T, bits - 1, 1));
                     self.asm.b(done);
                     self.asm.bind(small);
                 }
@@ -395,12 +438,12 @@ impl Emitter<'_> {
             11 => match kind {
                 Shl => self
                     .asm
-                    .emit_all(&[eor(W, T, T, T, Lsr, 1), ubfx(W, T, T, bits - 2, 1)]),
-                Shr => self.asm.emit(ubfx(W, T, T, bits - 1, 1)),
+                    .emit_all(&[eor(size, T, T, T, Lsr, 1), ubfx(size, T, T, bits - 2, 1)]),
+                Shr => self.asm.emit(ubfx(size, T, T, bits - 1, 1)),
                 _ => self.asm.emit(movz(W, T, 0, 0)),
             },
             _ => {
-                if kind == Sar {
+                if kind == Sar && bits < 64 {
                     self.asm.emit(sbfx(X, T, T, 0, bits));
                 }
                 self.asm.emit(shiftv(

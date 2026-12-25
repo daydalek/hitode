@@ -2,15 +2,15 @@
 //!
 //! Shared by the native `Amd64BlockEngine` and host Unicorn ARM64 tests.
 
-pub mod abi;
 pub mod alu;
-pub mod mem;
 pub mod simd;
 
-pub use abi::{
-    Amd64Exit, Amd64FaultKind, Amd64Runtime, emit_entry_trampoline, emit_exit_trampoline,
+#[allow(unused_imports)]
+pub use crate::translate::lower::amd64::{
+    Amd64Exit, Amd64FaultKind, Amd64LinkKind, Amd64LinkSite, Amd64Runtime, CompiledAmd64Block, abi,
+    emit_entry_trampoline, emit_exit_trampoline, mem,
 };
-pub use alu::{Amd64LinkKind, Amd64LinkSite, CompiledAmd64Block, compile_block};
+pub use alu::compile_block;
 
 #[cfg(all(test, emulator))]
 mod tests;

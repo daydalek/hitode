@@ -16,6 +16,7 @@ use super::abi::{
 };
 use super::mem::{emit_addr, emit_tlb_read, emit_tlb_write, emit_tlb_write_smc};
 use super::simd;
+use super::{Amd64LinkKind, Amd64LinkSite, CompiledAmd64Block};
 use crate::asm::{Asm, Label};
 use crate::encode::{self, Cond, Reg, Shift, Size};
 use crate::translate::front::amd64::block::{
@@ -24,37 +25,6 @@ use crate::translate::front::amd64::block::{
     RFLAGS_CF, RFLAGS_DF, RFLAGS_OF, RFLAGS_SF, RFLAGS_ZF,
 };
 use adv_cpu_core::OperandWidth;
-
-/// Direct branch/jump/call site recorded in emitted block code for patching.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Amd64LinkSite {
-    /// Byte offset of the patchable `b` instruction from block entry.
-    pub offset: usize,
-    /// Guest target RIP this site transfers to.
-    pub target_rip: u64,
-    /// Whether this site is a taken conditional edge, fallthrough, jump or call.
-    pub kind: Amd64LinkKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Amd64LinkKind {
-    Jump,
-    BranchTaken,
-    BranchFallthrough,
-    Call,
-    Fallthrough,
-}
-
-#[derive(Clone, Debug)]
-pub struct CompiledAmd64Block {
-    pub words: Vec<u32>,
-    pub links: Vec<Amd64LinkSite>,
-    pub entry_rip: u64,
-    pub end_rip: u64,
-    pub inst_count: u32,
-    pub is_self_loop: bool,
-    pub optimized: bool,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NzcvMode {

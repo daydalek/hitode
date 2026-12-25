@@ -40,9 +40,45 @@ pub(super) fn allocate(
             || (inline || !batches.is_empty()) && r <= 5
             || resident && matches!(r, 27 | 30)
     };
+    let vectors = if inline { E.number() as u8 } else { 29 };
+    allocate_with(func, &reserved, vectors, inline, resident, batches, &[])
+}
+
+/// Register-allocate an AMD64 SSA `Func` over the 16 resident GPR slots
+/// (`x6..=x13`, `x19..=x26`) and vector registers `v0..=v15`, reserving
+/// `x0..=x5`, `x14..=x18`, `x27..=x30` and `v16..=v31`.
+pub(crate) fn allocate_amd64(func: &Func) -> Allocation {
+    let reserved = |r| matches!(r, 0..=5 | 14..=18 | 27..=30);
+    let mut pre_hints: Vec<(usize, Host)> = Vec::new();
+    for (&p, &src) in func.blocks[0].params.iter().zip(&func.entry) {
+        match src {
+            super::super::ir::Source::Reg64(i) if i < 16 => {
+                pre_hints.push((
+                    p.0 as usize,
+                    Host::Register(crate::translate::lower::amd64::abi::gpr_reg(i)),
+                ));
+            }
+            super::super::ir::Source::Xmm(i) if i < 16 => {
+                pre_hints.push((p.0 as usize, Host::Vector(VReg::new(i))));
+            }
+            _ => {}
+        }
+    }
+    allocate_with(func, &reserved, 16, false, false, &[], &pre_hints)
+}
+
+fn allocate_with(
+    func: &Func,
+    reserved: &dyn Fn(u8) -> bool,
+    mut vectors: u8,
+    _inline: bool,
+    resident: bool,
+    batches: &[loops::Batch],
+    pre_hints: &[(usize, Host)],
+) -> Allocation {
+    let is_amd64 = func.guest_mode == adv_cpu_core::GuestMode::Amd64;
     let n = func.types.len();
     let mut operations = vec![None; n];
-    let mut vectors = if inline { E.number() as u8 } else { 29 };
     if !batches.is_empty() {
         vectors = vectors.min(16);
     }
@@ -152,8 +188,14 @@ pub(super) fn allocate(
                 }
             }
         };
-        for v in func.records[region.0 as usize].uses() {
-            read(v, position, false, false);
+        if is_amd64 {
+            for v in func.amd64_records[region.0 as usize].uses() {
+                read(v, position, false, false);
+            }
+        } else {
+            for v in func.records[region.0 as usize].uses() {
+                read(v, position, false, false);
+            }
         }
         if let Some(batch) = batches
             .iter()
@@ -197,8 +239,14 @@ pub(super) fn allocate(
                     Op::FrameDisjoint { record, .. } => *record,
                     _ => region,
                 };
-                for v in func.records[record.0 as usize].uses() {
-                    read(v, position + 1, false, false);
+                if is_amd64 {
+                    for v in func.amd64_records[record.0 as usize].uses() {
+                        read(v, position + 1, false, false);
+                    }
+                } else {
+                    for v in func.records[record.0 as usize].uses() {
+                        read(v, position + 1, false, false);
+                    }
                 }
             }
             if let Op::Store { after, .. } = op {
@@ -223,8 +271,14 @@ pub(super) fn allocate(
                 }
             }
             End::Exit(id) => {
-                for v in func.records[id.0 as usize].uses() {
-                    read(v, position, false, false);
+                if is_amd64 {
+                    for v in func.amd64_records[id.0 as usize].uses() {
+                        read(v, position, false, false);
+                    }
+                } else {
+                    for v in func.records[id.0 as usize].uses() {
+                        read(v, position, false, false);
+                    }
                 }
             }
             _ => {}
@@ -314,13 +368,26 @@ pub(super) fn allocate(
         }
         let vector = matches!(func.types[i], Type::F64 | Type::V128);
         let class = |loc: Host| matches!(loc, Host::Vector(_)) == vector;
-        let preferences = hints[i]
-            .iter()
-            .filter_map(|v| match locations[v.0 as usize] {
+        let pre_pref = pre_hints.iter().filter_map(|&(idx, h)| {
+            if idx != i {
+                return None;
+            }
+            match h {
                 Host::Register(r) if !vector => Some(r.number() as u8),
                 Host::Vector(r) if vector => Some(r.number() as u8),
                 _ => None,
-            });
+            }
+        });
+        let preferences =
+            pre_pref.chain(
+                hints[i]
+                    .iter()
+                    .filter_map(|v| match locations[v.0 as usize] {
+                        Host::Register(r) if !vector => Some(r.number() as u8),
+                        Host::Vector(r) if vector => Some(r.number() as u8),
+                        _ => None,
+                    }),
+            );
         let free = preferences
             .chain(0..if vector { vectors } else { 31 })
             .find_map(|reg| {
