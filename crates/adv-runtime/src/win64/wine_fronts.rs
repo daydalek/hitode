@@ -133,6 +133,10 @@ pub enum FrontCall {
     SurfGetDesc,
     SurfLockRect,
     SurfUnlockRect,
+    DevSetRenderState,
+    DevGetRenderState,
+    DevSetScissor,
+    DevGetScissor,
     DevBeginScene,
     DevEndScene,
     DevClear,
@@ -273,6 +277,10 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::SurfGetDesc,
     FrontCall::SurfLockRect,
     FrontCall::SurfUnlockRect,
+    FrontCall::DevSetRenderState,
+    FrontCall::DevGetRenderState,
+    FrontCall::DevSetScissor,
+    FrontCall::DevGetScissor,
     FrontCall::DevBeginScene,
     FrontCall::DevEndScene,
     FrontCall::DevClear,
@@ -419,6 +427,8 @@ struct Window {
 
 /// One software color buffer per device, retained from Clear through Present.
 struct D3dDevice {
+    scissor: Rect,
+    scissor_enabled: bool,
     in_scene: bool,
     factory: u64,
     copy_swap: bool,
@@ -889,6 +899,10 @@ impl Fronts {
                 Some(_) => 0,
             }),
             FrontCall::DevReset => self.dev_reset(memory, args),
+            FrontCall::DevSetRenderState
+            | FrontCall::DevGetRenderState
+            | FrontCall::DevSetScissor
+            | FrontCall::DevGetScissor => self.dev_scissor(call, memory, args),
             FrontCall::DevBeginScene | FrontCall::DevEndScene => {
                 let Some(device) = self.d3d_devices.get_mut(&args[0]) else {
                     return Ok(D3DERR_INVALIDCALL);
@@ -1771,9 +1785,16 @@ impl Fronts {
     fn create_d3d9_device_object(&mut self, memory: &mut GuestAddressSpace) -> Result<u64, String> {
         let object = self.create_object(memory, 0xd3de, DEV_VTBL)?;
         let vtbl = read_u64(memory, object)?;
-        // The primary table ends at GetViewport. Install explicit rejection
-        // only for known HRESULT draw methods, leaving other unsupported ABI
-        // slots (including non-HRESULT return types) untouched.
+        // The dense prefix ends at GetViewport. Populate only known sparse
+        // state and draw slots; other signatures remain untouched.
+        for (slot, call) in [
+            (57, FrontCall::DevSetRenderState),
+            (58, FrontCall::DevGetRenderState),
+            (75, FrontCall::DevSetScissor),
+            (76, FrontCall::DevGetScissor),
+        ] {
+            write_u64(memory, vtbl + 8 * slot, self.thunk(call))?;
+        }
         let unsupported = self.thunk(FrontCall::NotImplemented);
         for &slot in DEV_UNSUPPORTED_DRAW_SLOTS {
             write_u64(memory, vtbl + 8 * slot, unsupported)?;
@@ -1863,6 +1884,8 @@ impl Fronts {
                 present_parameters,
                 backbuffer: Some(backbuffer),
                 viewport: self.store[backbuffer].rect(),
+                scissor: self.store[backbuffer].rect(),
+                scissor_enabled: false,
                 depth_range: [0.0f32.to_bits(), 1.0f32.to_bits()],
                 hwnd,
                 refs: 1,
@@ -1958,6 +1981,8 @@ impl Fronts {
         d.backbuffer = Some(buffer);
         d.in_scene = false; // a successful Reset discards scene state
         d.viewport = self.store[buffer].rect();
+        d.scissor = self.store[buffer].rect();
+        d.scissor_enabled = false;
         d.depth_range = [0f32.to_bits(), 1f32.to_bits()];
         d.hwnd = hwnd;
         d.present_parameters = Some(present_parameters);
@@ -2023,6 +2048,82 @@ impl Fronts {
         Ok(0)
     }
 
+    // Subset of the Win32 fixed state contract: no other render states are
+    // modeled. This mask affects color clears, not Present or surface copies.
+    fn dev_scissor(
+        &mut self,
+        call: FrontCall,
+        memory: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let Some(target) = d.backbuffer else {
+            return Ok(D3DERR_DEVICELOST);
+        };
+        match call {
+            FrontCall::DevSetRenderState | FrontCall::DevGetRenderState => {
+                if a[1] as u32 != 174 {
+                    return Ok(D3DERR_NOTAVAILABLE);
+                } // D3DRS_SCISSORTESTENABLE
+                if call == FrontCall::DevSetRenderState {
+                    d.scissor_enabled = match a[2] as u32 {
+                        0 => false,
+                        1 => true,
+                        _ => return Ok(D3DERR_INVALIDCALL),
+                    };
+                } else if a[2] == 0
+                    || memory
+                        .write(a[2], &u32::from(d.scissor_enabled).to_le_bytes())
+                        .is_err()
+                {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+            }
+            FrontCall::DevSetScissor => {
+                let Ok([l, t, r, b]) = rect_words(memory, a[1]) else {
+                    return Ok(D3DERR_INVALIDCALL);
+                };
+                // D3D9 bounds the scissor by the target, not by the viewport.
+                // The legacy Win32 front also accepts larger rectangles; this
+                // Win64 subset only stores rectangles valid for this target.
+                let surface = &self.store[target];
+                if a[1] == 0
+                    || l < 0
+                    || t < 0
+                    || r <= l
+                    || b <= t
+                    || r as u32 > surface.width
+                    || b as u32 > surface.height
+                {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                d.scissor = Rect {
+                    x: l as u32,
+                    y: t as u32,
+                    w: (r - l) as u32,
+                    h: (b - t) as u32,
+                };
+            }
+            FrontCall::DevGetScissor => {
+                let r = d.scissor;
+                let mut data = [0; 16];
+                for (dst, value) in data
+                    .chunks_exact_mut(4)
+                    .zip([r.x, r.y, r.x + r.w, r.y + r.h])
+                {
+                    dst.copy_from_slice(&value.to_le_bytes());
+                }
+                if a[1] == 0 || memory.write(a[1], &data).is_err() {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(0)
+    }
+
     fn dev_clear(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -2034,15 +2135,21 @@ impl Fronts {
         let Some(surface) = device.backbuffer else {
             return Ok(D3DERR_DEVICELOST);
         };
-        let viewport = device.viewport;
+        let viewport = if device.scissor_enabled {
+            device.viewport.clipped(device.scissor)
+        } else {
+            device.viewport
+        };
         let count = args[1] as u32;
         let color = args[4] as u32;
         if (count == 0) != (args[2] == 0) || args[3] as u32 != 1 {
             return Ok(D3DERR_INVALIDCALL);
         }
         if count == 0 {
-            self.store
-                .fill_raw(surface, viewport, color, &mut guest_memory(memory))?;
+            if !viewport.empty() {
+                self.store
+                    .fill_raw(surface, viewport, color, &mut guest_memory(memory))?;
+            }
         } else {
             for i in 0..count {
                 let address = args[2]
@@ -2549,6 +2656,133 @@ mod tests {
         assert_eq!(call(&mut f, &mut m, DEV_VTBL[2], &[dev]), 0);
         assert_eq!(call(&mut f, &mut m, DEV_VTBL[2], &[other]), 0);
         assert_eq!(call(&mut f, &mut m, D3D_VTBL[2], &[factory]), 0);
+    }
+
+    // spec: GFX-REC-2 EXEC-AMD64-61
+    #[test]
+    fn scissor_passes_only_the_intersection_to_each_color_clear() {
+        let (mut m, mut f) = fronts();
+        let (pp, out, sr, areas, vp) = (0x2100, 0x2180, 0x2200, 0x2240, 0x2300);
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let put = |m: &mut GuestAddressSpace, at: u64, words: &[u32]| {
+            for (i, word) in words.iter().enumerate() {
+                m.write(at + 4 * i as u64, &word.to_le_bytes()).unwrap();
+            }
+        };
+        let factory = f
+            .dispatch(FrontCall::D3dCreate9, &mut m, &args(&[32]))
+            .unwrap();
+        for (i, v) in [(0, 6), (4, 4), (24, 1), (40, 1)] {
+            put(&mut m, pp + i, &[v]);
+        }
+        assert_eq!(
+            f.dispatch(D3D_VTBL[16], &mut m, &args(&[factory, 0, 1, 0, 0, pp, out]))
+                .unwrap(),
+            0
+        );
+        let dev = read_u64(&m, out).unwrap();
+        let vtable = read_u64(&m, dev).unwrap();
+        let slot = |f: &mut Fronts, m: &mut GuestAddressSpace, index: u64, rest: &[u64]| {
+            let address = read_u64(m, vtable + 8 * index).unwrap();
+            let call = f
+                .thunks
+                .iter()
+                .find_map(|(c, a)| (*a == address).then_some(*c))
+                .unwrap();
+            let mut a = [0; 8];
+            a[0] = dev;
+            a[1..1 + rest.len()].copy_from_slice(rest);
+            f.dispatch(call, m, &a).unwrap()
+        };
+        let full = [0, 0, 6, 4];
+        let clip = [1, 1, 5, 4];
+        assert_eq!(slot(&mut f, &mut m, 76, &[sr]), 0);
+        assert_eq!(rect_words(&m, sr).unwrap(), full);
+        put(&mut m, sr, &clip);
+        assert_eq!(slot(&mut f, &mut m, 75, &[sr]), 0);
+        assert_eq!(slot(&mut f, &mut m, 58, &[174, out]), 0);
+        assert_eq!(read_i32(&m, out).unwrap(), 0);
+        let a = 0xff11_2233u32;
+        let b = 0xff55_6677u32;
+        assert_eq!(slot(&mut f, &mut m, 43, &[0, 0, 1, u64::from(a)]), 0);
+        assert_eq!(slot(&mut f, &mut m, 57, &[174, 1]), 0);
+        assert_eq!(slot(&mut f, &mut m, 57, &[174, 2]), D3DERR_INVALIDCALL);
+        assert_eq!(slot(&mut f, &mut m, 57, &[99, 1]), D3DERR_NOTAVAILABLE);
+        assert_eq!(slot(&mut f, &mut m, 58, &[174, out]), 0);
+        assert_eq!(read_i32(&m, out).unwrap(), 1);
+        put(&mut m, vp, &[2, 0, 4, 3, 0, 1f32.to_bits()]);
+        assert_eq!(slot(&mut f, &mut m, 47, &[vp]), 0);
+        // This rectangle extends beyond the reduced viewport in two directions,
+        // but it remains entirely within the 6x4 target.
+        put(&mut m, sr, &clip);
+        assert_eq!(slot(&mut f, &mut m, 75, &[sr]), 0);
+        for bad in [
+            [u32::MAX, 0, 2, 2],
+            [1, 2, 1, 3],
+            [2, 3, 4, 1],
+            [0, 0, 7, 2],
+            [0, 0, 2, 5],
+        ] {
+            put(&mut m, sr, &bad);
+            assert_eq!(slot(&mut f, &mut m, 75, &[sr]), D3DERR_INVALIDCALL);
+        }
+        assert_eq!(slot(&mut f, &mut m, 76, &[sr]), 0);
+        assert_eq!(rect_words(&m, sr).unwrap(), [1, 1, 5, 4]);
+        let target = f.d3d_devices[&dev].backbuffer.unwrap();
+        for y in 0..4 {
+            for x in 0..6 {
+                assert_eq!(read_i32(&m, f.store[target].row(x, y)).unwrap() as u32, a);
+            }
+        }
+        put(&mut m, areas, &[0, 0, 3, 3, 4, 2, 6, 4]);
+        assert_eq!(slot(&mut f, &mut m, 43, &[2, areas, 1, u64::from(b)]), 0);
+        for y in 0..4 {
+            for x in 0..6 {
+                let expected = if (x == 2 && (1..=2).contains(&y)) || (x == 4 && y == 2) {
+                    b
+                } else {
+                    a
+                };
+                assert_eq!(
+                    read_i32(&m, f.store[target].row(x, y)).unwrap() as u32,
+                    expected
+                );
+            }
+        }
+        put(&mut m, sr, &[0, 3, 1, 4]);
+        assert_eq!(slot(&mut f, &mut m, 75, &[sr]), 0);
+        assert_eq!(slot(&mut f, &mut m, 43, &[0, 0, 1, 0]), 0);
+        assert_eq!(read_i32(&m, f.store[target].row(2, 1)).unwrap() as u32, b);
+        assert_eq!(slot(&mut f, &mut m, 38, &[0, out]), 0);
+        let back = read_u64(&m, out).unwrap();
+        assert_eq!(slot(&mut f, &mut m, 37, &[0, back]), 0);
+        assert_eq!(slot(&mut f, &mut m, 76, &[sr]), 0);
+        assert_eq!(rect_words(&m, sr).unwrap(), full);
+        assert_eq!(slot(&mut f, &mut m, 58, &[174, out]), 0);
+        assert_eq!(read_i32(&m, out).unwrap(), 1);
+        assert_eq!(
+            f.dispatch(FrontCall::SurfRelease, &mut m, &args(&[back]))
+                .unwrap(),
+            0
+        );
+        put(&mut m, pp, &[4, 2]);
+        assert_eq!(slot(&mut f, &mut m, 16, &[pp]), 0);
+        assert_eq!(slot(&mut f, &mut m, 76, &[sr]), 0);
+        assert_eq!(rect_words(&m, sr).unwrap(), [0, 0, 4, 2]);
+        assert_eq!(slot(&mut f, &mut m, 58, &[174, out]), 0);
+        assert_eq!(read_i32(&m, out).unwrap(), 0);
+        put(&mut m, 0x2ffc, &[0x1234_5678]);
+        assert_eq!(slot(&mut f, &mut m, 76, &[0x2ffc]), D3DERR_INVALIDCALL);
+        assert_eq!(read_i32(&m, 0x2ffc).unwrap() as u32, 0x1234_5678);
     }
 
     // spec: DEV-FRAME-20

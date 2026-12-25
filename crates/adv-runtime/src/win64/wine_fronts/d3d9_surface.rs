@@ -214,6 +214,7 @@ impl Fronts {
                 // reset the viewport rectangle and depth range. The device already
                 // owns the implicit pixel storage, so no external reference is held.
                 d.viewport = self.store[id].rect();
+                d.scissor = d.viewport; // target_changed resets the rectangle but not its enable bit
                 d.depth_range = [0f32.to_bits(), 1f32.to_bits()];
                 Ok(0)
             }
