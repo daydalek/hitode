@@ -8,8 +8,46 @@ use super::{
 };
 use adv_cpu::amd64::GuestAddressSpace;
 use adv_nt::status;
+use std::os::unix::fs::MetadataExt;
 
 const ACCESS_DENIED: u32 = 0xc000_0022;
+
+pub(super) fn complete_delete_on_close(nt: &Nt, handle: u64) {
+    let Some(info) = nt.file_information.get(&handle) else {
+        return;
+    };
+    if !info.delete_on_close() {
+        return;
+    }
+    let Some(name) = info.name() else {
+        return;
+    };
+    if !save_data_name(name) || nt.file_scopes.get(&handle) != Some(&Scope::Prefix) {
+        return;
+    }
+    let Some(file) = nt.files.get(&handle) else {
+        return;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return;
+    };
+    if !metadata.is_file() {
+        return;
+    }
+    let identity = (metadata.dev(), metadata.ino());
+    let shared = nt.files.iter().any(|(&other, file)| {
+        other != handle
+            && file
+                .metadata()
+                .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == identity)
+    });
+    if shared {
+        return;
+    }
+    if let Ok(entry) = scoped_paths::rename_source(&nt.prefix, name, identity) {
+        let _ = entry.unlink();
+    }
+}
 
 pub(super) fn delete(nt: &Nt, memory: &GuestAddressSpace, attributes: u64) -> u32 {
     let result = (|| {

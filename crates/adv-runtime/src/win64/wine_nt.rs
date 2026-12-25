@@ -175,6 +175,13 @@ impl Nt {
                     }
                     return Ok(SyscallEffect::Status(status));
                 }
+                if self
+                    .file_information
+                    .get(&args[0])
+                    .is_some_and(file_information::OpenInformation::delete_on_close)
+                {
+                    resource_delete::complete_delete_on_close(self, args[0]);
+                }
                 self.files.remove(&args[0]);
                 self.file_scopes.remove(&args[0]);
                 self.file_names.remove(&args[0]);

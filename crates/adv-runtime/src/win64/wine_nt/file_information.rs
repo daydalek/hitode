@@ -26,14 +26,17 @@ const BASIC: u32 = 4;
 const STANDARD: u32 = 5;
 const NAME: u32 = 9;
 const RENAME: u32 = 10;
+const DISPOSITION: u32 = 13;
 const POSITION: u32 = 14;
 const ALL: u32 = 18;
 const END_OF_FILE: u32 = 20;
+const DISPOSITION_EXTENDED: u32 = 64;
 
 pub(super) struct OpenInformation {
     name: Option<String>,
     desired_access: u32,
     options: u32,
+    delete_on_close: bool,
 }
 
 impl OpenInformation {
@@ -42,7 +45,12 @@ impl OpenInformation {
             name,
             desired_access,
             options,
+            delete_on_close: false,
         }
+    }
+
+    pub(super) fn delete_on_close(&self) -> bool {
+        self.delete_on_close
     }
 
     pub(super) fn name(&self) -> Option<&str> {
@@ -115,6 +123,15 @@ pub(super) fn set(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) 
     match class {
         POSITION | END_OF_FILE => set_size(nt, memory, handle, io, buffer, length, class),
         RENAME => set_rename(nt, memory, handle, io, buffer, length),
+        DISPOSITION | DISPOSITION_EXTENDED => set_disposition(
+            nt,
+            memory,
+            handle,
+            io,
+            buffer,
+            length,
+            class == DISPOSITION_EXTENDED,
+        ),
         _ => status::NOT_IMPLEMENTED,
     }
 }
@@ -279,6 +296,92 @@ fn set_position(
     file.seek(SeekFrom::Start(offset))
         .map_err(|_| status::INVALID_PARAMETER)?;
     write_io_status(memory, io, status::SUCCESS, 0)
+}
+
+fn set_disposition(
+    nt: &mut Nt,
+    memory: &mut GuestAddressSpace,
+    handle: u64,
+    io: u64,
+    buffer: u64,
+    length: u32,
+    extended: bool,
+) -> u32 {
+    let size = if extended { 4usize } else { 1 };
+    let result = (|| {
+        if (length as usize) < size {
+            return Err(status::INVALID_PARAMETER_3);
+        }
+        if io == 0 || buffer == 0 {
+            return Err(status::ACCESS_VIOLATION);
+        }
+        let io_end = io.checked_add(16).ok_or(status::ACCESS_VIOLATION)?;
+        let buffer_end = buffer
+            .checked_add(size as u64)
+            .ok_or(status::ACCESS_VIOLATION)?;
+        if buffer < io_end && io < buffer_end {
+            return Err(status::INVALID_PARAMETER);
+        }
+        memory
+            .check(io, 16, Access::Write)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let mut raw = [0u8; 4];
+        memory
+            .read(buffer, &mut raw[..size])
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let delete = if extended {
+            let flags = u32::from_le_bytes(raw);
+            if flags & !1 != 0 {
+                return Err(status::NOT_IMPLEMENTED);
+            }
+            flags & 1 != 0
+        } else {
+            raw[0] != 0
+        };
+        let info = nt
+            .file_information
+            .get(&handle)
+            .ok_or(status::INVALID_HANDLE)?;
+        if nt.file_scopes.get(&handle) != Some(&scoped_paths::Scope::Prefix) {
+            return Err(ACCESS_DENIED);
+        }
+        if !resource_write::save_data(info) {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        if !info.delete_access() {
+            return Err(ACCESS_DENIED);
+        }
+        let name = info.name().ok_or(status::NOT_IMPLEMENTED)?.to_owned();
+        let file = nt.files.get(&handle).ok_or(status::INVALID_HANDLE)?;
+        let metadata = file.metadata().map_err(|_| status::INVALID_HANDLE)?;
+        if !metadata.is_file() {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        if delete {
+            let identity = (metadata.dev(), metadata.ino());
+            let shared = nt.files.iter().any(|(&other, file)| {
+                other != handle
+                    && file
+                        .metadata()
+                        .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == identity)
+            });
+            if shared {
+                return Err(status::NOT_IMPLEMENTED);
+            }
+            let _ = scoped_paths::rename_source(&nt.prefix, &name, identity)?;
+            nt.file_information
+                .get_mut(&handle)
+                .ok_or(status::INVALID_HANDLE)?
+                .delete_on_close = true;
+        } else {
+            nt.file_information
+                .get_mut(&handle)
+                .ok_or(status::INVALID_HANDLE)?
+                .delete_on_close = false;
+        }
+        write_io_status(memory, io, status::SUCCESS, 0)
+    })();
+    result.map_or_else(|status| status, |()| status::SUCCESS)
 }
 
 fn set_end_of_file(
@@ -722,6 +825,23 @@ mod tests {
                 "NtSetInformationFile",
                 &[handle, IO, 0x2500, length, u64::from(RENAME)],
             )
+        }
+
+        fn disposition(&mut self, handle: u64, extended: bool, value: u32) -> u32 {
+            let input = 0x2360;
+            if extended {
+                self.memory.write(input, &value.to_le_bytes()).unwrap();
+                self.call(
+                    "NtSetInformationFile",
+                    &[handle, IO, input, 4, u64::from(DISPOSITION_EXTENDED)],
+                )
+            } else {
+                self.memory.write(input, &[value as u8]).unwrap();
+                self.call(
+                    "NtSetInformationFile",
+                    &[handle, IO, input, 1, u64::from(DISPOSITION)],
+                )
+            }
         }
 
         fn delete(&mut self, name: &str, root: u64) -> u32 {
@@ -1498,7 +1618,7 @@ mod tests {
             ),
             status::INVALID_PARAMETER_3
         );
-        for class in [4, 13, 64] {
+        for class in [4, 11, 21] {
             assert_eq!(
                 f.call("NtSetInformationFile", &[file, IO, input, 8, class]),
                 status::NOT_IMPLEMENTED
@@ -2248,6 +2368,190 @@ mod tests {
         );
         assert_eq!(fs::read(outside.join("Keep.sav")).unwrap(), b"decoy");
         assert!(!f.dir.with_file_name("Renamed/Moved.sav").exists());
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn delete_on_close_removes_marked_save_data_on_close() {
+        let mut f = Fixture::new();
+        let save = f.dir.join("Save.sav");
+        let data = f.dir.join("Data.dat");
+        let keep = f.dir.join("Keep.ini");
+        let sibling = f.dir.join("Sibling.arc");
+        for (path, body) in [
+            (&save, &b"save"[..]),
+            (&data, b"data"),
+            (&keep, b"keep"),
+            (&sibling, b"sibling"),
+        ] {
+            fs::write(path, body).unwrap();
+        }
+        let delete = 0x0001_0000u64;
+        let access = READ | 0x4000_0000 | delete;
+        let save_handle = f.open(r"C:\resources\save.sav", access, 0);
+        f.memory.write(IO, &[0xa4; 16]).unwrap();
+        assert_eq!(f.disposition(save_handle, false, 1), status::SUCCESS);
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        assert!(save.exists());
+        assert_eq!(f.call("NtClose", &[save_handle]), status::SUCCESS);
+        assert!(!save.exists());
+        assert!(sibling.exists());
+
+        let data_handle = f.open(r"C:\resources\data.dat", access, 0);
+        f.memory.write(IO, &[0xb5; 16]).unwrap();
+        assert_eq!(f.disposition(data_handle, true, 1), status::SUCCESS);
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        assert!(data.exists());
+        assert_eq!(f.call("NtClose", &[data_handle]), status::SUCCESS);
+        assert!(!data.exists());
+
+        let keep_handle = f.open(r"C:\resources\keep.ini", access, 0);
+        assert_eq!(f.disposition(keep_handle, false, 1), status::SUCCESS);
+        assert_eq!(f.disposition(keep_handle, false, 0), status::SUCCESS);
+        assert_eq!(f.call("NtClose", &[keep_handle]), status::SUCCESS);
+        assert!(keep.exists());
+        assert_eq!(fs::read(&keep).unwrap(), b"keep");
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn delete_on_close_rejects_unauthorized_and_shared_handles() {
+        let mut f = Fixture::new();
+        let config = f.dir.join("Config.ini");
+        let asset = f.dir.join("Asset.arc");
+        fs::write(&config, b"config").unwrap();
+        fs::write(&asset, b"asset").unwrap();
+        let delete = 0x0001_0000u64;
+        let access = READ | 0x4000_0000 | delete;
+        let read_only = f.open(r"C:\resources\config.ini", READ, 0);
+        let write_without_delete = f.open(r"C:\resources\config.ini", READ | 0x4000_0000, 0);
+        let append_only = f.open(r"C:\resources\config.ini", 4, 0);
+        let unscoped = f.open(r"C:\resources\config.ini", access, 0);
+        f.nt.file_scopes.remove(&unscoped);
+        let distribution = f.open(r"C:\resources\config.ini", access, 0);
+        f.nt.file_scopes
+            .insert(distribution, scoped_paths::Scope::Distribution);
+        let no_buffering = f.open_with_options(r"C:\resources\config.ini", access, 0, 0x28);
+        let asynchronous = f.create_open_existing(r"C:\resources\config.ini", 0);
+        let unsupported = f.open(r"C:\resources\asset.arc", access, 0);
+        fs::create_dir(f.dir.join("Store.sav")).unwrap();
+        let directory = f.open(r"C:\resources\store.sav", READ | delete, 0);
+        let closed = f.open(r"C:\resources\config.ini", access, 0);
+        assert_eq!(f.call("NtClose", &[closed]), status::SUCCESS);
+
+        f.memory.write(IO, &[0xfe; 16]).unwrap();
+        for (handle, expected) in [
+            (read_only, ACCESS_DENIED),
+            (write_without_delete, ACCESS_DENIED),
+            (append_only, ACCESS_DENIED),
+            (unscoped, ACCESS_DENIED),
+            (distribution, ACCESS_DENIED),
+            (no_buffering, status::NOT_IMPLEMENTED),
+            (asynchronous, status::NOT_IMPLEMENTED),
+            (unsupported, status::NOT_IMPLEMENTED),
+            (directory, status::NOT_IMPLEMENTED),
+            (closed, status::INVALID_HANDLE),
+            (0, status::INVALID_HANDLE),
+        ] {
+            assert_eq!(f.disposition(handle, false, 1), expected);
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+            assert_eq!(fs::read(&config).unwrap(), b"config");
+            assert_eq!(fs::read(&asset).unwrap(), b"asset");
+        }
+
+        let first = f.open(r"C:\resources\config.ini", access, 0);
+        let second = f.open(r"C:\resources\config.ini", access, 0);
+        f.memory.write(IO, &[0xfe; 16]).unwrap();
+        assert_eq!(f.disposition(first, false, 1), status::NOT_IMPLEMENTED);
+        assert_eq!(f.disposition(second, false, 1), status::NOT_IMPLEMENTED);
+        assert_eq!(f.disposition(first, true, 1), status::NOT_IMPLEMENTED);
+        assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+        assert_eq!(f.call("NtClose", &[first]), status::SUCCESS);
+        assert_eq!(f.call("NtClose", &[second]), status::SUCCESS);
+        assert!(config.exists());
+
+        let extended = f.open(r"C:\resources\config.ini", access, 0);
+        f.memory.write(IO, &[0xfe; 16]).unwrap();
+        for flags in [2u32, 0x10] {
+            assert_eq!(
+                f.disposition(extended, true, flags),
+                status::NOT_IMPLEMENTED
+            );
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+            assert!(config.exists());
+        }
+        let input = 0x2360;
+        f.memory.write(input, &[1, 0, 0, 0]).unwrap();
+        for (class, length) in [(DISPOSITION, 0u64), (DISPOSITION_EXTENDED, 3)] {
+            assert_eq!(
+                f.call(
+                    "NtSetInformationFile",
+                    &[extended, IO, input, length, u64::from(class)]
+                ),
+                status::INVALID_PARAMETER_3
+            );
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+            assert!(config.exists());
+        }
+        for (io, buffer) in [
+            (0, input),
+            (IO, 0),
+            (0x3ffc, input),
+            (IO, 0x4000),
+            (IO, u64::MAX),
+        ] {
+            assert_eq!(
+                f.call(
+                    "NtSetInformationFile",
+                    &[extended, io, buffer, 1, u64::from(DISPOSITION)]
+                ),
+                status::ACCESS_VIOLATION
+            );
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+            assert!(config.exists());
+        }
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[extended, IO, IO + 15, 1, u64::from(DISPOSITION)]
+            ),
+            status::INVALID_PARAMETER
+        );
+        assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+        assert_eq!(f.call("NtClose", &[extended]), status::SUCCESS);
+        assert!(config.exists());
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn delete_on_close_keeps_replaced_paths() {
+        let mut f = Fixture::new();
+        let old = f.dir.join("Old.sav");
+        fs::write(&old, b"original").unwrap();
+        let delete = 0x0001_0000u64;
+        let access = READ | 0x4000_0000 | delete;
+        let handle = f.open(r"C:\resources\old.sav", access, 0);
+        assert_eq!(f.disposition(handle, false, 1), status::SUCCESS);
+        fs::remove_file(&old).unwrap();
+        fs::write(&old, b"replacement").unwrap();
+        assert_eq!(f.call("NtClose", &[handle]), status::SUCCESS);
+        assert_eq!(fs::read(&old).unwrap(), b"replacement");
+
+        let keep = f.dir.join("Keep.sav");
+        fs::write(&keep, b"keep").unwrap();
+        let keep_handle = f.open(r"C:\resources\keep.sav", access, 0);
+        assert_eq!(f.disposition(keep_handle, false, 1), status::SUCCESS);
+        let outside = f.root.join("Outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("Keep.sav"), b"decoy").unwrap();
+        fs::rename(&f.dir, f.dir.with_file_name("Renamed")).unwrap();
+        symlink(&outside, &f.dir).unwrap();
+        assert_eq!(f.call("NtClose", &[keep_handle]), status::SUCCESS);
+        assert_eq!(
+            fs::read(f.dir.with_file_name("Renamed/Keep.sav")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(outside.join("Keep.sav")).unwrap(), b"decoy");
     }
 
     // spec: EXEC-AMD64-70

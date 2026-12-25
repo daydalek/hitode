@@ -465,6 +465,10 @@ impl RenameEntry {
         fs::renameat(&self.directory, &self.leaf, &target.directory, &target.leaf)
             .map_err(io_status)
     }
+
+    pub(super) fn unlink(self) -> Result<(), u32> {
+        fs::unlinkat(&self.directory, &self.leaf, AtFlags::empty()).map_err(io_status)
+    }
 }
 
 fn target_at(

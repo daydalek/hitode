@@ -422,6 +422,7 @@ Explicit flushes in this save-data subset MUST check write or append access and 
 End-of-file updates to non-system C: .ini, .log, .sav and .dat files MUST validate write access, size and status output before trimming. End-of-file updates MUST NOT move the cursor, change other handles or extend a file. Other set information classes MUST NOT report success.
 Deleting a non-system C: .ini, .log, .sav or .dat file MUST resolve through the scoped prefix or an existing directory handle without following links. Deletion MUST NOT remove distribution files, directories or links, and MUST NOT change anything on a failed request. Other deletion targets MUST NOT report success.
 Renaming a non-system C: .ini, .log, .sav or .dat file MUST validate source access, identity and complete input before moving. Renaming MUST NOT move distribution files, directories, links or unsupported targets, and MUST report a collision unless replacing is allowed. Other rename flags MUST NOT report success.
+Delete-on-close requests on non-system C: .ini, .log, .sav or .dat handles MUST validate delete access, scope, suffix and a sole open handle. Closing a marked handle MUST remove only the still-identical captured file and MUST NOT remove a replaced path. Unsupported disposition flags MUST NOT report success.
 **Verification**: Test
 
 ### EXEC-AMD64-69 Win64 server synchronization objects
