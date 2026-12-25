@@ -54,6 +54,10 @@ impl OpenInformation {
         self.delete_on_close
     }
 
+    pub(super) fn mark_delete_on_close(&mut self) {
+        self.delete_on_close = true;
+    }
+
     pub(super) fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
@@ -2933,6 +2937,45 @@ mod tests {
         assert_eq!(status, status::SUCCESS);
         assert_ne!(plain, 0);
         assert!(f.dir.join("NewFile.sav").is_file());
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn delete_on_close_create_option_requires_access_and_removes_prefix_files() {
+        let mut f = Fixture::new();
+        let access = READ | 0x4000_0000 | 0x0001_0000;
+        let options = 0x1020;
+        let (status, handle) =
+            f.create_with_options(r"C:\resources\Created.sav", access, 2, options);
+        assert_eq!(status, status::SUCCESS);
+        let created = f.dir.join("Created.sav");
+        assert!(created.is_file());
+        assert_eq!(f.call("NtClose", &[handle]), status::SUCCESS);
+        assert!(!created.exists());
+
+        let scratch = f.dir.join("Scratch.tmp");
+        fs::write(&scratch, b"temp").unwrap();
+        let (status, handle) =
+            f.create_with_options(r"C:\resources\Scratch.tmp", access, 1, options);
+        assert_eq!(status, status::SUCCESS);
+        assert!(scratch.is_file());
+        assert_eq!(f.call("NtClose", &[handle]), status::SUCCESS);
+        assert!(!scratch.exists());
+
+        let (status, _) =
+            f.create_with_options(r"C:\resources\Denied.sav", READ | 0x4000_0000, 2, options);
+        assert_eq!(status, ACCESS_DENIED);
+        assert!(!f.dir.join("Denied.sav").exists());
+
+        let (status, _) = f.create_with_options(r"C:\resources\DirCombo", access, 2, 0x1021);
+        assert_eq!(status, ACCESS_DENIED);
+        assert!(!f.dir.join("DirCombo").exists());
+
+        fs::create_dir(f.dir.join("Folder.tmp")).unwrap();
+        let (status, _) =
+            f.create_with_options(r"C:\resources\Folder.tmp", READ | 0x0001_0000, 1, options);
+        assert_eq!(status, status::NOT_IMPLEMENTED);
+        assert!(f.dir.join("Folder.tmp").is_dir());
     }
 
     // spec: EXEC-AMD64-70

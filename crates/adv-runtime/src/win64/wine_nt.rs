@@ -28,6 +28,7 @@ use std::{
 };
 
 const STATUS_SUCCESS: u32 = 0;
+const STATUS_ACCESS_DENIED: u32 = 0xc000_0022;
 const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
 const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
 const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
@@ -798,6 +799,9 @@ impl Nt {
         options: u32,
     ) -> Result<u32, String> {
         let path = object_name(memory, args[2])?;
+        if options & 0x1000 != 0 && (options & 0x1 != 0 || args[1] & 0x1001_0000 == 0) {
+            return Ok(STATUS_ACCESS_DENIED);
+        }
         // Stack slots for ULONG arguments may keep unrelated high bits.
         let disposition = if create_file { args[7] as u32 } else { 1 };
         let spec = match scoped_paths::OpenSpec::from_disposition(create_file, disposition, args[1])
@@ -808,16 +812,35 @@ impl Nt {
         let file = self.open_guest_path(memory, args[2], &path, spec);
         match file {
             Ok(opened) => {
+                if options & 0x1000 != 0 {
+                    if opened.scope != scoped_paths::Scope::Prefix
+                        || !opened
+                            .name
+                            .as_deref()
+                            .is_some_and(|name| name.starts_with('\\'))
+                    {
+                        return Ok(STATUS_ACCESS_DENIED);
+                    }
+                    if !opened
+                        .file
+                        .metadata()
+                        .is_ok_and(|metadata| metadata.is_file())
+                    {
+                        return Ok(STATUS_NOT_IMPLEMENTED);
+                    }
+                }
                 let handle = self.alloc_handle();
                 self.directory_scans
                     .register(handle, args[1] as u32, &opened.file);
                 self.files.insert(handle, opened.file);
                 self.file_scopes.insert(handle, opened.scope);
                 self.file_names.insert(handle, path);
-                self.file_information.insert(
-                    handle,
-                    file_information::OpenInformation::new(opened.name, args[1] as u32, options),
-                );
+                let mut info =
+                    file_information::OpenInformation::new(opened.name, args[1] as u32, options);
+                if options & 0x1000 != 0 {
+                    info.mark_delete_on_close();
+                }
+                self.file_information.insert(handle, info);
                 write_u64(memory, args[0], handle)?;
                 if args[3] != 0 {
                     write_u64(memory, args[3], 0)?;

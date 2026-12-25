@@ -22,7 +22,7 @@ pub(super) fn complete_delete_on_close(nt: &Nt, handle: u64) {
     let Some(name) = info.name() else {
         return;
     };
-    if !save_data_name(name) || nt.file_scopes.get(&handle) != Some(&Scope::Prefix) {
+    if nt.file_scopes.get(&handle) != Some(&Scope::Prefix) {
         return;
     }
     let Some(file) = nt.files.get(&handle) else {
