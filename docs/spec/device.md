@@ -68,6 +68,11 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 **Rule**: `ADV_VERIFY_SOFTWARE_FRAMES` MUST compare incremental software storage and conversion with full-frame references without changing displayed pixels.
 **Verification**: Test
 
+### DEV-FRAME-18 Windowed D3D9 COPY presentation
+
+**Rule**: Windowed COPY presentation MUST clip translated regions jointly against the backbuffer and window surface, preserving untouched window pixels. Scaled copies MUST use the shared linear sampler or report the unsupported operation.
+**Verification**: Test
+
 ### DEV-FRAME-8 Software frame boundaries
 
 **Rule**: With a mailbox, software presents MUST accumulate cell-region damage, publishing one serial/history entry per flush. Writer waits/message retrieval MUST flush, and any wait/present MUST flush after 50 ms. Readback, capture, layout/palette/video changes, flips and exit MUST flush first, with immediate headless presents and reason-specific counters.

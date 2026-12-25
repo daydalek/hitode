@@ -298,6 +298,7 @@ struct Window {
 /// One software color buffer per device, retained from Clear through Present.
 struct D3dDevice {
     factory: u64,
+    copy_swap: bool,
     focus: u64,
     color_format: u32,
     backbuffer_object: Option<u64>,
@@ -1334,6 +1335,17 @@ impl Fronts {
         let Some((hwnd, width, height)) = self.presentation_extent(&pp, args[3]) else {
             return Ok(D3DERR_INVALIDCALL);
         };
+        let word = |i: usize| u32::from_le_bytes(pp[i..i + 4].try_into().unwrap());
+        let copy_swap = word(24) == 3;
+        if copy_swap
+            && (word(40) == 0
+                || word(12) > 1
+                || word(16) != 0
+                || word(20) != 0
+                || !self.windows.contains_key(&hwnd))
+        {
+            return Ok(D3DERR_INVALIDCALL);
+        }
         let backbuffer = self.store.create(
             width,
             height,
@@ -1356,6 +1368,7 @@ impl Fronts {
             object,
             D3dDevice {
                 factory: args[0],
+                copy_swap,
                 focus: args[3],
                 color_format,
                 backbuffer_object: None,
@@ -1420,14 +1433,14 @@ impl Fronts {
             .read(args[1], &mut pp)
             .map_err(|e| format!("{e:?}"))?;
         let word = |i: usize| u32::from_le_bytes(pp[i..i + 4].try_into().unwrap());
-        // Windowed, one software color target, discard swap effect; display-mode switching,
+        // Windowed, one software color target, discard or copy swap effect; display-mode switching,
         // depth/stencil, multisampling and presentation scheduling are separate features.
         if word(40) == 0
             || word(12) > 1
             || !matches!(word(8), 0 | 21 | 22)
             || word(16) != 0
             || word(20) != 0
-            || word(24) != 1
+            || !matches!(word(24), 1 | 3)
             || word(44) != 0
             || word(52) != 0
             || word(56) != 0
@@ -1438,6 +1451,10 @@ impl Fronts {
         let Some((hwnd, w, h)) = self.presentation_extent(&pp, focus) else {
             return Ok(D3DERR_INVALIDCALL);
         };
+        let copy_swap = word(24) == 3;
+        if copy_swap && !self.windows.contains_key(&hwnd) {
+            return Ok(D3DERR_INVALIDCALL);
+        }
         let buffer =
             match self
                 .store
@@ -1458,6 +1475,7 @@ impl Fronts {
         d.viewport = self.store[buffer].rect();
         d.depth_range = [0f32.to_bits(), 1f32.to_bits()];
         d.hwnd = hwnd;
+        d.copy_swap = copy_swap;
         Ok(0)
     }
 
@@ -1569,15 +1587,80 @@ impl Fronts {
         let Some(device) = self.d3d_devices.get(&args[0]) else {
             return Ok(D3DERR_INVALIDCALL);
         };
-        if args[1] != 0 || args[2] != 0 || (args[3] != 0 && args[3] != device.hwnd) || args[4] != 0
-        {
+        if (args[3] != 0 && args[3] != device.hwnd) || args[4] != 0 {
             return Ok(D3DERR_INVALIDCALL);
         }
         let Some(surface) = device.backbuffer else {
             return Ok(D3DERR_DEVICELOST);
         };
-        let rect = self.store[surface].rect();
-        self.store.present(surface, &guest_memory(memory), rect)?;
+        let present = if device.copy_swap {
+            let Some(window) = self.windows.get(&device.hwnd) else {
+                return Ok(D3DERR_INVALIDCALL);
+            };
+            let target = window.surface;
+            let src = self.store[surface].rect();
+            let dst = self.store[target].rect();
+            let edges = |at, bounds: Rect| -> Result<[i32; 4], String> {
+                if at == 0 {
+                    Ok([0, 0, bounds.w as i32, bounds.h as i32])
+                } else {
+                    rect_words(memory, at)
+                }
+            };
+            let source = edges(args[1], src)?;
+            let destination = edges(args[2], dst)?;
+            let extent = |r: [i32; 4]| {
+                (
+                    i64::from(r[2]) - i64::from(r[0]),
+                    i64::from(r[3]) - i64::from(r[1]),
+                )
+            };
+            let (sw, sh) = extent(source);
+            let (dw, dh) = extent(destination);
+            if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            if (sw, sh) == (dw, dh) {
+                if let Some((sr, dr)) = adv_device::surface::translated_rects(
+                    source,
+                    destination,
+                    (src.w, src.h),
+                    (dst.w, dst.h),
+                ) {
+                    self.store
+                        .copy(surface, sr, target, dr, &mut guest_memory(memory))?;
+                }
+            } else {
+                // Reuse the same linear GPU sampling path as StretchRect; clipped
+                // scaling needs a separate phase-aware mapping, not a point fallback.
+                #[cfg(feature = "gpu")]
+                {
+                    let Some(sr) = self.surface_region(memory, surface, args[1]) else {
+                        return Ok(D3DERR_INVALIDCALL);
+                    };
+                    let Some(dr) = self.surface_region(memory, target, args[2]) else {
+                        return Ok(D3DERR_INVALIDCALL);
+                    };
+                    self.store.linear_blit_to_cpu(
+                        surface,
+                        sr,
+                        target,
+                        dr,
+                        &mut guest_memory(memory),
+                    )?;
+                }
+                #[cfg(not(feature = "gpu"))]
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            target
+        } else {
+            if args[1] != 0 || args[2] != 0 {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            surface
+        };
+        let rect = self.store[present].rect();
+        self.store.present(present, &guest_memory(memory), rect)?;
         self.presented = self.store.stats.presentations;
         Ok(0)
     }
@@ -2208,6 +2291,121 @@ mod tests {
             f.dispatch(D3D_VTBL[4], &mut m, &args(&[factory])).unwrap(),
             0
         );
+    }
+
+    // spec: EXEC-AMD64-61 DEV-FRAME-18
+    #[test]
+    fn d3d9_copy_present_composes_translated_regions_in_the_window_extent() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let hwnd = f
+            .create_window(&mut m, &args(&[0, 0, 0, 0, 0, 0, 9, 7]))
+            .unwrap();
+        let window = f.windows[&hwnd].surface;
+        let factory = f
+            .dispatch(FrontCall::D3dCreate9, &mut m, &args(&[32]))
+            .unwrap();
+        let pp = 0x2100;
+        let out = 0x2180;
+        let sr = 0x2200;
+        let dr = 0x2240;
+        for (off, value) in [(0, 5u32), (4, 4), (8, 22), (12, 1), (24, 3), (40, 1)] {
+            m.write(pp + off, &value.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            f.dispatch(
+                FrontCall::D3dCreateDevice,
+                &mut m,
+                &args(&[factory, 0, 1, hwnd, 0, pp, out])
+            )
+            .unwrap(),
+            0
+        );
+        let device = read_u64(&m, out).unwrap();
+        let rect = |m: &mut GuestAddressSpace, at: u64, edges: [i32; 4]| {
+            for (i, v) in edges.into_iter().enumerate() {
+                m.write(at + i as u64 * 4, &v.to_le_bytes()).unwrap();
+            }
+        };
+        let pixel = |m: &GuestAddressSpace, f: &Fronts, x, y| {
+            let mut p = [0; 4];
+            m.read(f.store[window].row(x, y), &mut p).unwrap();
+            u32::from_le_bytes(p)
+        };
+        f.dispatch(
+            FrontCall::DevClear,
+            &mut m,
+            &args(&[device, 0, 0, 1, 0xff112233]),
+        )
+        .unwrap();
+        rect(&mut m, sr, [0, 0, 3, 2]);
+        rect(&mut m, dr, [2, 1, 5, 3]);
+        assert_eq!(
+            f.dispatch(FrontCall::DevPresent, &mut m, &args(&[device, sr, dr]))
+                .unwrap(),
+            0
+        );
+        assert_eq!((f.store.presenter.width, f.store.presenter.height), (9, 7));
+        assert_eq!(pixel(&m, &f, 2, 1), 0xff112233);
+        assert_eq!(pixel(&m, &f, 4, 2), 0xff112233);
+        assert_eq!(pixel(&m, &f, 5, 2), 0);
+        f.dispatch(
+            FrontCall::DevClear,
+            &mut m,
+            &args(&[device, 0, 0, 1, 0xff445566]),
+        )
+        .unwrap();
+        // A negative source origin clips the corresponding destination pixels.
+        rect(&mut m, sr, [-1, 0, 2, 2]);
+        rect(&mut m, dr, [0, 4, 3, 6]);
+        assert_eq!(
+            f.dispatch(FrontCall::DevPresent, &mut m, &args(&[device, sr, dr]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(pixel(&m, &f, 0, 4), 0);
+        assert_eq!(pixel(&m, &f, 1, 4), 0xff445566);
+        assert_eq!(pixel(&m, &f, 2, 5), 0xff445566);
+        assert_eq!(pixel(&m, &f, 2, 1), 0xff112233);
+        rect(&mut m, dr, [1, 1, 1, 2]);
+        let before = f.presented();
+        assert_eq!(
+            f.dispatch(FrontCall::DevPresent, &mut m, &args(&[device, sr, dr]))
+                .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(f.presented(), before);
+        #[cfg(not(feature = "gpu"))]
+        assert_eq!(
+            f.dispatch(FrontCall::DevPresent, &mut m, &args(&[device]))
+                .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        #[cfg(feature = "gpu")]
+        {
+            assert_eq!(
+                f.dispatch(FrontCall::DevPresent, &mut m, &args(&[device]))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(pixel(&m, &f, 8, 6), 0xff445566);
+        }
+        // A reset may switch back to the copy swap effect with the same window.
+        assert_eq!(
+            f.dispatch(FrontCall::DevReset, &mut m, &args(&[device, pp]))
+                .unwrap(),
+            0
+        );
+        assert!(f.d3d_devices[&device].copy_swap);
     }
 
     // spec: DEV-FRAME-15 EXEC-AMD64-61

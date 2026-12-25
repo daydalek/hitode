@@ -497,6 +497,47 @@ impl Rect {
         }
     }
 }
+/// Clip an equal-size source/destination translation against both surfaces,
+/// retaining the original pixel correspondence. Empty or unequal rectangles
+/// have no translated region.
+pub fn translated_rects(
+    source: [i32; 4],
+    destination: [i32; 4],
+    source_size: (u32, u32),
+    destination_size: (u32, u32),
+) -> Option<(Rect, Rect)> {
+    let [sl, st, sr, sb] = source.map(i64::from);
+    let [dl, dt, dr, db] = destination.map(i64::from);
+    if sr <= sl || sb <= st || sr - sl != dr - dl || sb - st != db - dt {
+        return None;
+    }
+    let dx = dl - sl;
+    let dy = dt - st;
+    let left = sl.max(0).max(-dx);
+    let top = st.max(0).max(-dy);
+    let right = sr
+        .min(i64::from(source_size.0))
+        .min(i64::from(destination_size.0) - dx);
+    let bottom = sb
+        .min(i64::from(source_size.1))
+        .min(i64::from(destination_size.1) - dy);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let source = Rect {
+        x: left as u32,
+        y: top as u32,
+        w: (right - left) as u32,
+        h: (bottom - top) as u32,
+    };
+    let destination = Rect {
+        x: (left + dx) as u32,
+        y: (top + dy) as u32,
+        ..source
+    };
+    Some((source, destination))
+}
+
 /// Software damage: cells of the surface, never collapsed (#116).
 pub use adv_gpu::Region;
 impl From<Rect> for adv_gpu::Rect {

@@ -196,6 +196,10 @@ This does not implement arbitrary raster operations or physical-window presentat
 The Wine64 Direct3D9 factory reports one virtual adapter and its current
 software desktop mode. It does not enumerate physical adapters or promise
 fullscreen display-mode switching.
+The windowed COPY swap effect composes translated regions into the virtual
+client surface, preserving pixels outside the copied area. In-bounds scaled
+copies use the shared linear GPU sampler when available; clipped scaling and
+physical host window presentation remain unsupported.
 
 `adv-run --wine DIST` starts an AMD64 image when `DIST` is a Wine64
 distribution. The session relocates a builtin whose preferred base is
