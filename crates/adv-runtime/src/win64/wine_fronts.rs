@@ -1045,10 +1045,10 @@ impl Fronts {
             return 0;
         }
         if let Some(dc) = self.dcs.remove(&handle) {
-            if let Some(bitmap) = dc.default_bitmap {
-                if let Some(surface) = self.dibs.remove(&bitmap) {
-                    self.store.delete(surface);
-                }
+            if let Some(bitmap) = dc.default_bitmap
+                && let Some(surface) = self.dibs.remove(&bitmap)
+            {
+                self.store.delete(surface);
             }
             return 1;
         }
@@ -1738,7 +1738,7 @@ impl Fronts {
     ) -> Result<u64, String> {
         let fields = [self.store.width, self.store.height, 60, D3DFMT_X8R8G8B8];
         let mut mode = [0; 16];
-        for (field, value) in mode.chunks_exact_mut(4).zip(fields) {
+        for (field, value) in mode.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
             field.copy_from_slice(&value.to_le_bytes());
         }
         if out == 0 || memory.write(out, &mode).is_err() {
@@ -2054,7 +2054,7 @@ impl Fronts {
                 device.depth_range[1],
             ];
             let mut raw = [0; 24];
-            for (bytes, word) in raw.chunks_exact_mut(4).zip(words) {
+            for (bytes, word) in raw.as_chunks_mut::<4>().0.iter_mut().zip(words) {
                 bytes.copy_from_slice(&word.to_le_bytes());
             }
             memory.write(args[1], &raw).map_err(|e| format!("{e:?}"))?;
@@ -2146,9 +2146,11 @@ impl Fronts {
             FrontCall::DevGetScissor => {
                 let r = d.scissor;
                 let mut data = [0; 16];
-                for (dst, value) in data
-                    .chunks_exact_mut(4)
-                    .zip([r.x, r.y, r.x + r.w, r.y + r.h])
+                for (dst, value) in
+                    data.as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip([r.x, r.y, r.x + r.w, r.y + r.h])
                 {
                     dst.copy_from_slice(&value.to_le_bytes());
                 }
@@ -3657,8 +3659,10 @@ mod tests {
         let mut bytes = [0; 16];
         m.read(read_u64(&m, out + 8).unwrap(), &mut bytes).unwrap();
         let actual: Vec<_> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes(pair.try_into().unwrap()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         assert_eq!(
             actual,
@@ -3882,8 +3886,10 @@ mod tests {
             let mut bytes = [0; 24];
             m.read(read_u64(&m, out + 8).unwrap(), &mut bytes).unwrap();
             let words: Vec<_> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             // X is ignored. 0x808080 is 16/32/16, not the 15/31/15 of a normalized GDI encoder.
             assert_eq!(
@@ -4648,7 +4654,7 @@ mod tests {
         assert_eq!(bytes, 1024);
         assert_eq!(read_u64(&m, q).unwrap(), 0);
         let mut pcm = [0u8; 1024];
-        for frame in pcm.chunks_exact_mut(4) {
+        for frame in pcm.as_chunks_mut::<4>().0 {
             frame[..2].copy_from_slice(&8192i16.to_le_bytes());
             frame[2..].copy_from_slice(&(-16384i16).to_le_bytes());
         }
@@ -4704,7 +4710,9 @@ mod tests {
         reader.read(&mut samples, 0);
         assert!(
             samples
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .any(|frame| frame[0] > 0.05 && frame[1] < -0.1),
             "committed stereo channel values must reach the device reader"
         );

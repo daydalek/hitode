@@ -125,7 +125,7 @@ impl Fronts {
                             s.height,
                         ];
                         let mut out = [0; 32];
-                        for (slot, v) in out.chunks_exact_mut(4).zip(fields) {
+                        for (slot, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
                             slot.copy_from_slice(&v.to_le_bytes());
                         }
                         m.write(a[1], &out).map_err(|e| format!("{e:?}"))?;

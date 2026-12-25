@@ -3366,6 +3366,7 @@ impl<P: Presenter> Surfaces<P> {
     ) -> Result<Rect, String> {
         self.blit_surface_packed(s, sr, dst, dr, options, m, false)
     }
+    #[allow(clippy::too_many_arguments)]
     fn blit_surface_packed(
         &mut self,
         s: &Surface,

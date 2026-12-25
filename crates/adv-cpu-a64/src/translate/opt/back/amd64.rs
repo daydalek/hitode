@@ -131,8 +131,6 @@ pub(crate) fn compile_amd64_ssa(unit: &Amd64SsaUnit, block_id: u32) -> Option<Co
     Some(CompiledAmd64Block {
         words,
         links: e.links,
-        entry_rip: unit.entry_rip,
-        end_rip: unit.end_rip,
         inst_count: unit.inst_count,
         is_self_loop: unit.is_self_loop,
         optimized: true,
@@ -1755,6 +1753,7 @@ mod tests {
             Self { emu }
         }
 
+        #[allow(clippy::type_complexity)]
         fn run_ssa(
             &mut self,
             code: &[u8],
@@ -1858,10 +1857,10 @@ mod tests {
 
     fn write_state(emu: &mut Emulator, s: &ScalarState) {
         emu.write(HOST_STATE, &vec![0u8; std::mem::size_of::<ScalarState>()]);
-        for i in 0..16 {
+        for (i, reg) in s.regs.iter().enumerate() {
             emu.write(
                 HOST_STATE + STATE_OFF_REGS as u64 + i as u64 * 8,
-                &s.regs[i].to_le_bytes(),
+                &reg.to_le_bytes(),
             );
         }
         emu.write(HOST_STATE + STATE_OFF_RIP as u64, &s.rip.to_le_bytes());
@@ -1874,23 +1873,23 @@ mod tests {
             HOST_STATE + STATE_OFF_GS_BASE as u64,
             &s.gs_base.to_le_bytes(),
         );
-        for i in 0..16 {
-            emu.write(HOST_STATE + STATE_OFF_XMM as u64 + i as u64 * 16, &s.xmm[i]);
+        for (i, xmm) in s.xmm.iter().enumerate() {
+            emu.write(HOST_STATE + STATE_OFF_XMM as u64 + i as u64 * 16, xmm);
         }
     }
 
     fn read_state(emu: &Emulator) -> ScalarState {
         let mut s = ScalarState::new(0);
-        for i in 0..16 {
-            s.regs[i] = read_u64(emu, HOST_STATE + STATE_OFF_REGS as u64 + i as u64 * 8);
+        for (i, reg) in s.regs.iter_mut().enumerate() {
+            *reg = read_u64(emu, HOST_STATE + STATE_OFF_REGS as u64 + i as u64 * 8);
         }
         s.rip = read_u64(emu, HOST_STATE + STATE_OFF_RIP as u64);
         s.rflags = read_u64(emu, HOST_STATE + STATE_OFF_RFLAGS as u64);
         s.mxcsr = read_u32(emu, HOST_STATE + STATE_OFF_MXCSR as u64);
         s.gs_base = read_u64(emu, HOST_STATE + STATE_OFF_GS_BASE as u64);
-        for i in 0..16 {
+        for (i, xmm) in s.xmm.iter_mut().enumerate() {
             let b = emu.read(HOST_STATE + STATE_OFF_XMM as u64 + i as u64 * 16, 16);
-            s.xmm[i] = b.try_into().unwrap();
+            *xmm = b.try_into().unwrap();
         }
         s
     }
@@ -2084,11 +2083,11 @@ mod tests {
         let mut init = ScalarState::new(GUEST_CODE);
         init.regs[0] = 0x10;
         init.regs[7] = GUEST_DATA + 4; // misaligned!
-        for i in 8..16 {
-            init.regs[i] = 0xfeed_0000_0000_0000 + i as u64;
+        for (i, reg) in init.regs.iter_mut().enumerate().skip(8) {
+            *reg = 0xfeed_0000_0000_0000 + i as u64;
         }
-        for i in 1..16 {
-            init.xmm[i] = [i as u8; 16];
+        for (i, xmm) in init.xmm.iter_mut().enumerate().skip(1) {
+            *xmm = [i as u8; 16];
         }
         init.rflags = 0x202;
 

@@ -2,9 +2,8 @@
 //! fast paths for AMD64 native code (both Tier-1 and Tier-2 SSA).
 
 use super::abi::{
-    ADDR_REG, Amd64FaultKind, RT_OFF_FAULT_ADDR, RT_OFF_FAULT_KIND, RT_OFF_MEM_READ_SLOW,
-    RT_OFF_MEM_WRITE_SLOW, RT_OFF_READ_TLB, RT_OFF_WRITE_TLB, RT_REG, SCRATCH, SP,
-    STATE_OFF_GS_BASE, STATE_REG, TLB_ENTRIES, emit_add_u32, emit_mov_imm64,
+    ADDR_REG, RT_OFF_MEM_READ_SLOW, RT_OFF_MEM_WRITE_SLOW, RT_OFF_READ_TLB, RT_OFF_WRITE_TLB,
+    RT_REG, SCRATCH, SP, STATE_OFF_GS_BASE, STATE_REG, TLB_ENTRIES, emit_add_u32, emit_mov_imm64,
     emit_save_and_call_helper,
 };
 use crate::asm::{Asm, Label};
@@ -101,22 +100,6 @@ pub fn emit_align_check(a: &mut Asm, align: u64, on_misalign: Label) {
     debug_assert!(align.is_power_of_two() && align >= 2);
     a.emit(encode::tst_imm(Size::X, ADDR_REG, align - 1));
     a.b_cond(Cond::Ne, on_misalign);
-}
-
-/// Emit GS=0 fault metadata setup and branch to `fault_exit`.
-pub fn emit_zero_gs_fault(a: &mut Asm, fault_exit: Label) {
-    emit_mov_imm64(a, SCRATCH, Amd64FaultKind::ZeroGsBase as u64);
-    a.emit(encode::str(Size::W, SCRATCH, RT_REG, RT_OFF_FAULT_KIND));
-    a.emit(encode::str(Size::X, Reg::ZR, RT_REG, RT_OFF_FAULT_ADDR));
-    a.b(fault_exit);
-}
-
-/// Emit misaligned SIMD fault metadata setup and branch to `fault_exit`.
-pub fn emit_misaligned_fault(a: &mut Asm, fault_exit: Label) {
-    emit_mov_imm64(a, SCRATCH, Amd64FaultKind::MisalignedSimd as u64);
-    a.emit(encode::str(Size::W, SCRATCH, RT_REG, RT_OFF_FAULT_KIND));
-    a.emit(encode::str(Size::X, ADDR_REG, RT_REG, RT_OFF_FAULT_ADDR));
-    a.b(fault_exit);
 }
 
 /// Probe direct-mapped 1024-entry TLB for `ADDR_REG` and access `width` bytes.
@@ -242,17 +225,6 @@ pub fn emit_tlb_read(
 
 /// Probe direct-mapped 1024-entry write TLB for `ADDR_REG` and write `width` bytes.
 /// Watched-code pages are NEVER placed in `write_tlb`, so SMC writes always take slow path.
-pub fn emit_tlb_write(
-    a: &mut Asm,
-    width: usize,
-    src_gpr: Option<Reg>,
-    src_xmm: Option<VReg>,
-    save_xmm: bool,
-    fault_exit: Label,
-) {
-    emit_tlb_write_smc(a, width, src_gpr, src_xmm, save_xmm, fault_exit, None);
-}
-
 pub fn emit_tlb_write_smc(
     a: &mut Asm,
     width: usize,

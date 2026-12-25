@@ -1286,9 +1286,9 @@ impl ScalarState {
                 self.x87_control = u16::from_le_bytes(image[0..2].try_into().unwrap());
                 self.x87_status = u16::from_le_bytes(image[2..4].try_into().unwrap());
                 self.mxcsr = u32::from_le_bytes(image[24..28].try_into().unwrap());
-                for index in 0..16 {
+                for (index, register) in self.xmm.iter_mut().enumerate() {
                     let at = 160 + index * 16;
-                    self.xmm[index].copy_from_slice(&image[at..at + 16]);
+                    register.copy_from_slice(&image[at..at + 16]);
                 }
             }
             _ => return Err(unsupported),

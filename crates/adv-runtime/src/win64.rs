@@ -888,7 +888,6 @@ enum DispatchResult {
 
 enum StepError {
     Guest(ScalarStepError),
-    Host(io::Error),
 }
 
 struct GuestExec<'a> {
@@ -1253,7 +1252,6 @@ impl GuestExec<'_> {
                 }
                 return Err(guest_error(err));
             }
-            Err(StepError::Host(err)) => return Err(err),
         };
         self.retired += 1;
         #[cfg(all(
@@ -3311,8 +3309,13 @@ fn loaded_exe_base(image: &Pe64Image<'_>, stack_reserve_low: u64) -> io::Result<
     let stack_guard = stack_reserve_low - PAGE;
     let thunk_base = stack_guard - 3 * PAGE;
     let module_limit = thunk_base - PAGE;
-    let occupied = [thunk_base..STACK_TOP];
-    allocate_module_base(headers.image_base, size, module_limit, &occupied)
+    let occupied = thunk_base..STACK_TOP;
+    allocate_module_base(
+        headers.image_base,
+        size,
+        module_limit,
+        std::slice::from_ref(&occupied),
+    )
 }
 
 fn allocate_module_base(
@@ -4606,6 +4609,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_section(
         v: &mut [u8],
         index: usize,

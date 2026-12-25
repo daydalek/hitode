@@ -218,7 +218,7 @@ fn read_mask(memory: &GuestAddressSpace, address: u64) -> Result<Vec<u16>, u32> 
         .map_err(|_| status::ACCESS_VIOLATION)?;
     let length = u16::from_le_bytes([raw[0], raw[1]]) as usize;
     let maximum = u16::from_le_bytes([raw[2], raw[3]]) as usize;
-    if length > maximum || length % 2 != 0 || length / 2 > MAX_MASK_UNITS {
+    if length > maximum || !length.is_multiple_of(2) || length / 2 > MAX_MASK_UNITS {
         return Err(status::INVALID_PARAMETER);
     }
     if length == 0 {
@@ -327,10 +327,7 @@ fn record(out: &mut [u8], class: u32, stat: &Stat, name_bytes: u32) {
     let (size, allocated) = if is_dir {
         (0i64, 0i64)
     } else {
-        (
-            stat.st_size as i64,
-            (stat.st_blocks as i64).saturating_mul(512),
-        )
+        (stat.st_size, stat.st_blocks.saturating_mul(512))
     };
     out[40..48].copy_from_slice(&size.to_le_bytes());
     out[48..56].copy_from_slice(&allocated.to_le_bytes());
@@ -343,7 +340,7 @@ fn record(out: &mut [u8], class: u32, stat: &Stat, name_bytes: u32) {
         _ => None,
     };
     if let Some(id) = id {
-        out[id..id + 8].copy_from_slice(&(stat.st_ino as u64).to_le_bytes());
+        out[id..id + 8].copy_from_slice(&stat.st_ino.to_le_bytes());
     }
 }
 

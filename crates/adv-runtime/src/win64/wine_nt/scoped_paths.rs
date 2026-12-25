@@ -383,12 +383,12 @@ pub(super) fn removable(prefix: &Path, dist: &Path, guest: &str) -> Result<Remov
     let normalized = guest.replace('/', "\\");
     let (drive, parts, trailing) = parse(&normalized)?;
     if drive {
-        if parts.len() > 2 && parts[0].eq_ignore_ascii_case("windows") {
-            if parts[1].eq_ignore_ascii_case("system32")
-                || parts[1].eq_ignore_ascii_case("syswow64")
-            {
-                return Err(ACCESS_DENIED);
-            }
+        if parts.len() > 2
+            && parts[0].eq_ignore_ascii_case("windows")
+            && (parts[1].eq_ignore_ascii_case("system32")
+                || parts[1].eq_ignore_ascii_case("syswow64"))
+        {
+            return Err(ACCESS_DENIED);
         }
         let mut scoped = vec!["drive_c"];
         scoped.extend(parts.iter().copied());

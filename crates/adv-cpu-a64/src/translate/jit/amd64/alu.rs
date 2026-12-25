@@ -59,8 +59,6 @@ pub fn compile_block(block: &Amd64Block, block_id: u32) -> CompiledAmd64Block {
     CompiledAmd64Block {
         words,
         links: c.links,
-        entry_rip: block.entry_rip,
-        end_rip: block.end_rip,
         inst_count: block.insts.len() as u32,
         is_self_loop: block.is_self_loop,
         optimized: false,
@@ -1040,21 +1038,21 @@ impl BlockCompiler<'_> {
             self.a.emit(encode::mvn(Size::W, SCRATCH, SCRATCH));
             self.a.emit(encode::bfi(Size::X, RFLAGS_REG, SCRATCH, 2, 1));
         }
-        if live & FLAG_AF != 0 {
-            if let (Some(lhs), Some(rhs)) = (lhs_reg, rhs_reg) {
-                self.a
-                    .emit(encode::eor(Size::W, SCRATCH, lhs, rhs, Shift::Lsl, 0));
-                self.a.emit(encode::eor(
-                    Size::W,
-                    SCRATCH,
-                    SCRATCH,
-                    res_reg,
-                    Shift::Lsl,
-                    0,
-                ));
-                self.a.emit(encode::ubfx(Size::W, SCRATCH, SCRATCH, 4, 1));
-                self.a.emit(encode::bfi(Size::X, RFLAGS_REG, SCRATCH, 4, 1));
-            }
+        if live & FLAG_AF != 0
+            && let (Some(lhs), Some(rhs)) = (lhs_reg, rhs_reg)
+        {
+            self.a
+                .emit(encode::eor(Size::W, SCRATCH, lhs, rhs, Shift::Lsl, 0));
+            self.a.emit(encode::eor(
+                Size::W,
+                SCRATCH,
+                SCRATCH,
+                res_reg,
+                Shift::Lsl,
+                0,
+            ));
+            self.a.emit(encode::ubfx(Size::W, SCRATCH, SCRATCH, 4, 1));
+            self.a.emit(encode::bfi(Size::X, RFLAGS_REG, SCRATCH, 4, 1));
         }
     }
 

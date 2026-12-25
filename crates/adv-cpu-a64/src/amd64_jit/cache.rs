@@ -32,7 +32,7 @@ pub struct CachedBlock {
     pub exec_addr: usize,
     pub code_bytes: usize,
     pub inst_count: u32,
-    pub prefix_counts: Vec<BlockPrefixCounts>,
+    pub(crate) prefix_counts: Vec<BlockPrefixCounts>,
     pub links: Vec<Amd64LinkSite>,
     pub is_self_loop: bool,
     pub optimized: bool,
@@ -158,7 +158,7 @@ impl Amd64BlockCache {
 
     /// Insert a compiled block into `CodeCache`. Returns `(block_id, evicted)`
     /// where `evicted` is true if the cache had to clear due to pool exhaustion.
-    pub fn insert(
+    pub(crate) fn insert(
         &mut self,
         key: Amd64BlockKey,
         compiled: CompiledAmd64Block,
@@ -214,7 +214,7 @@ impl Amd64BlockCache {
 
     /// Replace an existing Tier-1 block with a Tier-2 optimized version at the
     /// same key and relink all incoming direct edges to the new entry address.
-    pub fn promote_block(
+    pub(crate) fn promote_block(
         &mut self,
         old_id: u32,
         compiled: CompiledAmd64Block,

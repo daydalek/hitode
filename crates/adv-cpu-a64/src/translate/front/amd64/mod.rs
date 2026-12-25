@@ -1003,10 +1003,9 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
         | Code::Setg_rm8 => {
             if let Some(condition) = canonical_setcc(bytes.get(..insn.len())?) {
                 RegisterOperand::SetCondition { condition }
-            } else if let Some(step) = decode_memory_step(&insn, bytes.get(..insn.len())?) {
-                return Some(DecodedStep::Memory(step));
             } else {
-                return None;
+                let step = decode_memory_step(&insn, bytes.get(..insn.len())?)?;
+                return Some(DecodedStep::Memory(step));
             }
         }
         _ if let Some(decoded) = decode_register_bit(&insn, bytes.get(..insn.len())?) => decoded,
@@ -1188,8 +1187,6 @@ fn decode_immediate_alu(insn: &iced_x86::Instruction, bytes: &[u8]) -> Option<Re
         i64::from(imm as u32 as i32) as u64
     } else if !wide && imm_len == 1 {
         u64::from(imm as u8 as i8 as i32 as u32)
-    } else if wide && imm_len == 1 {
-        imm
     } else {
         imm
     };
@@ -2431,8 +2428,6 @@ fn decode_narrow_move(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<Regist
     } else {
         let source = if insn.op1_kind() == OpKind::Register {
             insn.op1_register()
-        } else if insn.op0_kind() == OpKind::Register && insn.op1_kind() != OpKind::Memory {
-            return None;
         } else {
             return None;
         };

@@ -489,7 +489,7 @@ mod tests {
             m.map_zeroed(LOW_END & !PAGE_MASK, 2 * PAGE, RW),
             Err(MemoryError::NonCanonical(LOW_END + 1))
         );
-        let last_page = u64::MAX & !PAGE_MASK;
+        let last_page = !PAGE_MASK;
         assert_eq!(
             m.map_zeroed(last_page, 2 * PAGE, RW),
             Err(MemoryError::AddressOverflow)

@@ -115,7 +115,7 @@ fn write_device_caps(m: &mut GuestAddressSpace, out: u64) -> u64 {
         return INVALID;
     }
     let mut caps = [0; DEVICE_CAPS_SIZE];
-    for (field, value) in caps.chunks_exact_mut(4).zip([
+    for (field, value) in caps.as_chunks_mut::<4>().0.iter_mut().zip([
         size,
         DSCAPS_CONTINUOUSRATE,
         SECONDARY_RATE_MIN,
@@ -1164,7 +1164,9 @@ mod tests {
             reader.read(&mut output, 0);
             assert!(
                 output
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .any(|v| v.iter().all(|&x| (x - expected).abs() < 0.001)),
                 "expected to hear {expected} in both channels"
             );
@@ -1425,7 +1427,9 @@ mod tests {
             reader.read(&mut samples, 0);
             assert!(
                 samples
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .any(|v| (v[0] - 0.5).abs() < 0.001 && (v[1] + 0.25).abs() < 0.001),
                 "format {tag}/{bits} must reach the shared ring as the requested encoding"
             );
