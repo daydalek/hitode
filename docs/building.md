@@ -242,6 +242,9 @@ Wine64 synchronization uses named Wine server objects for mutexes, semaphores,
 ordinary non-APC timers and directory handles. Their non-alertable immediate
 and bounded relative waits consult the server; indefinite unsignaled waits,
 APCs, cross-thread scheduling and other legacy wait handles remain incomplete.
+Basic timer queries report server state and remaining time for unset timers
+and absolute deadlines. Relative deadlines require the server's monotonic
+clock basis and are not supported by this query path.
 The server-only synchronization contract can be run with a distribution that
 contains the matching `bin/wineserver`; it is deliberately ignored in the
 ordinary test suite and must be selected explicitly. Startup errors preserve

@@ -417,7 +417,7 @@ Explicit flushes in this save-data subset MUST check write or append access and 
 
 ### EXEC-AMD64-69 Win64 server synchronization objects
 
-**Rule**: Wine64 mutexes, semaphores and timers MUST retain real server object identity and report the server status for supported waits. A non-alertable immediate wait MUST NOT invent a signal for an unsignaled object. Unsupported asynchronous and security behavior MUST NOT be accepted as successful synchronization.
+**Rule**: Wine64 mutexes, semaphores and timers MUST retain real server object identity and report the server status for supported waits. A non-alertable immediate wait MUST NOT invent a signal for an unsignaled object. Unsupported synchronization, including timer queries with an unknown clock basis, MUST NOT report success.
 **Verification**: Test
 
 ### EXEC-AMD64-68 Win64 private data reservations

@@ -285,9 +285,8 @@ impl Nt {
             | "NtCreateTimer"
             | "NtOpenTimer"
             | "NtSetTimer"
-            | "NtCancelTimer" => {
-                SyscallEffect::Status(self.sync_call(name, memory, &args, client)?)
-            }
+            | "NtCancelTimer"
+            | "NtQueryTimer" => SyscallEffect::Status(self.sync_call(name, memory, &args, client)?),
             "NtQueryDefaultLocale" | "NtQueryDefaultUILanguage" | "NtQueryInstallUILanguage" => {
                 SyscallEffect::Status(self.query_locale(memory, &args, name)?)
             }

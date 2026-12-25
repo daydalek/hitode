@@ -2,7 +2,7 @@
 //! The server owns object names, counting, mutex ownership and timer state.
 //! The current single-thread session supports bounded non-alertable waits;
 //! asynchronous APCs and cooperative guest-thread scheduling are separate.
-use super::{Nt, STATUS_NOT_IMPLEMENTED, read_u32, read_u64, write_u32, write_u64};
+use super::{Nt, STATUS_NOT_IMPLEMENTED, read_u32, read_u64, windows_time, write_u32, write_u64};
 use crate::win64::wine_server::Client;
 use adv_cpu::amd64::{Access, GuestAddressSpace};
 use adv_nt::{object::Attributes, protocol::*, status};
@@ -152,6 +152,55 @@ fn io_error(e: std::io::Error) -> String {
     format!("Wine synchronization service: {e}")
 }
 
+/// Translate TimerBasicInformation without assuming that the server's
+/// monotonic clock shares an epoch with this Wine64 client.
+fn query_timer(
+    objects: &Objects,
+    m: &mut GuestAddressSpace,
+    a: &[u64; 8],
+    call: impl FnOnce(GetTimerInfoRequest) -> Result<GetTimerInfoReply, String>,
+    now: impl FnOnce() -> u64,
+) -> Result<u32, String> {
+    const BASIC_SIZE: u32 = 16;
+    if a[1] as u32 != 0 {
+        return Ok(status::INVALID_INFO_CLASS);
+    }
+    if (a[3] as u32) < BASIC_SIZE {
+        return Ok(status::INFO_LENGTH_MISMATCH);
+    }
+    let handle = match objects.expect(a[0], Kind::Timer) {
+        Ok(handle) => handle,
+        Err(code) => return Ok(code),
+    };
+    if !output(m, a[2], BASIC_SIZE as usize, true) || !output(m, a[4], 4, false) {
+        return Ok(status::ACCESS_VIOLATION);
+    }
+    let reply = call(GetTimerInfoRequest {
+        handle,
+        ..Default::default()
+    })?;
+    if reply.header.error != status::SUCCESS {
+        return Ok(reply.header.error);
+    }
+    // Wine uses zero for an unset timer, positive Windows time for an
+    // absolute deadline, and negative server monotonic time otherwise.
+    let remaining = match reply.when {
+        0 => 0,
+        when if when > 0 => (when as u64).saturating_sub(now()),
+        _ => return Ok(STATUS_NOT_IMPLEMENTED),
+    };
+
+    // Write the two documented fields, not the seven bytes of tail padding.
+    let mut info = [0; 9];
+    info[..8].copy_from_slice(&remaining.to_le_bytes());
+    info[8] = u8::from(reply.signaled != 0);
+    m.write(a[2], &info).map_err(|e| format!("{e:?}"))?;
+    if a[4] != 0 {
+        write_u32(m, a[4], BASIC_SIZE)?;
+    }
+    Ok(status::SUCCESS)
+}
+
 impl Nt {
     fn publish_sync(
         &mut self,
@@ -299,6 +348,15 @@ impl Nt {
                 ),
                 _ => unreachable!(),
             };
+        }
+        if name == "NtQueryTimer" {
+            return query_timer(
+                &self.sync_objects,
+                m,
+                a,
+                |mut request| client.call(&mut request, &[], &mut []).map_err(io_error),
+                windows_time,
+            );
         }
         let kind = match name {
             "NtReleaseMutant" => Kind::Mutex,
@@ -651,6 +709,22 @@ mod tests {
             status::SUCCESS
         );
         let timer = read_u64(&m, out).unwrap();
+        let (timer_info, timer_length) = (0x2020, 0x2030);
+        assert_eq!(
+            nt.sync_call(
+                "NtQueryTimer",
+                &mut m,
+                &args(&[timer, 0, timer_info, 16, timer_length]),
+                Some(&mut client)
+            )
+            .unwrap(),
+            status::SUCCESS
+        );
+        assert_eq!(read_u64(&m, timer_info).unwrap(), 0);
+        let mut signal = [0xff];
+        m.read(timer_info + 8, &mut signal).unwrap();
+        assert_eq!(signal, [0]);
+        assert_eq!(read_u32(&m, timer_length).unwrap(), 16);
         write_u64(&mut m, due, (-100_000i64) as u64).unwrap();
         assert_eq!(
             nt.sync_call(
@@ -682,6 +756,122 @@ mod tests {
                 status::SUCCESS
             );
             nt.sync_objects.remove(handle);
+        }
+    }
+
+    fn timer_query_fixture() -> (GuestAddressSpace, Objects, [u64; 8]) {
+        let mut m = GuestAddressSpace::new(4);
+        m.map_zeroed(
+            0x2000,
+            4096,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let mut objects = Objects::default();
+        let timer = objects.remember(0x40, Kind::Timer).unwrap();
+        (m, objects, [timer, 0, 0x2000, 16, 0x2020, 0, 0, 0])
+    }
+
+    // spec: EXEC-AMD64-69
+    #[test]
+    fn query_timer_writes_server_state_and_remaining_absolute_time() {
+        let (mut m, objects, a) = timer_query_fixture();
+        for (when, now, remaining, signaled) in [
+            (0, None, 0, 0),
+            (10_020, Some(10_000), 20, 0),
+            (10_020, Some(10_020), 0, 1),
+            (10_020, Some(10_021), 0, 1),
+        ] {
+            m.write(0x2000, &[0xaa; 17]).unwrap();
+            assert_eq!(
+                query_timer(
+                    &objects,
+                    &mut m,
+                    &a,
+                    |req| {
+                        assert_eq!(req.handle, 0x40);
+                        Ok(GetTimerInfoReply {
+                            when,
+                            signaled,
+                            ..Default::default()
+                        })
+                    },
+                    || now.expect("unset timer does not need a clock"),
+                )
+                .unwrap(),
+                status::SUCCESS
+            );
+            assert_eq!(read_u64(&m, 0x2000).unwrap(), remaining);
+            let mut signal_and_padding = [0; 9];
+            m.read(0x2008, &mut signal_and_padding).unwrap();
+            assert_eq!(signal_and_padding[0], signaled as u8);
+            assert_eq!(signal_and_padding[1..], [0xaa; 8]);
+            assert_eq!(read_u32(&m, 0x2020).unwrap(), 16);
+        }
+    }
+
+    // spec: EXEC-AMD64-69
+    #[test]
+    fn query_timer_refuses_unknown_clock_and_bad_guest_buffers_without_writing() {
+        let (mut m, mut objects, a) = timer_query_fixture();
+        let mutex = objects.remember(0x44, Kind::Mutex).unwrap();
+        m.write(0x2000, &[0xaa; 16]).unwrap();
+        write_u32(&mut m, 0x2020, 0xdead_beef).unwrap();
+        for (index, value, expected) in [
+            (0, mutex, status::INVALID_HANDLE),
+            (1, 1, status::INVALID_INFO_CLASS),
+            (2, 0, status::ACCESS_VIOLATION),
+            (2, 0x2ff8, status::ACCESS_VIOLATION),
+            (3, 15, status::INFO_LENGTH_MISMATCH),
+            (4, 0x2ffe, status::ACCESS_VIOLATION),
+        ] {
+            let mut args = a;
+            args[index] = value;
+            assert_eq!(
+                query_timer(
+                    &objects,
+                    &mut m,
+                    &args,
+                    |_| panic!("invalid timer query must not reach the server"),
+                    || panic!("invalid timer query must not read the clock"),
+                )
+                .unwrap(),
+                expected
+            );
+        }
+        for (code, when, expected) in [
+            (status::SUCCESS, -10, STATUS_NOT_IMPLEMENTED),
+            (status::INVALID_HANDLE, 10, status::INVALID_HANDLE),
+            (status::SUCCESS, i64::MIN, STATUS_NOT_IMPLEMENTED),
+        ] {
+            assert_eq!(
+                query_timer(
+                    &objects,
+                    &mut m,
+                    &a,
+                    |req| {
+                        assert_eq!(req.handle, 0x40);
+                        let mut reply = GetTimerInfoReply {
+                            when,
+                            signaled: 1,
+                            ..Default::default()
+                        };
+                        reply.header.error = code;
+                        Ok(reply)
+                    },
+                    || panic!("server failure or unknown clock must not read wall time"),
+                )
+                .unwrap(),
+                expected
+            );
+            let mut info = [0; 16];
+            m.read(a[2], &mut info).unwrap();
+            assert_eq!(info, [0xaa; 16]);
+            assert_eq!(read_u32(&m, a[4]).unwrap(), 0xdead_beef);
         }
     }
 
