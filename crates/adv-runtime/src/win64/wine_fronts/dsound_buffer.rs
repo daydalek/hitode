@@ -18,6 +18,10 @@ const INVALID_CALL: u64 = 0x8878_0032;
 const PRIORITY_NEEDED: u64 = 0x8878_0046;
 const ALLOCATED: u64 = 0x8878_000a;
 const NORMAL: u32 = 1;
+const DEVICE_CAPS_SIZE: usize = 24 * size_of::<u32>();
+const DSCAPS_CONTINUOUSRATE: u32 = 0x10;
+const SECONDARY_RATE_MIN: u32 = 100;
+const SECONDARY_RATE_MAX: u32 = 200_000;
 
 pub(super) struct Device {
     refs: u32,
@@ -81,6 +85,36 @@ impl Buffer {
 
 fn put32(m: &mut GuestAddressSpace, p: u64, x: u32) -> Result<(), String> {
     m.write(p, &x.to_le_bytes()).map_err(|e| format!("{e:?}"))
+}
+fn write_device_caps(m: &mut GuestAddressSpace, out: u64) -> u64 {
+    // DSCAPS is the same 24 DWORDs on both ABIs. Leave a larger caller's
+    // structure size and trailing extension untouched.
+    if out == 0 {
+        return INVALID;
+    }
+    let Ok(size) = read_i32(m, out).map(|size| size as u32) else {
+        return INVALID;
+    };
+    if size < DEVICE_CAPS_SIZE as u32 {
+        return INVALID;
+    }
+    let mut caps = [0; DEVICE_CAPS_SIZE];
+    for (field, value) in caps.chunks_exact_mut(4).zip([
+        size,
+        DSCAPS_CONTINUOUSRATE,
+        SECONDARY_RATE_MIN,
+        SECONDARY_RATE_MAX,
+        1, // one primary object for format/control, not a writable PCM ring
+    ]) {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
+    // The software mixer supports continuous secondary rates but has no
+    // hardware mixing or 3D resources, and no certified driver.
+    if m.write(out, &caps).is_ok() {
+        0
+    } else {
+        INVALID
+    }
 }
 fn write_wave_format(m: &mut GuestAddressSpace, a: &[u64; 8], bytes: &[u8]) -> Result<u64, String> {
     if a[1] == 0 && a[3] == 0 {
@@ -183,6 +217,7 @@ impl Fronts {
                 }
                 Ok(u64::from(refs))
             }
+            DsGetCaps => Ok(write_device_caps(m, a[1])),
             DsSetCooperativeLevel => {
                 let level = a[2] as u32;
                 if level == 4 {
@@ -697,7 +732,7 @@ impl Fronts {
                     }
                     DsBufFrequency => {
                         let hz = if raw == 0 { b.format.rate } else { raw };
-                        if !(100..=200000).contains(&hz) {
+                        if !(SECONDARY_RATE_MIN..=SECONDARY_RATE_MAX).contains(&hz) {
                             return Ok(INVALID);
                         }
                         self.audio_out.set_frequency(id, hz)?;
@@ -733,6 +768,137 @@ impl Fronts {
 mod tests {
     use super::*;
     use adv_cpu::amd64::Permissions;
+
+    // spec: DEV-AUDIO-9 DEV-AUDIO-13
+    #[test]
+    fn device_caps_match_software_buffer_creation_and_validate_the_full_output() {
+        let mut m = GuestAddressSpace::new(8192);
+        let thunks: HashMap<_, _> = FRONT_CALLS
+            .iter()
+            .enumerate()
+            .map(|(i, call)| (*call, 0x1000 + 8 * i as u64))
+            .collect();
+        let caps_thunk = thunks[&FrontCall::DsGetCaps];
+        let mut f = Fronts::new(&mut m, 0x1_0000_0000, 1 << 20, thunks).unwrap();
+        let base = 0x2_0000_0000;
+        m.map_zeroed(
+            base,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        f.audio_out = AudioControl::new(false);
+        let (out, caps, desc, fmt) = (base + 0x20, base + 0x80, base + 0x100, base + 0x180);
+        let args = |values: &[u64]| {
+            let mut a = [0; 8];
+            a[..values.len()].copy_from_slice(values);
+            a
+        };
+        assert_eq!(
+            f.dispatch(FrontCall::DsCreate, &mut m, &args(&[0, out, 0]))
+                .unwrap(),
+            0
+        );
+        let dev = read_u64(&m, out).unwrap();
+        let vtable = read_u64(&m, dev).unwrap();
+        assert_eq!(read_u64(&m, vtable + 4 * 8).unwrap(), caps_thunk);
+
+        let supplied = [0xa5; DEVICE_CAPS_SIZE + 4];
+        m.write(caps, &supplied).unwrap();
+        put32(&mut m, caps, supplied.len() as u32).unwrap();
+        assert_eq!(
+            f.dispatch(DS_VTBL[4], &mut m, &args(&[dev, caps])).unwrap(),
+            0
+        );
+        let mut result = [0; DEVICE_CAPS_SIZE + 4];
+        m.read(caps, &mut result).unwrap();
+        let field = |i: usize| u32::from_le_bytes(result[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!(field(0), supplied.len() as u32);
+        assert_eq!(field(1), 0x10); // continuous rate, no hardware or driver flags
+        assert_eq!((field(2), field(3), field(4)), (100, 200_000, 1));
+        assert!(result[20..DEVICE_CAPS_SIZE].iter().all(|&x| x == 0));
+        assert_eq!(result[DEVICE_CAPS_SIZE..], supplied[DEVICE_CAPS_SIZE..]);
+
+        // Confirm the declared rate endpoints work through CreateSoundBuffer.
+        for (rate, channels, bits, flags, status) in [
+            (field(2), 1, 8, 8, 0),
+            (field(3), 2, 16, 8, 0),
+            (field(2) - 1, 1, 8, 8, INVALID),
+            (field(3) + 1, 2, 16, 8, INVALID),
+            (44_100, 2, 16, 4, UNSUPPORTED), // DSBCAPS_LOCHARDWARE
+        ] {
+            let mut wave = Format::default();
+            wave.rate = rate;
+            wave.channels = channels;
+            wave.bits = bits;
+            m.write(fmt, &wave.bytes()).unwrap();
+            for (i, value) in [40, flags, 256, 0].into_iter().enumerate() {
+                put32(&mut m, desc + i as u64 * 4, value).unwrap();
+            }
+            write_u64(&mut m, desc + 16, fmt).unwrap();
+            assert_eq!(
+                f.dispatch(DS_VTBL[3], &mut m, &args(&[dev, desc, out]))
+                    .unwrap(),
+                status
+            );
+            let buffer = read_u64(&m, out).unwrap();
+            if status == 0 {
+                assert_ne!(buffer, 0);
+                assert_eq!(
+                    f.dispatch(DSBUF_VTBL[2], &mut m, &args(&[buffer])).unwrap(),
+                    0
+                );
+            } else {
+                assert_eq!(buffer, 0);
+            }
+        }
+
+        put32(&mut m, caps, (DEVICE_CAPS_SIZE - 1) as u32).unwrap();
+        assert_eq!(
+            f.dispatch(DS_VTBL[4], &mut m, &args(&[dev, caps])).unwrap(),
+            INVALID
+        );
+        assert_eq!(read_i32(&m, caps).unwrap(), (DEVICE_CAPS_SIZE - 1) as i32);
+        assert_eq!(
+            read_i32(&m, caps + 4).unwrap(),
+            DSCAPS_CONTINUOUSRATE as i32
+        );
+        let near_unmapped = base + PAGE - 8;
+        put32(&mut m, near_unmapped, DEVICE_CAPS_SIZE as u32).unwrap();
+        put32(&mut m, near_unmapped + 4, 0x11223344).unwrap();
+        for bad_out in [0, base + PAGE, near_unmapped] {
+            assert_eq!(
+                f.dispatch(DS_VTBL[4], &mut m, &args(&[dev, bad_out]))
+                    .unwrap(),
+                INVALID
+            );
+        }
+        assert_eq!(read_i32(&m, near_unmapped + 4).unwrap(), 0x11223344);
+        put32(&mut m, caps, DEVICE_CAPS_SIZE as u32).unwrap();
+        m.protect(
+            base,
+            PAGE,
+            Permissions {
+                read: true,
+                write: false,
+                execute: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            f.dispatch(DS_VTBL[4], &mut m, &args(&[dev, caps])).unwrap(),
+            INVALID
+        );
+        assert_eq!(f.dispatch(DS_VTBL[2], &mut m, &args(&[dev])).unwrap(), 0);
+        assert_eq!(
+            f.dispatch(DS_VTBL[4], &mut m, &args(&[dev, caps])).unwrap(),
+            INVALID
+        );
+    }
 
     // spec: DEV-AUDIO-10 DEV-AUDIO-9
     #[test]
