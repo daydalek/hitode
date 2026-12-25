@@ -49,16 +49,31 @@ impl SharedReadView for Samples {
     }
 }
 
-pub(super) struct Buffer {
-    refs: u32,
+struct SampleStorage {
+    guest: u64,
+    samples: Arc<Samples>,
+}
+
+#[derive(Clone, Copy)]
+struct VoiceConfig {
     flags: u32,
-    len: u32,
     format: Format,
     frequency: u32,
     volume: i32,
     pan: i32,
-    storage: u64,
-    samples: Arc<Samples>,
+}
+impl VoiceConfig {
+    fn gains(self) -> [f32; 2] {
+        let vol = gain(self.volume);
+        [vol * gain(-self.pan.max(0)), vol * gain(self.pan.min(0))]
+    }
+}
+
+pub(super) struct Buffer {
+    refs: u32,
+    len: u32,
+    config: VoiceConfig,
+    storage: Arc<SampleStorage>,
     voice: Arc<RingState>,
     generation: u64,
     base: u32,
@@ -68,7 +83,7 @@ pub(super) struct Buffer {
 }
 impl Buffer {
     fn align(&self) -> u32 {
-        self.format.align()
+        self.config.format.align()
     }
     fn cursors(&self, now: u64) -> (u32, u32) {
         if !self.playing {
@@ -431,8 +446,11 @@ impl Fronts {
             return Ok(NOMEM);
         }
         bytes.resize_with(len as usize, || AtomicU8::new(silence));
-        let samples = Arc::new(Samples(bytes.into_boxed_slice()));
-        let prepare = (|| -> Result<(u64, Arc<RingState>), String> {
+        let samples = Arc::new(SampleStorage {
+            guest: storage,
+            samples: Arc::new(Samples(bytes.into_boxed_slice())),
+        });
+        let result = (|| {
             let blank = [silence; 4096];
             let mut off = 0;
             while off < len {
@@ -441,46 +459,61 @@ impl Fronts {
                     .map_err(|e| format!("{e:?}"))?;
                 off += n;
             }
-            let obj = self.create_object(m, 0xd5b0, DSBUF_VTBL)?;
-            let voice = self.audio_out.add_ring(
-                obj,
-                RingConfig {
-                    view: samples.clone(),
-                    bytes: len,
-                    channels,
-                    bits,
-                    float: format.float,
+            self.install_secondary(
+                m,
+                a[2],
+                samples,
+                len,
+                VoiceConfig {
+                    flags,
+                    format,
                     frequency: rate,
-                    output_rate: self.audio_out.output_rate(),
-                    notifications: Vec::new(),
+                    volume: 0,
+                    pan: 0,
                 },
-            )?;
-            Ok((obj, voice))
+            )
         })();
-        let (obj, voice) = match prepare {
-            Ok(v) => v,
-            Err(e) => {
-                self.store.release(storage, len);
-                return Err(e);
-            }
-        };
-        if let Err(e) = write_u64(m, a[2], obj) {
-            self.audio_out.remove_pcm(obj);
+        if !matches!(result, Ok(0)) {
             self.store.release(storage, len);
+        }
+        result
+    }
+
+    fn install_secondary(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        out: u64,
+        storage: Arc<SampleStorage>,
+        len: u32,
+        config: VoiceConfig,
+    ) -> Result<u64, String> {
+        let obj = self.create_object(m, 0xd5b0, DSBUF_VTBL)?;
+        self.audio_out.maintain();
+        let voice = self.audio_out.add_ring_with_gain(
+            obj,
+            RingConfig {
+                view: storage.samples.clone(),
+                bytes: len,
+                channels: config.format.channels,
+                bits: config.format.bits,
+                float: config.format.float,
+                frequency: config.frequency,
+                output_rate: self.audio_out.output_rate(),
+                notifications: Vec::new(),
+            },
+            config.gains(),
+        )?;
+        if let Err(e) = write_u64(m, out, obj) {
+            self.audio_out.remove_pcm(obj);
             return Err(e);
         }
         self.sound_buffers.insert(
             obj,
             Buffer {
                 refs: 1,
-                flags,
                 len,
-                format,
-                frequency: rate,
-                volume: 0,
-                pan: 0,
+                config,
                 storage,
-                samples,
                 voice,
                 generation: 0,
                 base: 0,
@@ -489,6 +522,95 @@ impl Fronts {
                 locks: vec![],
             },
         );
+        Ok(0)
+    }
+
+    pub(super) fn duplicate_sound_buffer(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        if a[2] == 0 || write_u64(m, a[2], 0).is_err() {
+            return Ok(INVALID);
+        }
+        if !self.sound_devices.contains_key(&a[0]) {
+            return Ok(INVALID);
+        }
+        if self.sound_primaries.contains_key(&a[1]) {
+            return Ok(INVALID_CALL);
+        }
+        let Some(original) = self.sound_buffers.get(&a[1]) else {
+            return Ok(INVALID);
+        };
+        // Independent voice and controls, shared sample allocation. The mixer
+        // only holds the committed snapshot, never a guest memory reference.
+        self.install_secondary(
+            m,
+            a[2],
+            original.storage.clone(),
+            original.len,
+            original.config,
+        )
+    }
+
+    fn mark_shared_samples(&self, id: u64, at: u32, len: u32, committed: bool) {
+        if len == 0 {
+            return;
+        }
+        let mark = |voice| {
+            if committed {
+                self.audio_out.committed(voice, at, len);
+            } else {
+                self.audio_out.written(voice, at, len);
+            }
+        };
+        let storage = &self.sound_buffers[&id].storage;
+        if Arc::strong_count(storage) == 1 {
+            mark(id);
+        } else {
+            for (&voice, buffer) in &self.sound_buffers {
+                if Arc::ptr_eq(storage, &buffer.storage) {
+                    mark(voice);
+                }
+            }
+        }
+    }
+
+    fn unlock_secondary(
+        &mut self,
+        m: &GuestAddressSpace,
+        id: u64,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        for (address, size) in [(a[1], a[2] as u32), (a[3], a[4] as u32)] {
+            if address == 0 {
+                continue;
+            }
+            let b = self.sound_buffers.get_mut(&id).unwrap();
+            let Some(ix) = b
+                .locks
+                .iter()
+                .position(|(at, _)| address == b.storage.guest + u64::from(*at))
+            else {
+                return Ok(INVALID);
+            };
+            let (at, locked) = b.locks[ix];
+            let n = size.min(locked);
+            let mut chunk = [0u8; 4096];
+            let mut done = 0;
+            while done < n {
+                let count = (n - done).min(chunk.len() as u32) as usize;
+                let start = (at + done) as usize;
+                m.read(b.storage.guest + start as u64, &mut chunk[..count])
+                    .map_err(|e| format!("{e:?}"))?;
+                for (dst, byte) in b.storage.samples.0[start..start + count].iter().zip(&chunk) {
+                    dst.store(*byte, Ordering::Relaxed);
+                }
+                done += count as u32;
+            }
+            b.locks.swap_remove(ix);
+            self.mark_shared_samples(id, at, n, true);
+        }
         Ok(0)
     }
 
@@ -545,8 +667,11 @@ impl Fronts {
                 let refs = b.refs;
                 if refs == 0 {
                     self.audio_out.remove_pcm(id);
-                    self.store.release(b.storage, b.len);
-                    self.sound_buffers.remove(&id);
+                    let b = self.sound_buffers.remove(&id).unwrap();
+                    // Retired voices keep the host snapshot alive independently.
+                    if Arc::strong_count(&b.storage) == 1 {
+                        self.store.release(b.storage.guest, b.len);
+                    }
                 }
                 Ok(u64::from(refs))
             }
@@ -587,55 +712,20 @@ impl Fronts {
                 {
                     return Ok(INVALID);
                 }
-                write_u64(m, a[3], b.storage + u64::from(offset))?;
+                write_u64(m, a[3], b.storage.guest + u64::from(offset))?;
                 put32(m, a[4], first)?;
                 if a[5] != 0 {
-                    write_u64(m, a[5], if second != 0 { b.storage } else { 0 })?;
+                    write_u64(m, a[5], if second != 0 { b.storage.guest } else { 0 })?;
                 }
                 if a[6] != 0 {
                     put32(m, a[6], second)?;
                 }
                 b.locks
                     .extend(pieces.into_iter().filter(|&(_, len)| len != 0));
-                self.audio_out.written(id, offset, len);
+                self.mark_shared_samples(id, offset, len, false);
                 Ok(0)
             }
-            DsBufUnlock => {
-                for (address, size) in [(a[1], a[2] as u32), (a[3], a[4] as u32)] {
-                    if address == 0 {
-                        continue;
-                    }
-                    let Some(ix) = b
-                        .locks
-                        .iter()
-                        .position(|(at, _)| address == b.storage + u64::from(*at))
-                    else {
-                        return Ok(INVALID);
-                    };
-                    let (at, locked) = b.locks[ix];
-                    let n = size.min(locked);
-                    let mut chunk = [0u8; 4096];
-                    let mut done = 0;
-                    while done < n {
-                        let count = (n - done).min(chunk.len() as u32);
-                        let start = (at + done) as usize;
-                        m.read(b.storage + start as u64, &mut chunk[..count as usize])
-                            .map_err(|e| format!("{e:?}"))?;
-                        for (dst, byte) in b.samples.0[start..start + count as usize]
-                            .iter()
-                            .zip(&chunk)
-                        {
-                            dst.store(*byte, Ordering::Relaxed);
-                        }
-                        done += count;
-                    }
-                    if n != 0 {
-                        self.audio_out.committed(id, at, n);
-                    }
-                    b.locks.swap_remove(ix);
-                }
-                Ok(0)
-            }
+            DsBufUnlock => self.unlock_secondary(m, id, a),
             DsBufPlay => {
                 if a[1] != 0 || a[2] != 0 || a[3] & !1 != 0 {
                     return Ok(INVALID);
@@ -695,13 +785,13 @@ impl Fronts {
                 if a[1] == 0 || read_i32(m, a[1])? != 20 {
                     return Ok(INVALID);
                 }
-                let words = [20, b.flags | 8, b.len, 0, 0];
+                let words = [20, b.config.flags | 8, b.len, 0, 0];
                 for (i, x) in words.iter().enumerate() {
                     put32(m, a[1] + i as u64 * 4, *x)?;
                 }
                 Ok(0)
             }
-            DsBufFormat => write_wave_format(m, a, &b.format.bytes()),
+            DsBufFormat => write_wave_format(m, a, &b.config.format.bytes()),
             DsBufSetFormat => Ok(INVALID_CALL),
             DsBufGetFrequency | DsBufGetPan | DsBufGetVolume | DsBufFrequency | DsBufPan
             | DsBufVolume => {
@@ -710,7 +800,7 @@ impl Fronts {
                     DsBufPan | DsBufGetPan => 0x40,
                     _ => 0x80,
                 };
-                if call != DsBufGetFrequency && b.flags & cap == 0 {
+                if call != DsBufGetFrequency && b.config.flags & cap == 0 {
                     return Ok(CONTROL_UNAVAILABLE);
                 }
                 let raw = a[1] as u32;
@@ -724,37 +814,33 @@ impl Fronts {
                             m,
                             a[1],
                             match call {
-                                DsBufGetFrequency => b.frequency,
-                                DsBufGetPan => b.pan as u32,
-                                _ => b.volume as u32,
+                                DsBufGetFrequency => b.config.frequency,
+                                DsBufGetPan => b.config.pan as u32,
+                                _ => b.config.volume as u32,
                             },
                         )?;
                     }
                     DsBufFrequency => {
-                        let hz = if raw == 0 { b.format.rate } else { raw };
+                        let hz = if raw == 0 { b.config.format.rate } else { raw };
                         if !(SECONDARY_RATE_MIN..=SECONDARY_RATE_MAX).contains(&hz) {
                             return Ok(INVALID);
                         }
                         self.audio_out.set_frequency(id, hz)?;
-                        b.frequency = hz;
+                        b.config.frequency = hz;
                     }
                     _ => {
                         if call == DsBufVolume {
                             if !(-10000..=0).contains(&signed) {
                                 return Ok(INVALID);
                             }
-                            b.volume = signed;
+                            b.config.volume = signed;
                         } else {
                             if !(-10000..=10000).contains(&signed) {
                                 return Ok(INVALID);
                             }
-                            b.pan = signed;
+                            b.config.pan = signed;
                         }
-                        let vol = gain(b.volume);
-                        self.audio_out.set_stereo_gain(
-                            id,
-                            [vol * gain(-b.pan.max(0)), vol * gain(b.pan.min(0))],
-                        );
+                        self.audio_out.set_stereo_gain(id, b.config.gains());
                     }
                 }
                 Ok(0)
@@ -898,6 +984,153 @@ mod tests {
             f.dispatch(DS_VTBL[4], &mut m, &args(&[dev, caps])).unwrap(),
             INVALID
         );
+    }
+
+    // spec: DEV-AUDIO-9 DEV-AUDIO-13
+    #[test]
+    fn duplicate_secondary_shares_committed_samples_but_keeps_its_own_voice() {
+        let mut m = GuestAddressSpace::new(8192);
+        let thunks: HashMap<_, _> = FRONT_CALLS
+            .iter()
+            .enumerate()
+            .map(|(i, call)| (*call, 0x1000 + 8 * i as u64))
+            .collect();
+        let duplicate_thunk = thunks[&FrontCall::DsDuplicateBuffer];
+        let mut f = Fronts::new(&mut m, 0x1_0000_0000, 1 << 20, thunks).unwrap();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        f.audio_out = AudioControl::new(false);
+        let (desc, fmt, out, data, count, value) = (0x2100, 0x2140, 0x2180, 0x21a0, 0x21a8, 0x21b0);
+        let args = |values: &[u64]| {
+            let mut a = [0; 8];
+            a[..values.len()].copy_from_slice(values);
+            a
+        };
+        let call = |f: &mut Fronts, m: &mut GuestAddressSpace, method, a: &[u64]| {
+            f.dispatch(method, m, &args(a)).unwrap()
+        };
+        assert_eq!(call(&mut f, &mut m, FrontCall::DsCreate, &[0, out, 0]), 0);
+        let dev = read_u64(&m, out).unwrap();
+        assert_eq!(
+            read_u64(&m, read_u64(&m, dev).unwrap() + 5 * 8).unwrap(),
+            duplicate_thunk
+        );
+        let len = 256 * 4u32;
+        for (i, v) in [40u32, 0xe0, len, 0].into_iter().enumerate() {
+            put32(&mut m, desc + 4 * i as u64, v).unwrap();
+        }
+        write_u64(&mut m, desc + 16, fmt).unwrap();
+        m.write(fmt, &Format::default().bytes()).unwrap();
+        let create = |f: &mut Fronts, m: &mut GuestAddressSpace| {
+            assert_eq!(call(f, m, DS_VTBL[3], &[dev, desc, out, 0]), 0);
+            read_u64(m, out).unwrap()
+        };
+        let write_pcm = |f: &mut Fronts, m: &mut GuestAddressSpace, voice, sample: i16| {
+            assert_eq!(
+                call(f, m, DSBUF_VTBL[11], &[voice, 0, 0, data, count, 0, 0, 2]),
+                0
+            );
+            let storage = read_u64(m, data).unwrap();
+            m.write(storage, &sample.to_le_bytes().repeat(len as usize / 2))
+                .unwrap();
+            assert_eq!(
+                call(
+                    f,
+                    m,
+                    DSBUF_VTBL[19],
+                    &[voice, storage, u64::from(len), 0, 0]
+                ),
+                0
+            );
+            storage
+        };
+        let orig = create(&mut f, &mut m);
+        let storage = write_pcm(&mut f, &mut m, orig, 8192);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[13], &[orig, 128]), 0);
+        assert_eq!(call(&mut f, &mut m, DS_VTBL[5], &[dev, orig, out]), 0);
+        let dup = read_u64(&m, out).unwrap();
+        assert_ne!(dup, orig);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[4], &[dup, value, 0]), 0);
+        assert_eq!(read_i32(&m, value).unwrap(), 0);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[9], &[dup, value]), 0);
+        assert_eq!(read_i32(&m, value).unwrap(), 0);
+
+        let mut reader = f.audio_out.stream().device_reader(44_100, 2).unwrap();
+        let mut output = [0f32; 512];
+        let mut hear = |expected: f32| {
+            reader.read(&mut output, 0);
+            assert!(
+                output
+                    .chunks_exact(2)
+                    .any(|v| v.iter().all(|&x| (x - expected).abs() < 0.001)),
+                "expected to hear {expected} in both channels"
+            );
+        };
+        for voice in [orig, dup] {
+            assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[12], &[voice, 0, 0, 1]), 0);
+        }
+        hear(0.5); // two independent voices from the same committed PCM
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[18], &[orig]), 0);
+        hear(0.25); // stopping the original cannot stop its duplicate
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[18], &[dup]), 0);
+        assert_eq!(write_pcm(&mut f, &mut m, dup, 4096), storage);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[12], &[orig, 0, 0, 1]), 0);
+        hear(0.125); // the original hears the duplicate's newly committed data
+
+        assert_eq!(
+            call(
+                &mut f,
+                &mut m,
+                DSBUF_VTBL[15],
+                &[dup, (-600i32) as u32 as u64]
+            ),
+            0
+        );
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[6], &[orig, value]), 0);
+        assert_eq!(read_i32(&m, value).unwrap(), 0);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[2], &[orig]), 0);
+        let unrelated = create(&mut f, &mut m);
+        assert_ne!(write_pcm(&mut f, &mut m, unrelated, 8192), storage);
+        assert_eq!(write_pcm(&mut f, &mut m, dup, 4096), storage);
+        assert_eq!(call(&mut f, &mut m, DS_VTBL[5], &[dev, dup, out]), 0);
+        let third = read_u64(&m, out).unwrap();
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[6], &[third, value]), 0);
+        assert_eq!(read_i32(&m, value).unwrap(), -600);
+        for voice in [dup, third, unrelated] {
+            assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[2], &[voice]), 0);
+        }
+        let reused = create(&mut f, &mut m);
+        assert_eq!(write_pcm(&mut f, &mut m, reused, 8192), storage);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[2], &[reused]), 0);
+
+        for (from, target) in [(0, out), (0x3456, out), (orig, out), (0, 0), (0, 0x3000)] {
+            write_u64(&mut m, out, 0xdeaf).unwrap();
+            assert_eq!(
+                call(&mut f, &mut m, DS_VTBL[5], &[dev, from, target]),
+                INVALID
+            );
+            if target == out {
+                assert_eq!(read_u64(&m, out).unwrap(), 0);
+            }
+        }
+        put32(&mut m, desc + 4, 1).unwrap();
+        put32(&mut m, desc + 8, 0).unwrap();
+        write_u64(&mut m, desc + 16, 0).unwrap();
+        let primary = create(&mut f, &mut m);
+        assert_eq!(
+            call(&mut f, &mut m, DS_VTBL[5], &[dev, primary, out]),
+            INVALID_CALL
+        );
+        assert_eq!(read_u64(&m, out).unwrap(), 0);
+        assert!(f.sound_buffers.is_empty());
     }
 
     // spec: DEV-AUDIO-10 DEV-AUDIO-9

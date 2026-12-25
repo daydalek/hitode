@@ -129,6 +129,7 @@ pub enum FrontCall {
     DsRelease,
     DsCreateBuffer,
     DsGetCaps,
+    DsDuplicateBuffer,
     DsSetCooperativeLevel,
     DsCompact,
     DsBufQuery,
@@ -248,6 +249,7 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DsRelease,
     FrontCall::DsCreateBuffer,
     FrontCall::DsGetCaps,
+    FrontCall::DsDuplicateBuffer,
     FrontCall::DsSetCooperativeLevel,
     FrontCall::DsCompact,
     FrontCall::DsBufQuery,
@@ -753,6 +755,7 @@ impl Fronts {
             | FrontCall::DsGetCaps
             | FrontCall::DsSetCooperativeLevel
             | FrontCall::DsCompact => self.sound_device_call(call, memory, args),
+            FrontCall::DsDuplicateBuffer => self.duplicate_sound_buffer(memory, args),
             FrontCall::CoInitialize | FrontCall::CoUninitialize => Ok(0),
             FrontCall::CoCreateInstance => self.create_graph(memory, args),
             FrontCall::DdQuery | FrontCall::DdSurfaceQuery | FrontCall::GraphQuery => {
@@ -2192,7 +2195,7 @@ const DS_VTBL: &[FrontCall] = &[
     FrontCall::DsRelease,
     FrontCall::DsCreateBuffer,
     FrontCall::DsGetCaps,
-    FrontCall::NotImplemented, // DuplicateSoundBuffer
+    FrontCall::DsDuplicateBuffer,
     FrontCall::DsSetCooperativeLevel,
     FrontCall::DsCompact,
     FrontCall::NotImplemented, // GetSpeakerConfig
