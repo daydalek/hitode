@@ -7,6 +7,7 @@ pub(super) struct Resource {
     id: u32,
     format: u32,
     implicit: bool,
+    dc: Option<u64>,
     pool: u32,
     refs: u32,
 }
@@ -27,8 +28,8 @@ pub(super) const VTABLE: &[FrontCall] = &[
     FrontCall::SurfGetDesc,
     FrontCall::SurfLockRect,
     FrontCall::SurfUnlockRect,
-    FrontCall::NotImplemented,
-    FrontCall::NotImplemented,
+    FrontCall::SurfGetDc,
+    FrontCall::SurfReleaseDc,
 ];
 
 impl Fronts {
@@ -45,6 +46,7 @@ impl Fronts {
     ) -> Result<u64, String> {
         use FrontCall::*;
         match call {
+            SurfGetDc | SurfReleaseDc => self.surface_dc(call, m, a),
             DevCreateUnsupportedTarget
             | DevSetRenderTarget
             | DevGetRenderTarget
@@ -90,22 +92,10 @@ impl Fronts {
                         Ok(u64::from(resource.refs))
                     }
                     SurfRelease => {
-                        resource.refs -= 1;
+                        resource.refs = resource.refs.saturating_sub(1);
                         let refs = resource.refs;
-                        if refs == 0 {
-                            if resource.implicit {
-                                self.d3d_devices.get_mut(&dev).unwrap().backbuffer_object = None;
-                                // The device retains the pixels, but a dead wrapper
-                                // must not leave the implicit surface permanently busy.
-                                let surface = self.store.get_mut(id).unwrap();
-                                if let Some((_, false)) = surface.locked.take() {
-                                    surface.version += 1;
-                                }
-                            } else {
-                                self.store.delete(id);
-                            }
-                            self.d3d_surfaces.remove(&a[0]);
-                            self.release_device(dev);
+                        if refs == 0 && resource.dc.is_none() {
+                            self.retire_surface(a[0]);
                         }
                         Ok(u64::from(refs))
                     }
@@ -170,6 +160,9 @@ impl Fronts {
                         Ok(0)
                     }
                     SurfUnlockRect => {
+                        if resource.dc.is_some() {
+                            return Ok(D3DERR_INVALIDCALL);
+                        }
                         let s = self.store.get_mut(id).unwrap();
                         let Some((_, readonly)) = s.locked.take() else {
                             return Ok(D3DERR_INVALIDCALL);
@@ -183,6 +176,74 @@ impl Fronts {
                 }
             }
         }
+    }
+
+    fn retire_surface(&mut self, object: u64) {
+        let r = self.d3d_surfaces.remove(&object).unwrap();
+        debug_assert!(r.dc.is_none() && r.refs == 0);
+        if r.implicit {
+            self.d3d_devices
+                .get_mut(&r.device)
+                .unwrap()
+                .backbuffer_object = None;
+            let surface = self.store.get_mut(r.id).unwrap();
+            if let Some((_, false)) = surface.locked.take() {
+                surface.version += 1;
+            }
+        } else {
+            self.store.delete(r.id);
+        }
+        self.release_device(r.device);
+    }
+
+    // Match the shared Win32 front's non-alpha X8R8G8B8 subset. The HDC
+    // borrows the real surface backing and keeps its controlling wrapper alive.
+    fn surface_dc(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let Some(r) = self.d3d_surfaces.get(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let id = r.id;
+        if call == FrontCall::SurfReleaseDc {
+            if r.dc != Some(a[1]) {
+                return Ok(D3DERR_INVALIDCALL);
+            }
+            self.dcs.remove(&a[1]);
+            let s = self.store.get_mut(id).unwrap();
+            s.locked = None;
+            s.version += 1;
+            let r = self.d3d_surfaces.get_mut(&a[0]).unwrap();
+            r.dc = None;
+            if r.refs == 0 {
+                self.retire_surface(a[0]);
+            }
+            return Ok(0);
+        }
+        if a[1] == 0
+            || m.check(a[1], 8, adv_cpu::amd64::Access::Write).is_err()
+            || r.format != D3DFMT_X8R8G8B8
+            || r.dc.is_some()
+            || self.store[id].locked.is_some()
+            || (r.implicit
+                && !self.d3d_devices[&r.device]
+                    .present_parameters
+                    .as_ref()
+                    .is_some_and(d3d9_swapchain::lockable))
+        {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let bounds = self.store[id].rect();
+        self.store
+            .cpu_access(id, bounds, Access::Write, &mut guest_memory(m))?;
+        let dc = self.register_dc(id, None, None);
+        write_u64(m, a[1], dc)?;
+        self.store.get_mut(id).unwrap().locked = Some((bounds, false));
+        self.d3d_surfaces.get_mut(&a[0]).unwrap().dc = Some(dc);
+        Ok(0)
     }
 
     // The device owns a single implicit color buffer. Queried
@@ -302,6 +363,7 @@ impl Fronts {
                 id,
                 format,
                 implicit,
+                dc: None,
                 pool: if implicit { 0 } else { a[4] as u32 },
                 refs: 1,
             },
@@ -457,6 +519,189 @@ mod target_tests {
     use super::super::tests::{args, fronts};
     use super::*;
     use adv_cpu::amd64::Permissions;
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn gdi_lease_draws_into_the_real_surface_and_preserves_ownership() {
+        let (mut m, mut f) = fronts();
+        let (pp, out, locked) = (0x2100, 0x2180, 0x2200);
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let call = |f: &mut Fronts, m: &mut GuestAddressSpace, c, a: &[u64]| {
+            f.dispatch(c, m, &args(a)).unwrap()
+        };
+        let factory = call(&mut f, &mut m, FrontCall::D3dCreate9, &[32]);
+        let hwnd = f
+            .create_window(&mut m, &args(&[0, 0, 0, 0, 0, 0, 4, 3]))
+            .unwrap();
+        for (i, w) in [(0, 4u32), (4, 3), (8, 22), (24, 3), (40, 1), (52, 1)] {
+            m.write(pp + i, &w.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            call(
+                &mut f,
+                &mut m,
+                D3D_VTBL[16],
+                &[factory, 0, 1, hwnd, 0, pp, out]
+            ),
+            0
+        );
+        let dev = read_u64(&m, out).unwrap();
+        let surface = |f: &mut Fronts, m: &mut GuestAddressSpace, fmt: u64| {
+            assert_eq!(call(f, m, DEV_VTBL[36], &[dev, 4, 3, fmt, 2, out, 0]), 0);
+            read_u64(m, out).unwrap()
+        };
+        for fmt in [21, 23] {
+            let invalid = surface(&mut f, &mut m, fmt);
+            assert_eq!(
+                call(&mut f, &mut m, VTABLE[15], &[invalid, out]),
+                D3DERR_INVALIDCALL
+            );
+            assert_eq!(call(&mut f, &mut m, VTABLE[2], &[invalid]), 0);
+        }
+        let plain = surface(&mut f, &mut m, 22);
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[18], &[dev, 0, 0, 0, out]), 0);
+        let back = read_u64(&m, out).unwrap();
+        for (slot, entry) in [(15, FrontCall::SurfGetDc), (16, FrontCall::SurfReleaseDc)] {
+            assert_eq!(
+                read_u64(&m, read_u64(&m, back).unwrap() + slot * 8).unwrap(),
+                f.thunks[&entry]
+            );
+        }
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[43], &[dev, 0, 0, 1, 0xff123456]),
+            0
+        );
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[13], &[back, locked, 0, 0x10]),
+            0
+        );
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[15], &[back, out]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(call(&mut f, &mut m, VTABLE[14], &[back]), 0);
+        m.write(0x2ffc, &[0xa5; 4]).unwrap();
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[15], &[back, 0x2ffc]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(read_i32(&m, 0x2ffc).unwrap() as u32, 0xa5a5a5a5);
+        assert_eq!(call(&mut f, &mut m, VTABLE[15], &[back, out]), 0);
+        let dc = read_u64(&m, out).unwrap();
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[15], &[back, out]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[13], &[back, locked, 0, 0]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[14], &[back]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(call(&mut f, &mut m, FrontCall::GdiDeleteObject, &[dc]), 0);
+        assert_eq!(
+            call(&mut f, &mut m, FrontCall::UserReleaseDc, &[hwnd, dc]),
+            0
+        );
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[17], &[dev]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[16], &[plain, dc]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[16], &[back, dc + 1]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            call(
+                &mut f,
+                &mut m,
+                FrontCall::GdiPatBlt,
+                &[dc, 1, 1, 2, 1, WHITENESS as u64]
+            ),
+            1
+        );
+        assert_eq!(call(&mut f, &mut m, VTABLE[2], &[back]), 0); // lease still holds its controlling wrapper
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[16], &[dev, pp]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(call(&mut f, &mut m, VTABLE[16], &[back, dc]), 0);
+        assert!(!f.dcs.contains_key(&dc));
+        assert!(!f.d3d_surfaces.contains_key(&back));
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[16], &[back, dc]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            call(
+                &mut f,
+                &mut m,
+                FrontCall::GdiPatBlt,
+                &[dc, 0, 0, 4, 3, WHITENESS as u64]
+            ),
+            0
+        );
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[17], &[dev]), 0);
+        let image = &f.store[f.windows[&hwnd].surface];
+        for y in 0..3 {
+            for x in 0..4 {
+                let expected = if y == 1 && (1..3).contains(&x) {
+                    0xffffffff
+                } else {
+                    0xff123456
+                };
+                assert_eq!(read_i32(&m, image.row(x, y)).unwrap() as u32, expected);
+            }
+        }
+        // A system-memory DC shares the same pixels later exposed by LockRect.
+        assert_eq!(call(&mut f, &mut m, VTABLE[15], &[plain, out]), 0);
+        let off_dc = read_u64(&m, out).unwrap();
+        assert_eq!(
+            call(
+                &mut f,
+                &mut m,
+                FrontCall::GdiPatBlt,
+                &[off_dc, 0, 0, 1, 1, WHITENESS as u64]
+            ),
+            1
+        );
+        assert_eq!(call(&mut f, &mut m, VTABLE[16], &[plain, off_dc]), 0);
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[13], &[plain, locked, 0, 0x10]),
+            0
+        );
+        let bits = read_u64(&m, locked + 8).unwrap();
+        assert_eq!(read_i32(&m, bits).unwrap() as u32, 0xffffffff);
+        assert_eq!(read_i32(&m, bits + 4).unwrap(), 0);
+        assert_eq!(call(&mut f, &mut m, VTABLE[14], &[plain]), 0);
+        assert_eq!(call(&mut f, &mut m, VTABLE[2], &[plain]), 0);
+        m.write(pp + 52, &0u32.to_le_bytes()).unwrap();
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[16], &[dev, pp]), 0);
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[18], &[dev, 0, 0, 0, out]), 0);
+        let nonlock = read_u64(&m, out).unwrap();
+        assert_eq!(
+            call(&mut f, &mut m, VTABLE[15], &[nonlock, out]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(call(&mut f, &mut m, VTABLE[2], &[nonlock]), 0);
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[2], &[dev]), 0);
+        assert_eq!(call(&mut f, &mut m, D3D_VTBL[2], &[factory]), 0);
+    }
 
     // spec: GFX-SWAP-1 EXEC-AMD64-61
     #[test]

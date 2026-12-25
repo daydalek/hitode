@@ -133,6 +133,8 @@ pub enum FrontCall {
     SurfGetDesc,
     SurfLockRect,
     SurfUnlockRect,
+    SurfGetDc,
+    SurfReleaseDc,
     DevSetRenderState,
     DevGetRenderState,
     DevSetScissor,
@@ -277,6 +279,8 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::SurfGetDesc,
     FrontCall::SurfLockRect,
     FrontCall::SurfUnlockRect,
+    FrontCall::SurfGetDc,
+    FrontCall::SurfReleaseDc,
     FrontCall::DevSetRenderState,
     FrontCall::DevGetRenderState,
     FrontCall::DevSetScissor,
@@ -892,6 +896,8 @@ impl Fronts {
             | FrontCall::SurfGetType
             | FrontCall::SurfGetDesc
             | FrontCall::SurfLockRect
+            | FrontCall::SurfGetDc
+            | FrontCall::SurfReleaseDc
             | FrontCall::SurfUnlockRect => self.d3d_surface_call(call, memory, args),
             FrontCall::DevTestCooperativeLevel => Ok(match self.d3d_devices.get(&args[0]) {
                 None => D3DERR_INVALIDCALL,
@@ -963,6 +969,19 @@ impl Fronts {
             self.dibs.insert(bitmap, surface);
             (surface, Some(bitmap))
         };
+        Ok(self.register_dc(
+            surface,
+            default_bitmap,
+            self.windows.contains_key(&window).then_some(window),
+        ))
+    }
+
+    fn register_dc(
+        &mut self,
+        surface: u32,
+        default_bitmap: Option<u64>,
+        window: Option<u64>,
+    ) -> u64 {
         let handle = self.handle();
         self.dcs.insert(
             handle,
@@ -971,10 +990,10 @@ impl Fronts {
                 default_bitmap,
                 selected_bitmap: default_bitmap,
                 selected_brush: STOCK_BRUSH_BASE,
-                window: self.windows.contains_key(&window).then_some(window),
+                window,
             },
         );
-        Ok(handle)
+        handle
     }
 
     fn select_bitmap(&mut self, dc: u64, bitmap: u64) -> u64 {
@@ -1006,7 +1025,13 @@ impl Fronts {
         if stock_color(handle).is_some() {
             return 1;
         } // stock lifetime is session-wide
-        if self.dcs.get(&handle).is_some_and(|dc| dc.window.is_some()) {
+        // Both window DCs and Direct3D surface DCs borrow pixels; only their
+        // owning API may retire the handle. Memory DCs own a default bitmap.
+        if self
+            .dcs
+            .get(&handle)
+            .is_some_and(|dc| dc.default_bitmap.is_none())
+        {
             return 0;
         }
         if let Some(dc) = self.dcs.remove(&handle) {
