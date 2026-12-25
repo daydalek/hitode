@@ -5,6 +5,9 @@
 //! from guest `win32u` use those same fronts.
 
 mod clock;
+mod threads;
+
+pub(in crate::win64) use threads::{ThreadOp, parse_nt_timeout};
 
 use super::win32k64::WIN32K;
 use super::wine_fronts::{FRONT_CALLS, FrontCall, Fronts};
@@ -71,7 +74,7 @@ pub fn run_wine(
     let ntdll_bytes = fs::read(windows.join("ntdll.dll"))?;
     let ntdll_image = Pe64Image::parse(&ntdll_bytes).map_err(invalid_pe)?;
 
-    let mut memory = GuestAddressSpace::new(262_144);
+    let mut memory = GuestAddressSpace::new(1_048_576);
     let map_rw = Permissions {
         read: true,
         write: true,
@@ -123,6 +126,7 @@ pub fn run_wine(
         front_thunks: HashMap::new(),
         syscall_thunk: 0,
         unix_thunk: 0,
+        callback_return_thunk: 0,
         peb: 0,
         teb: 0,
         started: Instant::now(),
@@ -131,6 +135,7 @@ pub fn run_wine(
         front_scan_at: 0,
         elf_next: 0x0000_7f00_0000_0000,
         host_sysv: HashMap::new(),
+        seh: super::seh::FunctionTableRegistry::default(),
         exe_name: exe
             .file_name()
             .and_then(|name| name.to_str())
@@ -139,6 +144,7 @@ pub fn run_wine(
     };
     session.syscall_thunk = session.thunks.alloc(Thunk::Syscall)?;
     session.unix_thunk = session.thunks.alloc(Thunk::UnixCall)?;
+    session.callback_return_thunk = session.thunks.alloc(Thunk::CallbackReturn)?;
     session
         .memory
         .write(KUSER + 0x1000, &session.syscall_thunk.to_le_bytes())
@@ -146,10 +152,27 @@ pub fn run_wine(
     session.register_front_thunks()?;
     session.add_module("ntdll.dll", ntdll_base, &ntdll_image)?;
     session.add_module(&session.exe_name.clone(), exe_base, &exe_image)?;
+    session.register_module_pdata(ntdll_base, &ntdll_image);
+    session.register_module_pdata(exe_base, &exe_image);
     session.nt.note_image(ntdll_base, "ntdll.dll");
     session.nt.note_image(exe_base, &session.exe_name.clone());
+    if let Ok(file) = fs::File::open(session.windows.join("ntdll.dll")) {
+        session
+            .nt
+            .record_bootstrap_image(ntdll_base, u64::from(ntdll_image.mapped_size()), &file);
+    }
+    if let Ok(file) = fs::File::open(exe) {
+        session
+            .nt
+            .record_bootstrap_image(exe_base, u64::from(exe_image.mapped_size()), &file);
+    }
     session.patch_dispatchers(ntdll_base, &ntdll_image)?;
     session.install_process(exe_base)?;
+    let apiset_path = session.windows.join("apisetschema.dll");
+    if apiset_path.is_file() {
+        let bytes = fs::read(&apiset_path)?;
+        session.install_api_set_map(&bytes)?;
+    }
     session.install_fronts()?;
     session.load_unix_libraries()?;
     if let Some(client) = client.as_mut() {
@@ -159,10 +182,9 @@ pub fn run_wine(
     let ldr = session.export(ntdll_base, &ntdll_image, "LdrInitializeThunk")?;
     let rtl = session.export(ntdll_base, &ntdll_image, "RtlUserThreadStart")?;
     let entry = exe_base + u64::from(exe_image.headers().entry_rva);
-    let exit = session.start_thread(ldr, rtl, entry, client.as_mut())?;
+    let exit = session.start_thread(ldr, rtl, entry, client)?;
     let missing = session.nt.missing.clone();
     let presented = session.fronts.as_ref().map(Fronts::presented).unwrap_or(0);
-    drop(client);
     drop(server);
     Ok(WineOutcome {
         exit,
@@ -184,6 +206,7 @@ struct Session {
     front_thunks: HashMap<FrontCall, u64>,
     syscall_thunk: u64,
     unix_thunk: u64,
+    callback_return_thunk: u64,
     peb: u64,
     teb: u64,
     started: Instant,
@@ -192,6 +215,7 @@ struct Session {
     front_scan_at: u64,
     elf_next: u64,
     host_sysv: HashMap<u64, String>,
+    seh: super::seh::FunctionTableRegistry,
     exe_name: String,
 }
 
@@ -205,6 +229,18 @@ enum Thunk {
     UnixCall,
     Front(FrontCall),
     ReturnZero,
+    CallbackReturn,
+}
+
+enum RunStop {
+    Exited(u32),
+    HitStop(u64),
+}
+
+enum DispatchStep {
+    Continue,
+    Yield,
+    Exit(u32),
 }
 
 struct Thunks {
@@ -345,7 +381,7 @@ impl Session {
         write_u32(&mut self.memory, self.peb + 0x120, 19045)?;
         write_u32(&mut self.memory, self.peb + 0x124, 2)?;
         write_u64(&mut self.memory, self.peb + 0x20, params)?;
-        let path = format!("C:\\windows\\system32\\{}", self.exe_name);
+        let path = format!("C:\\{}", self.exe_name);
         self.nt.image_path = format!(r"\??\{path}");
         // UNICODE_STRING headers sit inside RTL_USER_PROCESS_PARAMETERS.
         // Keep each Buffer after the 1040-byte structure so ImagePathName
@@ -354,13 +390,7 @@ impl Session {
         write_u32(&mut self.memory, params + 4, 0x410)?;
         write_u32(&mut self.memory, params + 8, 1)?;
         // RtlSetCurrentDirectory_U appends a trailing slash into DosPath.
-        data = write_unicode_at(
-            &mut self.memory,
-            params + 0x38,
-            data,
-            r"C:\windows\system32",
-            260 * 2,
-        )?;
+        data = write_unicode_at(&mut self.memory, params + 0x38, data, r"C:\", 260 * 2)?;
         data = write_unicode_at(&mut self.memory, params + 0x60, data, &path, 260 * 2)?;
         data = write_unicode_at(&mut self.memory, params + 0x70, data, &path, 260 * 2)?;
         data = write_unicode_at(&mut self.memory, params + 0xb0, data, &path, 260 * 2)?;
@@ -372,6 +402,43 @@ impl Session {
         self.nt.peb = self.peb;
         self.nt.teb = self.teb;
         Ok(())
+    }
+
+    fn install_api_set_map(&mut self, bytes: &[u8]) -> io::Result<u64> {
+        let Some(map) = extract_apiset_section(bytes) else {
+            return Err(unsupported(
+                "apisetschema.dll holds no valid v6 API set map",
+            ));
+        };
+        let size = (map.len() as u64).div_ceil(PAGE).max(1) * PAGE;
+        let base = self.nt.next_alloc;
+        self.nt.next_alloc = base.saturating_add(size);
+        self.memory
+            .map_zeroed(
+                base,
+                size,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .map_err(map_error)?;
+        self.memory.write(base, map).map_err(map_error)?;
+        self.memory
+            .protect(
+                base,
+                size,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .map_err(map_error)?;
+        // PEB.ApiSetMap sits at offset 0x68 on Win64.
+        write_u64(&mut self.memory, self.peb + 0x68, base)?;
+        Ok(base)
     }
 
     fn install_fronts(&mut self) -> io::Result<()> {
@@ -462,9 +529,10 @@ impl Session {
         ldr: u64,
         rtl: u64,
         entry: u64,
-        client: Option<&mut Client>,
+        client: Option<Client>,
     ) -> io::Result<u32> {
         let stack_base = STACK_TOP;
+        let stack_limit = stack_base - 0x20_0000;
         let context = stack_base - 0x600;
         // Wine starts RtlUserThreadStart at StackBase-0x28, so RSP is 8 mod 16.
         let rsp = stack_base - 0x28;
@@ -499,14 +567,115 @@ impl Session {
         state.regs[R9] = 0;
         state.gs_base = self.teb;
         write_u64(&mut self.memory, state.regs[RSP], 0)?;
-        self.run_until_exit(&mut state, client)
+        let pid = client.as_ref().map_or(1, |c| c.pid);
+        let mut threads = threads::ThreadTable::new(
+            state,
+            self.teb,
+            stack_base,
+            stack_limit,
+            entry,
+            client,
+            pid,
+            self.peb,
+            self.teb.saturating_sub(0x10_0000),
+            ldr,
+            rtl,
+        );
+        self.run_threads(&mut threads)
     }
 
-    fn run_until_exit(
+    #[cfg(test)]
+    pub(super) fn for_unit_test(
+        memory: GuestAddressSpace,
+        nt: Nt,
+        thunk_base: u64,
+        peb: u64,
+        teb: u64,
+    ) -> Self {
+        Self {
+            memory,
+            thunks: Thunks::new(thunk_base),
+            modules: HashMap::new(),
+            windows: PathBuf::new(),
+            unix: PathBuf::new(),
+            nt,
+            fronts: None,
+            front_thunks: HashMap::new(),
+            syscall_thunk: 0,
+            unix_thunk: 0,
+            callback_return_thunk: 0,
+            peb,
+            teb,
+            started: Instant::now(),
+            limit: Duration::from_secs(10),
+            retired: 0,
+            front_scan_at: u64::MAX,
+            elf_next: 0x0000_7f00_0000_0000,
+            host_sysv: HashMap::new(),
+            seh: super::seh::FunctionTableRegistry::default(),
+            exe_name: "test.exe".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_unit_test(&mut self, entry: u64, stack_base: u64) -> io::Result<u32> {
+        let mut state = ScalarState::new(entry);
+        state.regs[RSP] = stack_base - 0x28;
+        state.gs_base = self.teb;
+        write_u64(&mut self.memory, state.regs[RSP], 0)?;
+        let mut threads = threads::ThreadTable::new(
+            state,
+            self.teb,
+            stack_base,
+            stack_base - 0x2_0000,
+            entry,
+            None,
+            1,
+            self.peb,
+            self.teb.saturating_sub(0x10_0000),
+            0,
+            0,
+        );
+        self.run_threads(&mut threads)
+    }
+
+    fn register_module_pdata(&mut self, base: u64, image: &Pe64Image<'_>) {
+        if image.headers().dirs[3].rva != 0
+            && let Ok(functions) = image.runtime_functions()
+            && !functions.is_empty()
+        {
+            self.seh.add_static(super::seh::StaticModulePdata {
+                image_base: base,
+                image_size: u64::from(image.mapped_size()),
+                pdata_va: base + u64::from(image.headers().dirs[3].rva),
+                functions,
+            });
+        }
+    }
+
+    fn drain_pending_pdata(&mut self) {
+        for (image_base, image_size, pdata_va, functions) in self.nt.take_pending_pdata() {
+            self.seh.add_static(super::seh::StaticModulePdata {
+                image_base,
+                image_size,
+                pdata_va,
+                functions,
+            });
+        }
+    }
+
+    fn run_threads(&mut self, threads: &mut threads::ThreadTable) -> io::Result<u32> {
+        match self.run_threads_until(threads, None)? {
+            RunStop::Exited(code) => Ok(code),
+            RunStop::HitStop(_) => Ok(threads.current().exit_code.unwrap_or(0)),
+        }
+    }
+
+    fn run_threads_until(
         &mut self,
-        state: &mut ScalarState,
-        mut client: Option<&mut Client>,
-    ) -> io::Result<u32> {
+        threads: &mut threads::ThreadTable,
+        stop: Option<(usize, u64)>,
+    ) -> io::Result<RunStop> {
         let mut shared_clock = clock::SharedClock::default();
         loop {
             let elapsed = self.started.elapsed();
@@ -520,78 +689,393 @@ impl Session {
                 ));
             }
             shared_clock.refresh(&mut self.memory, elapsed)?;
-            self.patch_loaded_fronts().map_err(|error| {
-                io::Error::other(format!(
-                    "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
-                    state.rip, state.regs[RSP], self.retired, self.nt.missing
-                ))
-            })?;
-            if let Some(thunk) = self.thunks.lookup(state.rip) {
-                if let Some(code) =
-                    self.dispatch(thunk, state, client.as_deref_mut())
-                        .map_err(|error| {
-                            io::Error::other(format!(
-                                "{error} at {:#x}; retired {}; missing {:?}",
-                                state.rip, self.retired, self.nt.missing
-                            ))
-                        })?
-                {
-                    return Ok(code);
+            let now = Instant::now();
+            threads.wake_expired(now);
+            self.poll_waiting_threads(threads)?;
+
+            let next = if threads.current().is_runnable() {
+                Some(threads.current)
+            } else {
+                threads.pick_next_runnable()
+            };
+            let Some(active_idx) = next else {
+                if threads.live_count() == 0 {
+                    return Ok(RunStop::Exited(threads.current().exit_code.unwrap_or(0)));
+                }
+                let remaining_limit = self.limit.saturating_sub(elapsed);
+                let sleep_for = threads
+                    .nearest_deadline()
+                    .map_or(Duration::from_millis(1), |d| {
+                        d.saturating_duration_since(now)
+                            .min(Duration::from_millis(1))
+                    })
+                    .min(remaining_limit);
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
                 }
                 continue;
-            }
-            if is_syscall(&self.memory, state.rip) {
-                // Wine x64 stubs use the SYSCALL instruction. The dispatcher
-                // returns like the stub: NtContinue keeps the restored RIP,
-                // other calls pop the stub return address.
-                if let Some(code) = self
-                    .dispatch_syscall(state, client.as_deref_mut())
-                    .map_err(|error| {
+            };
+            threads.current = active_idx;
+            let mut quantum = 0u64;
+            let mut yield_turn = false;
+            while quantum < threads::QUANTUM_INSTRUCTIONS && !yield_turn {
+                let elapsed = self.started.elapsed();
+                if elapsed >= self.limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "AMD64 Wine guest reached the time limit; missing {:?}",
+                            self.nt.missing
+                        ),
+                    ));
+                }
+                shared_clock.refresh(&mut self.memory, elapsed)?;
+                self.patch_loaded_fronts().map_err(|error| {
+                    let cur = threads.current();
+                    io::Error::other(format!(
+                        "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
+                        cur.state.rip, cur.state.regs[RSP], self.retired, self.nt.missing
+                    ))
+                })?;
+                if !threads.current().is_runnable() {
+                    break;
+                }
+                let rip = threads.current().state.rip;
+                if stop == Some((threads.current, rip)) {
+                    return Ok(RunStop::HitStop(threads.current().state.regs[0]));
+                }
+                if let Some(thunk) = self.thunks.lookup(rip) {
+                    match self.dispatch(thunk, threads).map_err(|error| {
+                        io::Error::other(format!(
+                            "{error} at {:#x}; retired {}; missing {:?}",
+                            rip, self.retired, self.nt.missing
+                        ))
+                    })? {
+                        DispatchStep::Continue => {}
+                        DispatchStep::Yield => yield_turn = true,
+                        DispatchStep::Exit(code) => return Ok(RunStop::Exited(code)),
+                    }
+                    quantum += 1;
+                    continue;
+                }
+                if is_syscall(&self.memory, rip) {
+                    // Wine x64 stubs use the SYSCALL instruction. The dispatcher
+                    // returns like the stub: NtContinue keeps the restored RIP,
+                    // other calls pop or advance past the instruction.
+                    match self.dispatch_syscall(threads).map_err(|error| {
+                        let cur = threads.current();
                         io::Error::other(format!(
                             "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
-                            state.rip, state.regs[RSP], self.retired, self.nt.missing
+                            rip, cur.state.regs[RSP], self.retired, self.nt.missing
                         ))
-                    })?
-                {
-                    return Ok(code);
-                }
-                self.patch_loaded_fronts()?;
-                self.retired += 1;
-                continue;
-            }
-            match state.step(&mut self.memory) {
-                Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
+                    })? {
+                        DispatchStep::Continue => {}
+                        DispatchStep::Yield => yield_turn = true,
+                        DispatchStep::Exit(code) => return Ok(RunStop::Exited(code)),
+                    }
+                    self.drain_pending_pdata();
+                    self.patch_loaded_fronts()?;
                     self.retired += 1;
+                    quantum += 1;
+                    continue;
                 }
-                Err(error) => {
-                    return Err(io::Error::other(format!(
-                        "AMD64 Wine guest stopped: {error:?} at {:#x}; retired {}; missing {:?}",
-                        state.rip, self.retired, self.nt.missing
-                    )));
+                let step = threads.current_mut().state.step(&mut self.memory);
+                match step {
+                    Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
+                        self.retired += 1;
+                        quantum += 1;
+                    }
+                    Err(error) => {
+                        if let Some((code, params)) = scalar_error_to_exception(error)
+                            && self.dispatch_exception(threads, code, 0, rip, &params)?
+                        {
+                            self.retired += 1;
+                            quantum += 1;
+                            continue;
+                        }
+                        let cur = threads.current();
+                        return Err(io::Error::other(format!(
+                            "AMD64 Wine guest stopped: {error:?} at {:#x}; retired {}; missing {:?}",
+                            cur.state.rip, self.retired, self.nt.missing
+                        )));
+                    }
                 }
+            }
+            if threads.pick_next_runnable().is_none() {
+                threads.current = active_idx;
             }
         }
+    }
+
+    fn dispatch_exception(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        code: u32,
+        flags: u32,
+        fault_rip: u64,
+        params: &[u64],
+    ) -> io::Result<bool> {
+        let orig_state = threads.current().state.clone();
+        // Keep all exception marshaling records above the handler stack so
+        // invoke_guest_callback cannot overwrite CONTEXT/EXCEPTION_RECORD.
+        let frame_base = orig_state.regs[RSP].wrapping_sub(0x1000) & !0xf;
+        let ctx_va = frame_base;
+        let walk_ctx_va = frame_base + 0x500;
+        let exc_rec_va = frame_base + 0xa00;
+        let disp_ctx_va = frame_base + 0xb00;
+
+        super::seh::write_exception_record(
+            &mut self.memory,
+            exc_rec_va,
+            code,
+            flags,
+            fault_rip,
+            params,
+        )?;
+        super::seh::write_context(&mut self.memory, ctx_va, &orig_state)?;
+        super::seh::write_context(&mut self.memory, walk_ctx_va, &orig_state)?;
+
+        let mut control_pc = fault_rip;
+        for _ in 0..64 {
+            if let Some((image_base, func_va, _)) = self.seh.lookup(&self.memory, control_pc)? {
+                let res = super::seh::virtual_unwind(
+                    &mut self.memory,
+                    u32::from(super::seh::UNW_FLAG_EHANDLER),
+                    image_base,
+                    control_pc,
+                    func_va,
+                    walk_ctx_va,
+                )?;
+                if res.handler_va != 0 {
+                    super::seh::write_dispatcher_context(
+                        &mut self.memory,
+                        disp_ctx_va,
+                        control_pc,
+                        image_base,
+                        func_va,
+                        res.establisher_frame,
+                        ctx_va,
+                        res.handler_va,
+                        res.handler_data_va,
+                    )?;
+                    threads.current_mut().state.regs[RSP] = frame_base;
+                    let disp = self.invoke_guest_callback(
+                        threads,
+                        res.handler_va,
+                        [exc_rec_va, res.establisher_frame, ctx_va, disp_ctx_va],
+                    )?;
+                    if disp as u32 == 0 {
+                        let mut recovered = orig_state;
+                        super::seh::read_context(&self.memory, ctx_va, &mut recovered)?;
+                        threads.current_mut().state = recovered;
+                        return Ok(true);
+                    }
+                    if disp as u32 != 1 {
+                        break;
+                    }
+                }
+                control_pc = read_u64(&self.memory, walk_ctx_va + 0xf8).unwrap_or(0);
+            } else {
+                let rsp = read_u64(&self.memory, walk_ctx_va + 0x98).unwrap_or(0);
+                let ret = read_u64(&self.memory, rsp).unwrap_or(0);
+                if ret == 0 {
+                    break;
+                }
+                write_u64(&mut self.memory, walk_ctx_va + 0xf8, ret)?;
+                write_u64(&mut self.memory, walk_ctx_va + 0x98, rsp.wrapping_add(8))?;
+                control_pc = ret;
+            }
+            if control_pc == 0 {
+                break;
+            }
+        }
+        threads.current_mut().state = orig_state;
+        Ok(false)
+    }
+
+    fn invoke_guest_callback(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        target: u64,
+        args: [u64; 4],
+    ) -> io::Result<u64> {
+        if self.callback_return_thunk == 0 {
+            self.callback_return_thunk = self.thunks.alloc(Thunk::CallbackReturn)?;
+        }
+        let cur_idx = threads.current;
+        let saved = threads.slots[cur_idx].state.clone();
+        // Keep 32-byte Win64 shadow space and 16-byte stack alignment prior to the return address.
+        let new_rsp = ((saved.regs[RSP].wrapping_sub(0x40)) & !0xf).wrapping_sub(0x28);
+        write_u64(&mut self.memory, new_rsp, self.callback_return_thunk)?;
+        {
+            let st = &mut threads.slots[cur_idx].state;
+            st.rip = target;
+            st.regs[RSP] = new_rsp;
+            st.regs[RCX] = args[0];
+            st.regs[RDX] = args[1];
+            st.regs[R8] = args[2];
+            st.regs[R9] = args[3];
+        }
+        let result = self.run_threads_until(threads, Some((cur_idx, self.callback_return_thunk)));
+        threads.current = cur_idx;
+        threads.slots[cur_idx].state = saved;
+        match result? {
+            RunStop::HitStop(rax) => Ok(rax),
+            RunStop::Exited(code) => Err(io::Error::other(format!(
+                "guest callback exited process with {code}"
+            ))),
+        }
+    }
+
+    fn poll_waiting_threads(&mut self, threads: &mut threads::ThreadTable) -> io::Result<()> {
+        for idx in 0..threads.slots.len() {
+            if threads.slots[idx].suspend_count != 0 {
+                continue;
+            }
+            match threads.slots[idx].status.clone() {
+                threads::ThreadStatus::Waiting(w) => {
+                    if let Some(status) = self.evaluate_wait(threads, idx, &w)? {
+                        threads.slots[idx].state.regs[0] = u64::from(status);
+                        threads.slots[idx].status = threads::ThreadStatus::Ready;
+                    }
+                }
+                threads::ThreadStatus::WaitingMessage {
+                    msg_ptr,
+                    hwnd,
+                    min,
+                    max,
+                } => {
+                    let Some(fronts) = self.fronts.as_mut() else {
+                        continue;
+                    };
+                    if let Some(ret) = fronts
+                        .try_get_message(&mut self.memory, msg_ptr, hwnd, min, max)
+                        .map_err(io::Error::other)?
+                    {
+                        threads.slots[idx].state.regs[0] = ret;
+                        threads.slots[idx].status = threads::ThreadStatus::Ready;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate_wait(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        waiter_idx: usize,
+        wait: &threads::PendingWait,
+    ) -> io::Result<Option<u32>> {
+        if wait.handles.is_empty() {
+            return Ok(Some(threads::STATUS_INVALID_PARAMETER));
+        }
+        if wait.handles.iter().all(|&h| self.nt.has_sync_object(h))
+            && threads.slots[waiter_idx].client.is_some()
+        {
+            let mut client = threads.slots[waiter_idx].client.take();
+            let res = self.nt.poll_sync_handles_immediate(
+                &wait.handles,
+                wait.wait_all,
+                client.as_mut().unwrap(),
+            );
+            threads.slots[waiter_idx].client = client;
+            return match res {
+                Ok(0x102) => Ok(None),
+                Ok(code) => Ok(Some(code)),
+                Err(e) => Err(io::Error::other(e)),
+            };
+        }
+        let mut all_ready = true;
+        for (i, &h) in wait.handles.iter().enumerate() {
+            let signaled = if let Some(sig) = threads.is_signaled_handle(h) {
+                Ok(sig)
+            } else if let Some(sig) = self.nt.local_event_signaled(h) {
+                Ok(sig)
+            } else if self.nt.has_sync_object(h) {
+                let mut client = threads.slots[waiter_idx].client.take();
+                let res = self.nt.poll_sync_handle(&self.memory, h, client.as_mut());
+                threads.slots[waiter_idx].client = client;
+                match res {
+                    Ok(Some(0)) => Ok(true),
+                    Ok(Some(0x102)) => Ok(false),
+                    Ok(Some(other)) => Err(other),
+                    Ok(None) => Ok(true),
+                    Err(e) => return Err(io::Error::other(e)),
+                }
+            } else {
+                // Unknown / legacy dummy handle: treat as signaled to avoid
+                // regressing callers using dummy handles (e.g. keyed event/dir).
+                Ok(true)
+            };
+            match signaled {
+                Ok(true) => {
+                    if !wait.wait_all {
+                        self.nt.consume_local_event(h);
+                        return Ok(Some(i as u32));
+                    }
+                }
+                Ok(false) => {
+                    all_ready = false;
+                    if wait.wait_all {
+                        return Ok(None);
+                    }
+                }
+                Err(code) => return Ok(Some(code)),
+            }
+        }
+        if wait.wait_all && all_ready {
+            for &h in &wait.handles {
+                self.nt.consume_local_event(h);
+            }
+            return Ok(Some(0));
+        }
+        Ok(None)
     }
 
     fn dispatch(
         &mut self,
         thunk: Thunk,
-        state: &mut ScalarState,
-        client: Option<&mut Client>,
-    ) -> io::Result<Option<u32>> {
+        threads: &mut threads::ThreadTable,
+    ) -> io::Result<DispatchStep> {
         match thunk {
             Thunk::Syscall => {
-                return self.dispatch_syscall(state, client);
+                return self.dispatch_syscall(threads);
             }
             Thunk::UnixCall => {
+                let mut client = threads.current_mut().client.take();
+                let state = &threads.current().state;
                 let status = self
                     .nt
-                    .unix_call(&mut self.memory, state, client)
+                    .unix_call(&mut self.memory, state, client.as_mut())
                     .map_err(io::Error::other)?;
-                state.regs[0] = u64::from(status);
+                threads.current_mut().client = client;
+                threads.current_mut().state.regs[0] = u64::from(status);
             }
             Thunk::Front(call) => {
-                let args = win64_args(&self.memory, state);
+                let args = win64_args(&self.memory, &threads.current().state);
+                if call == FrontCall::UserGetMessage {
+                    return self.dispatch_get_message(threads, &args, false);
+                }
+                if call == FrontCall::UserDispatchMessage {
+                    let value = self.dispatch_msg_ptr_wndproc(threads, args[0])?;
+                    threads.current_mut().state.regs[0] = value;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                if call == FrontCall::UserSendMessage {
+                    let value = self.dispatch_wndproc_message(
+                        threads,
+                        args[0],
+                        args[1] as u32,
+                        args[2],
+                        args[3],
+                    )?;
+                    threads.current_mut().state.regs[0] = value;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
                 let fronts = self
                     .fronts
                     .as_mut()
@@ -601,18 +1085,275 @@ impl Session {
                     Err(error) if guest_memory_fault(&error) => 0,
                     Err(error) => return Err(io::Error::other(error)),
                 };
-                state.regs[0] = value;
+                threads.current_mut().state.regs[0] = value;
             }
-            Thunk::ReturnZero => state.regs[0] = 0,
+            Thunk::ReturnZero => threads.current_mut().state.regs[0] = 0,
+            Thunk::CallbackReturn => return Ok(DispatchStep::Continue),
         }
-        ret_from_thunk(&self.memory, state);
-        Ok(None)
+        ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+        Ok(DispatchStep::Continue)
+    }
+
+    fn dispatch_thread_op(
+        &mut self,
+        op: threads::ThreadOp,
+        threads: &mut threads::ThreadTable,
+    ) -> io::Result<DispatchStep> {
+        let mut advance = true;
+        let status: u32 = match op {
+            ThreadOp::CreateThreadEx { args } => threads.create_worker(&mut self.memory, &args)?,
+            ThreadOp::OpenThread {
+                handle_out,
+                client_id_ptr,
+            } => threads.open_thread(&mut self.memory, handle_out, client_id_ptr)?,
+            ThreadOp::SuspendThread {
+                handle,
+                prev_count_ptr,
+            } => threads.suspend(&mut self.memory, handle, prev_count_ptr)?,
+            ThreadOp::ResumeThread {
+                handle,
+                prev_count_ptr,
+            } => threads.resume(&mut self.memory, handle, prev_count_ptr)?,
+            ThreadOp::TerminateThread { handle, exit_code } => {
+                match threads.terminate_thread(handle, exit_code)? {
+                    Ok(Some(code)) => return Ok(DispatchStep::Exit(code)),
+                    Ok(None) => {
+                        if !threads.current().is_alive() {
+                            return Ok(DispatchStep::Yield);
+                        }
+                        threads::STATUS_SUCCESS
+                    }
+                    Err(code) => code,
+                }
+            }
+            ThreadOp::TerminateProcess { handle, exit_code } => {
+                if let Some(code) = threads.terminate_process(handle, exit_code) {
+                    return Ok(DispatchStep::Exit(code));
+                }
+                threads::STATUS_SUCCESS
+            }
+            ThreadOp::GetContext { handle, ctx_ptr } => {
+                threads.get_context(&mut self.memory, handle, ctx_ptr)?
+            }
+            ThreadOp::SetContext { handle, ctx_ptr } => {
+                threads.set_context(&self.memory, handle, ctx_ptr)?
+            }
+            ThreadOp::QueryInfo {
+                handle,
+                class,
+                info_ptr,
+                len,
+                ret_len_ptr,
+            } => threads.query_info(&mut self.memory, handle, class, info_ptr, len, ret_len_ptr)?,
+            ThreadOp::SetInfo { .. } => threads::STATUS_SUCCESS,
+            ThreadOp::GetNextThread { prev, out_handle } => {
+                threads.get_next_thread(&mut self.memory, prev, out_handle)?
+            }
+            ThreadOp::AlertThread { handle } => threads.alert_thread(handle),
+            ThreadOp::TestAlert => threads.test_alert(),
+            ThreadOp::QueueApc {
+                handle,
+                routine,
+                arg1,
+                arg2,
+                arg3,
+            } => threads.queue_apc(
+                handle,
+                threads::QueuedApc {
+                    routine,
+                    arg1,
+                    arg2,
+                    arg3,
+                },
+            ),
+            ThreadOp::WaitKeyed {
+                handle,
+                key,
+                alertable,
+                timeout_ptr,
+                is_release,
+            } => {
+                let deadline =
+                    match threads::parse_nt_timeout(&self.memory, timeout_ptr, Instant::now(), 0) {
+                        Ok(d) => d,
+                        Err(code) => {
+                            threads.current_mut().state.regs[0] = u64::from(code);
+                            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                            return Ok(DispatchStep::Continue);
+                        }
+                    };
+                match threads.keyed_op(handle, key, alertable, deadline, is_release) {
+                    Some(code) => code,
+                    None => {
+                        advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                        return Ok(DispatchStep::Yield);
+                    }
+                }
+            }
+            ThreadOp::WaitAlertById {
+                address,
+                timeout_ptr,
+            } => {
+                let deadline =
+                    match threads::parse_nt_timeout(&self.memory, timeout_ptr, Instant::now(), 0) {
+                        Ok(d) => d,
+                        Err(code) => {
+                            threads.current_mut().state.regs[0] = u64::from(code);
+                            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                            return Ok(DispatchStep::Continue);
+                        }
+                    };
+                match threads.wait_alert_by_id(address, deadline) {
+                    Some(code) => code,
+                    None => {
+                        advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                        return Ok(DispatchStep::Yield);
+                    }
+                }
+            }
+            ThreadOp::AlertById { tid } => threads.alert_by_id(tid),
+            ThreadOp::AlertMultipleById { tids_ptr, count } => {
+                let mut res = threads::STATUS_SUCCESS;
+                for i in 0..count.min(64) {
+                    if let Ok(tid_val) = read_u64(&self.memory, tids_ptr + u64::from(i) * 8) {
+                        let s = threads.alert_by_id(tid_val as u32);
+                        if s != threads::STATUS_SUCCESS {
+                            res = s;
+                        }
+                    }
+                }
+                res
+            }
+            ThreadOp::DuplicateHandle {
+                src_process,
+                src_handle,
+                dst_process,
+                dst_handle_ptr,
+                access,
+                attributes,
+                options,
+            } => {
+                advance = true;
+                let close_source = options & 1 != 0;
+                if !threads::is_current_process(src_process)
+                    || !(threads::is_current_process(dst_process)
+                        || (dst_process == 0 && close_source))
+                {
+                    threads::STATUS_INVALID_HANDLE
+                } else if dst_handle_ptr != 0
+                    && self
+                        .memory
+                        .check(dst_handle_ptr, 8, adv_cpu::amd64::Access::Write)
+                        .is_err()
+                {
+                    threads::STATUS_ACCESS_VIOLATION
+                } else if dst_process == 0 && close_source && dst_handle_ptr == 0 {
+                    if threads::is_current_process(src_handle)
+                        || threads::is_current_thread(src_handle)
+                    {
+                        threads::STATUS_SUCCESS
+                    } else if threads.close_handle(src_handle) {
+                        threads::STATUS_SUCCESS
+                    } else {
+                        let mut client = threads.current_mut().client.take();
+                        let res = self
+                            .nt
+                            .close_nt_handle(src_handle, client.as_mut())
+                            .map_err(io::Error::other)?;
+                        threads.current_mut().client = client;
+                        res
+                    }
+                } else if threads::is_current_process(src_handle) {
+                    if dst_handle_ptr != 0 {
+                        write_u64(&mut self.memory, dst_handle_ptr, u64::MAX)?;
+                    }
+                    threads::STATUS_SUCCESS
+                } else if threads.is_thread_handle(src_handle) {
+                    match threads.duplicate_thread_handle(src_handle) {
+                        Some(new_handle) => {
+                            if close_source && !threads::is_current_thread(src_handle) {
+                                threads.close_handle(src_handle);
+                            }
+                            if dst_handle_ptr != 0 {
+                                write_u64(&mut self.memory, dst_handle_ptr, new_handle)?;
+                            }
+                            threads::STATUS_SUCCESS
+                        }
+                        None => threads::STATUS_INVALID_HANDLE,
+                    }
+                } else {
+                    let mut client = threads.current_mut().client.take();
+                    let res = self
+                        .nt
+                        .duplicate_nt_handle(
+                            src_handle,
+                            access,
+                            attributes,
+                            options,
+                            client.as_mut(),
+                        )
+                        .map_err(io::Error::other)?;
+                    threads.current_mut().client = client;
+                    match res {
+                        Ok(new_handle) => {
+                            if dst_handle_ptr != 0 {
+                                write_u64(&mut self.memory, dst_handle_ptr, new_handle)?;
+                            }
+                            threads::STATUS_SUCCESS
+                        }
+                        Err(code) => code,
+                    }
+                }
+            }
+            ThreadOp::RaiseException {
+                exc_rec_ptr,
+                ctx_ptr,
+                first_chance,
+            } => {
+                if ctx_ptr != 0 {
+                    let mut restored = threads.current().state.clone();
+                    super::seh::read_context(&self.memory, ctx_ptr, &mut restored)?;
+                    threads.current_mut().state = restored;
+                }
+                let mut hdr = [0u8; 0x20];
+                self.memory.read(exc_rec_ptr, &mut hdr).map_err(map_error)?;
+                let code = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                let flags = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let address = u64::from_le_bytes(hdr[0x10..0x18].try_into().unwrap());
+                let count =
+                    u32::from_le_bytes(hdr[0x18..0x1c].try_into().unwrap()).min(15) as usize;
+                let mut params = Vec::with_capacity(count);
+                for i in 0..count {
+                    params.push(
+                        read_u64(&self.memory, exc_rec_ptr + 0x20 + i as u64 * 8).unwrap_or(0),
+                    );
+                }
+                let fault_rip = if address != 0 {
+                    address
+                } else {
+                    threads.current().state.rip
+                };
+                if first_chance
+                    && self.dispatch_exception(threads, code, flags, fault_rip, &params)?
+                {
+                    return Ok(DispatchStep::Continue);
+                }
+                return Err(io::Error::other(format!(
+                    "unhandled Win64 NtRaiseException {code:#x}"
+                )));
+            }
+        };
+        threads.current_mut().state.regs[0] = u64::from(status);
+        if advance {
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+        }
+        Ok(DispatchStep::Continue)
     }
 
     fn win32k(&mut self, state: &ScalarState) -> Result<u64, String> {
         let number = state.regs[0] as usize;
         let Some(&(name, _)) = WIN32K.get(number - 0x1000) else {
-            self.nt.missing.push(format!("syscall {number}"));
+            self.nt.note_missing(format!("syscall {number}"));
             return Ok(0);
         };
         let args = win64_args(&self.memory, state);
@@ -630,11 +1371,54 @@ impl Session {
             }
             "NtUserInitializeClientPfnArrays" | "NtUserInitialize" => return Ok(0),
             "NtGdiOpenDCW" | "NtGdiCreateCompatibleDC" => FrontCall::GdiCreateCompatibleDc,
+            "NtGdiCreatePatternBrushInternal" => {
+                return fronts.create_pattern_brush(&mut self.memory, args[0]);
+            }
+            "NtUserSystemParametersInfo" | "NtUserSystemParametersInfoForDpi" => {
+                return win32k_system_parameters_info(
+                    fronts,
+                    &mut self.memory,
+                    args[0] as u32,
+                    args[1] as u32,
+                    args[2],
+                );
+            }
+            "NtUserSetWindowPos" => {
+                return fronts.set_window_pos(
+                    &mut self.memory,
+                    args[0],
+                    args[2] as i32,
+                    args[3] as i32,
+                    args[4] as i32,
+                    args[5] as i32,
+                    args[6] as u32,
+                );
+            }
+            "NtUserMoveWindow" => {
+                return fronts.set_window_pos(
+                    &mut self.memory,
+                    args[0],
+                    args[1] as i32,
+                    args[2] as i32,
+                    args[3] as i32,
+                    args[4] as i32,
+                    0,
+                );
+            }
             "NtUserCallNoParam" => {
                 return win32k_call_no_param(fronts, &mut self.memory, args[0] as u32);
             }
             "NtUserCallOneParam" => {
                 return win32k_call_one_param(fronts, &mut self.memory, args[0], args[1] as u32);
+            }
+            "NtUserCallTwoParam" => {
+                return win32k_call_two_param(
+                    fronts,
+                    &mut self.memory,
+                    args[0],
+                    args[1],
+                    args[2] as u32,
+                );
             }
             "NtUserFindExistingCursorIcon" => return Ok(fronts.find_cursor(args[2])),
             "NtUserSetCursorIconData" => {
@@ -673,8 +1457,12 @@ impl Session {
             "NtUserCreateWindowEx" => FrontCall::UserCreateWindow,
             "NtUserShowWindow" => FrontCall::UserShowWindow,
             "NtUserDestroyWindow" => FrontCall::UserDestroyWindow,
+            "NtUserPeekMessage" => FrontCall::UserPeekMessage,
+            "NtUserPostMessage" => FrontCall::UserPostMessage,
+            "NtUserPostQuitMessage" => FrontCall::UserPostQuitMessage,
+            "NtUserTranslateMessage" => return Ok(0),
             _ => {
-                self.nt.missing.push(name.to_string());
+                self.nt.note_missing(name);
                 return Ok(0);
             }
         };
@@ -685,49 +1473,307 @@ impl Session {
         }
     }
 
-    fn dispatch_syscall(
+    fn dispatch_get_message(
         &mut self,
-        state: &mut ScalarState,
-        client: Option<&mut Client>,
-    ) -> io::Result<Option<u32>> {
-        if state.regs[0] >= 0x1000 {
-            let status = self.win32k(state).map_err(|error| {
-                io::Error::other(format!("{error}; win32k rip={:#x}", state.rip))
-            })?;
-            state.regs[0] = status;
-            if is_syscall(&self.memory, state.rip) {
-                state.rip = state.rip.wrapping_add(2);
-                state.regs[RCX] = state.rip;
-            } else {
-                ret_from_thunk(&self.memory, state);
+        threads: &mut threads::ThreadTable,
+        args: &[u64; 8],
+        via_syscall: bool,
+    ) -> io::Result<DispatchStep> {
+        let fronts = self
+            .fronts
+            .as_mut()
+            .ok_or_else(|| unsupported("Win64 fronts are not installed"))?;
+        match fronts
+            .try_get_message(
+                &mut self.memory,
+                args[0],
+                args[1],
+                args[2] as u32,
+                args[3] as u32,
+            )
+            .map_err(io::Error::other)?
+        {
+            Some(ret) => {
+                threads.current_mut().state.regs[0] = ret;
+                if via_syscall {
+                    advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                } else {
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                }
+                Ok(DispatchStep::Continue)
             }
-            return Ok(None);
+            None if threads.live_count() > 1 => {
+                if via_syscall {
+                    advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                } else {
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                }
+                threads.current_mut().status = threads::ThreadStatus::WaitingMessage {
+                    msg_ptr: args[0],
+                    hwnd: args[1],
+                    min: args[2] as u32,
+                    max: args[3] as u32,
+                };
+                Ok(DispatchStep::Yield)
+            }
+            None => Err(io::Error::other(
+                "Win64 GetMessage: blocking on the host event pump is not supported",
+            )),
         }
-        let effect = match self.nt.syscall(&mut self.memory, state, client) {
+    }
+
+    fn dispatch_msg_ptr_wndproc(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        msg_ptr: u64,
+    ) -> io::Result<u64> {
+        if msg_ptr == 0 {
+            return Ok(0);
+        }
+        let mut raw = [0u8; 32];
+        if self.memory.read(msg_ptr, &mut raw).is_err() {
+            return Ok(0);
+        }
+        let hwnd = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let msg = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let wparam = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let lparam = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+        self.dispatch_wndproc_message(threads, hwnd, msg, wparam, lparam)
+    }
+
+    fn dispatch_wndproc_message(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+    ) -> io::Result<u64> {
+        let Some(proc_va) = self.fronts.as_ref().and_then(|f| f.window_proc(hwnd)) else {
+            return Ok(0);
+        };
+        self.invoke_guest_callback(threads, proc_va, [hwnd, u64::from(msg), wparam, lparam])
+    }
+
+    fn dispatch_enum_display_monitors(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+    ) -> io::Result<DispatchStep> {
+        let args = win64_args(&self.memory, &threads.current().state);
+        let (hdc, clip_ptr, enum_proc, lparam) = (args[0], args[1], args[2], args[3]);
+        if enum_proc == 0 {
+            threads.current_mut().state.regs[0] = 0;
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+            return Ok(DispatchStep::Continue);
+        }
+        let (mut left, mut top, mut right, mut bottom) = {
+            let fronts = self
+                .fronts
+                .as_ref()
+                .ok_or_else(|| unsupported("Win64 fronts are not installed"))?;
+            (
+                0i32,
+                0i32,
+                fronts.store.width as i32,
+                fronts.store.height as i32,
+            )
+        };
+        if clip_ptr != 0 {
+            let mut raw = [0u8; 16];
+            if self.memory.read(clip_ptr, &mut raw).is_ok() {
+                left = left.max(i32::from_le_bytes(raw[0..4].try_into().unwrap()));
+                top = top.max(i32::from_le_bytes(raw[4..8].try_into().unwrap()));
+                right = right.min(i32::from_le_bytes(raw[8..12].try_into().unwrap()));
+                bottom = bottom.min(i32::from_le_bytes(raw[12..16].try_into().unwrap()));
+            }
+        }
+        if left < right && top < bottom {
+            let rect_va = threads.current().state.regs[RSP].wrapping_sub(0x20) & !0xf;
+            let mut rect = [0u8; 16];
+            rect[0..4].copy_from_slice(&left.to_le_bytes());
+            rect[4..8].copy_from_slice(&top.to_le_bytes());
+            rect[8..12].copy_from_slice(&right.to_le_bytes());
+            rect[12..16].copy_from_slice(&bottom.to_le_bytes());
+            self.memory.write(rect_va, &rect).map_err(map_error)?;
+            let _ =
+                self.invoke_guest_callback(threads, enum_proc, [0x10001, hdc, rect_va, lparam])?;
+        }
+        threads.current_mut().state.regs[0] = 1;
+        advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+        Ok(DispatchStep::Continue)
+    }
+
+    fn dispatch_syscall(&mut self, threads: &mut threads::ThreadTable) -> io::Result<DispatchStep> {
+        let rax = threads.current().state.regs[0];
+        if rax >= 0x1000 {
+            if let Some(&(name, _)) = WIN32K.get(rax as usize - 0x1000) {
+                if name == "NtUserEnumDisplayMonitors" {
+                    return self.dispatch_enum_display_monitors(threads);
+                }
+                if name == "NtUserGetMessage" {
+                    let args = win64_args(&self.memory, &threads.current().state);
+                    return self.dispatch_get_message(threads, &args, true);
+                }
+                if name == "NtUserDispatchMessage" {
+                    let args = win64_args(&self.memory, &threads.current().state);
+                    let value = self.dispatch_msg_ptr_wndproc(threads, args[0])?;
+                    threads.current_mut().state.regs[0] = value;
+                    advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+            }
+            let status = self.win32k(&threads.current().state).map_err(|error| {
+                io::Error::other(format!(
+                    "{error}; win32k rip={:#x}",
+                    threads.current().state.rip
+                ))
+            })?;
+            threads.current_mut().state.regs[0] = status;
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+            return Ok(DispatchStep::Continue);
+        }
+        if let Some(&(name, _)) = super::syscalls64::SYSCALLS.get(rax as usize) {
+            if name == "NtClose" {
+                let handle = threads.current().state.regs[RCX];
+                if threads.close_handle(handle) {
+                    threads.current_mut().state.regs[0] = u64::from(threads::STATUS_SUCCESS);
+                    advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+            } else if name == "NtPulseEvent" {
+                let handle = threads.current().state.regs[RCX];
+                let prev_ptr = threads.current().state.regs[RDX];
+                if self.nt.is_local_event(handle) {
+                    if prev_ptr != 0
+                        && self
+                            .memory
+                            .check(prev_ptr, 4, adv_cpu::amd64::Access::Write)
+                            .is_err()
+                    {
+                        threads.current_mut().state.regs[0] =
+                            u64::from(threads::STATUS_ACCESS_VIOLATION);
+                        advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                        return Ok(DispatchStep::Continue);
+                    }
+                    let prev = self.nt.set_local_event_state(handle, true).unwrap_or(false);
+                    self.poll_waiting_threads(threads)?;
+                    self.nt.set_local_event_state(handle, false);
+                    if prev_ptr != 0 {
+                        write_u32(&mut self.memory, prev_ptr, u32::from(prev))?;
+                    }
+                    threads.current_mut().state.regs[0] = u64::from(threads::STATUS_SUCCESS);
+                    advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+            } else if matches!(name, "NtWaitForSingleObject" | "NtWaitForMultipleObjects") {
+                return self.dispatch_wait(name, threads);
+            }
+        }
+        let mut client = threads.current_mut().client.take();
+        let effect = {
+            let state = &mut threads.current_mut().state;
+            self.nt.syscall(&mut self.memory, state, client.as_mut())
+        };
+        threads.current_mut().client = client;
+        let effect = match effect {
             Err(error) if guest_memory_fault(&error) => SyscallEffect::Status(0xc000_0005),
             Err(error) => {
+                let cur = threads.current();
                 return Err(io::Error::other(format!(
                     "{error}; syscall rax={} rip={:#x}",
-                    state.regs[0], state.rip
+                    cur.state.regs[0], cur.state.rip
                 )));
             }
             Ok(effect) => effect,
         };
         match effect {
-            SyscallEffect::Continue => Ok(None),
-            SyscallEffect::Exit(code) => Ok(Some(code)),
+            SyscallEffect::Continue => Ok(DispatchStep::Continue),
+            SyscallEffect::Exit(code) => Ok(DispatchStep::Exit(code)),
+            SyscallEffect::Yield => {
+                threads.current_mut().state.regs[0] = u64::from(threads::STATUS_SUCCESS);
+                advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                Ok(DispatchStep::Yield)
+            }
+            SyscallEffect::Sleep { until, alertable } => {
+                advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                threads.current_mut().status = threads::ThreadStatus::Sleeping { until, alertable };
+                Ok(DispatchStep::Yield)
+            }
+            SyscallEffect::ThreadOp(op) => self.dispatch_thread_op(op, threads),
             SyscallEffect::Status(status) => {
-                state.regs[0] = u64::from(status);
-                // SYSCALL leaves the stub's RET; a patched CALL thunk needs a return.
-                if is_syscall(&self.memory, state.rip) {
-                    state.rip = state.rip.wrapping_add(2);
-                    state.regs[RCX] = state.rip;
-                } else {
-                    ret_from_thunk(&self.memory, state);
-                }
-                Ok(None)
+                threads.current_mut().state.regs[0] = u64::from(status);
+                advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                Ok(DispatchStep::Continue)
             }
         }
+    }
+
+    fn dispatch_wait(
+        &mut self,
+        name: &str,
+        threads: &mut threads::ThreadTable,
+    ) -> io::Result<DispatchStep> {
+        let args = win64_args(&self.memory, &threads.current().state);
+        let now_inst = Instant::now();
+        let now_ft = super::wine_nt::windows_time();
+        let (handles, wait_all, alertable, timeout_ptr) = if name == "NtWaitForSingleObject" {
+            (vec![args[0]], false, args[1] as u8 != 0, args[2])
+        } else {
+            let count = args[0] as usize;
+            if count == 0 || count > 64 || args[2] > 1 {
+                threads.current_mut().state.regs[0] = u64::from(threads::STATUS_INVALID_PARAMETER);
+                advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                return Ok(DispatchStep::Continue);
+            }
+            let mut list = Vec::with_capacity(count);
+            for i in 0..count {
+                match read_u64(&self.memory, args[1] + 8 * i as u64) {
+                    Ok(h) => list.push(h),
+                    Err(()) => {
+                        threads.current_mut().state.regs[0] =
+                            u64::from(threads::STATUS_ACCESS_VIOLATION);
+                        advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                        return Ok(DispatchStep::Continue);
+                    }
+                }
+            }
+            (list, args[2] == 0, args[3] as u8 != 0, args[4])
+        };
+        let deadline = match threads::parse_nt_timeout(&self.memory, timeout_ptr, now_inst, now_ft)
+        {
+            Ok(d) => d,
+            Err(code) => {
+                threads.current_mut().state.regs[0] = u64::from(code);
+                advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                return Ok(DispatchStep::Continue);
+            }
+        };
+        if alertable && (threads.current().alerted || !threads.current().apcs.is_empty()) {
+            threads.current_mut().alerted = false;
+            threads.current_mut().state.regs[0] = u64::from(threads::STATUS_ALERTED);
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+            return Ok(DispatchStep::Continue);
+        }
+        let pending = threads::PendingWait {
+            handles,
+            wait_all,
+            alertable,
+            deadline,
+        };
+        let cur = threads.current;
+        if let Some(status) = self.evaluate_wait(threads, cur, &pending)? {
+            threads.current_mut().state.regs[0] = u64::from(status);
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+            return Ok(DispatchStep::Continue);
+        }
+        if deadline.is_some_and(|d| now_inst >= d) {
+            threads.current_mut().state.regs[0] = u64::from(threads::STATUS_TIMEOUT);
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+            return Ok(DispatchStep::Continue);
+        }
+        advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+        threads.current_mut().status = threads::ThreadStatus::Waiting(pending);
+        Ok(DispatchStep::Yield)
     }
 
     fn patch_loaded_fronts(&mut self) -> io::Result<()> {
@@ -842,6 +1888,7 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("gdi32.dll", "GetStockObject") => FrontCall::GdiGetStockObject,
         ("gdi32.dll", "SelectObject") => FrontCall::GdiSelectObject,
         ("gdi32.dll", "DeleteObject") | ("gdi32.dll", "DeleteDC") => FrontCall::GdiDeleteObject,
+        ("gdi32.dll", "CreatePatternBrush") => FrontCall::GdiCreatePatternBrush,
         ("user32.dll", "FillRect") => FrontCall::GdiFillRect,
         ("user32.dll", "RegisterClassA")
         | ("user32.dll", "RegisterClassW")
@@ -873,6 +1920,11 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
             FrontCall::UserSendMessage
         }
         ("user32.dll", "DestroyWindow") => FrontCall::UserDestroyWindow,
+        ("user32.dll", "PostQuitMessage") => FrontCall::UserPostQuitMessage,
+        ("user32.dll", "GetWindowRect") => FrontCall::UserGetWindowRect,
+        ("user32.dll", "GetClientRect") => FrontCall::UserGetClientRect,
+        ("user32.dll", "SetWindowPos") => FrontCall::UserSetWindowPos,
+        ("user32.dll", "MoveWindow") => FrontCall::UserMoveWindow,
         ("user32.dll", "GetAsyncKeyState") => FrontCall::UserGetAsyncKeyState,
         ("user32.dll", "GetKeyboardState") => FrontCall::UserGetKeyboardState,
         ("ddraw.dll", "DirectDrawCreate") | ("ddraw.dll", "DirectDrawCreateEx") => {
@@ -968,9 +2020,26 @@ fn copy_exe(prefix: &Path, exe: &Path) -> io::Result<()> {
     let name = exe
         .file_name()
         .ok_or_else(|| unsupported("AMD64 image has no file name"))?;
-    fs::copy(exe, prefix.join("drive_c/windows/system32").join(name))?;
     fs::copy(exe, prefix.join("drive_c").join(name))?;
     Ok(())
+}
+
+fn extract_apiset_section(bytes: &[u8]) -> Option<&[u8]> {
+    let pe = Pe64Image::parse(bytes).ok()?;
+    let section = pe
+        .headers()
+        .sections
+        .iter()
+        .find(|section| section.name == ".apiset")?;
+    let start = section.raw_offset as usize;
+    let end = start.checked_add(section.virtual_size as usize)?;
+    let map = bytes.get(start..end)?;
+    if map.len() < 8 {
+        return None;
+    }
+    let version = u32::from_le_bytes(map[0..4].try_into().ok()?);
+    let size = u32::from_le_bytes(map[4..8].try_into().ok()?) as usize;
+    (version == 6 && size <= map.len()).then_some(map)
 }
 
 fn win64_args(memory: &GuestAddressSpace, state: &ScalarState) -> [u64; 8] {
@@ -1038,6 +2107,15 @@ fn ret_from_thunk(memory: &GuestAddressSpace, state: &mut ScalarState) {
     state.rip = ret;
 }
 
+fn advance_after_syscall(memory: &GuestAddressSpace, state: &mut ScalarState) {
+    if is_syscall(memory, state.rip) {
+        state.rip = state.rip.wrapping_add(2);
+        state.regs[RCX] = state.rip;
+    } else {
+        ret_from_thunk(memory, state);
+    }
+}
+
 fn win32k_call_no_param(
     fronts: &mut Fronts,
     memory: &mut adv_cpu::amd64::GuestAddressSpace,
@@ -1083,6 +2161,117 @@ fn win32k_call_one_param(
             Ok(1)
         }
         _ => Ok(0),
+    }
+}
+
+fn win32k_call_two_param(
+    fronts: &mut Fronts,
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    arg1: u64,
+    _arg2: u64,
+    code: u32,
+) -> Result<u64, String> {
+    match code {
+        0 | 1 | 2 | 11 | 12 => Ok(1),
+        8 => fronts.write_screen_rect(memory, arg1),
+        _ => Ok(0),
+    }
+}
+
+fn win32k_system_parameters_info(
+    fronts: &Fronts,
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    action: u32,
+    param: u32,
+    pv: u64,
+) -> Result<u64, String> {
+    let write_u32_out = |m: &mut GuestAddressSpace, addr: u64, v: u32| -> Result<(), String> {
+        if addr != 0 {
+            m.write(addr, &v.to_le_bytes())
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        Ok(())
+    };
+    match action {
+        // SPI_GETWORKAREA
+        0x30 => {
+            if pv != 0 {
+                let mut rect = [0u8; 16];
+                rect[8..12].copy_from_slice(&(fronts.store.width as i32).to_le_bytes());
+                rect[12..16].copy_from_slice(&(fronts.store.height as i32).to_le_bytes());
+                memory.write(pv, &rect).map_err(|e| format!("{e:?}"))?;
+            }
+            Ok(1)
+        }
+        // SPI_GETNONCLIENTMETRICS
+        0x29 => {
+            if pv != 0 {
+                let mut sz = [0u8; 4];
+                if memory.read(pv, &mut sz).is_ok() {
+                    let cb = u32::from_le_bytes(sz).max(param).min(512) as usize;
+                    if cb >= 24 {
+                        let mut buf = vec![0u8; cb];
+                        buf[0..4].copy_from_slice(&(cb as u32).to_le_bytes());
+                        // iBorderWidth = 1, iScrollWidth = 16, iScrollHeight = 16,
+                        // iCaptionWidth = 18, iCaptionHeight = 20.
+                        buf[4..8].copy_from_slice(&1i32.to_le_bytes());
+                        buf[8..12].copy_from_slice(&16i32.to_le_bytes());
+                        buf[12..16].copy_from_slice(&16i32.to_le_bytes());
+                        buf[16..20].copy_from_slice(&18i32.to_le_bytes());
+                        buf[20..24].copy_from_slice(&20i32.to_le_bytes());
+                        memory.write(pv, &buf).map_err(|e| format!("{e:?}"))?;
+                    }
+                }
+            }
+            Ok(1)
+        }
+        // SPI_GETICONTITLELOGFONT
+        0x1f => {
+            if pv != 0 {
+                let mut lf = [0u8; 92];
+                lf[0..4].copy_from_slice(&(-12i32).to_le_bytes());
+                lf[16..20].copy_from_slice(&400i32.to_le_bytes());
+                memory.write(pv, &lf).map_err(|e| format!("{e:?}"))?;
+            }
+            Ok(1)
+        }
+        // SPI_GETWHEELSCROLLLINES / SPI_GETWHEELSCROLLCHARS
+        0x68 | 0x6c => {
+            write_u32_out(memory, pv, 3)?;
+            Ok(1)
+        }
+        // SPI_GETMOUSE
+        0x03 => {
+            if pv != 0 {
+                memory
+                    .write(pv, &[0u8; 12])
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+            Ok(1)
+        }
+        // SPI_GETMOUSESPEED
+        0x70 => {
+            write_u32_out(memory, pv, 10)?;
+            Ok(1)
+        }
+        // SPI_GETKEYBOARDSPEED
+        0x0a => {
+            write_u32_out(memory, pv, 31)?;
+            Ok(1)
+        }
+        // SPI_GETKEYBOARDDELAY
+        0x16 => {
+            write_u32_out(memory, pv, 1)?;
+            Ok(1)
+        }
+        // Common boolean SPI_GET* queries default to 0 (disabled).
+        0x01 | 0x10 | 0x26 | 0x38 | 0x42 | 0x46 | 0x4a | 0x72 | 0x100a | 0x1022 | 0x1024
+        | 0x103e | 0x1042 => {
+            write_u32_out(memory, pv, 0)?;
+            Ok(1)
+        }
+        // SPI_SET* actions acknowledge without modifying host desktop state.
+        _ => Ok(1),
     }
 }
 
@@ -1140,6 +2329,34 @@ fn system_metric(index: u32) -> u64 {
         1 => 480,
         2 | 3 | 20 | 21 => 16,
         _ => 1,
+    }
+}
+
+fn mem_err_addr(error: adv_cpu::amd64::MemoryError) -> u64 {
+    match error {
+        adv_cpu::amd64::MemoryError::NonCanonical(addr)
+        | adv_cpu::amd64::MemoryError::AlreadyMapped(addr)
+        | adv_cpu::amd64::MemoryError::Unmapped(addr)
+        | adv_cpu::amd64::MemoryError::PermissionDenied { address: addr, .. } => addr,
+        _ => 0,
+    }
+}
+
+fn scalar_error_to_exception(error: adv_cpu::amd64::ScalarStepError) -> Option<(u32, Vec<u64>)> {
+    use adv_cpu::amd64::ScalarStepError;
+    match error {
+        ScalarStepError::DivideError => Some((0xc000_0094, Vec::new())),
+        ScalarStepError::Fetch(e) => Some((0xc000_0005, vec![8, mem_err_addr(e)])),
+        ScalarStepError::Read(e) => Some((0xc000_0005, vec![0, mem_err_addr(e)])),
+        ScalarStepError::Write(e) => Some((0xc000_0005, vec![1, mem_err_addr(e)])),
+        ScalarStepError::NonCanonicalTarget(addr) => Some((0xc000_0005, vec![0, addr])),
+        ScalarStepError::InvalidEncoding | ScalarStepError::Incomplete => {
+            Some((0xc000_001d, Vec::new()))
+        }
+        ScalarStepError::GeneralProtection
+        | ScalarStepError::MisalignedSimd(_)
+        | ScalarStepError::SimdException
+        | ScalarStepError::Unsupported(_) => None,
     }
 }
 
@@ -1380,5 +2597,1142 @@ mod tests {
     #[test]
     fn empty_path_is_not_a_wine64_distribution() {
         assert!(!dist_ready(Path::new(".")));
+    }
+
+    fn nt_nr(name: &str) -> u32 {
+        super::super::syscalls64::SYSCALLS
+            .iter()
+            .position(|&(n, _)| n == name)
+            .unwrap_or_else(|| panic!("missing NT syscall {name}")) as u32
+    }
+
+    fn w32k_nr(name: &str) -> u32 {
+        0x1000
+            + WIN32K
+                .iter()
+                .position(|&(n, _)| n == name)
+                .unwrap_or_else(|| panic!("missing win32k syscall {name}")) as u32
+    }
+
+    fn emit_mov_imm64(code: &mut Vec<u8>, reg: u8, imm: u64) {
+        let rex = 0x48 | if reg >= 8 { 1 } else { 0 };
+        code.push(rex);
+        code.push(0xb8 + (reg & 7));
+        code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    fn emit_mov_mem_rax(code: &mut Vec<u8>, addr: u64) {
+        // mov [addr], rax via movabs r11, addr; mov [r11], rax
+        emit_mov_imm64(code, 11, addr);
+        code.extend_from_slice(&[0x49, 0x89, 0x03]);
+    }
+
+    fn emit_load_reg_mem(code: &mut Vec<u8>, reg: u8, addr: u64) {
+        // movabs r11, addr; mov reg, [r11]
+        emit_mov_imm64(code, 11, addr);
+        let rex = 0x49 | if reg >= 8 { 4 } else { 0 };
+        code.extend_from_slice(&[rex, 0x8b, ((reg & 7) << 3) | 3]);
+    }
+
+    fn emit_syscall(code: &mut Vec<u8>, nr: u32) {
+        code.push(0xb8);
+        code.extend_from_slice(&nr.to_le_bytes());
+        code.extend_from_slice(&[0x0f, 0x05]);
+    }
+
+    fn m2_fixture() -> (Session, u64, u64, u64) {
+        let mut memory = GuestAddressSpace::new(8192);
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let rx = Permissions {
+            read: true,
+            write: false,
+            execute: true,
+        };
+        let code_base = 0x40_0000;
+        let data_base = 0x50_0000;
+        let stack_base = 0x62_0000;
+        let teb = 0x170_0000;
+        let peb = 0x170_2000;
+        let thunk_base = 0x180_0000;
+        memory.map_zeroed(code_base, 0x4000, rw).unwrap();
+        memory.map_zeroed(data_base, 0x4000, rw).unwrap();
+        memory
+            .map_zeroed(stack_base - 0x2_0000, 0x2_0000, rw)
+            .unwrap();
+        memory.map_zeroed(teb, 0x4000, rw).unwrap();
+        memory.map_zeroed(thunk_base, 0x10_0000, rx).unwrap();
+        memory.map_zeroed(KUSER, PAGE * 2, rw).unwrap();
+        let nt = Nt::new(std::env::temp_dir(), std::env::temp_dir());
+        let mut session = Session::for_unit_test(memory, nt, thunk_base, peb, teb);
+        session.install_fronts().unwrap();
+        (session, code_base, data_base, stack_base)
+    }
+
+    // spec: EXEC-AMD64-74
+    #[test]
+    fn events_dup_and_win32k_multi_object_waits_and_pulse() {
+        let (mut session, code_base, data_base, stack_base) = m2_fixture();
+        // Data layout:
+        // +0x00: manual event handle (ev_m)
+        // +0x08: auto event handle (ev_a)
+        // +0x10: worker thread handle
+        // +0x18: wait_all handles array [ev_m, ev_a]
+        // +0x28: wait_all result
+        // +0x30: pulse waiter woken marker
+        // +0x38: pulse prev state
+        // +0x40: query_event buffer (8 bytes)
+        // +0x50: opened event handle
+        // +0x58: OBJECT_ATTRIBUTES (48 bytes) + UNICODE_STRING (16 bytes) + UTF-16 "MyEv"
+        // +0xb0: pulse event handle (ev_p)
+        // +0xb8: worker2 thread handle
+        // +0xc0: wait_any result
+        let ev_m_ptr = data_base;
+        let ev_a_ptr = data_base + 0x08;
+        let w1_ptr = data_base + 0x10;
+        let arr_ptr = data_base + 0x18;
+        let wait_all_res = data_base + 0x28;
+        let pulse_marker = data_base + 0x30;
+        let pulse_prev = data_base + 0x38;
+        let qbuf = data_base + 0x40;
+        let open_ptr = data_base + 0x50;
+        let oa_ptr = data_base + 0x58;
+        let us_ptr = data_base + 0x88;
+        let name_ptr = data_base + 0x98;
+        let ev_p_ptr = data_base + 0xb0;
+        let w2_ptr = data_base + 0xb8;
+        let wait_any_res = data_base + 0xc0;
+
+        let name_utf16: Vec<u8> = "MyEv".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        session.memory.write(name_ptr, &name_utf16).unwrap();
+        session
+            .memory
+            .write(us_ptr, &(name_utf16.len() as u16).to_le_bytes())
+            .unwrap();
+        session
+            .memory
+            .write(us_ptr + 2, &(name_utf16.len() as u16).to_le_bytes())
+            .unwrap();
+        write_u64(&mut session.memory, us_ptr + 8, name_ptr).unwrap();
+        write_u32(&mut session.memory, oa_ptr, 48).unwrap();
+        write_u64(&mut session.memory, oa_ptr + 16, us_ptr).unwrap();
+
+        let worker1_va = code_base + 0x800;
+        let mut w1 = vec![0x48, 0x83, 0xec, 0x70]; // sub rsp, 0x70
+        // WaitAll on [ev_m, ev_a]
+        emit_mov_imm64(&mut w1, 1, 2);
+        emit_mov_imm64(&mut w1, 2, arr_ptr);
+        emit_mov_imm64(&mut w1, 8, 0); // WaitAll = 0
+        emit_mov_imm64(&mut w1, 9, 0); // non-alertable
+        w1.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // timeout = NULL
+        emit_syscall(&mut w1, nt_nr("NtWaitForMultipleObjects"));
+        emit_mov_mem_rax(&mut w1, wait_all_res);
+        // Exit worker1
+        emit_mov_imm64(&mut w1, 1, u64::MAX - 1);
+        emit_mov_imm64(&mut w1, 2, 0);
+        emit_syscall(&mut w1, nt_nr("NtTerminateThread"));
+
+        let worker2_va = code_base + 0xa00;
+        let mut w2 = Vec::new();
+        // Wait on ev_p (will be woken by NtPulseEvent)
+        emit_load_reg_mem(&mut w2, 1, ev_p_ptr);
+        emit_mov_imm64(&mut w2, 2, 0);
+        emit_mov_imm64(&mut w2, 8, 0);
+        emit_syscall(&mut w2, nt_nr("NtWaitForSingleObject"));
+        emit_mov_mem_rax(&mut w2, pulse_marker);
+        emit_mov_imm64(&mut w2, 1, u64::MAX - 1);
+        emit_mov_imm64(&mut w2, 2, 0);
+        emit_syscall(&mut w2, nt_nr("NtTerminateThread"));
+
+        let mut main = vec![0x48, 0x83, 0xec, 0x70]; // sub rsp, 0x70
+        // Create named manual-reset event (unsignaled)
+        emit_mov_imm64(&mut main, 1, ev_m_ptr);
+        emit_mov_imm64(&mut main, 2, 0x1f_0003);
+        emit_mov_imm64(&mut main, 8, oa_ptr);
+        emit_mov_imm64(&mut main, 9, 0); // NotificationEvent (manual-reset)
+        main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        emit_syscall(&mut main, nt_nr("NtCreateEvent"));
+        // Open it by name
+        emit_mov_imm64(&mut main, 1, open_ptr);
+        emit_mov_imm64(&mut main, 2, 0x1f_0003);
+        emit_mov_imm64(&mut main, 8, oa_ptr);
+        emit_syscall(&mut main, nt_nr("NtOpenEvent"));
+        // Create auto-reset event (unsignaled)
+        emit_mov_imm64(&mut main, 1, ev_a_ptr);
+        emit_mov_imm64(&mut main, 2, 0x1f_0003);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_mov_imm64(&mut main, 9, 1); // SynchronizationEvent (auto-reset)
+        main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        emit_syscall(&mut main, nt_nr("NtCreateEvent"));
+        // Create manual-reset pulse event (unsignaled)
+        emit_mov_imm64(&mut main, 1, ev_p_ptr);
+        emit_mov_imm64(&mut main, 2, 0x1f_0003);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_mov_imm64(&mut main, 9, 0);
+        main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        emit_syscall(&mut main, nt_nr("NtCreateEvent"));
+        // Store [ev_m, ev_a] into arr_ptr
+        emit_load_reg_mem(&mut main, 0, ev_m_ptr);
+        emit_mov_mem_rax(&mut main, arr_ptr);
+        emit_load_reg_mem(&mut main, 0, ev_a_ptr);
+        emit_mov_mem_rax(&mut main, arr_ptr + 8);
+        // Spawn worker1 and worker2
+        for (out, entry) in [(w1_ptr, worker1_va), (w2_ptr, worker2_va)] {
+            emit_mov_imm64(&mut main, 1, out);
+            emit_mov_imm64(&mut main, 2, 0x1f_ffff);
+            emit_mov_imm64(&mut main, 8, 0);
+            emit_mov_imm64(&mut main, 9, u64::MAX);
+            emit_mov_imm64(&mut main, 10, entry);
+            main.extend_from_slice(&[0x4c, 0x89, 0x54, 0x24, 0x28]); // [rsp+0x28] = entry
+            for off in [0x30u8, 0x38, 0x40, 0x48, 0x50, 0x58] {
+                main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, off, 0, 0, 0, 0]);
+            }
+            emit_syscall(&mut main, nt_nr("NtCreateThreadEx"));
+        }
+        // Yield so both workers enter their waits
+        emit_syscall(&mut main, nt_nr("NtYieldExecution"));
+        emit_syscall(&mut main, nt_nr("NtYieldExecution"));
+        // Set ev_m alone (WaitAll must still stay blocked); check NtQueryEvent
+        emit_load_reg_mem(&mut main, 1, ev_m_ptr);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_syscall(&mut main, nt_nr("NtSetEvent"));
+        emit_load_reg_mem(&mut main, 1, open_ptr);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_mov_imm64(&mut main, 8, qbuf);
+        emit_mov_imm64(&mut main, 9, 8);
+        main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        emit_syscall(&mut main, nt_nr("NtQueryEvent"));
+        // Pulse ev_p to wake worker2 immediately without leaving ev_p signaled
+        emit_load_reg_mem(&mut main, 1, ev_p_ptr);
+        emit_mov_imm64(&mut main, 2, pulse_prev);
+        emit_syscall(&mut main, nt_nr("NtPulseEvent"));
+        // Set ev_a so worker1's WaitAll completes (and consumes auto-reset ev_a)
+        emit_load_reg_mem(&mut main, 1, ev_a_ptr);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_syscall(&mut main, nt_nr("NtSetEvent"));
+        // WaitAny on [w1, w2] (both finish)
+        emit_load_reg_mem(&mut main, 1, w1_ptr);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_syscall(&mut main, nt_nr("NtWaitForSingleObject"));
+        emit_mov_mem_rax(&mut main, wait_any_res);
+        emit_load_reg_mem(&mut main, 1, w2_ptr);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_syscall(&mut main, nt_nr("NtWaitForSingleObject"));
+        // Reset ev_m via NtClearEvent, verify ev_a was auto-reset
+        emit_load_reg_mem(&mut main, 1, ev_m_ptr);
+        emit_syscall(&mut main, nt_nr("NtClearEvent"));
+        // Exit with 77
+        emit_mov_imm64(&mut main, 1, u64::MAX);
+        emit_mov_imm64(&mut main, 2, 77);
+        emit_syscall(&mut main, nt_nr("NtTerminateProcess"));
+
+        session.memory.write(code_base, &main).unwrap();
+        session.memory.write(worker1_va, &w1).unwrap();
+        session.memory.write(worker2_va, &w2).unwrap();
+        session
+            .memory
+            .protect(
+                code_base,
+                0x4000,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+
+        let exit = session.run_unit_test(code_base, stack_base).unwrap();
+        assert_eq!(exit, 77);
+        assert_eq!(read_u64(&session.memory, wait_all_res).unwrap(), 0);
+        assert_eq!(read_u64(&session.memory, pulse_marker).unwrap(), 0);
+        assert_eq!(read_u64(&session.memory, wait_any_res).unwrap(), 0);
+        let mut q = [0u8; 8];
+        session.memory.read(qbuf, &mut q).unwrap();
+        assert_eq!(u32::from_le_bytes(q[0..4].try_into().unwrap()), 0); // manual-reset
+        assert_eq!(u32::from_le_bytes(q[4..8].try_into().unwrap()), 1); // signaled before clear
+        let ev_m = read_u64(&session.memory, ev_m_ptr).unwrap();
+        let ev_a = read_u64(&session.memory, ev_a_ptr).unwrap();
+        let ev_p = read_u64(&session.memory, ev_p_ptr).unwrap();
+        assert_eq!(session.nt.local_event_signaled(ev_m), Some(false));
+        assert_eq!(session.nt.local_event_signaled(ev_a), Some(false));
+        assert_eq!(session.nt.local_event_signaled(ev_p), Some(false));
+    }
+
+    // spec: EXEC-AMD64-74
+    #[test]
+    fn events_dup_and_win32k_duplicate_object_and_bootstrap_provenance() {
+        let (mut session, code_base, data_base, stack_base) = m2_fixture();
+        // Bootstrap image provenance check.
+        let dir = std::env::temp_dir().join(format!("hitode-m2-prov-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let img_a = dir.join("a.dll");
+        let img_alias = dir.join("alias.dll");
+        let img_b = dir.join("b.dll");
+        fs::write(&img_a, b"MZ-a").unwrap();
+        fs::hard_link(&img_a, &img_alias).unwrap();
+        fs::write(&img_b, b"MZ-b").unwrap();
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        session.memory.map_zeroed(0x100_0000, PAGE, rw).unwrap();
+        session.memory.map_zeroed(0x101_0000, PAGE, rw).unwrap();
+        session.memory.map_zeroed(0x102_0000, PAGE, rw).unwrap();
+        session
+            .nt
+            .record_bootstrap_image(0x100_0000, PAGE, &fs::File::open(&img_a).unwrap());
+        session
+            .nt
+            .record_bootstrap_image(0x101_0000, PAGE, &fs::File::open(&img_alias).unwrap());
+        session
+            .nt
+            .record_bootstrap_image(0x102_0000, PAGE, &fs::File::open(&img_b).unwrap());
+        let mut st = ScalarState::new(0);
+        st.regs[0] = u64::from(nt_nr("NtAreMappedFilesTheSame"));
+        st.regs[RCX] = 0x100_0000;
+        st.regs[RDX] = 0x101_0000;
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        st.regs[RDX] = 0x102_0000;
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0xc000_00d4)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // NtDuplicateObject on local event (with DUPLICATE_CLOSE_SOURCE) and thread pseudo-handle.
+        let ev_ptr = data_base;
+        let dup_ev_ptr = data_base + 8;
+        let dup_th_ptr = data_base + 16;
+        let mut code = vec![0x48, 0x83, 0xec, 0x70]; // sub rsp, 0x70
+        // Create event
+        emit_mov_imm64(&mut code, 1, ev_ptr);
+        emit_mov_imm64(&mut code, 2, 0x1f_0003);
+        emit_mov_imm64(&mut code, 8, 0);
+        emit_mov_imm64(&mut code, 9, 0);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 1, 0, 0, 0]); // signaled
+        emit_syscall(&mut code, nt_nr("NtCreateEvent"));
+        // Dup event with DUPLICATE_CLOSE_SOURCE = 1
+        emit_mov_imm64(&mut code, 1, u64::MAX);
+        emit_load_reg_mem(&mut code, 2, ev_ptr);
+        emit_mov_imm64(&mut code, 8, u64::MAX);
+        emit_mov_imm64(&mut code, 9, dup_ev_ptr);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // access
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]); // attrs
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x38, 1, 0, 0, 0]); // close_source
+        emit_syscall(&mut code, nt_nr("NtDuplicateObject"));
+        // Dup current thread pseudo-handle
+        emit_mov_imm64(&mut code, 1, u64::MAX);
+        emit_mov_imm64(&mut code, 2, u64::MAX - 1);
+        emit_mov_imm64(&mut code, 8, u64::MAX);
+        emit_mov_imm64(&mut code, 9, dup_th_ptr);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x38, 0, 0, 0, 0]);
+        emit_syscall(&mut code, nt_nr("NtDuplicateObject"));
+        emit_mov_imm64(&mut code, 1, u64::MAX);
+        emit_mov_imm64(&mut code, 2, 13);
+        emit_syscall(&mut code, nt_nr("NtTerminateProcess"));
+
+        session.memory.write(code_base, &code).unwrap();
+        session
+            .memory
+            .protect(
+                code_base,
+                0x4000,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(session.run_unit_test(code_base, stack_base).unwrap(), 13);
+        let orig_ev = read_u64(&session.memory, ev_ptr).unwrap();
+        let dup_ev = read_u64(&session.memory, dup_ev_ptr).unwrap();
+        let dup_th = read_u64(&session.memory, dup_th_ptr).unwrap();
+        assert_ne!(orig_ev, dup_ev);
+        assert_eq!(session.nt.local_event_signaled(orig_ev), None);
+        assert_eq!(session.nt.local_event_signaled(dup_ev), Some(true));
+        assert!(dup_th >= 0x6000_0000);
+    }
+
+    // spec: EXEC-AMD64-74
+    #[test]
+    fn events_dup_and_win32k_calls() {
+        let (mut session, code_base, data_base, stack_base) = m2_fixture();
+        // 1. Pattern brush tiles pixels and survives deleting the source bitmap.
+        let fronts = session.fronts.as_mut().unwrap();
+        let dc = fronts
+            .dispatch(
+                FrontCall::GdiCreateCompatibleDc,
+                &mut session.memory,
+                &[0; 8],
+            )
+            .unwrap();
+        // Create a 4x4 target DIBSection and select it into dc to read back tiled pixels.
+        let bmi = data_base + 0x200;
+        let dst_bits_ptr = data_base + 0x240;
+        write_u32(&mut session.memory, bmi, 40).unwrap();
+        write_u32(&mut session.memory, bmi + 4, 4).unwrap();
+        write_u32(&mut session.memory, bmi + 8, 4).unwrap();
+        let dst_bmp = fronts
+            .dispatch(
+                FrontCall::GdiCreateDibSection,
+                &mut session.memory,
+                &[dc, bmi, 0, dst_bits_ptr, 0, 0, 0, 0],
+            )
+            .unwrap();
+        let dst_pixels = read_u64(&session.memory, dst_bits_ptr).unwrap();
+        fronts
+            .dispatch(
+                FrontCall::GdiSelectObject,
+                &mut session.memory,
+                &[dc, dst_bmp, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+        let pat_bmp = fronts.create_bitmap(&mut session.memory, 2, 2).unwrap();
+        let mut obj = [0u8; 32];
+        fronts
+            .write_bitmap_object(&mut session.memory, pat_bmp, 32, data_base)
+            .unwrap();
+        session.memory.read(data_base, &mut obj).unwrap();
+        let pat_pixels = u64::from_le_bytes(obj[24..32].try_into().unwrap());
+        let color = 0xff11_2233u32;
+        for i in 0..4u64 {
+            write_u32(&mut session.memory, pat_pixels + i * 4, color).unwrap();
+        }
+        let brush = fronts
+            .create_pattern_brush(&mut session.memory, pat_bmp)
+            .unwrap();
+        assert_eq!(
+            fronts
+                .dispatch(
+                    FrontCall::GdiDeleteObject,
+                    &mut session.memory,
+                    &[pat_bmp, 0, 0, 0, 0, 0, 0, 0]
+                )
+                .unwrap(),
+            1
+        );
+        fronts
+            .dispatch(
+                FrontCall::GdiSelectObject,
+                &mut session.memory,
+                &[dc, brush, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+        fronts
+            .dispatch(
+                FrontCall::GdiPatBlt,
+                &mut session.memory,
+                &[dc, 0, 0, 4, 4, 0x00f0_0021, 0, 0],
+            )
+            .unwrap();
+        for i in 0..16u64 {
+            let mut px = [0u8; 4];
+            session.memory.read(dst_pixels + i * 4, &mut px).unwrap();
+            assert_eq!(u32::from_le_bytes(px), color, "pixel {i} mismatch");
+        }
+        // 2. NtUserSetWindowPos moves/resizes/shows/hides.
+        let hwnd = fronts
+            .dispatch(
+                FrontCall::UserCreateWindow,
+                &mut session.memory,
+                &[0, 0, 0, 0, 10, 20, 100, 80],
+            )
+            .unwrap();
+        assert_eq!(
+            fronts
+                .set_window_pos(&mut session.memory, hwnd, 30, 40, 200, 150, 0x40)
+                .unwrap(),
+            1
+        );
+        // 3. Guest-executed NtUserEnumDisplayMonitors, NtUserSystemParametersInfo, NtUserCallTwoParam.
+        let cb_va = code_base + 0x400;
+        let cb_rect_out = data_base + 0x100;
+        let cb_lparam_out = data_base + 0x110;
+        let spi_workarea = data_base + 0x120;
+        let spi_wheel = data_base + 0x140;
+        let vscreen = data_base + 0x150;
+        let mut cb = Vec::new();
+        // Callback(hmon=rcx, hdc=rdx, lprc=r8, lparam=r9)
+        // Store lparam at cb_lparam_out and right/bottom from [r8+8] at cb_rect_out.
+        emit_mov_imm64(&mut cb, 11, cb_lparam_out);
+        cb.extend_from_slice(&[0x4d, 0x89, 0x0b]); // mov [r11], r9
+        cb.extend_from_slice(&[0x49, 0x8b, 0x40, 0x08]); // mov rax, [r8+8]
+        emit_mov_mem_rax(&mut cb, cb_rect_out);
+        emit_mov_imm64(&mut cb, 0, 1);
+        cb.push(0xc3); // ret
+
+        let mut main = Vec::new();
+        emit_mov_imm64(&mut main, 1, 0);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_mov_imm64(&mut main, 8, cb_va);
+        emit_mov_imm64(&mut main, 9, 0x55aa);
+        emit_syscall(&mut main, w32k_nr("NtUserEnumDisplayMonitors"));
+        // SPI_GETWORKAREA
+        emit_mov_imm64(&mut main, 1, 0x30);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_mov_imm64(&mut main, 8, spi_workarea);
+        emit_mov_imm64(&mut main, 9, 0);
+        emit_syscall(&mut main, w32k_nr("NtUserSystemParametersInfo"));
+        // SPI_GETWHEELSCROLLLINES
+        emit_mov_imm64(&mut main, 1, 0x68);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_mov_imm64(&mut main, 8, spi_wheel);
+        emit_mov_imm64(&mut main, 9, 0);
+        emit_syscall(&mut main, w32k_nr("NtUserSystemParametersInfo"));
+        // NtUserCallTwoParam(vscreen, 0, 8 = GetVirtualScreenRect)
+        emit_mov_imm64(&mut main, 1, vscreen);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_mov_imm64(&mut main, 8, 8);
+        emit_syscall(&mut main, w32k_nr("NtUserCallTwoParam"));
+        emit_mov_imm64(&mut main, 1, u64::MAX);
+        emit_mov_imm64(&mut main, 2, 42);
+        emit_syscall(&mut main, nt_nr("NtTerminateProcess"));
+
+        session.memory.write(code_base, &main).unwrap();
+        session.memory.write(cb_va, &cb).unwrap();
+        session
+            .memory
+            .protect(
+                code_base,
+                0x4000,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(session.run_unit_test(code_base, stack_base).unwrap(), 42);
+        assert_eq!(read_u64(&session.memory, cb_lparam_out).unwrap(), 0x55aa);
+        assert_eq!(
+            read_u64(&session.memory, cb_rect_out).unwrap(),
+            640u64 | (480u64 << 32)
+        );
+        let mut rect = [0u8; 16];
+        session.memory.read(spi_workarea, &mut rect).unwrap();
+        assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 640);
+        assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 480);
+        let mut wheel = [0u8; 4];
+        session.memory.read(spi_wheel, &mut wheel).unwrap();
+        assert_eq!(u32::from_le_bytes(wheel), 3);
+        session.memory.read(vscreen, &mut rect).unwrap();
+        assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 640);
+        assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 480);
+        assert!(session.nt.missing.is_empty(), "{:?}", session.nt.missing);
+    }
+
+    fn minimal_pe64_with_section(section_name: &[u8; 8], body: &[u8]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x400 + body.len().div_ceil(0x200) * 0x200];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        // PE signature
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        // COFF header at 0x44
+        pe[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        pe[0x54..0x56].copy_from_slice(&0xf0u16.to_le_bytes()); // SizeOfOptionalHeader
+        pe[0x56..0x58].copy_from_slice(&0x22u16.to_le_bytes()); // ExecutableImage | LargeAddressAware
+        // Optional header PE32+ at 0x58
+        pe[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[0x58 + 16..0x58 + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // EntryRVA
+        pe[0x58 + 24..0x58 + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // ImageBase
+        pe[0x58 + 32..0x58 + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        pe[0x58 + 36..0x58 + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        pe[0x58 + 56..0x58 + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        pe[0x58 + 60..0x58 + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+        pe[0x58 + 108..0x58 + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Section header at 0x58 + 0xf0 = 0x148
+        let sh = 0x148;
+        pe[sh..sh + 8].copy_from_slice(section_name);
+        pe[sh + 8..sh + 12].copy_from_slice(&(body.len() as u32).to_le_bytes()); // VirtualSize
+        pe[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        pe[sh + 16..sh + 20]
+            .copy_from_slice(&((body.len().div_ceil(0x200) * 0x200) as u32).to_le_bytes());
+        pe[sh + 20..sh + 24].copy_from_slice(&0x400u32.to_le_bytes()); // PointerToRawData
+        pe[sh + 36..sh + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+        pe[0x400..0x400 + body.len()].copy_from_slice(body);
+        pe
+    }
+
+    // spec: EXEC-AMD64-75
+    #[test]
+    fn memory_apiset_and_paths_vm_ex_release_and_high_reservation() {
+        let (mut session, _code_base, data_base, _stack_base) = m2_fixture();
+        let base_ptr = data_base;
+        let size_ptr = data_base + 8;
+
+        // 1. NtAllocateVirtualMemoryEx with MEM_RESERVE | MEM_COMMIT (0x3000) and PAGE_READWRITE (4).
+        write_u64(&mut session.memory, base_ptr, 0).unwrap();
+        write_u64(&mut session.memory, size_ptr, PAGE * 2).unwrap();
+        let mut st = ScalarState::new(0);
+        st.regs[0] = u64::from(nt_nr("NtAllocateVirtualMemoryEx"));
+        st.regs[RCX] = u64::MAX;
+        st.regs[RDX] = base_ptr;
+        st.regs[R8] = size_ptr;
+        st.regs[R9] = 0x3000;
+        st.regs[RSP] = data_base + 0x1000;
+        write_u64(&mut session.memory, st.regs[RSP] + 0x28, 4).unwrap(); // protect
+        write_u64(&mut session.memory, st.regs[RSP] + 0x30, 0).unwrap(); // ext_params
+        write_u64(&mut session.memory, st.regs[RSP] + 0x38, 0).unwrap(); // ext_count
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        let alloc = read_u64(&session.memory, base_ptr).unwrap();
+        assert!(session.memory.page_permissions(alloc).is_some());
+        assert!(session.memory.page_permissions(alloc + PAGE).is_some());
+        session.memory.write(alloc, b"hi").unwrap();
+
+        // 2. MEM_DECOMMIT unmaps only requested page, keeping reservation.
+        write_u64(&mut session.memory, base_ptr, alloc).unwrap();
+        write_u64(&mut session.memory, size_ptr, PAGE).unwrap();
+        st.regs[0] = u64::from(nt_nr("NtFreeVirtualMemory"));
+        st.regs[RCX] = u64::MAX;
+        st.regs[RDX] = base_ptr;
+        st.regs[R8] = size_ptr;
+        st.regs[R9] = 0x4000; // MEM_DECOMMIT
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        assert!(session.memory.page_permissions(alloc).is_none());
+        assert!(session.memory.page_permissions(alloc + PAGE).is_some());
+
+        // 3. MEM_RELEASE unmaps remaining pages and removes vm_allocs record.
+        write_u64(&mut session.memory, base_ptr, alloc).unwrap();
+        write_u64(&mut session.memory, size_ptr, 0).unwrap();
+        st.regs[R9] = 0x8000; // MEM_RELEASE
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        assert!(session.memory.page_permissions(alloc + PAGE).is_none());
+
+        // 4. Private reservation arena extends beyond 4 GiB (0x4_0000_0000).
+        write_u64(&mut session.memory, base_ptr, 0).unwrap();
+        write_u64(&mut session.memory, size_ptr, 0x1_2000_0000).unwrap(); // 4.5 GiB VA reservation
+        st.regs[0] = u64::from(nt_nr("NtAllocateVirtualMemory"));
+        st.regs[RCX] = u64::MAX;
+        st.regs[RDX] = base_ptr;
+        st.regs[R8] = 0; // ZeroBits
+        st.regs[R9] = size_ptr;
+        write_u64(&mut session.memory, st.regs[RSP] + 0x28, 0x2000).unwrap(); // MEM_RESERVE
+        write_u64(&mut session.memory, st.regs[RSP] + 0x30, 4).unwrap(); // PAGE_READWRITE
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        let high = read_u64(&session.memory, base_ptr).unwrap();
+        assert!(high >= 0x3_0000_0000);
+        write_u64(&mut session.memory, base_ptr, high + 0x1_1000_0000).unwrap();
+        write_u64(&mut session.memory, size_ptr, PAGE).unwrap();
+        write_u64(&mut session.memory, st.regs[RSP] + 0x28, 0x1000).unwrap(); // MEM_COMMIT
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        assert!(
+            session
+                .memory
+                .page_permissions(high + 0x1_1000_0000)
+                .is_some()
+        );
+    }
+
+    // spec: EXEC-AMD64-75
+    #[test]
+    fn memory_apiset_and_paths_apiset_and_game_root_plugins() {
+        let dir = std::env::temp_dir().join(format!("hitode-m3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let prefix = dir.join("prefix");
+        let game = dir.join("game");
+        let dist_win = dir.join("dist_win");
+        fs::create_dir_all(prefix.join("drive_c")).unwrap();
+        fs::create_dir_all(game.join("sub")).unwrap();
+        fs::create_dir_all(&dist_win).unwrap();
+
+        let exe_bytes = minimal_pe64_with_section(b".text\0\0\0", &[0xc3]);
+        fs::write(game.join("sample.exe"), &exe_bytes).unwrap();
+        fs::write(game.join("plugin.dll"), b"MZ-plugin").unwrap();
+        fs::write(game.join("sub/mod.dll"), b"MZ-mod").unwrap();
+        copy_exe(&prefix, &game.join("sample.exe")).unwrap();
+        assert!(prefix.join("drive_c/sample.exe").is_file());
+        assert!(!prefix.join("drive_c/windows/system32/sample.exe").exists());
+
+        let mut apiset_body = vec![0u8; 32];
+        apiset_body[0..4].copy_from_slice(&6u32.to_le_bytes()); // version 6
+        apiset_body[4..8].copy_from_slice(&32u32.to_le_bytes()); // size
+        let apiset_dll = minimal_pe64_with_section(b".apiset\0", &apiset_body);
+
+        let mut memory = GuestAddressSpace::new(4096);
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let rx = Permissions {
+            read: true,
+            write: false,
+            execute: true,
+        };
+        let thunk_base = STACK_TOP - 0x40_0000;
+        memory.map_zeroed(thunk_base, 0x10_0000, rx).unwrap();
+        memory.map_zeroed(0x50_0000, 0x4000, rw).unwrap();
+        let mut nt = Nt::new(prefix, dist_win);
+        nt.set_game_root(game);
+        let mut session = Session::for_unit_test(memory, nt, thunk_base, 0, 0);
+        session.exe_name = "sample.exe".to_string();
+        session.install_process(0x1_4000_0000).unwrap();
+        assert_eq!(session.nt.image_path, r"\??\C:\sample.exe");
+
+        // Verify CurrentDirectory (params+0x38) is C:\ and ImagePathName (params+0x60) is C:\sample.exe.
+        let params = read_u64(&session.memory, session.peb + 0x20).unwrap();
+        let read_us = |addr: u64| {
+            let mut hdr = [0u8; 16];
+            session.memory.read(addr, &mut hdr).unwrap();
+            let len = u16::from_le_bytes(hdr[0..2].try_into().unwrap()) as usize;
+            let ptr = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            let mut raw = vec![0u8; len];
+            session.memory.read(ptr, &mut raw).unwrap();
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).unwrap()
+        };
+        assert_eq!(read_us(params + 0x38), r"C:\");
+        assert_eq!(read_us(params + 0x60), r"C:\sample.exe");
+
+        // Install v6 .apiset section into PEB + 0x68.
+        let api_va = session.install_api_set_map(&apiset_dll).unwrap();
+        assert_eq!(
+            read_u64(&session.memory, session.peb + 0x68).unwrap(),
+            api_va
+        );
+        let mut hdr = [0u8; 8];
+        session.memory.read(api_va, &mut hdr).unwrap();
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), 6);
+        assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 32);
+
+        // Remove prefix copy of sample.exe to prove query_process(37) resolves from game_root.
+        fs::remove_file(dir.join("prefix/drive_c/sample.exe")).unwrap();
+        let mut st = ScalarState::new(0);
+        st.regs[0] = u64::from(nt_nr("NtQueryInformationProcess"));
+        st.regs[RCX] = u64::MAX;
+        st.regs[RDX] = 37;
+        st.regs[R8] = 0x50_0000;
+        st.regs[R9] = 64;
+        st.regs[RSP] = 0x50_2000;
+        write_u64(&mut session.memory, st.regs[RSP] + 0x28, 0x50_0100).unwrap();
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        assert_eq!(read_u64(&session.memory, 0x50_0100).unwrap(), 64);
+        assert_eq!(read_u64(&session.memory, 0x50_0000).unwrap(), 0x1_4000_1000);
+
+        // Open sibling and nested plugin DLLs from game_root via \??\C:\...
+        for (guest_path, expected) in [
+            (r"\??\C:\plugin.dll", b"MZ-plugin".as_slice()),
+            (r"\??\C:\sub\mod.dll", b"MZ-mod".as_slice()),
+        ] {
+            let mut oa_buf = [0u8; 48];
+            oa_buf[0..4].copy_from_slice(&48u32.to_le_bytes());
+            let us_va = 0x50_0400;
+            let name_va = 0x50_0500;
+            let h_out = 0x50_0600;
+            let iosb = 0x50_0610;
+            let utf16: Vec<u8> = guest_path
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            session.memory.write(name_va, &utf16).unwrap();
+            let mut us = [0u8; 16];
+            us[0..2].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
+            us[2..4].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
+            us[8..16].copy_from_slice(&name_va.to_le_bytes());
+            session.memory.write(us_va, &us).unwrap();
+            oa_buf[16..24].copy_from_slice(&us_va.to_le_bytes());
+            session.memory.write(0x50_0300, &oa_buf).unwrap();
+
+            let mut ost = ScalarState::new(0);
+            ost.regs[0] = u64::from(nt_nr("NtOpenFile"));
+            ost.regs[RCX] = h_out;
+            ost.regs[RDX] = 0x8000_0000; // GENERIC_READ
+            ost.regs[R8] = 0x50_0300;
+            ost.regs[R9] = iosb;
+            ost.regs[RSP] = 0x50_2000;
+            write_u64(&mut session.memory, ost.regs[RSP] + 0x28, 1).unwrap();
+            write_u64(&mut session.memory, ost.regs[RSP] + 0x30, 0).unwrap();
+            assert!(matches!(
+                session
+                    .nt
+                    .syscall(&mut session.memory, &mut ost, None)
+                    .unwrap(),
+                SyscallEffect::Status(0)
+            ));
+            let h = read_u64(&session.memory, h_out).unwrap();
+            let read_buf = 0x50_0700;
+            let mut rst = ScalarState::new(0);
+            rst.regs[0] = u64::from(nt_nr("NtReadFile"));
+            rst.regs[RCX] = h;
+            rst.regs[RSP] = 0x50_2000;
+            write_u64(&mut session.memory, rst.regs[RSP] + 0x28, iosb).unwrap();
+            write_u64(&mut session.memory, rst.regs[RSP] + 0x30, read_buf).unwrap();
+            write_u64(
+                &mut session.memory,
+                rst.regs[RSP] + 0x38,
+                expected.len() as u64,
+            )
+            .unwrap();
+            write_u64(&mut session.memory, rst.regs[RSP] + 0x40, 0).unwrap();
+            assert!(matches!(
+                session
+                    .nt
+                    .syscall(&mut session.memory, &mut rst, None)
+                    .unwrap(),
+                SyscallEffect::Status(0)
+            ));
+            let mut actual = vec![0u8; expected.len()];
+            session.memory.read(read_buf, &mut actual).unwrap();
+            assert_eq!(actual.as_slice(), expected);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-76
+    #[test]
+    fn seh_and_wndproc_hardware_fault_and_raise_exception() {
+        let (mut session, code_base, data_base, stack_base) = m2_fixture();
+        // Store .pdata + UNWIND_INFO in data_base (image_base = code_base, mapped range covers both).
+        let pdata_va = data_base;
+        let unwind_va = data_base + 0x20;
+        let handler_va = code_base + 0x400;
+        let resume_ptr = data_base + 0x100;
+        let code_log1 = data_base + 0x110;
+        let code_log2 = data_base + 0x118;
+        let fault_count = data_base + 0x120;
+        let exc_rec_va = data_base + 0x200;
+
+        // RUNTIME_FUNCTION covering code_base..code_base+0x200
+        let image_base = code_base;
+        let pdata_rva = (unwind_va - image_base) as u32;
+        let handler_rva = (handler_va - image_base) as u32;
+        write_u32(&mut session.memory, pdata_va, 0).unwrap();
+        write_u32(&mut session.memory, pdata_va + 4, 0x200).unwrap();
+        write_u32(&mut session.memory, pdata_va + 8, pdata_rva).unwrap();
+        // UNWIND_INFO: version=1, flags=UNW_FLAG_EHANDLER (0x01) -> byte 0 = 0x09, 0 codes
+        session.memory.write(unwind_va, &[0x09, 0, 0, 0]).unwrap();
+        write_u32(&mut session.memory, unwind_va + 4, handler_rva).unwrap();
+        session
+            .seh
+            .add_static(super::super::seh::StaticModulePdata {
+                image_base,
+                image_size: 0x20_0000,
+                pdata_va,
+                functions: vec![adv_pe::Pe64RuntimeFunction {
+                    begin_rva: 0,
+                    end_rva: 0x200,
+                    unwind_data: pdata_rva,
+                }],
+            });
+
+        // Handler(rcx=exc_rec, rdx=frame, r8=ctx, r9=disp)
+        // Records exception code into code_log1 (if count==0) or code_log2 (if count==1),
+        // sets ctx.Rip = [resume_ptr], ctx.Rax = 0xbeef, increments fault_count, returns 0.
+        let mut h = Vec::new();
+        h.extend_from_slice(&[0x8b, 0x01]); // mov eax, [rcx] (ExceptionCode)
+        emit_mov_imm64(&mut h, 10, fault_count);
+        h.extend_from_slice(&[0x4d, 0x8b, 0x1a]); // mov r11, [r10] (count)
+        h.extend_from_slice(&[0x49, 0xff, 0x02]); // inc qword ptr [r10]
+        h.extend_from_slice(&[0x4d, 0x85, 0xdb]); // test r11, r11
+        h.extend_from_slice(&[0x75, 0x0c]); // jnz second (+12 bytes)
+        // first:
+        emit_mov_imm64(&mut h, 10, code_log1); // 10 bytes
+        h.extend_from_slice(&[0xeb, 0x0a]); // jmp store (+10 bytes)
+        // second:
+        emit_mov_imm64(&mut h, 10, code_log2); // 10 bytes
+        // store:
+        h.extend_from_slice(&[0x41, 0x89, 0x02]); // mov [r10], eax
+        // ctx.Rip = [resume_ptr]
+        emit_mov_imm64(&mut h, 10, resume_ptr);
+        h.extend_from_slice(&[0x4d, 0x8b, 0x12]); // mov r10, [r10]
+        h.extend_from_slice(&[0x4d, 0x89, 0x90, 0xf8, 0x00, 0x00, 0x00]); // mov [r8+0xf8], r10
+        // ctx.Rax = 0xbeef
+        emit_mov_imm64(&mut h, 10, 0xbeef);
+        h.extend_from_slice(&[0x4d, 0x89, 0x50, 0x78]); // mov [r8+0x78], r10
+        // return ExceptionContinueExecution (0)
+        h.extend_from_slice(&[0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+
+        // Prepare EXCEPTION_RECORD for NtRaiseException (code 0xe06d_7363)
+        write_u32(&mut session.memory, exc_rec_va, 0xe06d_7363).unwrap();
+
+        let mut main = vec![0x48, 0x83, 0xec, 0x40]; // sub rsp, 0x40
+        // First resume target placeholder
+        let patch1_idx = main.len() + 2;
+        emit_mov_imm64(&mut main, 0, 0);
+        emit_mov_mem_rax(&mut main, resume_ptr);
+        // Trigger hardware divide by zero: xor edx, edx; xor ecx, ecx; idiv rcx
+        main.extend_from_slice(&[0x31, 0xd2, 0x31, 0xc9, 0x48, 0xf7, 0xf9]);
+        let resume1_va = code_base + main.len() as u64;
+        main[patch1_idx..patch1_idx + 8].copy_from_slice(&resume1_va.to_le_bytes());
+        // Save recovered RAX (should be 0xbeef) into data_base + 0x130
+        emit_mov_mem_rax(&mut main, data_base + 0x130);
+        // Set second resume target and invoke NtRaiseException(exc_rec_va, 0, 1)
+        let patch2_idx = main.len() + 2;
+        emit_mov_imm64(&mut main, 0, 0);
+        emit_mov_mem_rax(&mut main, resume_ptr);
+        emit_mov_imm64(&mut main, 1, exc_rec_va);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_mov_imm64(&mut main, 8, 1); // first_chance = TRUE
+        emit_syscall(&mut main, nt_nr("NtRaiseException"));
+        let resume2_va = code_base + main.len() as u64;
+        main[patch2_idx..patch2_idx + 8].copy_from_slice(&resume2_va.to_le_bytes());
+        emit_mov_imm64(&mut main, 1, u64::MAX);
+        emit_mov_imm64(&mut main, 2, 55);
+        emit_syscall(&mut main, nt_nr("NtTerminateProcess"));
+
+        session.memory.write(code_base, &main).unwrap();
+        session.memory.write(handler_va, &h).unwrap();
+        session
+            .memory
+            .protect(
+                code_base,
+                0x4000,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(session.run_unit_test(code_base, stack_base).unwrap(), 55);
+        assert_eq!(read_u64(&session.memory, fault_count).unwrap(), 2);
+        assert_eq!(
+            read_u64(&session.memory, code_log1).unwrap() as u32,
+            0xc000_0094
+        );
+        assert_eq!(
+            read_u64(&session.memory, code_log2).unwrap() as u32,
+            0xe06d_7363
+        );
+        assert_eq!(
+            read_u64(&session.memory, data_base + 0x130).unwrap(),
+            0xbeef
+        );
+    }
+
+    // spec: EXEC-AMD64-76
+    #[test]
+    fn seh_and_wndproc_cooperative_get_message_and_guest_wndproc() {
+        let (mut session, code_base, data_base, stack_base) = m2_fixture();
+        session.register_front_thunks().unwrap();
+        let reg_class = *session
+            .front_thunks
+            .get(&FrontCall::UserRegisterClass)
+            .unwrap();
+        let create_win = *session
+            .front_thunks
+            .get(&FrontCall::UserCreateWindow)
+            .unwrap();
+        let send_msg = *session
+            .front_thunks
+            .get(&FrontCall::UserSendMessage)
+            .unwrap();
+        let get_msg = *session
+            .front_thunks
+            .get(&FrontCall::UserGetMessage)
+            .unwrap();
+        let dispatch_msg = *session
+            .front_thunks
+            .get(&FrontCall::UserDispatchMessage)
+            .unwrap();
+        let post_msg = *session
+            .front_thunks
+            .get(&FrontCall::UserPostMessage)
+            .unwrap();
+        let post_quit = *session
+            .front_thunks
+            .get(&FrontCall::UserPostQuitMessage)
+            .unwrap();
+
+        let wndproc_va = code_base + 0x400;
+        let worker_va = code_base + 0x600;
+        let wc_va = data_base;
+        let class_name_va = data_base + 0x60;
+        let hwnd_ptr = data_base + 0x80;
+        let msg_va = data_base + 0x100;
+        let worker_handle_ptr = data_base + 0x180;
+        let send_ret_ptr = data_base + 0x190;
+        let wp_log1 = data_base + 0x1a0;
+        let wp_log2 = data_base + 0x1a8;
+        let wp_wparam = data_base + 0x1b0;
+        let wp_lparam = data_base + 0x1b8;
+        let wp_count = data_base + 0x1c0;
+
+        // WNDCLASSEXW with cbSize=80, lpfnWndProc=wndproc_va, lpszClassName=class_name_va
+        let cname: Vec<u8> = "ClsA\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        session.memory.write(class_name_va, &cname).unwrap();
+        write_u32(&mut session.memory, wc_va, 80).unwrap();
+        write_u64(&mut session.memory, wc_va + 8, wndproc_va).unwrap();
+        write_u64(&mut session.memory, wc_va + 64, class_name_va).unwrap();
+
+        // Guest WndProc(hwnd=rcx, msg=edx, wparam=r8, lparam=r9)
+        let mut wp = Vec::new();
+        emit_mov_imm64(&mut wp, 10, wp_count);
+        wp.extend_from_slice(&[0x4d, 0x8b, 0x1a]); // mov r11, [r10]
+        wp.extend_from_slice(&[0x49, 0xff, 0x02]); // inc qword ptr [r10]
+        wp.extend_from_slice(&[0x4d, 0x85, 0xdb]); // test r11, r11
+        wp.extend_from_slice(&[0x75, 0x0c]); // jnz second
+        emit_mov_imm64(&mut wp, 10, wp_log1);
+        wp.extend_from_slice(&[0xeb, 0x0a]);
+        emit_mov_imm64(&mut wp, 10, wp_log2);
+        wp.extend_from_slice(&[0x41, 0x89, 0x12]); // mov [r10], edx (msg)
+        emit_mov_imm64(&mut wp, 10, wp_wparam);
+        wp.extend_from_slice(&[0x4d, 0x89, 0x02]); // mov [r10], r8
+        emit_mov_imm64(&mut wp, 10, wp_lparam);
+        wp.extend_from_slice(&[0x4d, 0x89, 0x0a]); // mov [r10], r9
+        emit_mov_imm64(&mut wp, 0, 0x1234);
+        wp.push(0xc3);
+
+        // Worker thread: yield twice, post WM_USER+1 (0x0401, 0x77, 0x88), PostQuitMessage(9), exit
+        let mut w = vec![0x48, 0x83, 0xec, 0x40];
+        emit_syscall(&mut w, nt_nr("NtYieldExecution"));
+        emit_syscall(&mut w, nt_nr("NtYieldExecution"));
+        emit_load_reg_mem(&mut w, 1, hwnd_ptr);
+        emit_mov_imm64(&mut w, 2, 0x0401);
+        emit_mov_imm64(&mut w, 8, 0x77);
+        emit_mov_imm64(&mut w, 9, 0x88);
+        emit_mov_imm64(&mut w, 0, post_msg);
+        w.extend_from_slice(&[0xff, 0xd0]); // call rax
+        emit_mov_imm64(&mut w, 1, 9);
+        emit_mov_imm64(&mut w, 0, post_quit);
+        w.extend_from_slice(&[0xff, 0xd0]);
+        emit_mov_imm64(&mut w, 1, u64::MAX - 1);
+        emit_mov_imm64(&mut w, 2, 0);
+        emit_syscall(&mut w, nt_nr("NtTerminateThread"));
+
+        // Main thread: RegisterClassExW, CreateWindowExW, SendMessageW, spawn worker, GetMessage/DispatchMessage loop
+        let mut main = vec![0x48, 0x83, 0xec, 0x70];
+        emit_mov_imm64(&mut main, 1, wc_va);
+        emit_mov_imm64(&mut main, 0, reg_class);
+        main.extend_from_slice(&[0xff, 0xd0]);
+        // CreateWindowExW(ex=0, class=class_name_va, name=0, style=0, x=0, y=0, w=100, h=80)
+        emit_mov_imm64(&mut main, 1, 0);
+        emit_mov_imm64(&mut main, 2, class_name_va);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_mov_imm64(&mut main, 9, 0);
+        for (off, val) in [(0x28u8, 0u32), (0x30, 0), (0x38, 100), (0x40, 80)] {
+            main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, off]);
+            main.extend_from_slice(&val.to_le_bytes());
+        }
+        emit_mov_imm64(&mut main, 0, create_win);
+        main.extend_from_slice(&[0xff, 0xd0]);
+        emit_mov_mem_rax(&mut main, hwnd_ptr);
+        // SendMessage(hwnd, 0x0402, 1, 2)
+        emit_load_reg_mem(&mut main, 1, hwnd_ptr);
+        emit_mov_imm64(&mut main, 2, 0x0402);
+        emit_mov_imm64(&mut main, 8, 1);
+        emit_mov_imm64(&mut main, 9, 2);
+        emit_mov_imm64(&mut main, 0, send_msg);
+        main.extend_from_slice(&[0xff, 0xd0]);
+        emit_mov_mem_rax(&mut main, send_ret_ptr);
+        // Spawn worker
+        emit_mov_imm64(&mut main, 1, worker_handle_ptr);
+        emit_mov_imm64(&mut main, 2, 0x1f_ffff);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_mov_imm64(&mut main, 9, u64::MAX);
+        emit_mov_imm64(&mut main, 10, worker_va);
+        main.extend_from_slice(&[0x4c, 0x89, 0x54, 0x24, 0x28]);
+        for off in [0x30u8, 0x38, 0x40, 0x48, 0x50, 0x58] {
+            main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, off, 0, 0, 0, 0]);
+        }
+        emit_syscall(&mut main, nt_nr("NtCreateThreadEx"));
+        // GetMessage loop
+        let loop_off = main.len();
+        emit_mov_imm64(&mut main, 1, msg_va);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_mov_imm64(&mut main, 9, 0);
+        emit_mov_imm64(&mut main, 0, get_msg);
+        main.extend_from_slice(&[0xff, 0xd0]);
+        main.extend_from_slice(&[0x48, 0x85, 0xc0]); // test rax, rax
+        let jz_patch = main.len() + 2;
+        main.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]); // jz done
+        emit_mov_imm64(&mut main, 1, msg_va);
+        emit_mov_imm64(&mut main, 0, dispatch_msg);
+        main.extend_from_slice(&[0xff, 0xd0]);
+        let jmp_next = main.len() + 5;
+        let rel_back = (loop_off as i64 - jmp_next as i64) as i32;
+        main.push(0xe9);
+        main.extend_from_slice(&rel_back.to_le_bytes());
+        let done_off = main.len();
+        let rel_done = (done_off as i64 - (jz_patch + 4) as i64) as i32;
+        main[jz_patch..jz_patch + 4].copy_from_slice(&rel_done.to_le_bytes());
+        // Exit with WM_QUIT wParam (at msg_va + 16)
+        emit_mov_imm64(&mut main, 1, u64::MAX);
+        emit_load_reg_mem(&mut main, 2, msg_va + 16);
+        emit_syscall(&mut main, nt_nr("NtTerminateProcess"));
+
+        session.memory.write(code_base, &main).unwrap();
+        session.memory.write(wndproc_va, &wp).unwrap();
+        session.memory.write(worker_va, &w).unwrap();
+        session
+            .memory
+            .protect(
+                code_base,
+                0x4000,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(session.run_unit_test(code_base, stack_base).unwrap(), 9);
+        assert_eq!(read_u64(&session.memory, send_ret_ptr).unwrap(), 0x1234);
+        assert_eq!(read_u64(&session.memory, wp_count).unwrap(), 2);
+        assert_eq!(read_u64(&session.memory, wp_log1).unwrap() as u32, 0x0402);
+        assert_eq!(read_u64(&session.memory, wp_log2).unwrap() as u32, 0x0401);
+        assert_eq!(read_u64(&session.memory, wp_wparam).unwrap(), 0x77);
+        assert_eq!(read_u64(&session.memory, wp_lparam).unwrap(), 0x88);
     }
 }

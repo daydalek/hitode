@@ -61,6 +61,7 @@ pub enum FrontCall {
     GdiGetStockObject,
     GdiSelectObject,
     GdiDeleteObject,
+    GdiCreatePatternBrush,
     UserRegisterClass,
     UserCreateWindow,
     UserShowWindow,
@@ -76,6 +77,11 @@ pub enum FrontCall {
     UserPostMessage,
     UserSendMessage,
     UserDestroyWindow,
+    UserPostQuitMessage,
+    UserGetWindowRect,
+    UserGetClientRect,
+    UserSetWindowPos,
+    UserMoveWindow,
     UserGetAsyncKeyState,
     UserGetKeyboardState,
     DdCreate,
@@ -207,6 +213,7 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::GdiGetStockObject,
     FrontCall::GdiSelectObject,
     FrontCall::GdiDeleteObject,
+    FrontCall::GdiCreatePatternBrush,
     FrontCall::UserRegisterClass,
     FrontCall::UserCreateWindow,
     FrontCall::UserShowWindow,
@@ -222,6 +229,11 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::UserPostMessage,
     FrontCall::UserSendMessage,
     FrontCall::UserDestroyWindow,
+    FrontCall::UserPostQuitMessage,
+    FrontCall::UserGetWindowRect,
+    FrontCall::UserGetClientRect,
+    FrontCall::UserSetWindowPos,
+    FrontCall::UserMoveWindow,
     FrontCall::UserGetAsyncKeyState,
     FrontCall::UserGetKeyboardState,
     FrontCall::DdCreate,
@@ -350,12 +362,16 @@ pub struct Fronts {
     next_handle: u64,
     dcs: HashMap<u64, Dc>,
     windows: HashMap<u64, Window>,
+    classes: HashMap<u16, u64>,
+    class_names: HashMap<String, u16>,
+    next_class_atom: u16,
     d3d_factories: HashMap<u64, u32>,
     d3d_devices: HashMap<u64, D3dDevice>,
     d3d_surfaces: HashMap<u64, d3d9_surface::Resource>,
     d3d_chains: HashMap<u64, d3d9_swapchain::Chain>,
     desktop: u64,
     dibs: HashMap<u64, u32>,
+    pattern_brushes: HashMap<u64, u32>,
     cursors: HashSet<u64>,
     cursor_cache: HashMap<u64, u64>,
     keys: [u8; 256],
@@ -437,6 +453,11 @@ struct Window {
     visible: bool,
     paint_pending: bool,
     paint_dc: Option<u64>,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    wndproc: u64,
 }
 
 /// One software color buffer per device, retained from Clear through Present.
@@ -492,12 +513,16 @@ impl Fronts {
             next_handle: 0x1000,
             dcs: HashMap::new(),
             windows: HashMap::new(),
+            classes: HashMap::new(),
+            class_names: HashMap::new(),
+            next_class_atom: 0xc1a5,
             d3d_factories: HashMap::new(),
             d3d_devices: HashMap::new(),
             d3d_surfaces: HashMap::new(),
             d3d_chains: HashMap::new(),
             desktop: 0,
             dibs: HashMap::new(),
+            pattern_brushes: HashMap::new(),
             cursors: HashSet::new(),
             cursor_cache: HashMap::new(),
             keys: [0; 256],
@@ -714,7 +739,7 @@ impl Fronts {
                 Ok(stock_brush(index).unwrap_or(if (6..=19).contains(&index) { 0x200 } else { 0 }))
             }
             FrontCall::GdiSelectObject => {
-                if stock_color(args[1]).is_some() {
+                if stock_color(args[1]).is_some() || self.pattern_brushes.contains_key(&args[1]) {
                     Ok(self
                         .dcs
                         .get_mut(&args[0])
@@ -724,7 +749,8 @@ impl Fronts {
                 }
             }
             FrontCall::GdiDeleteObject => Ok(self.delete_gdi_object(args[0])),
-            FrontCall::UserRegisterClass => Ok(0xc1a5),
+            FrontCall::GdiCreatePatternBrush => self.create_pattern_brush(memory, args[0]),
+            FrontCall::UserRegisterClass => self.register_class(memory, args[0]),
             FrontCall::UserCreateWindow => self.create_window(memory, args),
             FrontCall::UserShowWindow => {
                 let Some(window) = self.windows.get_mut(&args[0]) else {
@@ -783,6 +809,30 @@ impl Fronts {
             }
             FrontCall::UserSendMessage => Ok(0),
             FrontCall::UserDestroyWindow => Ok(self.destroy_window(args[0])),
+            FrontCall::UserPostQuitMessage => {
+                self.post_quit_message(args[0]);
+                Ok(0)
+            }
+            FrontCall::UserGetWindowRect => self.get_window_rect(memory, args[0], args[1]),
+            FrontCall::UserGetClientRect => self.get_client_rect(memory, args[0], args[1]),
+            FrontCall::UserSetWindowPos => self.set_window_pos(
+                memory,
+                args[0],
+                args[2] as i32,
+                args[3] as i32,
+                args[4] as i32,
+                args[5] as i32,
+                args[6] as u32,
+            ),
+            FrontCall::UserMoveWindow => self.set_window_pos(
+                memory,
+                args[0],
+                args[1] as i32,
+                args[2] as i32,
+                args[3] as i32,
+                args[4] as i32,
+                0,
+            ),
             FrontCall::UserGetAsyncKeyState => {
                 Ok(u64::from(self.keys[(args[0] as usize) & 255] != 0) * 0x8000)
             }
@@ -1035,6 +1085,14 @@ impl Fronts {
         if stock_color(handle).is_some() {
             return 1;
         } // stock lifetime is session-wide
+        if let Some(surface) = self.pattern_brushes.remove(&handle) {
+            for dc in self.dcs.values_mut() {
+                if dc.selected_brush == handle {
+                    dc.selected_brush = STOCK_BRUSH_BASE;
+                }
+            }
+            return u64::from(self.store.delete(surface));
+        }
         // Both window DCs and Direct3D surface DCs borrow pixels; only their
         // owning API may retire the handle. Memory DCs own a default bitmap.
         if self
@@ -1062,6 +1120,82 @@ impl Fronts {
         self.dibs
             .remove(&handle)
             .map_or(0, |id| u64::from(self.store.delete(id)))
+    }
+
+    pub fn create_pattern_brush(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        hbitmap: u64,
+    ) -> Result<u64, String> {
+        let (width, height, src_surface) = if let Some(&surface) = self.dibs.get(&hbitmap) {
+            let entry = &self.store[surface];
+            (entry.width.max(1), entry.height.max(1), Some(surface))
+        } else {
+            (1, 1, None)
+        };
+        let cloned = self.store.create(
+            width,
+            height,
+            false,
+            PixelFormat::Bgra32,
+            &mut guest_memory(memory),
+        )?;
+        if let Some(src) = src_surface {
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            };
+            self.store
+                .copy(src, rect, cloned, rect, &mut guest_memory(memory))?;
+        }
+        let handle = self.handle();
+        self.pattern_brushes.insert(handle, cloned);
+        Ok(handle)
+    }
+
+    fn tile_pattern(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        dst: u32,
+        pat: u32,
+        rect: Rect,
+    ) -> Result<(), String> {
+        if rect.empty() {
+            return Ok(());
+        }
+        let Some(p) = self.store.get(pat) else {
+            return Ok(());
+        };
+        let (pw, ph) = (p.width.max(1), p.height.max(1));
+        let mut y = rect.y;
+        let end_y = rect.y + rect.h;
+        let end_x = rect.x + rect.w;
+        while y < end_y {
+            let sy = y % ph;
+            let th = (ph - sy).min(end_y - y);
+            let mut x = rect.x;
+            while x < end_x {
+                let sx = x % pw;
+                let tw = (pw - sx).min(end_x - x);
+                self.store.copy(
+                    pat,
+                    Rect {
+                        x: sx,
+                        y: sy,
+                        w: tw,
+                        h: th,
+                    },
+                    dst,
+                    Rect { x, y, w: tw, h: th },
+                    &mut guest_memory(memory),
+                )?;
+                x += tw;
+            }
+            y += th;
+        }
+        Ok(())
     }
 
     fn create_dib(
@@ -1138,6 +1272,7 @@ impl Fronts {
             return Ok(0);
         };
         let surface = dc.surface;
+        let selected_brush = dc.selected_brush;
         let Some(bounds) = self.store.get(surface).map(|s| s.rect()) else {
             return Ok(0);
         };
@@ -1152,7 +1287,11 @@ impl Fronts {
         };
         let color = match args[5] as u32 {
             PATCOPY => {
-                let Some(color) = stock_color(dc.selected_brush) else {
+                if let Some(&pat) = self.pattern_brushes.get(&selected_brush) {
+                    self.tile_pattern(memory, surface, pat, rect)?;
+                    return Ok(1);
+                }
+                let Some(color) = stock_color(selected_brush) else {
                     return Ok(0);
                 };
                 color
@@ -1181,14 +1320,18 @@ impl Fronts {
         if args[1] == 0 {
             return Ok(0);
         }
-        let Some(color) = stock_color(args[2]) else {
-            return Ok(0);
-        };
         let surface = dc.surface;
         let Some(bounds) = self.store.get(surface).map(|s| s.rect()) else {
             return Ok(0);
         };
         let Some(rect) = clip_gdi_rect(bounds, rect_words(memory, args[1])?.map(i64::from)) else {
+            return Ok(0);
+        };
+        if let Some(&pat) = self.pattern_brushes.get(&args[2]) {
+            self.tile_pattern(memory, surface, pat, rect)?;
+            return Ok(1);
+        }
+        let Some(color) = stock_color(args[2]) else {
             return Ok(0);
         };
         if let Some(color) = color
@@ -1290,6 +1433,193 @@ impl Fronts {
         1
     }
 
+    pub fn set_window_pos(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> Result<u64, String> {
+        const SWP_NOSIZE: u32 = 0x1;
+        const SWP_NOMOVE: u32 = 0x2;
+        const SWP_SHOWWINDOW: u32 = 0x40;
+        const SWP_HIDEWINDOW: u32 = 0x80;
+
+        let Some(window) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        let old_surface = window.surface;
+        let old_w = window.width;
+        let old_h = window.height;
+        let mut new_x = window.x;
+        let mut new_y = window.y;
+        let mut new_w = old_w;
+        let mut new_h = old_h;
+        let mut visible = window.visible;
+        let mut paint_pending = window.paint_pending;
+        if flags & SWP_NOMOVE == 0 {
+            new_x = x;
+            new_y = y;
+        }
+        if flags & SWP_NOSIZE == 0 {
+            new_w = cx.max(1) as u32;
+            new_h = cy.max(1) as u32;
+        }
+        if flags & SWP_SHOWWINDOW != 0 && !visible {
+            visible = true;
+            paint_pending = true;
+        }
+        if flags & SWP_HIDEWINDOW != 0 {
+            visible = false;
+        }
+        let mut new_surface = old_surface;
+        if new_w != old_w || new_h != old_h {
+            new_surface = self.store.create(
+                new_w,
+                new_h,
+                false,
+                PixelFormat::Bgra32,
+                &mut guest_memory(memory),
+            )?;
+            let copy_w = old_w.min(new_w);
+            let copy_h = old_h.min(new_h);
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                w: copy_w,
+                h: copy_h,
+            };
+            if !rect.empty() {
+                self.store.copy(
+                    old_surface,
+                    rect,
+                    new_surface,
+                    rect,
+                    &mut guest_memory(memory),
+                )?;
+            }
+            for dc in self.dcs.values_mut() {
+                if dc.window == Some(hwnd) && dc.surface == old_surface {
+                    dc.surface = new_surface;
+                }
+            }
+            self.store.delete(old_surface);
+            paint_pending = true;
+        }
+        let window = self.windows.get_mut(&hwnd).unwrap();
+        window.surface = new_surface;
+        window.x = new_x;
+        window.y = new_y;
+        window.width = new_w;
+        window.height = new_h;
+        window.visible = visible;
+        window.paint_pending = paint_pending;
+        Ok(1)
+    }
+
+    fn register_class(&mut self, memory: &GuestAddressSpace, wc_ptr: u64) -> Result<u64, String> {
+        if wc_ptr == 0 {
+            return Ok(0xc1a5);
+        }
+        let wndproc = read_u64(memory, wc_ptr + 8).unwrap_or(0);
+        let mut cb_buf = [0u8; 4];
+        let is_ex = memory.read(wc_ptr, &mut cb_buf).is_ok() && u32::from_le_bytes(cb_buf) == 80;
+        let name_off = if is_ex { 64 } else { 56 };
+        let name_ptr = read_u64(memory, wc_ptr + name_off).unwrap_or(0);
+        let atom = self.next_class_atom;
+        self.next_class_atom = self.next_class_atom.wrapping_add(1).max(0xc000);
+        self.classes.insert(atom, wndproc);
+        if name_ptr >= 0x10000
+            && let Some(name) = read_class_name(memory, name_ptr)
+        {
+            self.class_names.insert(name, atom);
+        }
+        Ok(u64::from(atom))
+    }
+
+    pub fn try_get_message(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        msg_ptr: u64,
+        hwnd: u64,
+        min: u32,
+        max: u32,
+    ) -> Result<Option<u64>, String> {
+        let Some(index) = self.posted.iter().position(|m| m.matches(hwnd, min, max)) else {
+            return Ok(None);
+        };
+        let message = self.posted[index];
+        message.write(memory, msg_ptr)?;
+        self.posted.remove(index);
+        Ok(Some(u64::from(message.id != WM_QUIT)))
+    }
+
+    pub fn window_proc(&self, hwnd: u64) -> Option<u64> {
+        self.windows
+            .get(&hwnd)
+            .map(|w| w.wndproc)
+            .filter(|&p| p != 0)
+    }
+
+    pub fn post_quit_message(&mut self, exit_code: u64) {
+        if self.posted.len() < POSTED_MESSAGE_LIMIT {
+            self.posted.push_back(PostedMessage {
+                hwnd: 0,
+                id: WM_QUIT,
+                wparam: exit_code,
+                lparam: 0,
+                time: self.message_clock.elapsed().as_millis() as u32,
+            });
+        }
+    }
+
+    pub fn get_window_rect(
+        &self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        rect_ptr: u64,
+    ) -> Result<u64, String> {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        if rect_ptr == 0 {
+            return Ok(0);
+        }
+        let mut rect = [0u8; 16];
+        rect[0..4].copy_from_slice(&w.x.to_le_bytes());
+        rect[4..8].copy_from_slice(&w.y.to_le_bytes());
+        rect[8..12].copy_from_slice(&(w.x.saturating_add(w.width as i32)).to_le_bytes());
+        rect[12..16].copy_from_slice(&(w.y.saturating_add(w.height as i32)).to_le_bytes());
+        memory
+            .write(rect_ptr, &rect)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(1)
+    }
+
+    pub fn get_client_rect(
+        &self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        rect_ptr: u64,
+    ) -> Result<u64, String> {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        if rect_ptr == 0 {
+            return Ok(0);
+        }
+        let mut rect = [0u8; 16];
+        rect[8..12].copy_from_slice(&(w.width as i32).to_le_bytes());
+        rect[12..16].copy_from_slice(&(w.height as i32).to_le_bytes());
+        memory
+            .write(rect_ptr, &rect)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(1)
+    }
+
     fn create_window(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -1299,8 +1629,24 @@ impl Fronts {
             i32::MIN => default, // CW_USEDEFAULT
             n => n.max(1) as u32,
         };
+        let coord = |raw: u64| match raw as i32 {
+            i32::MIN => 0,
+            n => n,
+        };
+        let x = coord(args[4]);
+        let y = coord(args[5]);
         let width = dimension(args[6], self.store.width);
         let height = dimension(args[7], self.store.height);
+        let wndproc = if args[1] != 0 && args[1] < 0x10000 {
+            self.classes.get(&(args[1] as u16)).copied().unwrap_or(0)
+        } else if args[1] >= 0x10000 {
+            read_class_name(memory, args[1])
+                .and_then(|name| self.class_names.get(&name).copied())
+                .and_then(|atom| self.classes.get(&atom).copied())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let surface = self.store.create(
             width,
             height,
@@ -1316,6 +1662,11 @@ impl Fronts {
                 visible: false,
                 paint_pending: true,
                 paint_dc: None,
+                x,
+                y,
+                width,
+                height,
+                wndproc,
             },
         );
         Ok(handle)
@@ -2540,6 +2891,38 @@ fn map_write(memory: &mut GuestAddressSpace, address: u64, len: u64) -> Result<(
             .map_err(|error| format!("{error:?}"))?;
     }
     Ok(())
+}
+
+fn read_class_name(memory: &GuestAddressSpace, address: u64) -> Option<String> {
+    let mut head = [0u8; 2];
+    memory.read(address, &mut head).ok()?;
+    if head[0] == 0 && head[1] == 0 {
+        return None;
+    }
+    if head[1] == 0 {
+        let mut units = Vec::new();
+        for i in 0..128u64 {
+            let mut pair = [0u8; 2];
+            if memory.read(address + i * 2, &mut pair).is_err() {
+                break;
+            }
+            let unit = u16::from_le_bytes(pair);
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        return Some(String::from_utf16_lossy(&units).to_ascii_lowercase());
+    }
+    let mut bytes = Vec::new();
+    for i in 0..128u64 {
+        let mut b = [0u8; 1];
+        if memory.read(address + i, &mut b).is_err() || b[0] == 0 {
+            break;
+        }
+        bytes.push(b[0].to_ascii_lowercase());
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn read_u64(memory: &GuestAddressSpace, address: u64) -> Result<u64, String> {

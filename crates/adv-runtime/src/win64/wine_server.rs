@@ -249,6 +249,121 @@ impl Client {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn spawn_thread(
+        &mut self,
+        process: u32,
+        access: u32,
+        flags: u32,
+        objattr: &[u8],
+        unix_tid: i32,
+        teb: u64,
+        entry: u64,
+    ) -> io::Result<Result<(u32, u32, bool, Self), u32>> {
+        use adv_nt::protocol::{InitThreadRequest, NewThreadRequest};
+        let (server_request, request) = pipe()?;
+        let (reply, reply_write) = pipe()?;
+        let (wait, wait_write) = pipe()?;
+        let server_req_fd = server_request.as_raw_fd();
+        send_fd(&self._socket, self.tid as i32, server_req_fd)?;
+        drop(server_request);
+        let mut new_req = NewThreadRequest {
+            process,
+            access,
+            flags,
+            request_fd: server_req_fd,
+            ..Default::default()
+        };
+        let new_reply = self.call(&mut new_req, &[objattr], &mut [])?;
+        if new_reply.header.error != 0 {
+            return Ok(Err(new_reply.header.error));
+        }
+        let tid = new_reply.tid;
+        let handle = new_reply.handle;
+        let reply_fd = reply_write.as_raw_fd();
+        let wait_fd = wait_write.as_raw_fd();
+        send_fd(&self._socket, tid as i32, reply_fd)?;
+        drop(reply_write);
+        send_fd(&self._socket, tid as i32, wait_fd)?;
+        drop(wait_write);
+        let mut child = Self {
+            _socket: self._socket.try_clone()?,
+            request,
+            reply,
+            _wait: wait,
+            pid: self.pid,
+            tid,
+        };
+        let mut init = InitThreadRequest {
+            unix_tid,
+            reply_fd,
+            wait_fd,
+            teb,
+            entry,
+            ..Default::default()
+        };
+        let init_reply = child.call(&mut init, &[], &mut [])?;
+        if init_reply.header.error != 0 {
+            let _ = self.close_handle(handle);
+            return Ok(Err(init_reply.header.error));
+        }
+        Ok(Ok((tid, handle, init_reply.suspend != 0, child)))
+    }
+
+    pub fn suspend_thread(&mut self, handle: u32) -> io::Result<(u32, i32)> {
+        use adv_nt::protocol::SuspendThreadRequest;
+        let mut req = SuspendThreadRequest {
+            handle,
+            ..Default::default()
+        };
+        let reply = self.call(&mut req, &[], &mut [])?;
+        Ok((reply.header.error, reply.count))
+    }
+
+    pub fn resume_thread(&mut self, handle: u32) -> io::Result<(u32, i32)> {
+        use adv_nt::protocol::ResumeThreadRequest;
+        let mut req = ResumeThreadRequest {
+            handle,
+            ..Default::default()
+        };
+        let reply = self.call(&mut req, &[], &mut [])?;
+        Ok((reply.header.error, reply.count))
+    }
+
+    pub fn terminate_thread(&mut self, handle: u32, exit_code: u32) -> io::Result<(u32, bool)> {
+        use adv_nt::protocol::TerminateThreadRequest;
+        let mut req = TerminateThreadRequest {
+            handle,
+            exit_code: exit_code as i32,
+            ..Default::default()
+        };
+        let reply = self.call(&mut req, &[], &mut [])?;
+        Ok((reply.header.error, reply.self_ != 0))
+    }
+
+    pub fn duplicate_handle(
+        &mut self,
+        src_process: u32,
+        src_handle: u32,
+        dst_process: u32,
+        access: u32,
+        attributes: u32,
+        options: u32,
+    ) -> io::Result<(u32, u32)> {
+        use adv_nt::protocol::DupHandleRequest;
+        let mut req = DupHandleRequest {
+            src_process,
+            src_handle,
+            dst_process,
+            access,
+            attributes,
+            options,
+            ..Default::default()
+        };
+        let reply = self.call(&mut req, &[], &mut [])?;
+        Ok((reply.header.error, reply.handle))
+    }
+
     pub fn call_raw(
         &mut self,
         fixed: &mut [u8; FIXED_SIZE],

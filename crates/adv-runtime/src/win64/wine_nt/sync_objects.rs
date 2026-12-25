@@ -20,9 +20,16 @@ const SELECT_INTERRUPTIBLE: i32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Directory,
+    Event,
     Mutex,
     Semaphore,
     Timer,
+}
+
+#[derive(Clone, Copy)]
+struct LocalEvent {
+    manual_reset: bool,
+    signaled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -33,12 +40,20 @@ struct Object {
 
 pub(super) struct Objects {
     entries: HashMap<u64, Object>,
+    local_events: HashMap<u64, LocalEvent>,
+    local_event_names: HashMap<String, u64>,
+    local_event_aliases: HashMap<u64, u64>,
+    closed_local_roots: std::collections::HashSet<u64>,
     next: u64,
 }
 impl Default for Objects {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            local_events: HashMap::new(),
+            local_event_names: HashMap::new(),
+            local_event_aliases: HashMap::new(),
+            closed_local_roots: std::collections::HashSet::new(),
             next: 0x7000_0000,
         }
     }
@@ -47,8 +62,89 @@ impl Objects {
     pub(super) fn raw(&self, handle: u64) -> Option<u32> {
         self.entries.get(&handle).map(|o| o.raw)
     }
+    pub(super) fn is_local_event(&self, handle: u64) -> bool {
+        self.canonical_local_event(handle).is_some()
+    }
+    pub(super) fn contains(&self, handle: u64) -> bool {
+        self.entries.contains_key(&handle) || self.is_local_event(handle)
+    }
+    fn canonical_local_event(&self, handle: u64) -> Option<u64> {
+        let root = if let Some(&target) = self.local_event_aliases.get(&handle) {
+            target
+        } else if !self.closed_local_roots.contains(&handle) {
+            handle
+        } else {
+            return None;
+        };
+        self.local_events.contains_key(&root).then_some(root)
+    }
+    pub(super) fn local_event_signaled(&self, handle: u64) -> Option<bool> {
+        let root = self.canonical_local_event(handle)?;
+        self.local_events.get(&root).map(|ev| ev.signaled)
+    }
+    pub(super) fn consume_local_event(&mut self, handle: u64) {
+        if let Some(root) = self.canonical_local_event(handle)
+            && let Some(ev) = self.local_events.get_mut(&root)
+            && !ev.manual_reset
+        {
+            ev.signaled = false;
+        }
+    }
+    pub(super) fn set_local_event_state(&mut self, handle: u64, signaled: bool) -> Option<bool> {
+        let root = self.canonical_local_event(handle)?;
+        let ev = self.local_events.get_mut(&root)?;
+        let prev = ev.signaled;
+        ev.signaled = signaled;
+        Some(prev)
+    }
+    pub(super) fn alias_local_event(&mut self, handle: u64) -> Option<u64> {
+        let root = self.canonical_local_event(handle)?;
+        if self.next >= 0x8000_0000 {
+            return None;
+        }
+        let alias = self.next;
+        self.next += 4;
+        self.local_event_aliases.insert(alias, root);
+        Some(alias)
+    }
     pub(super) fn remove(&mut self, handle: u64) {
         self.entries.remove(&handle);
+        if let Some(root) = self.local_event_aliases.remove(&handle) {
+            if self.closed_local_roots.contains(&root)
+                && !self.local_event_aliases.values().any(|&r| r == root)
+            {
+                self.closed_local_roots.remove(&root);
+                self.local_events.remove(&root);
+                self.local_event_names.retain(|_, v| *v != root);
+            }
+            return;
+        }
+        if self.local_events.contains_key(&handle) {
+            // Keep underlying state alive while duplicated aliases still point to it.
+            let still_aliased = self.local_event_aliases.values().any(|&r| r == handle);
+            if still_aliased {
+                self.closed_local_roots.insert(handle);
+            } else {
+                self.closed_local_roots.remove(&handle);
+                self.local_events.remove(&handle);
+                self.local_event_names.retain(|_, v| *v != handle);
+            }
+        }
+    }
+    fn alloc_local_event(&mut self, manual_reset: bool, signaled: bool) -> Option<u64> {
+        if self.next >= 0x8000_0000 {
+            return None;
+        }
+        let handle = self.next;
+        self.next += 4;
+        self.local_events.insert(
+            handle,
+            LocalEvent {
+                manual_reset,
+                signaled,
+            },
+        );
+        Some(handle)
     }
     fn remember(&mut self, raw: u32, kind: Kind) -> Option<u64> {
         if raw == 0 || self.next >= 0x8000_0000 {
@@ -524,6 +620,283 @@ impl Nt {
             Ok(reply.header.error)
         })?;
         Ok(Some(result))
+    }
+
+    pub(super) fn event_call(
+        &mut self,
+        name: &str,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        match name {
+            "NtCreateEvent" => {
+                if !output(m, a[0], 8, true) {
+                    return Ok(status::ACCESS_VIOLATION);
+                }
+                write_u64(m, a[0], 0)?;
+                if a[3] > 1 {
+                    return Ok(status::INVALID_PARAMETER);
+                }
+                let attributes = match self.sync_objects.attributes(m, a[2], true) {
+                    Ok(v) => v,
+                    Err(code) => return Ok(code),
+                };
+                let manual_reset = a[3] == 0;
+                let initial_state = a[4] as u8 != 0;
+                if let Some(client) = client {
+                    let data = if a[2] == 0 { vec![] } else { attributes.wire() };
+                    let mut request = CreateEventRequest {
+                        access: a[1] as u32,
+                        manual_reset: i32::from(manual_reset),
+                        initial_state: i32::from(initial_state),
+                        ..Default::default()
+                    };
+                    let reply = client
+                        .call(&mut request, &[&data], &mut [])
+                        .map_err(io_error)?;
+                    return self.publish_sync(
+                        m,
+                        client,
+                        a[0],
+                        reply.header.error,
+                        reply.handle,
+                        Kind::Event,
+                    );
+                }
+                if let Some(ref raw_name) = attributes.name {
+                    let key = String::from_utf16_lossy(raw_name).to_ascii_lowercase();
+                    if let Some(&existing) = self.sync_objects.local_event_names.get(&key) {
+                        let Some(alias) = self.sync_objects.alias_local_event(existing) else {
+                            return Ok(status::NO_MEMORY);
+                        };
+                        write_u64(m, a[0], alias)?;
+                        return Ok(super::STATUS_OBJECT_NAME_EXISTS);
+                    }
+                    let Some(handle) = self
+                        .sync_objects
+                        .alloc_local_event(manual_reset, initial_state)
+                    else {
+                        return Ok(status::NO_MEMORY);
+                    };
+                    self.sync_objects.local_event_names.insert(key, handle);
+                    write_u64(m, a[0], handle)?;
+                    return Ok(status::SUCCESS);
+                }
+                let Some(handle) = self
+                    .sync_objects
+                    .alloc_local_event(manual_reset, initial_state)
+                else {
+                    return Ok(status::NO_MEMORY);
+                };
+                write_u64(m, a[0], handle)?;
+                Ok(status::SUCCESS)
+            }
+            "NtOpenEvent" => {
+                if !output(m, a[0], 8, true) {
+                    return Ok(status::ACCESS_VIOLATION);
+                }
+                write_u64(m, a[0], 0)?;
+                let attributes = match self.sync_objects.attributes(m, a[2], false) {
+                    Ok(v) => v,
+                    Err(code) => return Ok(code),
+                };
+                if let Some(client) = client {
+                    let data = attributes.name_bytes();
+                    let mut request = OpenEventRequest {
+                        access: a[1] as u32,
+                        attributes: attributes.attributes,
+                        rootdir: attributes.root,
+                        ..Default::default()
+                    };
+                    let reply = client
+                        .call(&mut request, &[&data], &mut [])
+                        .map_err(io_error)?;
+                    return self.publish_sync(
+                        m,
+                        client,
+                        a[0],
+                        reply.header.error,
+                        reply.handle,
+                        Kind::Event,
+                    );
+                }
+                let Some(ref raw_name) = attributes.name else {
+                    return Ok(status::OBJECT_NAME_INVALID);
+                };
+                let key = String::from_utf16_lossy(raw_name).to_ascii_lowercase();
+                let Some(&existing) = self.sync_objects.local_event_names.get(&key) else {
+                    return Ok(super::STATUS_OBJECT_NAME_NOT_FOUND);
+                };
+                let Some(alias) = self.sync_objects.alias_local_event(existing) else {
+                    return Ok(status::NO_MEMORY);
+                };
+                write_u64(m, a[0], alias)?;
+                Ok(status::SUCCESS)
+            }
+            "NtSetEvent"
+            | "NtSetEventBoostPriority"
+            | "NtResetEvent"
+            | "NtClearEvent"
+            | "NtPulseEvent" => {
+                let (op, new_state, has_prev) = match name {
+                    "NtSetEvent" => (1, true, true),
+                    "NtSetEventBoostPriority" => (1, true, false),
+                    "NtResetEvent" => (2, false, true),
+                    "NtClearEvent" => (2, false, false),
+                    "NtPulseEvent" => (0, false, true),
+                    _ => unreachable!(),
+                };
+                if has_prev && !output(m, a[1], 4, false) {
+                    return Ok(status::ACCESS_VIOLATION);
+                }
+                if let Some(root) = self.sync_objects.canonical_local_event(a[0]) {
+                    let ev = self.sync_objects.local_events.get_mut(&root).unwrap();
+                    let prev = u32::from(ev.signaled);
+                    if name != "NtPulseEvent" {
+                        ev.signaled = new_state;
+                    } else {
+                        ev.signaled = false;
+                    }
+                    if has_prev && a[1] != 0 {
+                        write_u32(m, a[1], prev)?;
+                    }
+                    return Ok(status::SUCCESS);
+                }
+                let Some(client) = client else {
+                    return Ok(status::INVALID_HANDLE);
+                };
+                let handle = match self.sync_objects.expect(a[0], Kind::Event) {
+                    Ok(raw) => raw,
+                    Err(code) => return Ok(code),
+                };
+                let mut request = EventOpRequest {
+                    handle,
+                    op,
+                    ..Default::default()
+                };
+                let reply = client.call(&mut request, &[], &mut []).map_err(io_error)?;
+                if success(reply.header.error) && has_prev && a[1] != 0 {
+                    write_u32(m, a[1], reply.state as u32)?;
+                }
+                Ok(reply.header.error)
+            }
+            "NtQueryEvent" => {
+                if a[1] as u32 != 0 {
+                    return Ok(status::INVALID_INFO_CLASS);
+                }
+                if (a[3] as u32) < 8 {
+                    return Ok(status::INFO_LENGTH_MISMATCH);
+                }
+                if !output(m, a[2], 8, true) || !output(m, a[4], 4, false) {
+                    return Ok(status::ACCESS_VIOLATION);
+                }
+                if let Some(root) = self.sync_objects.canonical_local_event(a[0]) {
+                    let ev = self.sync_objects.local_events[&root];
+                    write_u32(m, a[2], u32::from(!ev.manual_reset))?;
+                    write_u32(m, a[2] + 4, u32::from(ev.signaled))?;
+                    if a[4] != 0 {
+                        write_u32(m, a[4], 8)?;
+                    }
+                    return Ok(status::SUCCESS);
+                }
+                let Some(client) = client else {
+                    return Ok(status::INVALID_HANDLE);
+                };
+                let handle = match self.sync_objects.expect(a[0], Kind::Event) {
+                    Ok(raw) => raw,
+                    Err(code) => return Ok(code),
+                };
+                let mut request = QueryEventRequest {
+                    handle,
+                    ..Default::default()
+                };
+                let reply = client.call(&mut request, &[], &mut []).map_err(io_error)?;
+                if reply.header.error != status::SUCCESS {
+                    return Ok(reply.header.error);
+                }
+                write_u32(m, a[2], u32::from(reply.manual_reset == 0))?;
+                write_u32(m, a[2] + 4, reply.state as u32)?;
+                if a[4] != 0 {
+                    write_u32(m, a[4], 8)?;
+                }
+                Ok(status::SUCCESS)
+            }
+            _ => Ok(STATUS_NOT_IMPLEMENTED),
+        }
+    }
+
+    /// Issue a single zero-timeout server `SelectRequest` without `poll_wait`'s
+    /// blocking-wait rejection, so the cooperative scheduler can poll across ticks.
+    pub(super) fn poll_sync_immediate(
+        &self,
+        handles: &[u64],
+        wait_all: bool,
+        client: &mut Client,
+    ) -> Result<u32, String> {
+        let mut raw = Vec::with_capacity(handles.len());
+        for &h in handles {
+            let Some(obj) = self.sync_objects.entries.get(&h) else {
+                return Ok(status::INVALID_HANDLE);
+            };
+            if obj.kind == Kind::Directory {
+                return Ok(status::INVALID_HANDLE);
+            }
+            raw.push(obj.raw);
+        }
+        let mut operation = Vec::with_capacity(4 + 4 * raw.len());
+        let op = if wait_all {
+            SELECT_WAIT_ALL
+        } else {
+            SELECT_WAIT
+        };
+        for word in std::iter::once(op).chain(raw) {
+            operation.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut request = SelectRequest {
+            flags: SELECT_INTERRUPTIBLE,
+            cookie: 1,
+            timeout: 0,
+            size: operation.len() as u32,
+            ..Default::default()
+        };
+        let mut apc = [0; 64];
+        let reply = client
+            .call(&mut request, &[&[0; 40], &operation], &mut apc)
+            .map_err(io_error)?;
+        if reply.signaled == 0 || matches!(reply.header.error, 0x100 | 0xc0 | status::PENDING) {
+            return Err(
+                "Wine64 immediate synchronization wait requires asynchronous dispatch".into(),
+            );
+        }
+        Ok(reply.header.error)
+    }
+
+    pub(super) fn duplicate_server_sync(
+        &mut self,
+        handle: u64,
+        access: u32,
+        attributes: u32,
+        options: u32,
+        client: &mut Client,
+    ) -> Result<Option<(u32, u64)>, String> {
+        let Some(obj) = self.sync_objects.entries.get(&handle).copied() else {
+            return Ok(None);
+        };
+        let (code, new_raw) = client
+            .duplicate_handle(0, obj.raw, 0, access, attributes, options)
+            .map_err(io_error)?;
+        if options & 1 != 0 {
+            self.sync_objects.remove(handle);
+        }
+        if !success(code) {
+            return Ok(Some((code, 0)));
+        }
+        let Some(new_handle) = self.sync_objects.remember(new_raw, obj.kind) else {
+            let _ = client.close_handle(new_raw);
+            return Ok(Some((status::NO_MEMORY, 0)));
+        };
+        Ok(Some((status::SUCCESS, new_handle)))
     }
 }
 

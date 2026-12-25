@@ -59,6 +59,12 @@ pub enum SyscallEffect {
     Continue,
     Status(u32),
     Exit(u32),
+    Yield,
+    Sleep {
+        until: std::time::Instant,
+        alertable: bool,
+    },
+    ThreadOp(super::wine::ThreadOp),
 }
 
 pub struct Nt {
@@ -75,8 +81,10 @@ pub struct Nt {
     keys: HashSet<u64>,
     pub mapped_images: Vec<u64>,
     mapped_names: HashMap<u64, String>,
+    pending_pdata: Vec<(u64, u64, u64, Vec<adv_pe::Pe64RuntimeFunction>)>,
     section_views: mapped_files::Views,
     private_data: data_reservations::DataReservations,
+    vm_allocs: std::collections::BTreeMap<u64, u64>,
     sync_objects: sync_objects::Objects,
     unix_funcs: HashMap<String, u64>,
     next_handle: u64,
@@ -87,6 +95,7 @@ pub struct Nt {
     pub missing: Vec<String>,
 }
 
+#[derive(Clone)]
 struct Section {
     bytes: Vec<u8>,
     image: bool,
@@ -116,8 +125,10 @@ impl Nt {
             keys: HashSet::new(),
             mapped_images: Vec::new(),
             mapped_names: HashMap::new(),
+            pending_pdata: Vec::new(),
             section_views: mapped_files::Views::default(),
             private_data: data_reservations::DataReservations::default(),
+            vm_allocs: std::collections::BTreeMap::new(),
             sync_objects: sync_objects::Objects::default(),
             unix_funcs: HashMap::new(),
             next_handle: 0x100,
@@ -129,8 +140,178 @@ impl Nt {
         }
     }
 
+    pub(super) fn take_pending_pdata(
+        &mut self,
+    ) -> Vec<(u64, u64, u64, Vec<adv_pe::Pe64RuntimeFunction>)> {
+        std::mem::take(&mut self.pending_pdata)
+    }
+
+    pub fn note_missing(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        if !self.missing.contains(&name) {
+            self.missing.push(name);
+        }
+    }
+
     pub(super) fn set_game_root(&mut self, root: PathBuf) {
         self.game_root = Some(root);
+    }
+
+    pub(super) fn has_sync_object(&self, handle: u64) -> bool {
+        self.sync_objects.raw(handle).is_some()
+    }
+
+    pub(super) fn is_local_event(&self, handle: u64) -> bool {
+        self.sync_objects.is_local_event(handle)
+    }
+
+    pub(super) fn local_event_signaled(&self, handle: u64) -> Option<bool> {
+        self.sync_objects.local_event_signaled(handle)
+    }
+
+    pub(super) fn consume_local_event(&mut self, handle: u64) {
+        self.sync_objects.consume_local_event(handle);
+    }
+
+    pub(super) fn set_local_event_state(&mut self, handle: u64, signaled: bool) -> Option<bool> {
+        self.sync_objects.set_local_event_state(handle, signaled)
+    }
+
+    pub(super) fn poll_sync_handles_immediate(
+        &self,
+        handles: &[u64],
+        wait_all: bool,
+        client: &mut Client,
+    ) -> Result<u32, String> {
+        self.poll_sync_immediate(handles, wait_all, client)
+    }
+
+    pub(super) fn poll_sync_handle(
+        &self,
+        memory: &GuestAddressSpace,
+        handle: u64,
+        client: Option<&mut Client>,
+    ) -> Result<Option<u32>, String> {
+        let Some(client) = client else {
+            return Ok(Some(STATUS_NOT_IMPLEMENTED));
+        };
+        let _ = memory;
+        if !self.has_sync_object(handle) {
+            return Ok(None);
+        }
+        Ok(Some(self.poll_sync_immediate(&[handle], false, client)?))
+    }
+
+    pub(super) fn record_bootstrap_image(&mut self, base: u64, size: u64, file: &File) {
+        let backing = mapped_files::Backing::from_file(file);
+        self.section_views.record(base, size, true, backing);
+    }
+
+    pub(super) fn duplicate_nt_handle(
+        &mut self,
+        handle: u64,
+        access: u32,
+        attributes: u32,
+        options: u32,
+        client: Option<&mut Client>,
+    ) -> Result<Result<u64, u32>, String> {
+        let close_source = options & 1 != 0;
+        if let Some(client) = client
+            && let Some((code, new_handle)) =
+                self.duplicate_server_sync(handle, access, attributes, options, client)?
+        {
+            return Ok(if code & 0x8000_0000 == 0 {
+                Ok(new_handle)
+            } else {
+                Err(code)
+            });
+        }
+        if self.sync_objects.is_local_event(handle) {
+            let Some(alias) = self.sync_objects.alias_local_event(handle) else {
+                return Ok(Err(adv_nt::status::NO_MEMORY));
+            };
+            if close_source {
+                self.sync_objects.remove(handle);
+            }
+            return Ok(Ok(alias));
+        }
+        if let Some(file) = self.files.get(&handle) {
+            let Ok(cloned) = file.try_clone() else {
+                return Ok(Err(STATUS_INVALID_HANDLE));
+            };
+            let scope = self.file_scopes.get(&handle).copied();
+            let name = self.file_names.get(&handle).cloned();
+            let info = self.file_information.get(&handle).cloned();
+            let new_handle = self.alloc_handle();
+            self.directory_scans.register(new_handle, access, &cloned);
+            self.files.insert(new_handle, cloned);
+            if let Some(scope) = scope {
+                self.file_scopes.insert(new_handle, scope);
+            }
+            if let Some(name) = name {
+                self.file_names.insert(new_handle, name);
+            }
+            if let Some(info) = info {
+                self.file_information.insert(new_handle, info);
+            }
+            if close_source {
+                self.files.remove(&handle);
+                self.file_scopes.remove(&handle);
+                self.file_names.remove(&handle);
+                self.file_information.remove(&handle);
+                self.directory_scans.forget(handle);
+            }
+            return Ok(Ok(new_handle));
+        }
+        if let Some(section) = self.sections.get(&handle).cloned() {
+            let new_handle = self.alloc_handle();
+            self.sections.insert(new_handle, section);
+            if close_source {
+                self.sections.remove(&handle);
+            }
+            return Ok(Ok(new_handle));
+        }
+        Ok(Err(STATUS_INVALID_HANDLE))
+    }
+
+    pub(super) fn close_nt_handle(
+        &mut self,
+        handle: u64,
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        if self.sync_objects.is_local_event(handle) {
+            self.sync_objects.remove(handle);
+            return Ok(STATUS_SUCCESS);
+        }
+        if let Some(raw) = self.sync_objects.raw(handle) {
+            let Some(client) = client else {
+                return Ok(STATUS_NOT_IMPLEMENTED);
+            };
+            let status = client.close_handle(raw).map_err(|e| e.to_string())?;
+            if status & 0x8000_0000 == 0 {
+                self.sync_objects.remove(handle);
+            }
+            return Ok(status);
+        }
+        if self
+            .file_information
+            .get(&handle)
+            .is_some_and(file_information::OpenInformation::delete_on_close)
+        {
+            resource_delete::complete_delete_on_close(self, handle);
+        }
+        self.files.remove(&handle);
+        self.file_scopes.remove(&handle);
+        self.file_names.remove(&handle);
+        self.file_information.remove(&handle);
+        self.directory_scans.forget(handle);
+        self.sections.remove(&handle);
+        if self.keys.remove(&handle)
+            && let Some(client) = client
+        {
+            let _ = client.close_handle(handle as u32);
+        }
+        Ok(STATUS_SUCCESS)
     }
 
     pub fn syscall(
@@ -141,7 +322,7 @@ impl Nt {
     ) -> Result<SyscallEffect, String> {
         let number = state.regs[0] as usize;
         let Some(&(name, _)) = SYSCALLS.get(number) else {
-            self.missing.push(format!("syscall {number}"));
+            self.note_missing(format!("syscall {number}"));
             return Ok(SyscallEffect::Status(STATUS_NOT_IMPLEMENTED));
         };
         if name == "NtQueryDirectoryFile" {
@@ -163,6 +344,12 @@ impl Nt {
         };
         let effect = match name {
             "NtAllocateVirtualMemory" => SyscallEffect::Status(self.allocate(memory, &args)?),
+            "NtAllocateVirtualMemoryEx" => {
+                // NtAllocateVirtualMemoryEx omits ZeroBits:
+                // (process, base_ptr, size_ptr, alloc_type, protect, ext_params, ext_count).
+                let mapped = [args[0], args[1], 0, args[2], args[3], args[4], 0, 0];
+                SyscallEffect::Status(self.allocate(memory, &mapped)?)
+            }
             "NtFreeVirtualMemory" => SyscallEffect::Status(self.free_data(memory, &args)?),
             "NtProtectVirtualMemory" => SyscallEffect::Status(self.protect(memory, &args)?),
             "NtQueryVirtualMemory" => SyscallEffect::Status(self.query_virtual(memory, &args)?),
@@ -170,38 +357,19 @@ impl Nt {
                 restore_context(memory, state, args[0])?;
                 SyscallEffect::Continue
             }
-            "NtTerminateProcess" | "NtTerminateThread" => SyscallEffect::Exit(args[1] as u32),
-            "NtClose" => {
-                if let Some(raw) = self.sync_objects.raw(args[0]) {
-                    let Some(client) = client else {
-                        return Ok(SyscallEffect::Status(STATUS_NOT_IMPLEMENTED));
-                    };
-                    let status = client.close_handle(raw).map_err(|e| e.to_string())?;
-                    if status & 0x8000_0000 == 0 {
-                        self.sync_objects.remove(args[0]);
-                    }
-                    return Ok(SyscallEffect::Status(status));
-                }
-                if self
-                    .file_information
-                    .get(&args[0])
-                    .is_some_and(file_information::OpenInformation::delete_on_close)
-                {
-                    resource_delete::complete_delete_on_close(self, args[0]);
-                }
-                self.files.remove(&args[0]);
-                self.file_scopes.remove(&args[0]);
-                self.file_names.remove(&args[0]);
-                self.file_information.remove(&args[0]);
-                self.directory_scans.forget(args[0]);
-                self.sections.remove(&args[0]);
-                if self.keys.remove(&args[0])
-                    && let Some(client) = client
-                {
-                    let _ = client.close_handle(args[0] as u32);
-                }
-                SyscallEffect::Status(STATUS_SUCCESS)
+            "NtTerminateProcess" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::TerminateProcess {
+                    handle: args[0],
+                    exit_code: args[1] as u32,
+                })
             }
+            "NtTerminateThread" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::TerminateThread {
+                    handle: args[0],
+                    exit_code: args[1] as u32,
+                })
+            }
+            "NtClose" => SyscallEffect::Status(self.close_nt_handle(args[0], client)?),
             "NtCreateFile" => {
                 // CreateOptions is the ninth parameter, past the common
                 // eight-slot decoder. Record it for the buffered-seek gate,
@@ -245,10 +413,21 @@ impl Nt {
             "NtQueryInformationProcess" => {
                 SyscallEffect::Status(self.query_process(memory, &args)?)
             }
-            "NtQueryInformationThread" | "NtSetInformationThread" => {
-                let _ = self.teb;
-                SyscallEffect::Status(STATUS_SUCCESS)
+            "NtQueryInformationThread" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::QueryInfo {
+                    handle: args[0],
+                    class: args[1] as u32,
+                    info_ptr: args[2],
+                    len: args[3] as u32,
+                    ret_len_ptr: args[4],
+                })
             }
+            "NtSetInformationThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::SetInfo {
+                handle: args[0],
+                class: args[1] as u32,
+                info_ptr: args[2],
+                len: args[3] as u32,
+            }),
             "NtQuerySystemInformation" => SyscallEffect::Status(self.query_system(memory, &args)?),
             "NtAddAtom" | "NtFindAtom" => {
                 let add = name == "NtAddAtom";
@@ -273,8 +452,19 @@ impl Nt {
             "NtQueryPerformanceCounter" => {
                 SyscallEffect::Status(self.query_counter(memory, &args)?)
             }
-            "NtDelayExecution" | "NtYieldExecution" => SyscallEffect::Status(STATUS_SUCCESS),
-            "NtCreateEvent" | "NtOpenEvent" | "NtCreateKeyedEvent" | "NtCreateDirectoryObject" => {
+            "NtDelayExecution" => {
+                let alertable = args[0] as u8 != 0;
+                let now_inst = std::time::Instant::now();
+                match super::wine::parse_nt_timeout(memory, args[1], now_inst, windows_time()) {
+                    Ok(Some(until)) if until > now_inst => {
+                        SyscallEffect::Sleep { until, alertable }
+                    }
+                    Ok(_) => SyscallEffect::Yield,
+                    Err(status) => SyscallEffect::Status(status),
+                }
+            }
+            "NtYieldExecution" => SyscallEffect::Yield,
+            "NtCreateKeyedEvent" | "NtCreateDirectoryObject" => {
                 SyscallEffect::Status(self.dummy_handle(memory, args[0])?)
             }
             "NtOpenSection" | "NtQueryDirectoryObject" => {
@@ -283,14 +473,29 @@ impl Nt {
                 }
                 SyscallEffect::Status(STATUS_OBJECT_NAME_NOT_FOUND)
             }
-            "NtSetEvent" | "NtResetEvent" | "NtClearEvent" | "NtPulseEvent" => {
-                SyscallEffect::Status(STATUS_SUCCESS)
+            "NtCreateEvent"
+            | "NtOpenEvent"
+            | "NtSetEvent"
+            | "NtSetEventBoostPriority"
+            | "NtResetEvent"
+            | "NtClearEvent"
+            | "NtPulseEvent"
+            | "NtQueryEvent" => {
+                SyscallEffect::Status(self.event_call(name, memory, &args, client)?)
             }
             "NtWaitForSingleObject" | "NtWaitForMultipleObjects" => SyscallEffect::Status(
                 self.sync_wait(name, memory, &args, client)?
                     .unwrap_or(STATUS_SUCCESS),
             ),
-            "NtWaitForKeyedEvent" | "NtReleaseKeyedEvent" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtWaitForKeyedEvent" | "NtReleaseKeyedEvent" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::WaitKeyed {
+                    handle: args[0],
+                    key: args[1],
+                    alertable: args[2] as u8 != 0,
+                    timeout_ptr: args[3],
+                    is_release: name == "NtReleaseKeyedEvent",
+                })
+            }
             "NtOpenDirectoryObject"
             | "NtCreateMutant"
             | "NtReleaseMutant"
@@ -333,8 +538,23 @@ impl Nt {
                 SyscallEffect::Status(self.are_mapped_files_same(memory, args[0], args[1]))
             }
             "NtQuerySection" => SyscallEffect::Status(self.query_section(memory, &args)?),
-            "NtDuplicateObject" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtDuplicateObject" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::DuplicateHandle {
+                    src_process: args[0],
+                    src_handle: args[1],
+                    dst_process: args[2],
+                    dst_handle_ptr: args[3],
+                    access: args[4] as u32,
+                    attributes: args[5] as u32,
+                    options: args[6] as u32,
+                })
+            }
             "NtRaiseHardError" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtRaiseException" => SyscallEffect::ThreadOp(super::wine::ThreadOp::RaiseException {
+                exc_rec_ptr: args[0],
+                ctx_ptr: args[1],
+                first_chance: args[2] as u8 != 0,
+            }),
             "NtQueryInformationToken"
             | "NtOpenProcessToken"
             | "NtOpenThreadToken"
@@ -342,17 +562,77 @@ impl Nt {
             | "NtOpenThreadTokenEx" => {
                 SyscallEffect::Status(self.dummy_handle(memory, args[0].max(args[1]))?)
             }
-            "NtSetInformationProcess" | "NtFlushInstructionCache" | "NtTestAlert" => {
+            "NtSetInformationProcess" | "NtFlushInstructionCache" => {
                 SyscallEffect::Status(STATUS_SUCCESS)
             }
-            "NtGetContextThread" | "NtSetContextThread" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtTestAlert" => SyscallEffect::ThreadOp(super::wine::ThreadOp::TestAlert),
+            "NtAlertThread" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::AlertThread { handle: args[0] })
+            }
+            "NtQueueApcThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::QueueApc {
+                handle: args[0],
+                routine: args[1],
+                arg1: args[2],
+                arg2: args[3],
+                arg3: args[4],
+            }),
+            "NtWaitForAlertByThreadId" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::WaitAlertById {
+                    address: args[0],
+                    timeout_ptr: args[1],
+                })
+            }
+            "NtAlertThreadByThreadId" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::AlertById {
+                    tid: args[0] as u32,
+                })
+            }
+            "NtAlertMultipleThreadByThreadId" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::AlertMultipleById {
+                    tids_ptr: args[0],
+                    count: args[1] as u32,
+                })
+            }
+            "NtGetContextThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::GetContext {
+                handle: args[0],
+                ctx_ptr: args[1],
+            }),
+            "NtSetContextThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::SetContext {
+                handle: args[0],
+                ctx_ptr: args[1],
+            }),
             "NtInitializeNlsFiles" => SyscallEffect::Status(self.init_nls(memory, &args)?),
             "NtGetNlsSectionPtr" => SyscallEffect::Status(self.nls_section(memory, &args)?),
             "NtFsControlFile" => SyscallEffect::Status(STATUS_NOT_IMPLEMENTED),
-            "NtCreateThreadEx" => SyscallEffect::Status(STATUS_NOT_IMPLEMENTED),
-            "NtGetNextThread" => SyscallEffect::Status(STATUS_NO_MORE_ENTRIES),
+            "NtCreateThreadEx" => {
+                let mut full = [0u64; 11];
+                full[..8].copy_from_slice(&args);
+                for (i, slot) in full.iter_mut().enumerate().skip(8) {
+                    *slot = state.regs[RSP]
+                        .checked_add(0x28 + (i as u64 - 4) * 8)
+                        .and_then(|addr| read_u64(memory, addr).ok())
+                        .unwrap_or(0);
+                }
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::CreateThreadEx { args: full })
+            }
+            "NtOpenThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::OpenThread {
+                handle_out: args[0],
+                client_id_ptr: args[3],
+            }),
+            "NtSuspendThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::SuspendThread {
+                handle: args[0],
+                prev_count_ptr: args[1],
+            }),
+            "NtResumeThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::ResumeThread {
+                handle: args[0],
+                prev_count_ptr: args[1],
+            }),
+            "NtGetNextThread" => SyscallEffect::ThreadOp(super::wine::ThreadOp::GetNextThread {
+                prev: args[1],
+                out_handle: args[5],
+            }),
             _ => {
-                self.missing.push(name.to_string());
+                self.note_missing(name);
                 SyscallEffect::Status(STATUS_NOT_IMPLEMENTED)
             }
         };
@@ -393,7 +673,7 @@ impl Nt {
             6 => Ok(1),
             7 => system_time(memory, args),
             _ => {
-                self.missing.push(format!("unix call {code}"));
+                self.note_missing(format!("unix call {code}"));
                 Ok(STATUS_NOT_IMPLEMENTED)
             }
         }
@@ -412,8 +692,7 @@ impl Nt {
         if self.unix_funcs.values().any(|&funcs| funcs == handle) {
             return STATUS_SUCCESS;
         }
-        self.missing
-            .push(format!("unixlib {handle:#x} call {code}"));
+        self.note_missing(format!("unixlib {handle:#x} call {code}"));
         STATUS_NOT_IMPLEMENTED
     }
 
@@ -428,6 +707,17 @@ impl Nt {
             write_u64(memory, module, funcs)?;
         }
         Ok(STATUS_SUCCESS)
+    }
+
+    fn vm_alloc_overlap_end(&self, base: u64, end: u64) -> Option<u64> {
+        let (&start, &size) = self.vm_allocs.range(..end).next_back()?;
+        let alloc_end = start.saturating_add(size);
+        (alloc_end > base).then_some(alloc_end)
+    }
+
+    fn vm_alloc_at(&self, address: u64) -> Option<(u64, u64)> {
+        let (&start, &size) = self.vm_allocs.range(..=address).next_back()?;
+        (address < start.saturating_add(size)).then_some((start, size))
     }
 
     fn allocate(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u32, String> {
@@ -464,27 +754,52 @@ impl Nt {
             size = PAGE;
         }
         size = size.div_ceil(PAGE) * PAGE;
-        let mut base = requested;
-        if base == 0 {
+        let mut base = requested & !(PAGE - 1);
+        if requested == 0 {
             base = self.next_alloc;
-            self.next_alloc += size;
+            loop {
+                let Some(end) = base.checked_add(size) else {
+                    return Ok(adv_nt::status::NO_MEMORY);
+                };
+                let mapped = memory.next_mapped_page(base).filter(|&page| page < end);
+                let blocked_until = [
+                    self.private_data.overlap_end(base, end),
+                    self.section_views.overlap_end(base, end),
+                    self.vm_alloc_overlap_end(base, end),
+                    mapped.map(|page| page.saturating_add(PAGE)),
+                ]
+                .into_iter()
+                .flatten()
+                .max();
+                match blocked_until {
+                    None => break,
+                    Some(next) => {
+                        base = next.div_ceil(PAGE) * PAGE;
+                    }
+                }
+            }
+            self.next_alloc = base.saturating_add(size);
         }
-        base &= !(PAGE - 1);
         if self.private_data.overlaps(base, size) {
             return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
         }
-        if memory.page_permissions(base).is_none() {
-            memory
-                .map_zeroed(
-                    base,
-                    size,
-                    Permissions {
-                        read: true,
-                        write: true,
-                        execute: args[5] & 0xf0 != 0,
-                    },
-                )
-                .map_err(|error| format!("NtAllocateVirtualMemory: {error:?}"))?;
+        let commit = flags & data_reservations::MEM_COMMIT != 0 || flags == 0;
+        let perms = Permissions {
+            read: true,
+            write: args[5] & 0x02 == 0 || args[5] & 0xcc != 0 || args[5] & 0x04 != 0,
+            execute: args[5] & 0xf0 != 0,
+        };
+        if commit {
+            for page in (base..base.saturating_add(size)).step_by(PAGE as usize) {
+                if memory.page_permissions(page).is_none() {
+                    memory
+                        .map_zeroed(page, PAGE, perms)
+                        .map_err(|error| format!("NtAllocateVirtualMemory: {error:?}"))?;
+                }
+            }
+        }
+        if requested == 0 || (flags & data_reservations::MEM_RESERVE != 0) {
+            self.vm_allocs.insert(base, size);
         }
         write_u64(memory, base_ptr, base)?;
         write_u64(memory, size_ptr, size)?;
@@ -496,21 +811,56 @@ impl Nt {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u32, String> {
-        if args[3] as u32 == data_reservations::MEM_DECOMMIT {
+        let free_type = args[3] as u32;
+        if free_type == data_reservations::MEM_DECOMMIT {
+            if let Ok(base) = read_u64(memory, args[1])
+                && !self.private_data.contains(base)
+                && let Some((alloc_base, alloc_size)) = self.vm_alloc_at(base)
+            {
+                let req_size = read_u64(memory, args[2]).unwrap_or(0);
+                let (start, end) = if req_size == 0 {
+                    (alloc_base, alloc_base.saturating_add(alloc_size))
+                } else {
+                    let s = base & !(PAGE - 1);
+                    let e = base
+                        .saturating_add(req_size)
+                        .div_ceil(PAGE)
+                        .saturating_mul(PAGE)
+                        .min(alloc_base.saturating_add(alloc_size));
+                    (s, e)
+                };
+                for page in (start..end).step_by(PAGE as usize) {
+                    if memory.page_permissions(page).is_some() {
+                        let _ = memory.unmap(page, PAGE);
+                    }
+                }
+                write_u64(memory, args[1], start)?;
+                write_u64(memory, args[2], end.saturating_sub(start))?;
+                return Ok(STATUS_SUCCESS);
+            }
             return self.decommit_data(memory, args[0], args[1], args[2]);
         }
         let base = read_u64(memory, args[1])?;
         if !self.private_data.contains(base) {
+            if free_type == data_reservations::MEM_RELEASE
+                && let Some((alloc_base, alloc_size)) = self.vm_alloc_at(base)
+            {
+                for page in
+                    (alloc_base..alloc_base.saturating_add(alloc_size)).step_by(PAGE as usize)
+                {
+                    if memory.page_permissions(page).is_some() {
+                        let _ = memory.unmap(page, PAGE);
+                    }
+                }
+                self.vm_allocs.remove(&alloc_base);
+            }
             return Ok(STATUS_SUCCESS);
         }
         if args[0] != u64::MAX {
             return Ok(STATUS_INVALID_PARAMETER);
         }
         let size = read_u64(memory, args[2])?;
-        match self
-            .private_data
-            .release(memory, base, size, args[3] as u32)
-        {
+        match self.private_data.release(memory, base, size, free_type) {
             Ok(()) => Ok(STATUS_SUCCESS),
             Err(status) => Ok(status),
         }
@@ -955,9 +1305,10 @@ impl Nt {
             }
             37 => {
                 let mut bytes = Vec::new();
-                if let Ok(mut opened) = scoped_paths::open(
+                if let Ok(mut opened) = scoped_paths::open_with_game(
                     &self.prefix,
                     &self.dist_windows,
+                    self.game_root.as_deref(),
                     &self.image_path,
                     scoped_paths::OpenSpec::read_only(),
                 ) && opened.file.read_to_end(&mut bytes).is_ok()
@@ -1188,6 +1539,13 @@ impl Nt {
             }
             if fresh {
                 self.section_views.record(base, size, true, backing);
+                if pe.headers().dirs[3].rva != 0
+                    && let Ok(functions) = pe.runtime_functions()
+                    && !functions.is_empty()
+                {
+                    let pdata_va = base + u64::from(pe.headers().dirs[3].rva);
+                    self.pending_pdata.push((base, size, pdata_va, functions));
+                }
             }
             return Ok(STATUS_SUCCESS);
         }
@@ -1625,7 +1983,7 @@ fn system_time(memory: &mut GuestAddressSpace, args: u64) -> Result<u32, String>
     Ok(STATUS_SUCCESS)
 }
 
-fn windows_time() -> u64 {
+pub(super) fn windows_time() -> u64 {
     let unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64 / 100)

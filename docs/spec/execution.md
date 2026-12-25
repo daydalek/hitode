@@ -450,6 +450,26 @@ An unmapped C: read request MAY fall back to the executable's directory as a rea
 
 The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. Declined instructions fall back individually without disabling compiled execution.
 
+### EXEC-AMD64-73 Wine64 cooperative guest threads and sleep
+
+**Rule**: Wine64 MUST create, suspend, resume, query, and exit guest threads independently. Threads MUST schedule cooperatively with true sleep, keyed events, and alert-by-id waits. Waiting on a thread handle MUST wake upon exit.
+**Verification**: Test — `adv-runtime --lib -- win64::wine::threads::tests`
+
+### EXEC-AMD64-74 Wine64 events, handle duplication, and Win32k calls
+
+**Rule**: Wine64 events MUST support manual-reset, auto-reset, pulse, query, and cooperative multi-object waits. `NtDuplicateObject` MUST duplicate thread, event, server sync, file, and section handles, and bootstrap images MUST record file provenance. Win32k MUST serve pattern brushes, display monitor callbacks, system parameters, window positioning, and `NtUserCallTwoParam`.
+**Verification**: Test — `adv-runtime --lib -- win64::wine::tests::events_dup_and_win32k`
+
+### EXEC-AMD64-75 Wine64 memory headroom, ApiSetMap, and game paths
+
+**Rule**: Wine64 MUST allow up to 4 GiB of sparse committed guest pages and a 52 GiB private reservation arena. General allocations MUST support `NtAllocateVirtualMemoryEx`, `MEM_RESERVE | MEM_COMMIT`, and real page release on `NtFreeVirtualMemory`. Wine64 MUST map the v6 `.apiset` section into `PEB + 0x68`, run from `C:\`, and resolve sibling plugin DLLs from the game root.
+**Verification**: Test — `adv-runtime --lib -- win64::wine::tests::memory_apiset_and_paths`
+
+### EXEC-AMD64-76 Wine64 SEH unwinding, WndProc dispatch, and cooperative GetMessage
+
+**Rule**: Wine64 MUST unwind `.pdata` tables on hardware faults and `NtRaiseException`, invoking registered language handlers and honoring `ExceptionContinueExecution`. Window classes MUST retain `lpfnWndProc` so `DispatchMessage` and `SendMessage` invoke guest window procedures. `GetMessage` MUST park cooperatively in multi-thread sessions until a matching message or `WM_QUIT` arrives.
+**Verification**: Test — `adv-runtime --lib -- win64::wine::tests::seh_and_wndproc`
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
