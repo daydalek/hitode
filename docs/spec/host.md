@@ -278,7 +278,7 @@ Removing a game with play history or saves archives it under `records`, keeping 
 **Applies to**: Launcher, desktop and Android
 **Verification**: Test
 
-A scan MUST visit visible subdirectories up to the selected depth, even if an ancestor has executable candidates.
+A scan MUST visit visible subdirectories up to the selected depth, even if an ancestor has executable candidates. When every candidate is identified as x64, the import UI MUST distinguish an unsupported game architecture from an empty folder. An x64 candidate is never a selectable launcher suggestion; experimental command-line Wine64 support does not change that.
 
 ### HOST-LIB-3 Launch and play sessions
 

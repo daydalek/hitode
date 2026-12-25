@@ -43,8 +43,13 @@
 
     {#if pick.noExe}
       <div class="empty" role="status">
-        <div class="msg">{t("没找到程序")}</div>
-        <div class="hint">{t("这个文件夹里没有能运行的 32 位 Windows 程序")}</div>
+        {#if pick.win64Only}
+          <div class="msg">{t("找到 64 位 Windows 程序")}</div>
+          <div class="hint">{t("启动器目前只支持 32 位游戏。命令行的 Wine64 仍是实验功能，需要单独的 Wine64 发行包，不支持游戏 JIT。")}</div>
+        {:else}
+          <div class="msg">{t("没找到程序")}</div>
+          <div class="hint">{t("这个文件夹里没有能运行的 32 位 Windows 程序")}</div>
+        {/if}
         <button class="quiet" style="margin-left: -12px" onclick={() => void pick.pick()}>{t("重新选择文件夹…")}</button>
       </div>
     {:else}
@@ -69,7 +74,7 @@
             {#each pick.exes as x, i (x.name)}
               <ImportOption name="exe" checked={pick.exe === i} disabled={x.disabled} onpick={() => pick.pickExe(i)}>
                 <span class="mono program-name">{x.name}</span>
-                <span class="side-n">{x.disabled ? t("64 位程序") : x.candidate.inLibrary !== null ? t("已在库中") : x.size}</span>
+                <span class="side-n">{x.disabled ? t("64 位 · 启动器不支持") : x.candidate.inLibrary !== null ? t("已在库中") : x.size}</span>
               </ImportOption>
             {/each}
           </div>
