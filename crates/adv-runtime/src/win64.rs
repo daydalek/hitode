@@ -105,6 +105,8 @@ const STACK_TOP: u64 = USER_END - PAGE;
 const ENTRY_FRAME: u64 = 8 + 32; // Return address and four home slots.
 const ROOT_RETURN: u64 = USER_END - 8; // Above the stack, never mapped.
 const RETIRE_LIMIT: u64 = 1_000_000;
+/// Default guest instruction limit for freestanding AMD64 console runs.
+pub const DEFAULT_CONSOLE_RETIRE_LIMIT: u64 = RETIRE_LIMIT;
 
 /// Owned file bytes for a candidate AMD64 executable. The pathname is not
 /// opened again after probing; only this snapshot supplies layout and data.
@@ -392,18 +394,23 @@ impl Executable {
             .result)
     }
 
-    #[cfg(test)]
-    fn run_console_with_retire_limit(
+    /// Run a console image with an explicit guest instruction budget and
+    /// optional app-local DLL search directory.
+    pub fn run_console_with_retire_limit(
         &self,
         limit: Duration,
         retire_limit: u64,
+        search_dir: Option<&Path>,
     ) -> io::Result<ConsoleResult> {
         Ok(self
             .run_console_with_loader(
                 limit,
                 retire_limit,
-                None,
-                |_| Ok(None),
+                search_dir.map(Path::to_path_buf),
+                |name| match search_dir {
+                    Some(dir) => read_app_local_dll(dir, name),
+                    None => Ok(None),
+                },
                 ConsoleEngine::Interpreter,
             )?
             .result)
@@ -1433,27 +1440,38 @@ impl GuestExec<'_> {
                             retired,
                         } => {
                             self.retired += retired;
+                            let at_retire_limit =
+                                self.retire_limit.saturating_sub(self.retired) <= remaining;
+                            let at_quantum = self.has_other_progress()
+                                && self
+                                    .slice_retired
+                                    .saturating_add(retired)
+                                    .saturating_add(remaining)
+                                    >= lifecycle::QUANTUM;
                             if retired > 0 {
                                 self.slice_retired = self.slice_retired.saturating_add(retired - 1);
                                 if let Some(stop) = self.maybe_yield(state, frame_rsp)? {
                                     return Ok(stop);
                                 }
                             }
-                            for _ in 0..remaining {
-                                if self.retired >= self.retire_limit {
-                                    break;
-                                }
-                                if self.started.elapsed() >= self.limit {
-                                    return Ok(CallOutcome::Stopped(ConsoleStop::TimeLimit));
-                                }
-                                let interp_start = Instant::now();
-                                let out =
-                                    self.step_one_interpreter(state, frame_rsp, map_write, true)?;
-                                if let Some(jit) = self.jit.as_mut() {
-                                    jit.stats.interpreter_execution_time += interp_start.elapsed();
-                                }
-                                if let Some(out) = out {
-                                    return Ok(out);
+                            if at_retire_limit || at_quantum || retired == 0 {
+                                for _ in 0..remaining {
+                                    if self.retired >= self.retire_limit {
+                                        break;
+                                    }
+                                    if self.started.elapsed() >= self.limit {
+                                        return Ok(CallOutcome::Stopped(ConsoleStop::TimeLimit));
+                                    }
+                                    let interp_start = Instant::now();
+                                    let out = self
+                                        .step_one_interpreter(state, frame_rsp, map_write, true)?;
+                                    if let Some(jit) = self.jit.as_mut() {
+                                        jit.stats.interpreter_execution_time +=
+                                            interp_start.elapsed();
+                                    }
+                                    if let Some(out) = out {
+                                        return Ok(out);
+                                    }
                                 }
                             }
                         }
@@ -2080,6 +2098,18 @@ impl GuestExec<'_> {
                 )? {
                     return Ok(Some(stop));
                 }
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                )
+            ))]
+            if let Some(jit) = self.jit.as_mut() {
+                jit.invalidate_range(removed.base, removed.size);
             }
         }
         state.regs[0] = 1;
@@ -3783,7 +3813,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let exit = exe
-            .run_console_with_retire_limit(Duration::from_secs(1), 2)
+            .run_console_with_retire_limit(Duration::from_secs(1), 2, None)
             .unwrap();
         assert_eq!(
             exit,
@@ -4295,7 +4325,8 @@ mod tests {
             (Duration::MAX, ConsoleStop::InstructionLimit, 3),
         ] {
             assert_eq!(
-                exe.run_console_with_retire_limit(duration, 3).unwrap(),
+                exe.run_console_with_retire_limit(duration, 3, None)
+                    .unwrap(),
                 ConsoleResult {
                     stop,
                     instructions,
@@ -5288,5 +5319,331 @@ mod tests {
         let result = run_bytes(kernel32_image(BASE, false, &["VirtualAlloc"], &code)).unwrap();
         assert_eq!(result.stop, ConsoleStop::GuestExit(0));
         assert_eq!(result.entry, BASE + 0x1000);
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    fn minimal_export_dll(ret_val: u32) -> Vec<u8> {
+        let mut dll = vec![0u8; 0xa00];
+        put(&mut dll, 0, b"MZ");
+        put(&mut dll, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut dll, 0x80, b"PE\0\0\x64\x86\x03\0");
+        put(&mut dll, 0x94, b"\xf0\0\x22\x20"); // IMAGE_FILE_DLL
+        put(&mut dll, OPTIONAL, &0x20bu16.to_le_bytes());
+        put(&mut dll, OPTIONAL + 16, &0x1020u32.to_le_bytes()); // DllMain
+        put(&mut dll, OPTIONAL + 24, &(BASE + 0x0010_0000).to_le_bytes());
+        for (offset, value) in [
+            (32, 0x1000u32),
+            (36, 0x200),
+            (56, 0x4000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            put(&mut dll, OPTIONAL + offset, &value.to_le_bytes());
+        }
+        put(&mut dll, OPTIONAL + 68, &3u16.to_le_bytes());
+        put(&mut dll, OPTIONAL + 72, &0x8000u64.to_le_bytes());
+        put(&mut dll, OPTIONAL + 80, &0x1000u64.to_le_bytes());
+        // Export directory at RVA 0x2000 (size 0x80).
+        put(&mut dll, OPTIONAL + 112, &0x2000u32.to_le_bytes());
+        put(&mut dll, OPTIONAL + 112 + 4, &0x80u32.to_le_bytes());
+        // Base relocation directory at RVA 0x3000 (empty 8-byte block).
+        put(
+            &mut dll,
+            OPTIONAL + 112 + dir::BASERELOC * 8,
+            &0x3000u32.to_le_bytes(),
+        );
+        put(
+            &mut dll,
+            OPTIONAL + 112 + dir::BASERELOC * 8 + 4,
+            &8u32.to_le_bytes(),
+        );
+        write_section(
+            &mut dll,
+            0,
+            b".text\0\0\0",
+            0x100,
+            0x1000,
+            0x200,
+            0x200,
+            scn::MEM_READ | scn::MEM_EXECUTE,
+        );
+        write_section(
+            &mut dll,
+            1,
+            b".rdata\0\0",
+            0x100,
+            0x2000,
+            0x200,
+            0x400,
+            scn::MEM_READ,
+        );
+        write_section(
+            &mut dll,
+            2,
+            b".reloc\0\0",
+            8,
+            0x3000,
+            0x200,
+            0x600,
+            scn::MEM_READ,
+        );
+        put(&mut dll, 0x600, &0x1000u32.to_le_bytes());
+        put(&mut dll, 0x604, &8u32.to_le_bytes());
+        // 0x1000: fn_val -> mov eax, ret_val; ret
+        let mut fn_code = vec![0xb8];
+        fn_code.extend_from_slice(&ret_val.to_le_bytes());
+        fn_code.push(0xc3);
+        put(&mut dll, 0x200, &fn_code);
+        // 0x1020: DllMain -> mov eax, 1; ret
+        put(&mut dll, 0x220, &[0xb8, 1, 0, 0, 0, 0xc3]);
+        // Export directory at file offset 0x400 (RVA 0x2000).
+        put(&mut dll, 0x400 + 12, &0x2050u32.to_le_bytes()); // Name RVA
+        put(&mut dll, 0x400 + 16, &1u32.to_le_bytes()); // Base
+        put(&mut dll, 0x400 + 20, &1u32.to_le_bytes()); // NumberOfFunctions
+        put(&mut dll, 0x400 + 24, &1u32.to_le_bytes()); // NumberOfNames
+        put(&mut dll, 0x400 + 28, &0x2030u32.to_le_bytes()); // AddressOfFunctions
+        put(&mut dll, 0x400 + 32, &0x2034u32.to_le_bytes()); // AddressOfNames
+        put(&mut dll, 0x400 + 36, &0x2038u32.to_le_bytes()); // AddressOfNameOrdinals
+        put(&mut dll, 0x430, &0x1000u32.to_le_bytes()); // fn_val RVA
+        put(&mut dll, 0x434, &0x2060u32.to_le_bytes()); // "fn_val\0" RVA
+        put(&mut dll, 0x438, &0u16.to_le_bytes()); // ordinal index 0
+        put(&mut dll, 0x450, b"mod.dll\0");
+        put(&mut dll, 0x460, b"fn_val\0");
+        dll
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_load_library_free_library_and_reload_invalidates_cached_code() {
+        let dir =
+            std::env::temp_dir().join(format!("hitode-win64-jit-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mod.dll"), minimal_export_dll(77)).unwrap();
+
+        let emit_lea_rcx_rva = |code: &mut Vec<u8>, rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+            code.extend_from_slice(&(rva - next_rip).to_le_bytes());
+        };
+        let emit_lea_rdx_rva = |code: &mut Vec<u8>, rva: i32| {
+            let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+            code.extend_from_slice(&[0x48, 0x8d, 0x15]);
+            code.extend_from_slice(&(rva - next_rip).to_le_bytes());
+        };
+        let mut code = vec![0x48, 0x83, 0xec, 0x28];
+        emit_lea_rcx_rva(&mut code, 0x2280); // "mod.dll"
+        emit_call_iat(&mut code, 0); // LoadLibraryA
+        code.extend_from_slice(&[0x48, 0x89, 0xc3, 0x48, 0x89, 0xd9]); // mov rbx, rax; mov rcx, rbx
+        emit_lea_rdx_rva(&mut code, 0x2290); // "fn_val"
+        emit_call_iat(&mut code, 1); // GetProcAddress
+        code.extend_from_slice(&[0xff, 0xd0, 0x89, 0xc6]); // call rax; mov esi, eax
+        code.extend_from_slice(&[0x48, 0x89, 0xd9]); // mov rcx, rbx
+        emit_call_iat(&mut code, 2); // FreeLibrary
+        emit_lea_rcx_rva(&mut code, 0x2280); // "mod.dll"
+        emit_call_iat(&mut code, 0); // LoadLibraryA
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+        emit_lea_rdx_rva(&mut code, 0x2290); // "fn_val"
+        emit_call_iat(&mut code, 1); // GetProcAddress
+        code.extend_from_slice(&[0xff, 0xd0, 0x01, 0xf0]); // call rax; add eax, esi
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+
+        let mut bytes = kernel32_image(
+            BASE,
+            false,
+            &["LoadLibraryA", "GetProcAddress", "FreeLibrary"],
+            &code,
+        );
+        put(&mut bytes, 0x680, b"mod.dll\0");
+        put(&mut bytes, 0x690, b"fn_val\0");
+        let exe = Executable::read_candidate(Cursor::new(&bytes))
+            .unwrap()
+            .unwrap();
+        let interp = exe
+            .run_console_in(Duration::from_secs(2), Some(&dir))
+            .unwrap();
+        let jit = exe
+            .run_jit_console_in(Duration::from_secs(2), Some(&dir))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(interp.stop, ConsoleStop::GuestExit(154));
+        assert_eq!(jit.outcome.stop, interp.stop);
+        assert_eq!(jit.outcome.instructions, interp.instructions);
+        assert!(
+            jit.stats.code_invalidations > 0,
+            "FreeLibrary should invalidate cached DLL blocks"
+        );
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_tls_callbacks_and_cooperative_threads_match_interpreter() {
+        let tls_exe = Executable::read_candidate(Cursor::new(tls_callback_image()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tls_exe
+                .run_jit_console(Duration::from_secs(1))
+                .unwrap()
+                .outcome,
+            tls_exe.run_console(Duration::from_secs(1)).unwrap()
+        );
+
+        let mut code = vec![0x48, 0x83, 0xec, 0x38]; // sub rsp, 0x38
+        code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xd2]); // xor ecx, ecx; xor edx, edx
+        let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+        let worker_rva = 0x1080i32;
+        code.extend_from_slice(&[0x4c, 0x8d, 0x05]); // lea r8, [rip + worker]
+        code.extend_from_slice(&(worker_rva - next_rip).to_le_bytes());
+        code.extend_from_slice(&[0x41, 0xb9, 10, 0, 0, 0]); // mov r9d, 10
+        code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // flags = 0
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // tid = NULL
+        emit_call_iat(&mut code, 0); // CreateThread
+        code.extend_from_slice(&[0x48, 0x89, 0xc3]); // mov rbx, rax
+        emit_call_iat(&mut code, 1); // SwitchToThread
+        code.extend_from_slice(&[0x48, 0x89, 0xd9, 0xba, 0xff, 0xff, 0xff, 0xff]);
+        emit_call_iat(&mut code, 2); // WaitForSingleObject(rbx, INFINITE)
+        code.extend_from_slice(&[0x48, 0x89, 0xd9, 0x48, 0x8d, 0x54, 0x24, 0x20]);
+        emit_call_iat(&mut code, 3); // GetExitCodeThread(rbx, rsp+0x20)
+        code.extend_from_slice(&[0x8b, 0x44, 0x24, 0x20, 0x83, 0xc0, 12]);
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x38, 0xc3]);
+        assert!(code.len() <= 0x80);
+        code.resize(0x80, 0x90);
+        // worker(rcx=10): sum += 3 ten times -> returns 30.
+        code.extend_from_slice(&[
+            0x31, 0xc0, // xor eax, eax
+            0x49, 0x89, 0xca, // mov r10, rcx
+            0x83, 0xc0, 0x03, // add eax, 3
+            0x49, 0xff, 0xca, // dec r10
+            0x75, 0xf8, // jnz -8
+            0xc3, // ret
+        ]);
+        let bytes = kernel32_image(
+            BASE,
+            false,
+            &[
+                "CreateThread",
+                "SwitchToThread",
+                "WaitForSingleObject",
+                "GetExitCodeThread",
+            ],
+            &code,
+        );
+        let exe = Executable::read_candidate(Cursor::new(&bytes))
+            .unwrap()
+            .unwrap();
+        let interp = exe.run_console(Duration::from_secs(2)).unwrap();
+        let jit = exe.run_jit_console(Duration::from_secs(2)).unwrap();
+        assert_eq!(interp.stop, ConsoleStop::GuestExit(42));
+        assert_eq!(jit.outcome, interp);
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_seh_recovers_hardware_fault_from_compiled_block() {
+        let mut code = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp, 0x28
+        code.extend_from_slice(&[0xb9, 1, 0, 0, 0]); // mov ecx, 1 (first handler)
+        let next_rip = 0x1000i32 + (code.len() as i32) + 7;
+        code.extend_from_slice(&[0x48, 0x8d, 0x15]); // lea rdx, [rip + 0x1040]
+        code.extend_from_slice(&(0x1040i32 - next_rip).to_le_bytes());
+        emit_call_iat(&mut code, 0); // AddVectoredExceptionHandler
+        code.extend_from_slice(&[
+            0x31, 0xc0, // xor eax, eax
+            0x31, 0xc9, // xor ecx, ecx
+            0x8b, 0x01, // mov eax, [rcx]  (faults: 2 bytes; handler sets rip+=2, rax=42)
+            0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ]);
+        assert!(code.len() <= 0x40);
+        code.resize(0x40, 0x90);
+        // VEH handler(rcx = EXCEPTION_POINTERS*)
+        code.extend_from_slice(&[
+            0x48, 0x8b, 0x41, 0x08, // mov rax, [rcx+8]  (ContextRecord)
+            0x48, 0x83, 0x80, 0xf8, 0x00, 0x00, 0x00, 0x02, // add qword [rax+0xf8], 2 (Rip)
+            0x48, 0xc7, 0x80, 0x78, 0x00, 0x00, 0x00, 42, 0, 0,
+            0, // mov qword [rax+0x78], 42 (Rax)
+            0xb8, 0xff, 0xff, 0xff, 0xff, // mov eax, EXCEPTION_CONTINUE_EXECUTION (-1)
+            0xc3,
+        ]);
+        let bytes = kernel32_image(BASE, false, &["AddVectoredExceptionHandler"], &code);
+        let exe = Executable::read_candidate(Cursor::new(&bytes))
+            .unwrap()
+            .unwrap();
+        let interp = exe.run_console(Duration::from_secs(1)).unwrap();
+        let jit = exe.run_jit_console(Duration::from_secs(1)).unwrap();
+        assert_eq!(interp.stop, ConsoleStop::GuestExit(42));
+        assert_eq!(jit.outcome.stop, interp.stop);
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn jit_configurable_retire_limit_supports_small_cutoff_and_over_1m_loop() {
+        // mov ecx, 400_000; xor eax, eax; loop: add eax, 1; dec ecx; jnz loop; sub eax, 399_958; ret
+        let mut code = vec![0xb9];
+        code.extend_from_slice(&400_000u32.to_le_bytes());
+        code.extend_from_slice(&[0x31, 0xc0, 0x83, 0xc0, 0x01, 0xff, 0xc9, 0x75, 0xf9, 0x2d]);
+        code.extend_from_slice(&399_958u32.to_le_bytes());
+        code.push(0xc3);
+        let mut file = console_image();
+        put(&mut file, 0x200, &code);
+        let exe = Executable::read_candidate(Cursor::new(&file))
+            .unwrap()
+            .unwrap();
+
+        let small_interp = exe
+            .run_console_with_retire_limit(Duration::from_secs(1), 50, None)
+            .unwrap();
+        let small_jit = exe
+            .run_jit_console_with_retire_limit(Duration::from_secs(1), 50, None)
+            .unwrap();
+        assert_eq!(small_interp.stop, ConsoleStop::InstructionLimit);
+        assert_eq!(small_interp.instructions, 50);
+        assert_eq!(small_jit.outcome, small_interp);
+
+        let full_jit = exe
+            .run_jit_console_with_retire_limit(Duration::from_secs(5), 2_000_000, None)
+            .unwrap();
+        assert_eq!(full_jit.outcome.stop, ConsoleStop::GuestExit(42));
+        assert_eq!(full_jit.outcome.instructions, 1_200_004);
+        assert_eq!(full_jit.native_instructions, 1_200_003);
     }
 }

@@ -18,6 +18,16 @@ use std::time::Instant;
 
 const DEFAULT_TIER2_THRESHOLD: u32 = 16;
 
+/// Parameters controlling one bounded native execution slice on `Amd64BlockEngine`.
+#[derive(Clone, Debug)]
+pub struct Amd64SliceConfig {
+    pub budget: u64,
+    pub root_rsp: u64,
+    pub stack_committed_low: u64,
+    pub stack_end: u64,
+    pub thunk_range: Option<Range<u64>>,
+}
+
 /// Result of executing one bounded native slice on `Amd64BlockEngine`.
 #[derive(Debug)]
 pub enum Amd64SliceOutcome {
@@ -133,6 +143,40 @@ impl Amd64BlockEngine {
         self.stats.code_invalidations += 1;
     }
 
+    /// Synchronize dirty code pages and memory mapping generations with the
+    /// block cache and Software TLBs. Returns the number of invalidated blocks.
+    pub fn sync_memory_changes(&mut self, memory: &mut GuestAddressSpace) -> u64 {
+        let dirty = memory.take_dirty_code_pages();
+        let mut invalidated = 0u64;
+        if !dirty.is_empty() {
+            invalidated = self.cache.invalidate_pages(&dirty, &mut self.runtime);
+            self.decoded.retain(|id, _| self.cache.get(*id).is_some());
+            self.declined_tier2
+                .retain(|id| self.cache.get(*id).is_some());
+            self.stats.code_invalidations += invalidated;
+        }
+        self.runtime.sync_memory_generations(memory);
+        invalidated
+    }
+
+    /// Execute one bounded native slice using an explicit [`Amd64SliceConfig`].
+    pub fn run_slice_with_config(
+        &mut self,
+        state: &mut ScalarState,
+        memory: &mut GuestAddressSpace,
+        config: Amd64SliceConfig,
+    ) -> Result<Amd64SliceOutcome, String> {
+        self.run_slice(
+            state,
+            memory,
+            config.budget,
+            config.root_rsp,
+            config.stack_committed_low,
+            config.stack_end,
+            config.thunk_range,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn run_slice(
         &mut self,
@@ -149,15 +193,7 @@ impl Amd64BlockEngine {
         }
 
         // Sync SMC dirty pages and mapping generations before entering native code.
-        let dirty = memory.take_dirty_code_pages();
-        if !dirty.is_empty() {
-            let count = self.cache.invalidate_pages(&dirty, &mut self.runtime);
-            self.decoded.retain(|id, _| self.cache.get(*id).is_some());
-            self.declined_tier2
-                .retain(|id| self.cache.get(*id).is_some());
-            self.stats.code_invalidations += count;
-        }
-        self.runtime.sync_memory_generations(memory);
+        let _ = self.sync_memory_changes(memory);
         self.runtime.root_rsp = root_rsp;
         self.runtime.stack_committed_low = stack_committed_low;
         self.runtime.stack_end = stack_end;

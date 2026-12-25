@@ -299,6 +299,7 @@ pub struct Options {
     height: u32,
     frames: Option<u64>,
     seconds: Option<f64>,
+    instruction_limit: Option<u64>,
     report: Option<PathBuf>,
     screenshot: Option<PathBuf>,
     trace: Option<PathBuf>,
@@ -509,6 +510,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --width N --height N    initial guest canvas (default: 640 x 480)\n\
   --frames N              stop after N presented guest frames\n\
   --seconds N             stop after N seconds of host wall time\n\
+  --instruction-limit N   stop freestanding AMD64 console probes after N guest instructions (default: 1000000)\n\
   --data-dir PATH         guest write overlay (default: target/adv-data/<exe>)\n\
   --no-code-cache         troubleshoot startup: bypass native cache and image precompilation\n\
   --cdrom D=PATH          attach a read-only disc image to guest drive D (repeatable)\n\
@@ -584,6 +586,7 @@ impl Options {
             height: 480,
             frames: None,
             seconds: None,
+            instruction_limit: None,
             report: None,
             screenshot: None,
             trace: None,
@@ -660,6 +663,7 @@ impl Options {
                         | "--headless"
                         | "--backend"
                         | "--seconds"
+                        | "--instruction-limit"
                         | "--report"
                         | "--wine"
                         | "--wine-prefix"
@@ -780,6 +784,13 @@ impl Options {
                 }
                 "--seconds" => {
                     options.seconds = Some(value()?.parse().map_err(|_| "invalid time limit")?)
+                }
+                "--instruction-limit" => {
+                    let limit: u64 = value()?.parse().map_err(|_| "invalid instruction limit")?;
+                    if limit == 0 {
+                        return Err("instruction limit must be greater than zero".into());
+                    }
+                    options.instruction_limit = Some(limit);
                 }
                 "--report" => options.report = Some(value()?.into()),
                 "--screenshot" => options.screenshot = Some(value()?.into()),

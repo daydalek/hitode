@@ -14,7 +14,7 @@ mod register;
 #[cfg(native)]
 pub use cache::{Amd64BlockCache, Amd64BlockKey};
 #[cfg(native)]
-pub use engine::{Amd64BlockEngine, Amd64SliceOutcome};
+pub use engine::{Amd64BlockEngine, Amd64SliceConfig, Amd64SliceOutcome};
 #[cfg(native)]
 pub use register::{
     PendingModify, PendingRead, PendingWrite, ReadFollow, RegisterJit, StepOutcome,
