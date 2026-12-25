@@ -517,6 +517,85 @@ impl RenameEntry {
     }
 }
 
+pub(super) struct DirectoryEntry {
+    directory: OwnedFd,
+    leaf: OsString,
+}
+
+impl DirectoryEntry {
+    pub(super) fn is_empty(&self) -> Result<bool, u32> {
+        let fd = fs::openat(
+            &self.directory,
+            &self.leaf,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(io_status)?;
+        for item in Dir::read_from(&fd).map_err(io_status)? {
+            let item = item.map_err(io_status)?;
+            let bytes = item.file_name().to_bytes();
+            if bytes != b"." && bytes != b".." {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn remove(self) -> Result<(), u32> {
+        fs::unlinkat(&self.directory, &self.leaf, AtFlags::REMOVEDIR).map_err(io_status)
+    }
+}
+
+pub(super) fn directory_entry(
+    prefix: &Path,
+    guest: &str,
+    identity: (u64, u64),
+) -> Result<DirectoryEntry, u32> {
+    let Some(relative) = guest.strip_prefix('\\') else {
+        return Err(ACCESS_DENIED);
+    };
+    if relative.is_empty() {
+        return Err(ACCESS_DENIED);
+    }
+    let parts: Vec<&str> = relative.split('\\').collect();
+    if parts.iter().any(|part| !valid_component(part)) {
+        return Err(status::OBJECT_NAME_INVALID);
+    }
+    if parts[0].eq_ignore_ascii_case("windows") {
+        return Err(ACCESS_DENIED);
+    }
+    let drive_c = prefix.join("drive_c");
+    let mut directory = root_directory(&drive_c)?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Err(ACCESS_DENIED);
+    };
+    for component in parents {
+        let name = entry(&directory, component)?.ok_or(status::OBJECT_PATH_NOT_FOUND)?;
+        directory = fs::openat(
+            &directory,
+            &name,
+            dir_flags | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(io_status)?;
+    }
+    let Some(name) = entry(&directory, leaf)? else {
+        return Err(status::OBJECT_NAME_NOT_FOUND);
+    };
+    let stat = fs::statat(&directory, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_status)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(ACCESS_DENIED);
+    }
+    if stat_identity(&stat)? != identity {
+        return Err(status::OBJECT_NAME_NOT_FOUND);
+    }
+    Ok(DirectoryEntry {
+        directory,
+        leaf: name,
+    })
+}
+
 fn target_at(
     mut directory: OwnedFd,
     parts: &[&str],

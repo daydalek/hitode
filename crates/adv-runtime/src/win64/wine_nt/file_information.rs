@@ -21,6 +21,7 @@ use std::{
 };
 
 const ACCESS_DENIED: u32 = 0xc000_0022;
+const DIRECTORY_NOT_EMPTY: u32 = 0xc000_0101;
 const BUFFER_OVERFLOW: u32 = 0x8000_0005;
 
 const BASIC: u32 = 4;
@@ -469,17 +470,21 @@ fn set_disposition(
         if nt.file_scopes.get(&handle) != Some(&scoped_paths::Scope::Prefix) {
             return Err(ACCESS_DENIED);
         }
-        if !resource_write::save_data(info) {
-            return Err(status::NOT_IMPLEMENTED);
-        }
-        if !info.delete_access() {
-            return Err(ACCESS_DENIED);
-        }
         let name = info.name().ok_or(status::NOT_IMPLEMENTED)?.to_owned();
+        let save_data = resource_write::save_data(info);
+        let delete_access = info.delete_access();
         let file = nt.files.get(&handle).ok_or(status::INVALID_HANDLE)?;
         let metadata = file.metadata().map_err(|_| status::INVALID_HANDLE)?;
-        if !metadata.is_file() {
+        let is_file = metadata.is_file();
+        let is_dir = metadata.is_dir();
+        if !is_file && !is_dir {
             return Err(status::NOT_IMPLEMENTED);
+        }
+        if is_file && !save_data {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+        if !delete_access {
+            return Err(ACCESS_DENIED);
         }
         if delete {
             let identity = (metadata.dev(), metadata.ino());
@@ -492,7 +497,14 @@ fn set_disposition(
             if shared {
                 return Err(status::NOT_IMPLEMENTED);
             }
-            let _ = scoped_paths::rename_source(&nt.prefix, &name, identity)?;
+            if is_file {
+                let _ = scoped_paths::rename_source(&nt.prefix, &name, identity)?;
+            } else {
+                let entry = scoped_paths::directory_entry(&nt.prefix, &name, identity)?;
+                if !entry.is_empty()? {
+                    return Err(DIRECTORY_NOT_EMPTY);
+                }
+            }
             nt.file_information
                 .get_mut(&handle)
                 .ok_or(status::INVALID_HANDLE)?
@@ -2609,7 +2621,7 @@ mod tests {
         let asynchronous = f.create_open_existing(r"C:\resources\config.ini", 0);
         let unsupported = f.open(r"C:\resources\asset.arc", access, 0);
         fs::create_dir(f.dir.join("Store.sav")).unwrap();
-        let directory = f.open(r"C:\resources\store.sav", READ | delete, 0);
+        let _directory = f.open(r"C:\resources\store.sav", READ | delete, 0);
         let closed = f.open(r"C:\resources\config.ini", access, 0);
         assert_eq!(f.call("NtClose", &[closed]), status::SUCCESS);
 
@@ -2623,7 +2635,6 @@ mod tests {
             (no_buffering, status::NOT_IMPLEMENTED),
             (asynchronous, status::NOT_IMPLEMENTED),
             (unsupported, status::NOT_IMPLEMENTED),
-            (directory, status::NOT_IMPLEMENTED),
             (closed, status::INVALID_HANDLE),
             (0, status::INVALID_HANDLE),
         ] {
@@ -2976,6 +2987,74 @@ mod tests {
             f.create_with_options(r"C:\resources\Folder.tmp", READ | 0x0001_0000, 1, options);
         assert_eq!(status, status::NOT_IMPLEMENTED);
         assert!(f.dir.join("Folder.tmp").is_dir());
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn delete_on_close_removes_empty_directories_and_rejects_nonempty() {
+        let mut f = Fixture::new();
+        let delete = 0x0001_0000u64;
+        let access = READ | delete;
+        let dir = f.dir.join("SaveData");
+        fs::create_dir(&dir).unwrap();
+        let handle = f.open(r"C:\resources\SaveData", access, 0);
+        f.memory.write(IO, &[0xa1; 16]).unwrap();
+        assert_eq!(f.disposition(handle, false, 1), status::SUCCESS);
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        assert!(dir.is_dir());
+        assert_eq!(f.call("NtClose", &[handle]), status::SUCCESS);
+        assert!(!dir.exists());
+
+        let extended_dir = f.dir.join("ExtDir");
+        fs::create_dir(&extended_dir).unwrap();
+        let extended = f.open(r"C:\resources\ExtDir", access, 0);
+        assert_eq!(f.disposition(extended, true, 1), status::SUCCESS);
+        assert_eq!(f.call("NtClose", &[extended]), status::SUCCESS);
+        assert!(!extended_dir.exists());
+
+        let keep = f.dir.join("KeepDir");
+        fs::create_dir(&keep).unwrap();
+        let keep_handle = f.open(r"C:\resources\KeepDir", access, 0);
+        assert_eq!(f.disposition(keep_handle, false, 1), status::SUCCESS);
+        assert_eq!(f.disposition(keep_handle, false, 0), status::SUCCESS);
+        assert_eq!(f.call("NtClose", &[keep_handle]), status::SUCCESS);
+        assert!(keep.is_dir());
+
+        let full = f.dir.join("FullDir");
+        fs::create_dir(&full).unwrap();
+        fs::write(full.join("Child.sav"), b"child").unwrap();
+        let full_handle = f.open(r"C:\resources\FullDir", access, 0);
+        f.memory.write(IO, &[0xab; 16]).unwrap();
+        assert_eq!(f.disposition(full_handle, false, 1), DIRECTORY_NOT_EMPTY);
+        assert_eq!(f.get::<16>(IO), [0xab; 16]);
+        assert_eq!(f.call("NtClose", &[full_handle]), status::SUCCESS);
+        assert!(full.is_dir());
+        assert_eq!(fs::read(full.join("Child.sav")).unwrap(), b"child");
+
+        let read_only = f.open(r"C:\resources\KeepDir", READ, 0);
+        assert_eq!(f.disposition(read_only, false, 1), ACCESS_DENIED);
+        assert_eq!(f.call("NtClose", &[read_only]), status::SUCCESS);
+        let first = f.open(r"C:\resources\KeepDir", access, 0);
+        let second = f.open(r"C:\resources\KeepDir", access, 0);
+        assert_eq!(f.disposition(first, false, 1), status::NOT_IMPLEMENTED);
+        assert_eq!(f.call("NtClose", &[first]), status::SUCCESS);
+        assert_eq!(f.call("NtClose", &[second]), status::SUCCESS);
+        assert!(keep.is_dir());
+
+        fs::create_dir_all(f.dist.join("Pack")).unwrap();
+        let dist = f.open(r"C:\windows\system32\pack", access, 0);
+        assert_eq!(f.disposition(dist, false, 1), ACCESS_DENIED);
+        assert_eq!(f.call("NtClose", &[dist]), status::SUCCESS);
+        assert!(f.dist.join("Pack").is_dir());
+
+        let swap = f.dir.join("SwapDir");
+        fs::create_dir(&swap).unwrap();
+        let swap_handle = f.open(r"C:\resources\SwapDir", access, 0);
+        assert_eq!(f.disposition(swap_handle, false, 1), status::SUCCESS);
+        fs::remove_dir(&swap).unwrap();
+        fs::create_dir(&swap).unwrap();
+        assert_eq!(f.call("NtClose", &[swap_handle]), status::SUCCESS);
+        assert!(swap.is_dir());
     }
 
     // spec: EXEC-AMD64-70

@@ -31,7 +31,8 @@ pub(super) fn complete_delete_on_close(nt: &Nt, handle: u64) {
     let Ok(metadata) = file.metadata() else {
         return;
     };
-    if !metadata.is_file() {
+    let is_dir = metadata.is_dir();
+    if !metadata.is_file() && !is_dir {
         return;
     }
     let identity = (metadata.dev(), metadata.ino());
@@ -44,7 +45,11 @@ pub(super) fn complete_delete_on_close(nt: &Nt, handle: u64) {
     if shared {
         return;
     }
-    if let Ok(entry) = scoped_paths::rename_source(&nt.prefix, name, identity) {
+    if is_dir {
+        if let Ok(entry) = scoped_paths::directory_entry(&nt.prefix, name, identity) {
+            let _ = entry.remove();
+        }
+    } else if let Ok(entry) = scoped_paths::rename_source(&nt.prefix, name, identity) {
         let _ = entry.unlink();
     }
 }
