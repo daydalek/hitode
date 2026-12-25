@@ -93,7 +93,6 @@ pub(super) enum ThreadStatus {
         address: u64,
         deadline: Option<Instant>,
     },
-    #[allow(dead_code)]
     WaitingMessage {
         msg_ptr: u64,
         hwnd: u64,
@@ -222,6 +221,11 @@ pub(in crate::win64) enum ThreadOp {
         access: u32,
         attributes: u32,
         options: u32,
+    },
+    RaiseException {
+        exc_rec_ptr: u64,
+        ctx_ptr: u64,
+        first_chance: bool,
     },
 }
 

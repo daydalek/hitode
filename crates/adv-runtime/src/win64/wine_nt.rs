@@ -81,6 +81,7 @@ pub struct Nt {
     keys: HashSet<u64>,
     pub mapped_images: Vec<u64>,
     mapped_names: HashMap<u64, String>,
+    pending_pdata: Vec<(u64, u64, u64, Vec<adv_pe::Pe64RuntimeFunction>)>,
     section_views: mapped_files::Views,
     private_data: data_reservations::DataReservations,
     vm_allocs: std::collections::BTreeMap<u64, u64>,
@@ -124,6 +125,7 @@ impl Nt {
             keys: HashSet::new(),
             mapped_images: Vec::new(),
             mapped_names: HashMap::new(),
+            pending_pdata: Vec::new(),
             section_views: mapped_files::Views::default(),
             private_data: data_reservations::DataReservations::default(),
             vm_allocs: std::collections::BTreeMap::new(),
@@ -136,6 +138,12 @@ impl Nt {
             nls_dir,
             missing: Vec::new(),
         }
+    }
+
+    pub(super) fn take_pending_pdata(
+        &mut self,
+    ) -> Vec<(u64, u64, u64, Vec<adv_pe::Pe64RuntimeFunction>)> {
+        std::mem::take(&mut self.pending_pdata)
     }
 
     pub(super) fn set_game_root(&mut self, root: PathBuf) {
@@ -535,6 +543,11 @@ impl Nt {
                 })
             }
             "NtRaiseHardError" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtRaiseException" => SyscallEffect::ThreadOp(super::wine::ThreadOp::RaiseException {
+                exc_rec_ptr: args[0],
+                ctx_ptr: args[1],
+                first_chance: args[2] as u8 != 0,
+            }),
             "NtQueryInformationToken"
             | "NtOpenProcessToken"
             | "NtOpenThreadToken"
@@ -1520,6 +1533,13 @@ impl Nt {
             }
             if fresh {
                 self.section_views.record(base, size, true, backing);
+                if pe.headers().dirs[3].rva != 0
+                    && let Ok(functions) = pe.runtime_functions()
+                    && !functions.is_empty()
+                {
+                    let pdata_va = base + u64::from(pe.headers().dirs[3].rva);
+                    self.pending_pdata.push((base, size, pdata_va, functions));
+                }
             }
             return Ok(STATUS_SUCCESS);
         }

@@ -465,6 +465,11 @@ The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. De
 **Rule**: Wine64 MUST allow up to 4 GiB of sparse committed guest pages and a 52 GiB private reservation arena. General allocations MUST support `NtAllocateVirtualMemoryEx`, `MEM_RESERVE | MEM_COMMIT`, and real page release on `NtFreeVirtualMemory`. Wine64 MUST map the v6 `.apiset` section into `PEB + 0x68`, run from `C:\`, and resolve sibling plugin DLLs from the game root.
 **Verification**: Test — `adv-runtime --lib -- win64::wine::tests::memory_apiset_and_paths`
 
+### EXEC-AMD64-76 Wine64 SEH unwinding, WndProc dispatch, and cooperative GetMessage
+
+**Rule**: Wine64 MUST unwind `.pdata` tables on hardware faults and `NtRaiseException`, invoking registered language handlers and honoring `ExceptionContinueExecution`. Window classes MUST retain `lpfnWndProc` so `DispatchMessage` and `SendMessage` invoke guest window procedures. `GetMessage` MUST park cooperatively in multi-thread sessions until a matching message or `WM_QUIT` arrives.
+**Verification**: Test — `adv-runtime --lib -- win64::wine::tests::seh_and_wndproc`
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
