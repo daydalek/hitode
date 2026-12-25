@@ -455,6 +455,11 @@ The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. De
 **Rule**: Wine64 MUST create, suspend, resume, query, and exit guest threads independently. Threads MUST schedule cooperatively with true sleep, keyed events, and alert-by-id waits. Waiting on a thread handle MUST wake upon exit.
 **Verification**: Test — `adv-runtime --lib -- win64::wine::threads::tests`
 
+### EXEC-AMD64-74 Wine64 events, handle duplication, and Win32k calls
+
+**Rule**: Wine64 events MUST support manual-reset, auto-reset, pulse, query, and cooperative multi-object waits. `NtDuplicateObject` MUST duplicate thread, event, server sync, file, and section handles, and bootstrap images MUST record file provenance. Win32k MUST serve pattern brushes, display monitor callbacks, system parameters, window positioning, and `NtUserCallTwoParam`.
+**Verification**: Test — `adv-runtime --lib -- win64::wine::tests::events_dup_and_win32k`
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

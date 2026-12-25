@@ -34,6 +34,7 @@ const ALL: u32 = 18;
 const END_OF_FILE: u32 = 20;
 const DISPOSITION_EXTENDED: u32 = 64;
 
+#[derive(Clone)]
 pub(super) struct OpenInformation {
     name: Option<String>,
     desired_access: u32,

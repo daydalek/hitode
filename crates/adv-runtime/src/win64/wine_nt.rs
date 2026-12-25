@@ -93,6 +93,7 @@ pub struct Nt {
     pub missing: Vec<String>,
 }
 
+#[derive(Clone)]
 struct Section {
     bytes: Vec<u8>,
     image: bool,
@@ -143,18 +144,157 @@ impl Nt {
         self.sync_objects.raw(handle).is_some()
     }
 
+    pub(super) fn is_local_event(&self, handle: u64) -> bool {
+        self.sync_objects.is_local_event(handle)
+    }
+
+    pub(super) fn local_event_signaled(&self, handle: u64) -> Option<bool> {
+        self.sync_objects.local_event_signaled(handle)
+    }
+
+    pub(super) fn consume_local_event(&mut self, handle: u64) {
+        self.sync_objects.consume_local_event(handle);
+    }
+
+    pub(super) fn set_local_event_state(&mut self, handle: u64, signaled: bool) -> Option<bool> {
+        self.sync_objects.set_local_event_state(handle, signaled)
+    }
+
+    pub(super) fn poll_sync_handles_immediate(
+        &self,
+        handles: &[u64],
+        wait_all: bool,
+        client: &mut Client,
+    ) -> Result<u32, String> {
+        self.poll_sync_immediate(handles, wait_all, client)
+    }
+
     pub(super) fn poll_sync_handle(
         &self,
         memory: &GuestAddressSpace,
         handle: u64,
         client: Option<&mut Client>,
     ) -> Result<Option<u32>, String> {
-        self.sync_wait(
-            "NtWaitForSingleObject",
-            memory,
-            &[handle, 0, 0, 0, 0, 0, 0, 0],
-            client,
-        )
+        let Some(client) = client else {
+            return Ok(Some(STATUS_NOT_IMPLEMENTED));
+        };
+        let _ = memory;
+        if !self.has_sync_object(handle) {
+            return Ok(None);
+        }
+        Ok(Some(self.poll_sync_immediate(&[handle], false, client)?))
+    }
+
+    pub(super) fn record_bootstrap_image(&mut self, base: u64, size: u64, file: &File) {
+        let backing = mapped_files::Backing::from_file(file);
+        self.section_views.record(base, size, true, backing);
+    }
+
+    pub(super) fn duplicate_nt_handle(
+        &mut self,
+        handle: u64,
+        access: u32,
+        attributes: u32,
+        options: u32,
+        client: Option<&mut Client>,
+    ) -> Result<Result<u64, u32>, String> {
+        let close_source = options & 1 != 0;
+        if let Some(client) = client
+            && let Some((code, new_handle)) =
+                self.duplicate_server_sync(handle, access, attributes, options, client)?
+        {
+            return Ok(if code & 0x8000_0000 == 0 {
+                Ok(new_handle)
+            } else {
+                Err(code)
+            });
+        }
+        if self.sync_objects.is_local_event(handle) {
+            let Some(alias) = self.sync_objects.alias_local_event(handle) else {
+                return Ok(Err(adv_nt::status::NO_MEMORY));
+            };
+            if close_source {
+                self.sync_objects.remove(handle);
+            }
+            return Ok(Ok(alias));
+        }
+        if let Some(file) = self.files.get(&handle) {
+            let Ok(cloned) = file.try_clone() else {
+                return Ok(Err(STATUS_INVALID_HANDLE));
+            };
+            let scope = self.file_scopes.get(&handle).copied();
+            let name = self.file_names.get(&handle).cloned();
+            let info = self.file_information.get(&handle).cloned();
+            let new_handle = self.alloc_handle();
+            self.directory_scans.register(new_handle, access, &cloned);
+            self.files.insert(new_handle, cloned);
+            if let Some(scope) = scope {
+                self.file_scopes.insert(new_handle, scope);
+            }
+            if let Some(name) = name {
+                self.file_names.insert(new_handle, name);
+            }
+            if let Some(info) = info {
+                self.file_information.insert(new_handle, info);
+            }
+            if close_source {
+                self.files.remove(&handle);
+                self.file_scopes.remove(&handle);
+                self.file_names.remove(&handle);
+                self.file_information.remove(&handle);
+                self.directory_scans.forget(handle);
+            }
+            return Ok(Ok(new_handle));
+        }
+        if let Some(section) = self.sections.get(&handle).cloned() {
+            let new_handle = self.alloc_handle();
+            self.sections.insert(new_handle, section);
+            if close_source {
+                self.sections.remove(&handle);
+            }
+            return Ok(Ok(new_handle));
+        }
+        Ok(Err(STATUS_INVALID_HANDLE))
+    }
+
+    pub(super) fn close_nt_handle(
+        &mut self,
+        handle: u64,
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        if self.sync_objects.is_local_event(handle) {
+            self.sync_objects.remove(handle);
+            return Ok(STATUS_SUCCESS);
+        }
+        if let Some(raw) = self.sync_objects.raw(handle) {
+            let Some(client) = client else {
+                return Ok(STATUS_NOT_IMPLEMENTED);
+            };
+            let status = client.close_handle(raw).map_err(|e| e.to_string())?;
+            if status & 0x8000_0000 == 0 {
+                self.sync_objects.remove(handle);
+            }
+            return Ok(status);
+        }
+        if self
+            .file_information
+            .get(&handle)
+            .is_some_and(file_information::OpenInformation::delete_on_close)
+        {
+            resource_delete::complete_delete_on_close(self, handle);
+        }
+        self.files.remove(&handle);
+        self.file_scopes.remove(&handle);
+        self.file_names.remove(&handle);
+        self.file_information.remove(&handle);
+        self.directory_scans.forget(handle);
+        self.sections.remove(&handle);
+        if self.keys.remove(&handle)
+            && let Some(client) = client
+        {
+            let _ = client.close_handle(handle as u32);
+        }
+        Ok(STATUS_SUCCESS)
     }
 
     pub fn syscall(
@@ -206,37 +346,7 @@ impl Nt {
                     exit_code: args[1] as u32,
                 })
             }
-            "NtClose" => {
-                if let Some(raw) = self.sync_objects.raw(args[0]) {
-                    let Some(client) = client else {
-                        return Ok(SyscallEffect::Status(STATUS_NOT_IMPLEMENTED));
-                    };
-                    let status = client.close_handle(raw).map_err(|e| e.to_string())?;
-                    if status & 0x8000_0000 == 0 {
-                        self.sync_objects.remove(args[0]);
-                    }
-                    return Ok(SyscallEffect::Status(status));
-                }
-                if self
-                    .file_information
-                    .get(&args[0])
-                    .is_some_and(file_information::OpenInformation::delete_on_close)
-                {
-                    resource_delete::complete_delete_on_close(self, args[0]);
-                }
-                self.files.remove(&args[0]);
-                self.file_scopes.remove(&args[0]);
-                self.file_names.remove(&args[0]);
-                self.file_information.remove(&args[0]);
-                self.directory_scans.forget(args[0]);
-                self.sections.remove(&args[0]);
-                if self.keys.remove(&args[0])
-                    && let Some(client) = client
-                {
-                    let _ = client.close_handle(args[0] as u32);
-                }
-                SyscallEffect::Status(STATUS_SUCCESS)
-            }
+            "NtClose" => SyscallEffect::Status(self.close_nt_handle(args[0], client)?),
             "NtCreateFile" => {
                 // CreateOptions is the ninth parameter, past the common
                 // eight-slot decoder. Record it for the buffered-seek gate,
@@ -331,7 +441,7 @@ impl Nt {
                 }
             }
             "NtYieldExecution" => SyscallEffect::Yield,
-            "NtCreateEvent" | "NtOpenEvent" | "NtCreateKeyedEvent" | "NtCreateDirectoryObject" => {
+            "NtCreateKeyedEvent" | "NtCreateDirectoryObject" => {
                 SyscallEffect::Status(self.dummy_handle(memory, args[0])?)
             }
             "NtOpenSection" | "NtQueryDirectoryObject" => {
@@ -340,8 +450,15 @@ impl Nt {
                 }
                 SyscallEffect::Status(STATUS_OBJECT_NAME_NOT_FOUND)
             }
-            "NtSetEvent" | "NtResetEvent" | "NtClearEvent" | "NtPulseEvent" => {
-                SyscallEffect::Status(STATUS_SUCCESS)
+            "NtCreateEvent"
+            | "NtOpenEvent"
+            | "NtSetEvent"
+            | "NtSetEventBoostPriority"
+            | "NtResetEvent"
+            | "NtClearEvent"
+            | "NtPulseEvent"
+            | "NtQueryEvent" => {
+                SyscallEffect::Status(self.event_call(name, memory, &args, client)?)
             }
             "NtWaitForSingleObject" | "NtWaitForMultipleObjects" => SyscallEffect::Status(
                 self.sync_wait(name, memory, &args, client)?
@@ -398,7 +515,17 @@ impl Nt {
                 SyscallEffect::Status(self.are_mapped_files_same(memory, args[0], args[1]))
             }
             "NtQuerySection" => SyscallEffect::Status(self.query_section(memory, &args)?),
-            "NtDuplicateObject" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtDuplicateObject" => {
+                SyscallEffect::ThreadOp(super::wine::ThreadOp::DuplicateHandle {
+                    src_process: args[0],
+                    src_handle: args[1],
+                    dst_process: args[2],
+                    dst_handle_ptr: args[3],
+                    access: args[4] as u32,
+                    attributes: args[5] as u32,
+                    options: args[6] as u32,
+                })
+            }
             "NtRaiseHardError" => SyscallEffect::Status(STATUS_SUCCESS),
             "NtQueryInformationToken"
             | "NtOpenProcessToken"

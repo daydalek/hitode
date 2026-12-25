@@ -61,6 +61,7 @@ pub enum FrontCall {
     GdiGetStockObject,
     GdiSelectObject,
     GdiDeleteObject,
+    GdiCreatePatternBrush,
     UserRegisterClass,
     UserCreateWindow,
     UserShowWindow,
@@ -207,6 +208,7 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::GdiGetStockObject,
     FrontCall::GdiSelectObject,
     FrontCall::GdiDeleteObject,
+    FrontCall::GdiCreatePatternBrush,
     FrontCall::UserRegisterClass,
     FrontCall::UserCreateWindow,
     FrontCall::UserShowWindow,
@@ -356,6 +358,7 @@ pub struct Fronts {
     d3d_chains: HashMap<u64, d3d9_swapchain::Chain>,
     desktop: u64,
     dibs: HashMap<u64, u32>,
+    pattern_brushes: HashMap<u64, u32>,
     cursors: HashSet<u64>,
     cursor_cache: HashMap<u64, u64>,
     keys: [u8; 256],
@@ -437,6 +440,10 @@ struct Window {
     visible: bool,
     paint_pending: bool,
     paint_dc: Option<u64>,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
 }
 
 /// One software color buffer per device, retained from Clear through Present.
@@ -498,6 +505,7 @@ impl Fronts {
             d3d_chains: HashMap::new(),
             desktop: 0,
             dibs: HashMap::new(),
+            pattern_brushes: HashMap::new(),
             cursors: HashSet::new(),
             cursor_cache: HashMap::new(),
             keys: [0; 256],
@@ -714,7 +722,7 @@ impl Fronts {
                 Ok(stock_brush(index).unwrap_or(if (6..=19).contains(&index) { 0x200 } else { 0 }))
             }
             FrontCall::GdiSelectObject => {
-                if stock_color(args[1]).is_some() {
+                if stock_color(args[1]).is_some() || self.pattern_brushes.contains_key(&args[1]) {
                     Ok(self
                         .dcs
                         .get_mut(&args[0])
@@ -724,6 +732,7 @@ impl Fronts {
                 }
             }
             FrontCall::GdiDeleteObject => Ok(self.delete_gdi_object(args[0])),
+            FrontCall::GdiCreatePatternBrush => self.create_pattern_brush(memory, args[0]),
             FrontCall::UserRegisterClass => Ok(0xc1a5),
             FrontCall::UserCreateWindow => self.create_window(memory, args),
             FrontCall::UserShowWindow => {
@@ -1035,6 +1044,14 @@ impl Fronts {
         if stock_color(handle).is_some() {
             return 1;
         } // stock lifetime is session-wide
+        if let Some(surface) = self.pattern_brushes.remove(&handle) {
+            for dc in self.dcs.values_mut() {
+                if dc.selected_brush == handle {
+                    dc.selected_brush = STOCK_BRUSH_BASE;
+                }
+            }
+            return u64::from(self.store.delete(surface));
+        }
         // Both window DCs and Direct3D surface DCs borrow pixels; only their
         // owning API may retire the handle. Memory DCs own a default bitmap.
         if self
@@ -1062,6 +1079,82 @@ impl Fronts {
         self.dibs
             .remove(&handle)
             .map_or(0, |id| u64::from(self.store.delete(id)))
+    }
+
+    pub fn create_pattern_brush(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        hbitmap: u64,
+    ) -> Result<u64, String> {
+        let (width, height, src_surface) = if let Some(&surface) = self.dibs.get(&hbitmap) {
+            let entry = &self.store[surface];
+            (entry.width.max(1), entry.height.max(1), Some(surface))
+        } else {
+            (1, 1, None)
+        };
+        let cloned = self.store.create(
+            width,
+            height,
+            false,
+            PixelFormat::Bgra32,
+            &mut guest_memory(memory),
+        )?;
+        if let Some(src) = src_surface {
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            };
+            self.store
+                .copy(src, rect, cloned, rect, &mut guest_memory(memory))?;
+        }
+        let handle = self.handle();
+        self.pattern_brushes.insert(handle, cloned);
+        Ok(handle)
+    }
+
+    fn tile_pattern(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        dst: u32,
+        pat: u32,
+        rect: Rect,
+    ) -> Result<(), String> {
+        if rect.empty() {
+            return Ok(());
+        }
+        let Some(p) = self.store.get(pat) else {
+            return Ok(());
+        };
+        let (pw, ph) = (p.width.max(1), p.height.max(1));
+        let mut y = rect.y;
+        let end_y = rect.y + rect.h;
+        let end_x = rect.x + rect.w;
+        while y < end_y {
+            let sy = y % ph;
+            let th = (ph - sy).min(end_y - y);
+            let mut x = rect.x;
+            while x < end_x {
+                let sx = x % pw;
+                let tw = (pw - sx).min(end_x - x);
+                self.store.copy(
+                    pat,
+                    Rect {
+                        x: sx,
+                        y: sy,
+                        w: tw,
+                        h: th,
+                    },
+                    dst,
+                    Rect { x, y, w: tw, h: th },
+                    &mut guest_memory(memory),
+                )?;
+                x += tw;
+            }
+            y += th;
+        }
+        Ok(())
     }
 
     fn create_dib(
@@ -1138,6 +1231,7 @@ impl Fronts {
             return Ok(0);
         };
         let surface = dc.surface;
+        let selected_brush = dc.selected_brush;
         let Some(bounds) = self.store.get(surface).map(|s| s.rect()) else {
             return Ok(0);
         };
@@ -1152,7 +1246,11 @@ impl Fronts {
         };
         let color = match args[5] as u32 {
             PATCOPY => {
-                let Some(color) = stock_color(dc.selected_brush) else {
+                if let Some(&pat) = self.pattern_brushes.get(&selected_brush) {
+                    self.tile_pattern(memory, surface, pat, rect)?;
+                    return Ok(1);
+                }
+                let Some(color) = stock_color(selected_brush) else {
                     return Ok(0);
                 };
                 color
@@ -1181,14 +1279,18 @@ impl Fronts {
         if args[1] == 0 {
             return Ok(0);
         }
-        let Some(color) = stock_color(args[2]) else {
-            return Ok(0);
-        };
         let surface = dc.surface;
         let Some(bounds) = self.store.get(surface).map(|s| s.rect()) else {
             return Ok(0);
         };
         let Some(rect) = clip_gdi_rect(bounds, rect_words(memory, args[1])?.map(i64::from)) else {
+            return Ok(0);
+        };
+        if let Some(&pat) = self.pattern_brushes.get(&args[2]) {
+            self.tile_pattern(memory, surface, pat, rect)?;
+            return Ok(1);
+        }
+        let Some(color) = stock_color(args[2]) else {
             return Ok(0);
         };
         if let Some(color) = color
@@ -1290,6 +1392,93 @@ impl Fronts {
         1
     }
 
+    pub fn set_window_pos(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> Result<u64, String> {
+        const SWP_NOSIZE: u32 = 0x1;
+        const SWP_NOMOVE: u32 = 0x2;
+        const SWP_SHOWWINDOW: u32 = 0x40;
+        const SWP_HIDEWINDOW: u32 = 0x80;
+
+        let Some(window) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        let old_surface = window.surface;
+        let old_w = window.width;
+        let old_h = window.height;
+        let mut new_x = window.x;
+        let mut new_y = window.y;
+        let mut new_w = old_w;
+        let mut new_h = old_h;
+        let mut visible = window.visible;
+        let mut paint_pending = window.paint_pending;
+        if flags & SWP_NOMOVE == 0 {
+            new_x = x;
+            new_y = y;
+        }
+        if flags & SWP_NOSIZE == 0 {
+            new_w = cx.max(1) as u32;
+            new_h = cy.max(1) as u32;
+        }
+        if flags & SWP_SHOWWINDOW != 0 && !visible {
+            visible = true;
+            paint_pending = true;
+        }
+        if flags & SWP_HIDEWINDOW != 0 {
+            visible = false;
+        }
+        let mut new_surface = old_surface;
+        if new_w != old_w || new_h != old_h {
+            new_surface = self.store.create(
+                new_w,
+                new_h,
+                false,
+                PixelFormat::Bgra32,
+                &mut guest_memory(memory),
+            )?;
+            let copy_w = old_w.min(new_w);
+            let copy_h = old_h.min(new_h);
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                w: copy_w,
+                h: copy_h,
+            };
+            if !rect.empty() {
+                self.store.copy(
+                    old_surface,
+                    rect,
+                    new_surface,
+                    rect,
+                    &mut guest_memory(memory),
+                )?;
+            }
+            for dc in self.dcs.values_mut() {
+                if dc.window == Some(hwnd) && dc.surface == old_surface {
+                    dc.surface = new_surface;
+                }
+            }
+            self.store.delete(old_surface);
+            paint_pending = true;
+        }
+        let window = self.windows.get_mut(&hwnd).unwrap();
+        window.surface = new_surface;
+        window.x = new_x;
+        window.y = new_y;
+        window.width = new_w;
+        window.height = new_h;
+        window.visible = visible;
+        window.paint_pending = paint_pending;
+        Ok(1)
+    }
+
     fn create_window(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -1299,6 +1488,12 @@ impl Fronts {
             i32::MIN => default, // CW_USEDEFAULT
             n => n.max(1) as u32,
         };
+        let coord = |raw: u64| match raw as i32 {
+            i32::MIN => 0,
+            n => n,
+        };
+        let x = coord(args[4]);
+        let y = coord(args[5]);
         let width = dimension(args[6], self.store.width);
         let height = dimension(args[7], self.store.height);
         let surface = self.store.create(
@@ -1316,6 +1511,10 @@ impl Fronts {
                 visible: false,
                 paint_pending: true,
                 paint_dc: None,
+                x,
+                y,
+                width,
+                height,
             },
         );
         Ok(handle)

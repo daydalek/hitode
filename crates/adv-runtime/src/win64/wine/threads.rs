@@ -329,6 +329,18 @@ impl ThreadTable {
         Some(alias)
     }
 
+    pub(super) fn duplicate_thread_handle(&mut self, handle: u64) -> Option<u64> {
+        let tid = if is_current_thread(handle) {
+            self.current().tid
+        } else {
+            *self.handle_to_tid.get(&handle)?
+        };
+        let alias = self.next_handle;
+        self.next_handle = self.next_handle.checked_add(4)?;
+        self.handle_to_tid.insert(alias, tid);
+        Some(alias)
+    }
+
     pub(super) fn close_handle(&mut self, handle: u64) -> bool {
         self.handle_to_tid.remove(&handle).is_some()
     }
