@@ -7,6 +7,7 @@
 mod atom;
 mod data_reservations;
 mod mapped_files;
+mod scoped_directory;
 mod scoped_paths;
 mod sync_objects;
 
@@ -63,6 +64,7 @@ pub struct Nt {
     files: HashMap<u64, File>,
     file_scopes: HashMap<u64, scoped_paths::Scope>,
     file_names: HashMap<u64, String>,
+    directory_scans: scoped_directory::Scans,
     sections: HashMap<u64, Section>,
     keys: HashSet<u64>,
     pub mapped_images: Vec<u64>,
@@ -101,6 +103,7 @@ impl Nt {
             files: HashMap::new(),
             file_scopes: HashMap::new(),
             file_names: HashMap::new(),
+            directory_scans: scoped_directory::Scans::default(),
             sections: HashMap::new(),
             keys: HashSet::new(),
             mapped_images: Vec::new(),
@@ -128,6 +131,11 @@ impl Nt {
             self.missing.push(format!("syscall {number}"));
             return Ok(SyscallEffect::Status(STATUS_NOT_IMPLEMENTED));
         };
+        if name == "NtQueryDirectoryFile" {
+            return Ok(SyscallEffect::Status(scoped_directory::query(
+                self, memory, state,
+            )));
+        }
         let args = match syscall_args(memory, state) {
             Ok(args) => args,
             Err(_) => return Ok(SyscallEffect::Status(STATUS_ACCESS_VIOLATION)),
@@ -156,6 +164,7 @@ impl Nt {
                 self.files.remove(&args[0]);
                 self.file_scopes.remove(&args[0]);
                 self.file_names.remove(&args[0]);
+                self.directory_scans.forget(args[0]);
                 self.sections.remove(&args[0]);
                 if self.keys.remove(&args[0])
                     && let Some(client) = client
@@ -743,6 +752,8 @@ impl Nt {
         match file {
             Ok(opened) => {
                 let handle = self.alloc_handle();
+                self.directory_scans
+                    .register(handle, args[1] as u32, &opened.file);
                 self.files.insert(handle, opened.file);
                 self.file_scopes.insert(handle, opened.scope);
                 self.file_names.insert(handle, path);

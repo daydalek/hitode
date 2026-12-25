@@ -405,6 +405,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-70 Win64 scoped file name lookup
 
 **Rule**: Wine64 MUST retain case-sensitive host spelling while matching Windows file names within the existing prefix and read-only distribution. Guest path components MUST NOT follow symbolic links or traverse outside the selected roots, including on relative opens through an existing directory handle. Unmapped drives and ambiguous case matches MUST fail rather than address unrelated host files.
+Synchronous directory queries MUST return bounded, filtered records from the same scoped descriptor. They MUST require listing access and preserve the cursor on failed output validation. Restart MUST rewind the listing while retaining the first mask. Only ordinary children are listed; dot entries, links and 8.3 aliases are excluded. Async callbacks and extended enumeration flags are unsupported.
 **Verification**: Test
 
 ### EXEC-AMD64-69 Win64 server synchronization objects
