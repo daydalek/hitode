@@ -115,6 +115,11 @@ pub enum FrontCall {
     ChainGetDevice,
     ChainGetPresentParameters,
     DevGetBackBuffer,
+    DevCreateUnsupportedTarget,
+    DevSetRenderTarget,
+    DevGetRenderTarget,
+    DevSetDepthStencil,
+    DevGetDepthStencil,
     DevCreateOffscreen,
     DevStretchRect,
     DevColorFill,
@@ -246,6 +251,11 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::ChainGetDevice,
     FrontCall::ChainGetPresentParameters,
     FrontCall::DevGetBackBuffer,
+    FrontCall::DevCreateUnsupportedTarget,
+    FrontCall::DevSetRenderTarget,
+    FrontCall::DevGetRenderTarget,
+    FrontCall::DevSetDepthStencil,
+    FrontCall::DevGetDepthStencil,
     FrontCall::DevCreateOffscreen,
     FrontCall::DevStretchRect,
     FrontCall::DevColorFill,
@@ -844,6 +854,11 @@ impl Fronts {
             | FrontCall::ChainGetDevice
             | FrontCall::ChainGetPresentParameters => self.swap_chain_call(call, memory, args),
             FrontCall::DevGetBackBuffer
+            | FrontCall::DevCreateUnsupportedTarget
+            | FrontCall::DevSetRenderTarget
+            | FrontCall::DevGetRenderTarget
+            | FrontCall::DevSetDepthStencil
+            | FrontCall::DevGetDepthStencil
             | FrontCall::DevCreateOffscreen
             | FrontCall::DevStretchRect
             | FrontCall::DevColorFill
@@ -1629,6 +1644,7 @@ impl Fronts {
         let fields = [
             (offset_of!(D3DCAPS9, DeviceType), 1u32), // D3DDEVTYPE_HAL
             (offset_of!(D3DCAPS9, NumberOfAdaptersInGroup), 1),
+            (offset_of!(D3DCAPS9, NumSimultaneousRTs), 1), // implicit color target only
             // The virtual surface presents without refresh pacing.
             (offset_of!(D3DCAPS9, PresentationIntervals), 0x8000_0000),
             // MINFPOINT | MAGFPOINT: nearest-neighbor StretchRect.
@@ -2216,8 +2232,8 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::DevCreateUnsupportedTarget,
+    FrontCall::DevCreateUnsupportedTarget,
     FrontCall::DevUpdateSurface,
     FrontCall::ReturnZero,
     FrontCall::DevReadback,
@@ -2225,10 +2241,10 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::DevStretchRect,
     FrontCall::DevColorFill,
     FrontCall::DevCreateOffscreen,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::DevSetRenderTarget,
+    FrontCall::DevGetRenderTarget,
+    FrontCall::DevSetDepthStencil,
+    FrontCall::DevGetDepthStencil,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::DevClear,       // 43
@@ -3312,7 +3328,13 @@ mod tests {
         let caps0 = page + 0x100;
         let caps1 = page + 0x300;
         let mut expected = [0u8; 304];
-        for (offset, value) in [(0, 1u32), (20, 0x8000_0000), (232, 1), (244, 0x0100_0100)] {
+        for (offset, value) in [
+            (0, 1u32),
+            (20, 0x8000_0000),
+            (232, 1),
+            (240, 1),
+            (244, 0x0100_0100),
+        ] {
             expected[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         for (slot, arguments, out) in [

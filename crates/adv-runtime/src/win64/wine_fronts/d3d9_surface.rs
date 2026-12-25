@@ -45,6 +45,11 @@ impl Fronts {
     ) -> Result<u64, String> {
         use FrontCall::*;
         match call {
+            DevCreateUnsupportedTarget
+            | DevSetRenderTarget
+            | DevGetRenderTarget
+            | DevSetDepthStencil
+            | DevGetDepthStencil => self.target_call(call, m, a),
             DevGetBackBuffer | DevCreateOffscreen => self.surface_object(call, m, a),
             DevUpdateSurface | DevReadback => self.copy_d3d_surface(call, m, a),
             DevStretchRect | DevColorFill => self.draw_d3d_surface(call, m, a),
@@ -167,6 +172,52 @@ impl Fronts {
                     _ => Ok(0x8000_4001),
                 }
             }
+        }
+    }
+
+    // The device owns a single implicit, non-lockable color buffer. Queried
+    // interfaces borrow the existing surface_object lifetime, not a new store.
+    fn target_call(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        use FrontCall::*;
+        let out = match call {
+            DevCreateUnsupportedTarget => Some(a[7]),
+            DevGetRenderTarget => Some(a[2]),
+            DevGetDepthStencil => Some(a[1]),
+            _ => None,
+        };
+        if let Some(out) = out
+            && (out == 0 || m.write(out, &0u64.to_le_bytes()).is_err())
+        {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        match call {
+            // Neither a separate render target nor a depth surface can be created.
+            DevCreateUnsupportedTarget => Ok(D3DERR_NOTAVAILABLE),
+            DevGetDepthStencil => Ok(0x8876_0866), // D3DERR_NOTFOUND, no depth bound
+            DevSetDepthStencil => Ok(if a[1] == 0 { 0 } else { D3DERR_INVALIDCALL }),
+            DevGetRenderTarget if a[1] as u32 == 0 => {
+                self.surface_object(DevGetBackBuffer, m, &[a[0], 0, 0, 0, a[2], 0, 0, 0])
+            }
+            DevSetRenderTarget if a[1] as u32 == 0 && d.backbuffer_object == Some(a[2]) => {
+                let Some(id) = d.backbuffer else {
+                    return Ok(D3DERR_DEVICELOST);
+                };
+                // Match Win32 target_changed even when the same target is rebound:
+                // reset the viewport rectangle and depth range. The device already
+                // owns the implicit pixel storage, so no external reference is held.
+                d.viewport = self.store[id].rect();
+                d.depth_range = [0f32.to_bits(), 1f32.to_bits()];
+                Ok(0)
+            }
+            _ => Ok(D3DERR_INVALIDCALL),
         }
     }
 
@@ -387,5 +438,166 @@ impl Fronts {
         self.store
             .copy(src.id, sr, dst.id, dr, &mut guest_memory(m))?;
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::super::tests::{args, fronts};
+    use super::*;
+    use adv_cpu::amd64::Permissions;
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn implicit_target_uses_device_pixels_and_rebind_restores_full_viewport() {
+        let (mut m, mut f) = fronts();
+        let (pp, out, vp) = (0x2100, 0x2200, 0x2300);
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        for (i, value) in [(0, 4u32), (4, 3), (24, 1), (40, 1)] {
+            m.write(pp + i, &value.to_le_bytes()).unwrap();
+        }
+        let factory = f
+            .dispatch(FrontCall::D3dCreate9, &mut m, &args(&[32]))
+            .unwrap();
+        let create = |f: &mut Fronts, m: &mut GuestAddressSpace| {
+            assert_eq!(
+                f.dispatch(D3D_VTBL[16], m, &args(&[factory, 0, 1, 0, 0, pp, out]))
+                    .unwrap(),
+                0
+            );
+            read_u64(m, out).unwrap()
+        };
+        let dev = create(&mut f, &mut m);
+        let other = create(&mut f, &mut m);
+        let call = |f: &mut Fronts, m: &mut GuestAddressSpace, slot: usize, values: &[u64]| {
+            f.dispatch(DEV_VTBL[slot], m, &args(values)).unwrap()
+        };
+        for (slot, entry) in [
+            (28, FrontCall::DevCreateUnsupportedTarget),
+            (29, FrontCall::DevCreateUnsupportedTarget),
+            (37, FrontCall::DevSetRenderTarget),
+            (38, FrontCall::DevGetRenderTarget),
+            (39, FrontCall::DevSetDepthStencil),
+            (40, FrontCall::DevGetDepthStencil),
+        ] {
+            assert_eq!(
+                read_u64(&m, read_u64(&m, dev).unwrap() + slot * 8).unwrap(),
+                f.thunks[&entry]
+            );
+        }
+        for slot in [28, 29] {
+            m.write(out, &u64::MAX.to_le_bytes()).unwrap();
+            assert_eq!(
+                call(&mut f, &mut m, slot, &[dev, 4, 3, 22, 0, 0, 0, out]),
+                D3DERR_NOTAVAILABLE
+            );
+            assert_eq!(read_u64(&m, out).unwrap(), 0);
+        }
+        assert_eq!(
+            call(&mut f, &mut m, 38, &[dev, 0xaaaa_0000_0000_0000, out]),
+            0
+        );
+        let back = read_u64(&m, out).unwrap();
+        assert_eq!(call(&mut f, &mut m, 18, &[dev, 0, 0, 0, out]), 0);
+        assert_eq!(read_u64(&m, out).unwrap(), back);
+        assert_eq!(
+            f.dispatch(FrontCall::SurfRelease, &mut m, &args(&[back]))
+                .unwrap(),
+            1
+        );
+        assert_eq!(call(&mut f, &mut m, 38, &[dev, 1, out]), D3DERR_INVALIDCALL);
+        assert_eq!(read_u64(&m, out).unwrap(), 0);
+        m.write(0x2ffc, &[0xa5; 4]).unwrap();
+        assert_eq!(
+            call(&mut f, &mut m, 38, &[dev, 0, 0x2ffc]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(read_i32(&m, 0x2ffc).unwrap() as u32, 0xa5a5_a5a5);
+
+        assert_eq!(call(&mut f, &mut m, 36, &[dev, 4, 3, 22, 0, out, 0]), 0);
+        let plain = read_u64(&m, out).unwrap();
+        assert_eq!(call(&mut f, &mut m, 38, &[other, 0, out]), 0);
+        let foreign = read_u64(&m, out).unwrap();
+        for (i, v) in [1, 1, 1, 1, 0.25f32.to_bits(), 0.75f32.to_bits()]
+            .into_iter()
+            .enumerate()
+        {
+            m.write(vp + (i * 4) as u64, &v.to_le_bytes()).unwrap();
+        }
+        assert_eq!(call(&mut f, &mut m, 47, &[dev, vp]), 0);
+        for rejected in [
+            [dev, 0, plain],
+            [dev, 0, foreign],
+            [dev, 0, 0],
+            [dev, 1, back],
+        ] {
+            assert_eq!(call(&mut f, &mut m, 37, &rejected), D3DERR_INVALIDCALL);
+        }
+        assert_eq!(call(&mut f, &mut m, 39, &[dev, back]), D3DERR_INVALIDCALL);
+        assert_eq!(call(&mut f, &mut m, 39, &[dev, 0]), 0);
+        assert_eq!(call(&mut f, &mut m, 40, &[dev, out]), 0x8876_0866);
+        assert_eq!(read_u64(&m, out).unwrap(), 0);
+        assert_eq!(call(&mut f, &mut m, 43, &[dev, 0, 0, 1, 0xff102030]), 0);
+        let id = f.d3d_devices[&dev].backbuffer.unwrap();
+        assert_eq!(
+            read_i32(&m, f.store[id].row(1, 1)).unwrap() as u32,
+            0xff102030
+        );
+        assert_eq!(read_i32(&m, f.store[id].row(3, 2)).unwrap(), 0);
+
+        assert_eq!(call(&mut f, &mut m, 37, &[dev, 0, back]), 0);
+        assert_eq!(call(&mut f, &mut m, 48, &[dev, vp]), 0);
+        for (i, want) in [0, 0, 4, 3, 0, 1f32.to_bits()].into_iter().enumerate() {
+            assert_eq!(read_i32(&m, vp + (i * 4) as u64).unwrap() as u32, want);
+        }
+        assert_eq!(call(&mut f, &mut m, 43, &[dev, 0, 0, 1, 0xff345678]), 0);
+        assert_eq!(
+            read_i32(&m, f.store[id].row(3, 2)).unwrap() as u32,
+            0xff345678
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::SurfRelease, &mut m, &args(&[plain]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(call(&mut f, &mut m, 16, &[dev, pp]), D3DERR_INVALIDCALL);
+        assert_eq!(
+            f.dispatch(FrontCall::SurfRelease, &mut m, &args(&[back]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(call(&mut f, &mut m, 16, &[dev, pp]), 0);
+        assert_eq!(call(&mut f, &mut m, 38, &[dev, 0, out]), 0);
+        let new_back = read_u64(&m, out).unwrap();
+        assert_ne!(new_back, back);
+        assert_eq!(
+            call(&mut f, &mut m, 37, &[dev, 0, back]),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::SurfRelease, &mut m, &args(&[new_back]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::SurfRelease, &mut m, &args(&[foreign]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(call(&mut f, &mut m, 2, &[other]), 0);
+        assert_eq!(call(&mut f, &mut m, 2, &[dev]), 0);
+        assert_eq!(
+            f.dispatch(D3D_VTBL[2], &mut m, &args(&[factory])).unwrap(),
+            0
+        );
     }
 }
