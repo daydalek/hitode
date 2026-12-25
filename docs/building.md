@@ -221,6 +221,11 @@ The Wine64 mapped-file comparison uses retained file identities for newly
 recorded section views, not display names. Bootstrap images and private ranges
 without section provenance remain unsupported; the existing unmap service does
 not yet release guest memory.
+A null-base `MEM_RESERVE` request for read-write private data uses a separate
+bounded address range and commits backing pages on demand. Overlapping commits
+retain existing bytes and `MEM_RELEASE` frees the owned pages. Other allocation
+profiles, decommit and executable protection are not part of this data service;
+the existing committed-page quota is unchanged.
 
 The single UI queue retrieves messages posted to its windows or to the
 current thread. An empty PeekMessage leaves the output untouched. A

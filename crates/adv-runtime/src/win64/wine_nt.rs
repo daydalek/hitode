@@ -5,6 +5,7 @@
 //! files, sections, registry, threads, `NtContinue`, and the server protocol.
 
 mod atom;
+mod data_reservations;
 mod mapped_files;
 
 use super::syscalls64::SYSCALLS;
@@ -64,6 +65,7 @@ pub struct Nt {
     pub mapped_images: Vec<u64>,
     mapped_names: HashMap<u64, String>,
     section_views: mapped_files::Views,
+    private_data: data_reservations::DataReservations,
     unix_funcs: HashMap<String, u64>,
     next_handle: u64,
     prefix: PathBuf,
@@ -99,6 +101,7 @@ impl Nt {
             mapped_images: Vec::new(),
             mapped_names: HashMap::new(),
             section_views: mapped_files::Views::default(),
+            private_data: data_reservations::DataReservations::default(),
             unix_funcs: HashMap::new(),
             next_handle: 0x100,
             prefix,
@@ -125,7 +128,7 @@ impl Nt {
         };
         let effect = match name {
             "NtAllocateVirtualMemory" => SyscallEffect::Status(self.allocate(memory, &args)?),
-            "NtFreeVirtualMemory" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtFreeVirtualMemory" => SyscallEffect::Status(self.free_data(memory, &args)?),
             "NtProtectVirtualMemory" => SyscallEffect::Status(self.protect(memory, &args)?),
             "NtQueryVirtualMemory" => SyscallEffect::Status(self.query_virtual(memory, &args)?),
             "NtContinue" | "NtContinueEx" => {
@@ -333,16 +336,45 @@ impl Nt {
         let base_ptr = args[1];
         let size_ptr = args[3];
         let mut size = read_u64(memory, size_ptr)?;
+        let requested = read_u64(memory, base_ptr)?;
+        let flags = args[4] as u32;
+        let tracked = self.private_data.contains(requested);
+        // Only ordinary non-executable application data enters this tier.
+        if tracked
+            || (requested == 0
+                && args[0] == u64::MAX
+                && args[2] == 0
+                && args[5] == u64::from(data_reservations::PAGE_READWRITE)
+                && flags == data_reservations::MEM_RESERVE)
+        {
+            if args[0] != u64::MAX
+                || args[2] != 0
+                || args[5] != u64::from(data_reservations::PAGE_READWRITE)
+            {
+                return Ok(STATUS_INVALID_PARAMETER);
+            }
+            match self.private_data.allocate(memory, requested, size, flags) {
+                Ok((base, len)) => {
+                    write_u64(memory, base_ptr, base)?;
+                    write_u64(memory, size_ptr, len)?;
+                    return Ok(STATUS_SUCCESS);
+                }
+                Err(status) => return Ok(status),
+            }
+        }
         if size == 0 {
             size = PAGE;
         }
         size = size.div_ceil(PAGE) * PAGE;
-        let mut base = read_u64(memory, base_ptr)?;
+        let mut base = requested;
         if base == 0 {
             base = self.next_alloc;
             self.next_alloc += size;
         }
         base &= !(PAGE - 1);
+        if self.private_data.overlaps(base, size) {
+            return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
+        }
         if memory.page_permissions(base).is_none() {
             memory
                 .map_zeroed(
@@ -361,10 +393,54 @@ impl Nt {
         Ok(STATUS_SUCCESS)
     }
 
+    fn free_data(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        let base = read_u64(memory, args[1])?;
+        if !self.private_data.contains(base) {
+            return Ok(STATUS_SUCCESS);
+        }
+        if args[0] != u64::MAX {
+            return Ok(STATUS_INVALID_PARAMETER);
+        }
+        let size = read_u64(memory, args[2])?;
+        match self
+            .private_data
+            .release(memory, base, size, args[3] as u32)
+        {
+            Ok(()) => Ok(STATUS_SUCCESS),
+            Err(status) => Ok(status),
+        }
+    }
+
     fn protect(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u32, String> {
-        let base = read_u64(memory, args[1])? & !(PAGE - 1);
-        let size = read_u64(memory, args[2])?.div_ceil(PAGE) * PAGE;
+        let address = read_u64(memory, args[1])?;
+        let requested_size = read_u64(memory, args[2])?;
         let prot = args[3] as u32;
+        if self.private_data.contains(address) {
+            if args[0] != u64::MAX || args[4] == 0 {
+                return Ok(STATUS_INVALID_PARAMETER);
+            }
+            return match self
+                .private_data
+                .protect(memory, address, requested_size, prot)
+            {
+                Ok((base, size, old)) => {
+                    write_u64(memory, args[1], base)?;
+                    write_u64(memory, args[2], size)?;
+                    write_u32(memory, args[4], old)?;
+                    Ok(STATUS_SUCCESS)
+                }
+                Err(status) => Ok(status),
+            };
+        }
+        let base = address & !(PAGE - 1);
+        let size = requested_size.div_ceil(PAGE) * PAGE;
+        if self.private_data.overlaps(base, size) {
+            return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
+        }
         if memory.page_permissions(base).is_some() {
             memory
                 .protect(
@@ -417,6 +493,24 @@ impl Nt {
             return Ok(STATUS_INVALID_INFO_CLASS);
         }
         let page = args[1] & !(PAGE - 1);
+        if let Some(region) = self.private_data.info(memory, page) {
+            if args[4] < 48 {
+                return Ok(STATUS_INFO_LENGTH_MISMATCH);
+            }
+            if info != 0 {
+                write_u64(memory, info, region.base)?;
+                write_u64(memory, info + 8, region.allocation)?;
+                write_u32(memory, info + 16, data_reservations::PAGE_READWRITE)?;
+                write_u64(memory, info + 24, region.len)?;
+                write_u32(memory, info + 32, region.state)?;
+                write_u32(memory, info + 36, region.protect)?;
+                write_u32(memory, info + 40, 0x20000)?; // MEM_PRIVATE
+            }
+            if args[5] != 0 {
+                write_u64(memory, args[5], 48)?;
+            }
+            return Ok(STATUS_SUCCESS);
+        }
         if memory.page_permissions(page).is_none() {
             if info != 0 {
                 write_u64(memory, info, page)?;
@@ -925,6 +1019,9 @@ impl Nt {
         if memory.page_permissions(first).is_none() || memory.page_permissions(second).is_none() {
             return adv_nt::status::INVALID_ADDRESS;
         }
+        if self.private_data.contains(first) || self.private_data.contains(second) {
+            return adv_nt::status::CONFLICTING_ADDRESSES;
+        }
         match self.section_views.compare(first, second) {
             Some(true) => STATUS_SUCCESS,
             Some(false) => 0xc000_00d4, // STATUS_NOT_SAME_DEVICE
@@ -1002,6 +1099,9 @@ impl Nt {
                     self.next_alloc += size.div_ceil(PAGE) * PAGE;
                 }
             }
+            if self.private_data.overlaps(base, size) {
+                return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
+            }
             // A second view of an already mapped image must keep snapped imports.
             let fresh = memory.page_permissions(base).is_none();
             if fresh {
@@ -1044,6 +1144,9 @@ impl Nt {
         if base == 0 {
             base = self.next_alloc;
             self.next_alloc += size;
+        }
+        if self.private_data.overlaps(base, size) {
+            return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
         }
         let fresh = memory.page_permissions(base).is_none();
         if fresh {
@@ -1169,6 +1272,9 @@ impl Nt {
     fn map_bytes(&mut self, memory: &mut GuestAddressSpace, bytes: &[u8]) -> Result<u64, String> {
         let size = (bytes.len() as u64).div_ceil(PAGE) * PAGE;
         let base = self.next_alloc;
+        if self.private_data.overlaps(base, size.max(PAGE)) {
+            return Err("data mapping overlaps a private reservation".into());
+        }
         self.next_alloc += size.max(PAGE);
         memory
             .map_zeroed(
