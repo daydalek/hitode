@@ -226,6 +226,12 @@ bounded address range and commits backing pages on demand. Overlapping commits
 retain existing bytes and `MEM_RELEASE` frees the owned pages. Other allocation
 profiles, decommit and executable protection are not part of this data service;
 the existing committed-page quota is unchanged.
+Wine64 C: file lookup walks the configured prefix and read-only Wine
+distribution using case-insensitive name matching and directory-relative
+non-symlink opens. Relative names with a live file directory handle retain
+its scope and distribution handles remain read-only. Unrooted relative names
+still use the existing prefix namespace; this does not install the game
+working directory or expose the host Z: drive.
 Wine64 synchronization uses named Wine server objects for mutexes, semaphores,
 ordinary non-APC timers and directory handles. Their non-alertable immediate
 and bounded relative waits consult the server; indefinite unsignaled waits,

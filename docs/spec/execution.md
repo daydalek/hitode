@@ -402,6 +402,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: While a Wine64 session executes, the shared tick counts MUST reflect elapsed monotonic session time in milliseconds. The low 32-bit count MUST wrap without resetting the 64-bit count, and interrupt time MUST use 100 ns units. Waiting or polling MUST NOT freeze the published clock indefinitely.
 **Verification**: Test
 
+### EXEC-AMD64-70 Win64 scoped file name lookup
+
+**Rule**: Wine64 MUST retain case-sensitive host spelling while matching Windows file names within the existing prefix and read-only distribution. Guest path components MUST NOT follow symbolic links or traverse outside the selected roots, including on relative opens through an existing directory handle. Unmapped drives and ambiguous case matches MUST fail rather than address unrelated host files.
+**Verification**: Test
+
 ### EXEC-AMD64-69 Win64 server synchronization objects
 
 **Rule**: Wine64 mutexes, semaphores and timers MUST retain real server object identity and report the server status for supported waits. A non-alertable immediate wait MUST NOT invent a signal for an unsignaled object. Unsupported asynchronous and security behavior MUST NOT be accepted as successful synchronization.

@@ -7,6 +7,7 @@
 mod atom;
 mod data_reservations;
 mod mapped_files;
+mod scoped_paths;
 mod sync_objects;
 
 use super::syscalls64::SYSCALLS;
@@ -16,7 +17,7 @@ use adv_nt::protocol::FIXED_SIZE;
 use adv_pe::Pe64Image;
 use std::{
     collections::{HashMap, HashSet},
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
@@ -60,6 +61,7 @@ pub struct Nt {
     pub teb: u64,
     pub image_path: String,
     files: HashMap<u64, File>,
+    file_scopes: HashMap<u64, scoped_paths::Scope>,
     file_names: HashMap<u64, String>,
     sections: HashMap<u64, Section>,
     keys: HashSet<u64>,
@@ -97,6 +99,7 @@ impl Nt {
             teb: 0,
             image_path: r"\??\C:\windows\system32\app.exe".to_string(),
             files: HashMap::new(),
+            file_scopes: HashMap::new(),
             file_names: HashMap::new(),
             sections: HashMap::new(),
             keys: HashSet::new(),
@@ -151,6 +154,7 @@ impl Nt {
                     return Ok(SyscallEffect::Status(status));
                 }
                 self.files.remove(&args[0]);
+                self.file_scopes.remove(&args[0]);
                 self.file_names.remove(&args[0]);
                 self.sections.remove(&args[0]);
                 if self.keys.remove(&args[0])
@@ -694,6 +698,26 @@ impl Nt {
         }
     }
 
+    fn open_guest_path(
+        &self,
+        memory: &GuestAddressSpace,
+        attributes: u64,
+        path: &str,
+        spec: scoped_paths::OpenSpec,
+    ) -> Result<scoped_paths::Opened, u32> {
+        let root = if attributes == 0 {
+            0
+        } else {
+            read_u64(memory, attributes + 8).map_err(|_| STATUS_ACCESS_VIOLATION)?
+        };
+        if root == 0 {
+            return scoped_paths::open(&self.prefix, &self.dist_windows, path, spec);
+        }
+        let file = self.files.get(&root).ok_or(STATUS_INVALID_HANDLE)?;
+        let scope = *self.file_scopes.get(&root).ok_or(STATUS_INVALID_HANDLE)?;
+        scoped_paths::open_relative(file, scope, path, spec)
+    }
+
     fn create_file(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -701,22 +725,19 @@ impl Nt {
         create_file: bool,
     ) -> Result<u32, String> {
         let path = object_name(memory, args[2])?;
-        let host = self.host_path(&path);
         // Stack slots for ULONG arguments may keep unrelated high bits.
         let disposition = if create_file { args[7] as u32 } else { 1 };
-        let write = args[1] & (0x4000_0000 | 0x0002 | 0x0004) != 0;
-        let create = create_file && matches!(disposition, 0 | 2 | 3 | 4 | 5);
-        let truncate = create_file && matches!(disposition, 0 | 4 | 5);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(write || create)
-            .create(write || create)
-            .truncate(truncate)
-            .open(&host);
+        let spec = match scoped_paths::OpenSpec::from_disposition(create_file, disposition, args[1])
+        {
+            Ok(spec) => spec,
+            Err(status) => return Ok(status),
+        };
+        let file = self.open_guest_path(memory, args[2], &path, spec);
         match file {
-            Ok(file) => {
+            Ok(opened) => {
                 let handle = self.alloc_handle();
-                self.files.insert(handle, file);
+                self.files.insert(handle, opened.file);
+                self.file_scopes.insert(handle, opened.scope);
                 self.file_names.insert(handle, path);
                 write_u64(memory, args[0], handle)?;
                 if args[3] != 0 {
@@ -725,7 +746,7 @@ impl Nt {
                 }
                 Ok(STATUS_SUCCESS)
             }
-            Err(_) => Ok(STATUS_OBJECT_NAME_NOT_FOUND),
+            Err(status) => Ok(status),
         }
     }
 
@@ -897,11 +918,13 @@ impl Nt {
         args: &[u64; 8],
     ) -> Result<u32, String> {
         let path = object_name(memory, args[0])?;
-        if self.host_path(&path).exists() {
-            Ok(STATUS_SUCCESS)
-        } else {
-            Ok(STATUS_OBJECT_NAME_NOT_FOUND)
-        }
+        Ok(
+            match self.open_guest_path(memory, args[0], &path, scoped_paths::OpenSpec::read_only())
+            {
+                Ok(_) => STATUS_SUCCESS,
+                Err(status) => status,
+            },
+        )
     }
 
     fn query_process(
@@ -942,8 +965,13 @@ impl Nt {
                 }
             }
             37 => {
-                let host = self.host_path(&self.image_path);
-                if let Ok(bytes) = std::fs::read(host)
+                let mut bytes = Vec::new();
+                if let Ok(mut opened) = scoped_paths::open(
+                    &self.prefix,
+                    &self.dist_windows,
+                    &self.image_path,
+                    scoped_paths::OpenSpec::read_only(),
+                ) && opened.file.read_to_end(&mut bytes).is_ok()
                     && let Ok(pe) = Pe64Image::parse(&bytes)
                 {
                     if info != 0 && length >= 64 {
@@ -1317,33 +1345,6 @@ impl Nt {
                 .map_err(|error| format!("{error:?}"))?;
         }
         Ok(base)
-    }
-
-    fn host_path(&self, guest: &str) -> PathBuf {
-        let lower = guest.replace('/', "\\").to_ascii_lowercase();
-        let trimmed = lower
-            .trim_start_matches("\\??\\")
-            .trim_start_matches("\\\\?\\");
-        if let Some(rest) = trimmed.strip_prefix("c:\\windows\\system32\\") {
-            let dist = self.dist_windows.join(rest);
-            if dist.exists() {
-                return dist;
-            }
-            return self.prefix.join("drive_c/windows/system32").join(rest);
-        }
-        if let Some(rest) = trimmed.strip_prefix("c:\\windows\\syswow64\\") {
-            return self.dist_windows.join(rest);
-        }
-        if let Some(rest) = trimmed.strip_prefix("c:\\") {
-            return self.prefix.join("drive_c").join(rest.replace('\\', "/"));
-        }
-        if let Some(name) = Path::new(trimmed).file_name() {
-            let dist = self.dist_windows.join(name);
-            if dist.exists() {
-                return dist;
-            }
-        }
-        self.prefix.join(trimmed.replace('\\', "/"))
     }
 }
 
