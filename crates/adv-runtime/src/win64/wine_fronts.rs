@@ -278,6 +278,8 @@ impl PostedMessage {
 
 struct Dc {
     surface: u32,
+    default_bitmap: Option<u64>,
+    selected_bitmap: Option<u64>,
 }
 
 struct Window {
@@ -390,8 +392,8 @@ impl Fronts {
         height: u32,
     ) -> Result<u64, String> {
         let surface = self.store.create(
-            width.clamp(1, 640),
-            height.clamp(1, 480),
+            width.max(1),
+            height.max(1),
             false,
             PixelFormat::Bgra32,
             &mut guest_memory(memory),
@@ -540,11 +542,8 @@ impl Fronts {
             FrontCall::GdiPatBlt => self.pat_blt(memory, args),
             FrontCall::GdiFillRect => self.fill_rect(memory, args),
             FrontCall::GdiGetStockObject => Ok(0x200),
-            FrontCall::GdiSelectObject => Ok(args[1]),
-            FrontCall::GdiDeleteObject => {
-                self.dcs.remove(&args[0]);
-                Ok(1)
-            }
+            FrontCall::GdiSelectObject => Ok(self.select_bitmap(args[0], args[1])),
+            FrontCall::GdiDeleteObject => Ok(self.delete_gdi_object(args[0])),
             FrontCall::UserRegisterClass => Ok(0xc1a5),
             FrontCall::UserCreateWindow => self.create_window(memory, args),
             FrontCall::UserShowWindow => Ok(1),
@@ -725,21 +724,76 @@ impl Fronts {
     }
 
     fn create_dc(&mut self, memory: &mut GuestAddressSpace, window: u64) -> Result<u64, String> {
-        let surface = if let Some(window) = self.windows.get(&window) {
-            window.surface
+        let (surface, default_bitmap) = if let Some(window) = self.windows.get(&window) {
+            (window.surface, None)
         } else {
-            self.store.create(
+            let surface = self.store.create(
                 64,
                 64,
                 false,
                 PixelFormat::Bgra32,
                 &mut guest_memory(memory),
-            )?
+            )?;
+            let bitmap = self.handle();
+            self.dibs.insert(bitmap, surface);
+            (surface, Some(bitmap))
         };
         let handle = self.handle();
-        let _ = window;
-        self.dcs.insert(handle, Dc { surface });
+        self.dcs.insert(
+            handle,
+            Dc {
+                surface,
+                default_bitmap,
+                selected_bitmap: default_bitmap,
+            },
+        );
         Ok(handle)
+    }
+
+    fn select_bitmap(&mut self, dc: u64, bitmap: u64) -> u64 {
+        let Some(current) = self.dcs.get(&dc) else {
+            return 0;
+        };
+        // Keep the existing stock-object path; bitmap selection is separate.
+        if bitmap == 0x200 {
+            return bitmap;
+        }
+        let Some(previous) = current.selected_bitmap else {
+            return 0; // A window DC cannot select a bitmap.
+        };
+        let Some(&surface) = self.dibs.get(&bitmap) else {
+            return 0;
+        };
+        if self.dcs.iter().any(|(&other, d)| {
+            other != dc && (d.selected_bitmap == Some(bitmap) || d.default_bitmap == Some(bitmap))
+        }) {
+            return 0;
+        }
+        let current = self.dcs.get_mut(&dc).unwrap();
+        current.surface = surface;
+        current.selected_bitmap = Some(bitmap);
+        previous
+    }
+
+    fn delete_gdi_object(&mut self, handle: u64) -> u64 {
+        if let Some(dc) = self.dcs.remove(&handle) {
+            if let Some(bitmap) = dc.default_bitmap {
+                if let Some(surface) = self.dibs.remove(&bitmap) {
+                    self.store.delete(surface);
+                }
+            }
+            return 1;
+        }
+        if self
+            .dcs
+            .values()
+            .any(|d| d.selected_bitmap == Some(handle) || d.default_bitmap == Some(handle))
+        {
+            return 0;
+        }
+        self.dibs
+            .remove(&handle)
+            .map_or(0, |id| u64::from(self.store.delete(id)))
     }
 
     fn create_dib(
@@ -770,22 +824,44 @@ impl Fronts {
     }
 
     fn bit_blt(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
-        let dst = self.dcs.get(&args[0]).map(|dc| dc.surface);
-        let src = self.dcs.get(&args[5]).map(|dc| dc.surface);
-        if let (Some(dst), Some(src)) = (dst, src) {
-            let width = (args[3] as u32).max(1);
-            let height = (args[4] as u32).max(1);
-            let rect = adv_device::surface::Rect {
-                x: 0,
-                y: 0,
-                w: width.min(self.store[dst].width).min(self.store[src].width),
-                h: height
-                    .min(self.store[dst].height)
-                    .min(self.store[src].height),
-            };
-            self.store
-                .copy(src, rect, dst, rect, &mut guest_memory(memory))?;
-        }
+        let (Some(dst), Some(src)) = (self.dcs.get(&args[0]), self.dcs.get(&args[5])) else {
+            return Ok(0);
+        };
+        let (dst, src) = (dst.surface, src.surface);
+        let (Some(d), Some(s)) = (self.store.get(dst), self.store.get(src)) else {
+            return Ok(0);
+        };
+        // Pairwise clipping preserves the translation between source and destination.
+        // The current frontend still implements only the existing ordinary pixel copy.
+        let axis = |source: u64, dest: u64, length: u64, sw: u32, dw: u32| {
+            let (source, dest, length) = (
+                source as i32 as i64,
+                dest as i32 as i64,
+                length as i32 as i64,
+            );
+            let start = 0.max(-source).max(-dest);
+            let end = length.min(i64::from(sw) - source).min(i64::from(dw) - dest);
+            (end > start).then(|| {
+                (
+                    (source + start) as u32,
+                    (dest + start) as u32,
+                    (end - start) as u32,
+                )
+            })
+        };
+        let Some((sx, dx, w)) = axis(args[6], args[1], args[3], s.width, d.width) else {
+            return Ok(1);
+        };
+        let Some((sy, dy, h)) = axis(args[7], args[2], args[4], s.height, d.height) else {
+            return Ok(1);
+        };
+        self.store.copy(
+            src,
+            Rect { x: sx, y: sy, w, h },
+            dst,
+            Rect { x: dx, y: dy, w, h },
+            &mut guest_memory(memory),
+        )?;
         Ok(1)
     }
 
@@ -1680,6 +1756,120 @@ mod tests {
         let mut args = [0u64; 8];
         args[..values.len()].copy_from_slice(values);
         args
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn gdi_memory_dc_selects_and_restores_actual_bitmap_pixels() {
+        let (mut m, mut f) = fronts();
+        let bitmap = f.create_bitmap(&mut m, 700, 20).unwrap();
+        let id = f.dibs[&bitmap];
+        assert_eq!((f.store[id].width, f.store[id].height), (700, 20));
+        let a = f.create_dc(&mut m, 0).unwrap();
+        let b = f.create_dc(&mut m, 0).unwrap();
+        let initial = f.dcs[&a].surface;
+        let old = f
+            .dispatch(FrontCall::GdiSelectObject, &mut m, &args(&[a, bitmap]))
+            .unwrap();
+        assert_ne!(old, 0);
+        assert_eq!(f.dcs[&a].surface, id);
+        assert_eq!(
+            f.dispatch(FrontCall::GdiSelectObject, &mut m, &args(&[b, bitmap]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::GdiDeleteObject, &mut m, &args(&[bitmap]))
+                .unwrap(),
+            0
+        );
+        f.dispatch(FrontCall::GdiPatBlt, &mut m, &args(&[a, 699, 19, 1, 1, 0]))
+            .unwrap();
+        let mut pixel = [0; 4];
+        m.read(f.store[id].row(699, 19), &mut pixel).unwrap();
+        assert_eq!(pixel, 0xff336699u32.to_le_bytes());
+        assert_eq!(
+            f.dispatch(FrontCall::GdiSelectObject, &mut m, &args(&[a, old]))
+                .unwrap(),
+            bitmap
+        );
+        assert_eq!(f.dcs[&a].surface, initial);
+        let b_old = f
+            .dispatch(FrontCall::GdiSelectObject, &mut m, &args(&[b, bitmap]))
+            .unwrap();
+        assert_ne!(b_old, 0);
+        assert_eq!(
+            f.dispatch(FrontCall::GdiDeleteObject, &mut m, &args(&[b]))
+                .unwrap(),
+            1
+        );
+        assert!(!f.dibs.contains_key(&b_old));
+        assert!(f.store.get(id).is_some());
+        assert_eq!(
+            f.dispatch(FrontCall::GdiDeleteObject, &mut m, &args(&[bitmap]))
+                .unwrap(),
+            1
+        );
+        assert!(f.store.get(id).is_none());
+        assert_eq!(
+            f.dispatch(FrontCall::GdiSelectObject, &mut m, &args(&[a, bitmap]))
+                .unwrap(),
+            0
+        );
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn gdi_copy_keeps_source_and_destination_offsets_when_clipped() {
+        let (mut m, mut f) = fronts();
+        let src = f.create_dc(&mut m, 0).unwrap();
+        let dst = f.create_dc(&mut m, 0).unwrap();
+        let (s, d) = (f.dcs[&src].surface, f.dcs[&dst].surface);
+        for x in 0..6 {
+            f.store
+                .fill_raw(
+                    s,
+                    Rect {
+                        x,
+                        y: 2,
+                        w: 1,
+                        h: 1,
+                    },
+                    0xff000010 + x,
+                    &mut guest_memory(&mut m),
+                )
+                .unwrap();
+        }
+        // Source (1,2) translated to destination (-1,4); the first column is clipped.
+        assert_eq!(
+            f.dispatch(
+                FrontCall::GdiBitBlt,
+                &mut m,
+                &args(&[dst, (-1i32) as u64, 4, 4, 1, src, 1, 2])
+            )
+            .unwrap(),
+            1
+        );
+        for (x, expected) in [0xff000012u32, 0xff000013, 0xff000014, 0]
+            .into_iter()
+            .enumerate()
+        {
+            let mut pixel = [0; 4];
+            m.read(f.store[d].row(x as u32, 4), &mut pixel).unwrap();
+            assert_eq!(u32::from_le_bytes(pixel), expected);
+        }
+        let mut pixel = [0; 4];
+        m.read(f.store[d].row(0, 0), &mut pixel).unwrap();
+        assert_eq!(pixel, [0; 4]);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::GdiBitBlt,
+                &mut m,
+                &args(&[dst, 0, 0, 1, 1, 12345])
+            )
+            .unwrap(),
+            0
+        );
     }
 
     // spec: EXEC-AMD64-65

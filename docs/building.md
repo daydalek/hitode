@@ -190,6 +190,9 @@ guest pixels with addresses wider than 32 bits. The 32-bit Wine fronts
 convert those addresses and reject values outside a 4 GiB window. The AMD64
 console installs no GDI, DirectDraw, Direct3D, DirectSound, DirectShow or
 input fronts. A Wine64 session adapts those fronts onto the same store.
+The Wine64 memory DC can select and restore bitmaps of their actual extent;
+ordinary GDI pixel copies preserve source and destination offsets when clipped.
+This does not implement arbitrary raster operations or physical-window presentation.
 
 `adv-run --wine DIST` starts an AMD64 image when `DIST` is a Wine64
 distribution. The session relocates a builtin whose preferred base is
