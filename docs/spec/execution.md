@@ -372,6 +372,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: An AMD64 image MUST start through the normal CLI when `--wine` names a Wine64 distribution with PE modules and Unix libraries. The session MUST map those modules, bind ntdll dispatchers, and run the guest, and a missing distribution MUST fail the start. A skipped Wine64 run MUST NOT count as a pass.
 **Verification**: Test
 
+### EXEC-AMD64-71 Local Wine64 package manifest
+
+**Rule**: A Wine64 package check MUST require the core AMD64 PE32+ modules, x86_64 ELF64 shared objects, and a Linux x86_64 wineserver with an executable bit. A generated manifest MUST record the source pin and a sorted inventory of covered files, with each file's length and SHA-256. Verification MUST reject an inventory mismatch, missing required files, wrong architecture headers, and links in covered paths without executing the contents.
+**Verification**: Test
+
 ### EXEC-AMD64-61 Win64 device fronts on the shared store
 
 **Rule**: Win64 GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input fronts MUST draw, mix and read input through the shared surface store and mixer. They MUST NOT add a second device stack. A bitmap selected into a memory DC MUST receive its drawing operations, and ordinary pixel copies MUST preserve the source-to-destination offset when clipped.

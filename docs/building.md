@@ -447,11 +447,31 @@ or a substitute for the i386 distribution.
 
 On the same x86_64 Linux host,
 `tools/wine/build-win64.sh WINE_SOURCE_ARCHIVE NEW_WORK_DIR DIST [JOBS]`
-builds a Wine64 installation. `DIST` receives `lib/wine/x86_64-windows`,
-`lib/wine/x86_64-unix`, `share/wine` and `bin/wineserver`, plus
-`share/hitode/win64-dist.json` hashes. The recipe uses a fresh tree without
-the i386 media patches. The result is the distribution `--wine` and
+builds a Wine64 installation into an empty `DIST`. The recipe uses a fresh
+tree without the i386 media patches. `DIST` receives `lib/wine/x86_64-windows`,
+`lib/wine/x86_64-unix`, installed `share/wine` data when present, and the
+Linux x86_64 `bin/wineserver`. The result is the distribution `--wine` and
 `ADV_WINE64_DIST` name. It does not replace the i386 player installation.
+
+Before reporting success, the recipe checks for the AMD64 PE32+ `ntdll`,
+`kernel32`, `kernelbase` and `win32u` modules, ELF64 `ntdll.so` and
+`win32u.so`, and the executable ELF64 server. It writes the versioned
+`share/hitode/win64-dist.json` manifest with the Wine source pin, guest
+architecture, server host, and a sorted inventory of SHA-256 digests and
+byte counts for the module directories, installed Wine data, and server.
+Check a copied or unpacked local build without running any binaries:
+
+```sh
+python3 tools/wine/win64_dist.py verify DIST
+```
+
+Verification rejects missing, added, or changed files in that inventory,
+links in the covered paths, and incorrect module architecture headers. It
+checks the supplied manifest against the local bytes and source pin, not a
+signature or independent proof of build provenance. For an older local
+build without the versioned manifest, `python3 tools/wine/win64_dist.py
+create DIST` checks and records its current bytes. This is a packaging
+check, not a change to runtime admission or evidence that a game starts.
 
 Use authored fixtures and license-verified open-source inputs, not proprietary
 DLLs. The pinned Wine archive carries LGPL-2.1-or-later notices in LICENSE and
