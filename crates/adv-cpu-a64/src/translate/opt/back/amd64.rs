@@ -849,7 +849,7 @@ impl Amd64SsaEmitter<'_> {
                         usize::from(width),
                         None,
                         Some(vd),
-                        self.unit.uses_xmm,
+                        true,
                         fault_cold,
                     );
                     self.store_vec_dst(dst, vd);
@@ -863,7 +863,7 @@ impl Amd64SsaEmitter<'_> {
                         usize::from(width),
                         Some(rd),
                         None,
-                        self.unit.uses_xmm,
+                        true,
                         fault_cold,
                     );
                     self.store_gp_dst(dst, rd, ty);
@@ -893,7 +893,7 @@ impl Amd64SsaEmitter<'_> {
                         usize::from(width),
                         None,
                         Some(vs),
-                        self.unit.uses_xmm,
+                        true,
                         fault_cold,
                         Some(smc_cold),
                     );
@@ -904,7 +904,7 @@ impl Amd64SsaEmitter<'_> {
                         usize::from(width),
                         Some(rs),
                         None,
-                        self.unit.uses_xmm,
+                        true,
                         fault_cold,
                         Some(smc_cold),
                     );
