@@ -201,7 +201,7 @@ impl Fronts {
             (id, d.color_format)
         } else {
             let (w, h, format) = (a[1] as u32, a[2] as u32, a[3] as u32);
-            if !matches!(format, 21 | 22)
+            if !d3d_color_format(format)
                 || !matches!(a[4] as u32, 0 | 2)
                 || a[6] != 0
                 || adv_device::surface::size(w, h).is_err()

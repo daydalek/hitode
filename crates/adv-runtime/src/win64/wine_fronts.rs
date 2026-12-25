@@ -20,6 +20,15 @@ const PAGE: u64 = 4096;
 const D3DERR_INVALIDCALL: u64 = 0x8876_086c;
 const D3DERR_DEVICELOST: u64 = 0x8876_0868;
 const D3DERR_DEVICENOTRESET: u64 = 0x8876_0869;
+const D3DERR_NOTAVAILABLE: u64 = 0x8876_086a;
+const D3DERR_INVALIDDEVICE: u64 = 0x8876_086b;
+const D3DFMT_UNKNOWN: u32 = 0;
+const D3DFMT_A8R8G8B8: u32 = 21;
+const D3DFMT_X8R8G8B8: u32 = 22;
+
+fn d3d_color_format(format: u32) -> bool {
+    matches!(format, D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrontCall {
@@ -69,6 +78,11 @@ pub enum FrontCall {
     D3dAdapterModeCount,
     D3dEnumAdapterModes,
     D3dAdapterDisplayMode,
+    D3dCheckDeviceType,
+    D3dCheckDeviceFormat,
+    D3dCheckDeviceMultiSampleType,
+    D3dCheckDepthStencilMatch,
+    D3dCheckDeviceFormatConversion,
     D3dCreateDevice,
     DevQuery,
     DevAddRef,
@@ -180,6 +194,11 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::D3dAdapterModeCount,
     FrontCall::D3dEnumAdapterModes,
     FrontCall::D3dAdapterDisplayMode,
+    FrontCall::D3dCheckDeviceType,
+    FrontCall::D3dCheckDeviceFormat,
+    FrontCall::D3dCheckDeviceMultiSampleType,
+    FrontCall::D3dCheckDepthStencilMatch,
+    FrontCall::D3dCheckDeviceFormatConversion,
     FrontCall::D3dCreateDevice,
     FrontCall::DevQuery,
     FrontCall::DevAddRef,
@@ -703,6 +722,13 @@ impl Fronts {
             | FrontCall::D3dAdapterModeCount
             | FrontCall::D3dEnumAdapterModes
             | FrontCall::D3dAdapterDisplayMode => self.d3d_factory_call(call, memory, args),
+            FrontCall::D3dCheckDeviceType
+            | FrontCall::D3dCheckDeviceFormat
+            | FrontCall::D3dCheckDeviceMultiSampleType
+            | FrontCall::D3dCheckDepthStencilMatch
+            | FrontCall::D3dCheckDeviceFormatConversion => {
+                Ok(self.d3d_check_capability(call, memory, args))
+            }
             FrontCall::DsCreate => self.create_sound_device(memory, args),
             FrontCall::DsQuery
             | FrontCall::DsAddRef
@@ -1472,12 +1498,69 @@ impl Fronts {
         }
     }
 
+    // Keep these probes strictly within the operations the Win64 fronts
+    // implement; the richer Win32 D3D9 resource/usage matrix is not applicable.
+    fn d3d_check_capability(
+        &self,
+        call: FrontCall,
+        memory: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> u64 {
+        use FrontCall::*;
+        let word = |i: usize| a[i] as u32;
+        if !self.d3d_factories.contains_key(&a[0]) || word(1) != 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        if word(2) != 1 {
+            return if call == D3dCheckDeviceMultiSampleType {
+                D3DERR_INVALIDDEVICE
+            } else {
+                D3DERR_INVALIDCALL
+            };
+        }
+        let supported = match call {
+            D3dCheckDeviceType => {
+                word(3) == D3DFMT_X8R8G8B8
+                    && word(5) != 0
+                    && (word(4) == D3DFMT_UNKNOWN || d3d_color_format(word(4)))
+            }
+            D3dCheckDeviceFormat => {
+                if word(6) == D3DFMT_UNKNOWN {
+                    return D3DERR_INVALIDCALL;
+                }
+                // D3DRTYPE_SURFACE (1), plain usage only. Neither a texture nor a
+                // usage-specific render-target or depth surface can be created.
+                word(3) == D3DFMT_X8R8G8B8
+                    && word(4) == 0
+                    && word(5) == 1
+                    && d3d_color_format(word(6))
+            }
+            D3dCheckDeviceMultiSampleType => {
+                if word(5) > 16 {
+                    return D3DERR_INVALIDCALL;
+                }
+                let supported = word(4) != 0 && word(5) == 0 && d3d_color_format(word(3));
+                if supported && a[6] != 0 && memory.write(a[6], &1u32.to_le_bytes()).is_err() {
+                    return D3DERR_INVALIDCALL;
+                }
+                supported
+            }
+            D3dCheckDepthStencilMatch => false,
+            D3dCheckDeviceFormatConversion => {
+                // StretchRect supports same-format color copies, not conversion.
+                word(3) == word(4) && d3d_color_format(word(3))
+            }
+            _ => unreachable!(),
+        };
+        if supported { 0 } else { D3DERR_NOTAVAILABLE }
+    }
+
     fn write_virtual_display_mode(
         &self,
         memory: &mut GuestAddressSpace,
         out: u64,
     ) -> Result<u64, String> {
-        let fields = [self.store.width, self.store.height, 60, 22];
+        let fields = [self.store.width, self.store.height, 60, D3DFMT_X8R8G8B8];
         let mut mode = [0; 16];
         for (field, value) in mode.chunks_exact_mut(4).zip(fields) {
             field.copy_from_slice(&value.to_le_bytes());
@@ -1572,8 +1655,8 @@ impl Fronts {
             .read(args[5], &mut pp)
             .map_err(|e| format!("{e:?}"))?;
         let color_format = match u32::from_le_bytes(pp[8..12].try_into().unwrap()) {
-            0 | 22 => 22,
-            21 => 21,
+            D3DFMT_UNKNOWN => D3DFMT_X8R8G8B8,
+            format if d3d_color_format(format) => format,
             _ => return Ok(D3DERR_INVALIDCALL),
         };
         let Some((hwnd, width, height)) = self.presentation_extent(&pp, args[3]) else {
@@ -1994,11 +2077,11 @@ const D3D_VTBL: &[FrontCall] = &[
     FrontCall::D3dAdapterModeCount,
     FrontCall::D3dEnumAdapterModes,
     FrontCall::D3dAdapterDisplayMode,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::D3dCheckDeviceType,
+    FrontCall::D3dCheckDeviceFormat,
+    FrontCall::D3dCheckDeviceMultiSampleType,
+    FrontCall::D3dCheckDepthStencilMatch,
+    FrontCall::D3dCheckDeviceFormatConversion,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::D3dCreateDevice,
@@ -2789,6 +2872,135 @@ mod tests {
             f.dispatch(D3D_VTBL[4], &mut m, &args(&[factory])).unwrap(),
             0
         );
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn d3d9_factory_checks_match_the_implemented_graphics_operations() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let factory = f
+            .dispatch(FrontCall::D3dCreate9, &mut m, &args(&[32]))
+            .unwrap();
+        let vtable = read_u64(&m, factory).unwrap();
+        for (index, call) in [
+            FrontCall::D3dCheckDeviceType,
+            FrontCall::D3dCheckDeviceFormat,
+            FrontCall::D3dCheckDeviceMultiSampleType,
+            FrontCall::D3dCheckDepthStencilMatch,
+            FrontCall::D3dCheckDeviceFormatConversion,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let slot = index + 9;
+            assert_eq!(D3D_VTBL[slot], call);
+            assert_eq!(
+                read_u64(&m, vtable + slot as u64 * 8).unwrap(),
+                f.thunks[&call]
+            );
+        }
+
+        let quality = 0x2100;
+        m.write(quality, &77u32.to_le_bytes()).unwrap();
+        for (slot, extra, expected) in [
+            (11, &[22, 1, 4, quality][..], D3DERR_NOTAVAILABLE),
+            (11, &[22, 1, 17, quality], D3DERR_INVALIDCALL),
+            (11, &[22, 0, 0, quality], D3DERR_NOTAVAILABLE),
+        ] {
+            let mut arguments = args(&[factory, 0, 1]);
+            arguments[3..3 + extra.len()].copy_from_slice(extra);
+            assert_eq!(
+                f.dispatch(D3D_VTBL[slot], &mut m, &arguments).unwrap(),
+                expected
+            );
+            assert_eq!(read_i32(&m, quality).unwrap(), 77);
+        }
+        for (slot, extra, expected) in [
+            (9, &[22, 0, 1][..], 0),
+            (9, &[22, 21, 1], 0),
+            (9, &[22, 21, 0], D3DERR_NOTAVAILABLE),
+            (9, &[22, 23, 1], D3DERR_NOTAVAILABLE),
+            (9, &[21, 22, 1], D3DERR_NOTAVAILABLE),
+            (10, &[22, 0, 1, 21], 0),
+            (10, &[22, 0, 1, 22], 0),
+            (10, &[22, 0, 3, 21], D3DERR_NOTAVAILABLE),
+            (10, &[22, 1, 1, 21], D3DERR_NOTAVAILABLE),
+            (10, &[22, 2, 1, 75], D3DERR_NOTAVAILABLE),
+            (10, &[22, 0, 1, 0], D3DERR_INVALIDCALL),
+            (11, &[22, 1, 0, quality], 0),
+            (11, &[21, 1, 0, 0], 0),
+            (12, &[22, 22, 75], D3DERR_NOTAVAILABLE),
+            (13, &[22, 22], 0),
+            (13, &[21, 22], D3DERR_NOTAVAILABLE),
+        ] {
+            let mut arguments = args(&[factory, 0, 1]);
+            arguments[3..3 + extra.len()].copy_from_slice(extra);
+            assert_eq!(
+                f.dispatch(D3D_VTBL[slot], &mut m, &arguments).unwrap(),
+                expected,
+                "slot {slot}, args {extra:?}",
+            );
+        }
+        assert_eq!(read_i32(&m, quality).unwrap(), 1);
+        assert_eq!(
+            f.dispatch(D3D_VTBL[9], &mut m, &args(&[factory, 1, 1, 22, 22, 1]))
+                .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            f.dispatch(
+                D3D_VTBL[11],
+                &mut m,
+                &args(&[factory, 0, 2, 22, 1, 0, quality])
+            )
+            .unwrap(),
+            D3DERR_INVALIDDEVICE
+        );
+
+        // Exercise the advertised windowed backbuffer and plain surface paths.
+        let pp = 0x2200;
+        let out = 0x2280;
+        for (offset, value) in [(0, 20u32), (4, 20), (8, D3DFMT_A8R8G8B8), (40, 1)] {
+            m.write(pp + offset, &value.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            f.dispatch(D3D_VTBL[16], &mut m, &args(&[factory, 0, 1, 0, 0, pp, out]))
+                .unwrap(),
+            0
+        );
+        let device = read_u64(&m, out).unwrap();
+        assert!(f.d3d_devices[&device].windowed);
+        assert_eq!(f.d3d_devices[&device].color_format, D3DFMT_A8R8G8B8);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DevCreateOffscreen,
+                &mut m,
+                &args(&[device, 20, 20, 22, 2, out, 0])
+            )
+            .unwrap(),
+            0
+        );
+        assert!(f.d3d_surfaces.contains_key(&read_u64(&m, out).unwrap()));
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DevCreateOffscreen,
+                &mut m,
+                &args(&[device, 20, 20, 23, 2, out, 0])
+            )
+            .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(read_u64(&m, out).unwrap(), 0);
     }
 
     // spec: EXEC-AMD64-61
