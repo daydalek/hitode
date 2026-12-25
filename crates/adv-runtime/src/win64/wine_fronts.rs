@@ -4,6 +4,7 @@
 //! the shared `adv-device` store. They do not add a second device stack.
 
 mod d3d9_surface;
+mod d3d9_swapchain;
 mod dsound_buffer;
 
 use super::surface::guest_memory;
@@ -102,6 +103,17 @@ pub enum FrontCall {
     DevGetDeviceCaps,
     DevGetDisplayMode,
     DevGetCreationParameters,
+    DevCreateAdditionalChain,
+    DevGetSwapChain,
+    DevCountSwapChains,
+    ChainQuery,
+    ChainAddRef,
+    ChainRelease,
+    ChainPresent,
+    ChainGetBackBuffer,
+    ChainGetDisplayMode,
+    ChainGetDevice,
+    ChainGetPresentParameters,
     DevGetBackBuffer,
     DevCreateOffscreen,
     DevStretchRect,
@@ -222,6 +234,17 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DevGetDeviceCaps,
     FrontCall::DevGetDisplayMode,
     FrontCall::DevGetCreationParameters,
+    FrontCall::DevCreateAdditionalChain,
+    FrontCall::DevGetSwapChain,
+    FrontCall::DevCountSwapChains,
+    FrontCall::ChainQuery,
+    FrontCall::ChainAddRef,
+    FrontCall::ChainRelease,
+    FrontCall::ChainPresent,
+    FrontCall::ChainGetBackBuffer,
+    FrontCall::ChainGetDisplayMode,
+    FrontCall::ChainGetDevice,
+    FrontCall::ChainGetPresentParameters,
     FrontCall::DevGetBackBuffer,
     FrontCall::DevCreateOffscreen,
     FrontCall::DevStretchRect,
@@ -290,6 +313,7 @@ pub struct Fronts {
     d3d_factories: HashMap<u64, u32>,
     d3d_devices: HashMap<u64, D3dDevice>,
     d3d_surfaces: HashMap<u64, d3d9_surface::Resource>,
+    d3d_chains: HashMap<u64, d3d9_swapchain::Chain>,
     desktop: u64,
     dibs: HashMap<u64, u32>,
     cursors: HashSet<u64>,
@@ -384,6 +408,8 @@ struct D3dDevice {
     windowed: bool,
     color_format: u32,
     backbuffer_object: Option<u64>,
+    swap_chain: Option<u64>,
+    present_parameters: Option<[u8; 64]>,
     backbuffer: Option<u32>,
     viewport: Rect,
     depth_range: [u32; 2],
@@ -426,6 +452,7 @@ impl Fronts {
             d3d_factories: HashMap::new(),
             d3d_devices: HashMap::new(),
             d3d_surfaces: HashMap::new(),
+            d3d_chains: HashMap::new(),
             desktop: 0,
             dibs: HashMap::new(),
             cursors: HashSet::new(),
@@ -805,6 +832,17 @@ impl Fronts {
             | FrontCall::DevGetDeviceCaps
             | FrontCall::DevGetDisplayMode
             | FrontCall::DevGetCreationParameters => self.dev_metadata(call, memory, args),
+            FrontCall::DevCreateAdditionalChain
+            | FrontCall::DevGetSwapChain
+            | FrontCall::DevCountSwapChains
+            | FrontCall::ChainQuery
+            | FrontCall::ChainAddRef
+            | FrontCall::ChainRelease
+            | FrontCall::ChainPresent
+            | FrontCall::ChainGetBackBuffer
+            | FrontCall::ChainGetDisplayMode
+            | FrontCall::ChainGetDevice
+            | FrontCall::ChainGetPresentParameters => self.swap_chain_call(call, memory, args),
             FrontCall::DevGetBackBuffer
             | FrontCall::DevCreateOffscreen
             | FrontCall::DevStretchRect
@@ -1677,6 +1715,9 @@ impl Fronts {
         if refs == 0 {
             let surface = d.backbuffer;
             let factory = d.factory;
+            if let Some(chain) = d.swap_chain {
+                self.d3d_chains.remove(&chain);
+            }
             self.d3d_devices.remove(&object);
             self.release_d3d_factory(factory);
             if let Some(id) = surface {
@@ -1725,6 +1766,16 @@ impl Fronts {
         {
             return Ok(D3DERR_INVALIDCALL);
         }
+        // Older creation paths accept more than Reset supports. Never invent
+        // presentation parameters for an unsupported or incomplete configuration.
+        let mut entire = [0; 64];
+        entire[..44].copy_from_slice(&pp);
+        let present_parameters = args[5]
+            .checked_add(44)
+            .and_then(|tail| memory.read(tail, &mut entire[44..]).ok())
+            .and_then(|()| {
+                d3d9_swapchain::effective_parameters(&entire, width, height, color_format, hwnd)
+            });
         let backbuffer = self.store.create(
             width,
             height,
@@ -1753,6 +1804,8 @@ impl Fronts {
                 windowed: word(40) != 0,
                 color_format,
                 backbuffer_object: None,
+                swap_chain: None,
+                present_parameters,
                 backbuffer: Some(backbuffer),
                 viewport: self.store[backbuffer].rect(),
                 depth_range: [0.0f32.to_bits(), 1.0f32.to_bits()],
@@ -1814,22 +1867,17 @@ impl Fronts {
             .read(args[1], &mut pp)
             .map_err(|e| format!("{e:?}"))?;
         let word = |i: usize| u32::from_le_bytes(pp[i..i + 4].try_into().unwrap());
-        // Windowed, one software color target, discard or copy swap effect; display-mode switching,
-        // depth/stencil, multisampling and presentation scheduling are separate features.
-        if word(40) == 0
-            || word(12) > 1
-            || !matches!(word(8), 0 | 21 | 22)
-            || word(16) != 0
-            || word(20) != 0
-            || !matches!(word(24), 1 | 3)
-            || word(44) != 0
-            || word(52) != 0
-            || word(56) != 0
-            || !matches!(word(60), 0 | 0x80000000)
-        {
-            return Ok(D3DERR_INVALIDCALL);
-        }
         let Some((hwnd, w, h)) = self.presentation_extent(&pp, focus) else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        let color_format = match word(8) {
+            D3DFMT_UNKNOWN => D3DFMT_X8R8G8B8,
+            format if d3d_color_format(format) => format,
+            _ => return Ok(D3DERR_INVALIDCALL),
+        };
+        let Some(present_parameters) =
+            d3d9_swapchain::effective_parameters(&pp, w, h, color_format, hwnd)
+        else {
             return Ok(D3DERR_INVALIDCALL);
         };
         let copy_swap = word(24) == 3;
@@ -1851,11 +1899,12 @@ impl Fronts {
             return Err(format!("{error:?}"));
         }
         let d = self.d3d_devices.get_mut(&args[0]).unwrap();
-        d.color_format = if word(8) == 21 { 21 } else { 22 };
+        d.color_format = color_format;
         d.backbuffer = Some(buffer);
         d.viewport = self.store[buffer].rect();
         d.depth_range = [0f32.to_bits(), 1f32.to_bits()];
         d.hwnd = hwnd;
+        d.present_parameters = Some(present_parameters);
         d.windowed = true;
         d.copy_swap = copy_swap;
         Ok(0)
@@ -2152,9 +2201,9 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
     FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
+    FrontCall::DevCreateAdditionalChain,
+    FrontCall::DevGetSwapChain,
+    FrontCall::DevCountSwapChains,
     FrontCall::DevReset,
     FrontCall::DevPresent,
     FrontCall::DevGetBackBuffer,
@@ -2322,7 +2371,7 @@ mod tests {
     use adv_cpu::amd64::{GuestAddressSpace, Permissions};
     use adv_device::surface::SurfaceMemory;
 
-    fn fronts() -> (GuestAddressSpace, Fronts) {
+    pub(super) fn fronts() -> (GuestAddressSpace, Fronts) {
         let mut memory = GuestAddressSpace::new(8192);
         let mut thunks = HashMap::new();
         for (index, call) in FRONT_CALLS.iter().enumerate() {
@@ -2332,7 +2381,7 @@ mod tests {
         (memory, fronts)
     }
 
-    fn args(values: &[u64]) -> [u64; 8] {
+    pub(super) fn args(values: &[u64]) -> [u64; 8] {
         let mut args = [0u64; 8];
         args[..values.len()].copy_from_slice(values);
         args
