@@ -50,6 +50,23 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
         .map(|path| Report::open(path, &source.metadata()?))
         .transpose()
         .map_err(|e| e.to_string())?;
+    // Applies only after AMD64 classification: the Win32 Wine backend stays independent.
+    if options.wine.is_some() && options.win64_jit_requested {
+        if let Some(report) = &mut report {
+            // Replace any prior run's report without claiming that a backend ran.
+            report
+                .write(concat!(
+                    "{\"backend\":null,\"requested_backend\":\"jit\",\"guest_arch\":\"amd64\",",
+                    "\"personality\":\"wine64\",\"stop_reason\":\"unsupported_backend\",",
+                    "\"guest_exit_code\":null}\n"
+                ))
+                .map_err(|e| e.to_string())?;
+        }
+        return Err(
+            "Wine64 does not support --backend jit; use --backend interpreter or omit --backend"
+                .into(),
+        );
+    }
     if let Some(report) = &mut report {
         // Clear any older guest status before a classified startup can fail.
         report
@@ -289,6 +306,50 @@ mod tests {
             error.to_string().contains("Wine64 distribution"),
             "missing dist must fail the start: {error}"
         );
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn wine64_rejects_explicit_jit_without_claiming_a_run() {
+        let dir = temp_dir("wine-backend");
+        let exe = dir.join("probe.exe");
+        let report = dir.join("report.json");
+        let missing_dist = dir.join("missing-dist");
+        std::fs::write(&exe, importing_exe(b"fixture.dll\0")).unwrap();
+        let parse = |backend: Option<&str>| {
+            let mut args = vec![
+                exe.to_str().unwrap(),
+                "--wine",
+                missing_dist.to_str().unwrap(),
+                "--report",
+                report.to_str().unwrap(),
+            ];
+            if let Some(backend) = backend {
+                args.extend(["--backend", backend]);
+            }
+            Options::parse_args(args.into_iter().map(str::to_owned))
+                .unwrap()
+                .unwrap()
+        };
+        std::fs::write(&report, "previous-run").unwrap();
+        let err = run(&parse(Some("jit"))).unwrap_err();
+        assert!(err.contains("Wine64 does not support --backend jit"));
+        let rejected = std::fs::read_to_string(&report).unwrap();
+        assert!(!rejected.contains("previous-run"));
+        assert!(rejected.contains("\"backend\":null"));
+        assert!(rejected.contains("\"requested_backend\":\"jit\""));
+        assert!(rejected.contains("\"stop_reason\":\"unsupported_backend\""));
+        assert!(rejected.contains("\"guest_exit_code\":null"));
+
+        // Both supported spellings proceed to the normal Wine64 distribution check.
+        for backend in [None, Some("interpreter")] {
+            let err = run(&parse(backend)).unwrap_err();
+            assert!(err.contains("Wine64 distribution"), "{err}");
+            let failure = std::fs::read_to_string(&report).unwrap();
+            assert!(failure.contains("\"backend\":\"interpreter\""));
+            assert!(!failure.contains("unsupported_backend"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // spec: EXEC-AMD64-26

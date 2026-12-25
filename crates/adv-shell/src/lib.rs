@@ -487,7 +487,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --program PATH          start PATH instead, on the EXE's drives: a DOS path on a\n\
                           --cdrom disc, or a host file; the EXE may then be left out\n\
   --arguments TEXT        the program's command line after its path\n\
-  --backend jit|interpreter   shared guest backend (default: jit)\n\
+  --backend jit|interpreter   shared guest backend (default: jit; Wine64 sessions use interpreter only)\n\
   --row-workers N         additional row helpers, 0 runs batches inline (default: up to 3)\n\
   --no-row-batching       disable proven row batches for comparison\n\
   --no-time-skip           disable startup clock-poll and Ctrl time skipping\n\
@@ -510,7 +510,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --width N --height N    initial guest canvas (default: 640 x 480)\n\
   --frames N              stop after N presented guest frames\n\
   --seconds N             stop after N seconds of host wall time\n\
-  --instruction-limit N   stop freestanding AMD64 console probes after N guest instructions (default: 1000000)\n\
+  --instruction-limit N   freestanding AMD64 console only; incompatible with --wine (default: 1000000 instructions)\n\
   --data-dir PATH         guest write overlay (default: target/adv-data/<exe>)\n\
   --no-code-cache         troubleshoot startup: bypass native cache and image precompilation\n\
   --cdrom D=PATH          attach a read-only disc image to guest drive D (repeatable)\n\
@@ -824,6 +824,9 @@ impl Options {
         if options.headless_gpu && !options.headless {
             return Err("--headless-gpu requires --headless".into());
         }
+        if options.instruction_limit.is_some() && options.wine.is_some() {
+            return Err("--instruction-limit is for freestanding AMD64 consoles and cannot be used with --wine".into());
+        }
         if options.text_probes.is_some() && options.text_log.is_none() {
             return Err("--text-probes requires --text-log".into());
         }
@@ -855,6 +858,30 @@ impl Options {
             return Err("--frames must be positive".into());
         }
         Ok(Some(options))
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::Options;
+
+    // spec: EXEC-AMD64-17 EXEC-AMD64-60
+    #[test]
+    fn instruction_limit_is_console_only_regardless_of_argument_order() {
+        let parse = |args: &[&str]| Options::parse_args(args.iter().map(|s| (*s).to_owned()));
+        for args in [
+            ["game.exe", "--wine", "dist", "--instruction-limit", "12"],
+            ["game.exe", "--instruction-limit", "12", "--wine", "dist"],
+        ] {
+            let error = parse(&args).err().expect("conflicting modes must fail");
+            assert!(error.contains("--instruction-limit") && error.contains("--wine"));
+        }
+        let console = parse(&["game.exe", "--instruction-limit", "12"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(console.instruction_limit, Some(12));
+        let wine = parse(&["game.exe", "--wine", "dist"]).unwrap().unwrap();
+        assert!(wine.wine.is_some() && wine.instruction_limit.is_none());
     }
 }
 
