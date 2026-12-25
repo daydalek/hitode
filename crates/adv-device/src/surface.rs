@@ -793,6 +793,12 @@ impl PixelFormat {
     }
 }
 
+/// Direct3D color packing drops the low three/two/three bits. This differs
+/// at intermediate channel values from the GDI normalized color encoder.
+pub fn d3d_rgb565([b, g, r, _]: [u8; 4]) -> u16 {
+    (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3)
+}
+
 fn encode_pixel(format: PixelFormat, palette: Option<&[[u8; 4]; 256]>, pixel: [u8; 4]) -> [u8; 4] {
     if !format.indexed() {
         return format.encode(pixel);
@@ -3311,6 +3317,44 @@ impl<P: Presenter> Surfaces<P> {
         self.blit_surface(source, sr, dst, dr, options, m)
     }
 
+    /// Equal-size CPU color copy with D3D's high-bit RGB565 packing.
+    pub fn copy_bgrx_to_d3d565(
+        &mut self,
+        src: u32,
+        sr: Rect,
+        dst: u32,
+        dr: Rect,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Rect, String> {
+        #[cfg(feature = "gpu")]
+        if self.is_native(src) || self.is_native(dst) {
+            return Err("native color conversion requires explicit readback".into());
+        }
+        let source = self.get(src).ok_or("unknown source surface")?.clone();
+        let dest = self.get(dst).ok_or("unknown destination surface")?;
+        if source.format != PixelFormat::Bgra32
+            || dest.format != PixelFormat::Rgb565
+            || (sr.w, sr.h) != (dr.w, dr.h)
+            || dr.clipped(dest.rect()) != dr
+        {
+            return Err("invalid X8 to RGB565 surface copy".into());
+        }
+        self.blit_surface_packed(
+            &source,
+            sr,
+            dst,
+            BlitRect {
+                x: i64::from(dr.x),
+                y: i64::from(dr.y),
+                w: dr.w,
+                h: dr.h,
+            },
+            BlitOptions::default(),
+            m,
+            true,
+        )
+    }
+
     fn blit_surface(
         &mut self,
         s: &Surface,
@@ -3320,7 +3364,26 @@ impl<P: Presenter> Surfaces<P> {
         options: BlitOptions,
         m: &mut dyn SurfaceMemory,
     ) -> Result<Rect, String> {
+        self.blit_surface_packed(s, sr, dst, dr, options, m, false)
+    }
+    fn blit_surface_packed(
+        &mut self,
+        s: &Surface,
+        sr: Rect,
+        dst: u32,
+        dr: BlitRect,
+        options: BlitOptions,
+        m: &mut dyn SurfaceMemory,
+        d3d565: bool,
+    ) -> Result<Rect, String> {
         let d = self.get(dst).ok_or("unknown destination surface")?.clone();
+        let encode = |pixel| {
+            if d3d565 {
+                u32::from(d3d_rgb565(pixel)).to_le_bytes()
+            } else {
+                d.encode_pixel(pixel)
+            }
+        };
         if sr.x.checked_add(sr.w).is_none_or(|right| right > s.width)
             || sr
                 .y
@@ -3438,7 +3501,7 @@ impl<P: Presenter> Surfaces<P> {
                             if let Some(remap) = &remap {
                                 dst[0] = remap[src[0] as usize];
                             } else {
-                                dst.copy_from_slice(&d.encode_pixel(s.decode_pixel(src))[..db]);
+                                dst.copy_from_slice(&encode(s.decode_pixel(src))[..db]);
                             }
                         }
                     }
@@ -3533,7 +3596,7 @@ impl<P: Presenter> Surfaces<P> {
                                 } else {
                                     s.decode_pixel(input)
                                 };
-                                output.copy_from_slice(&d.encode_pixel(pixel)[..db]);
+                                output.copy_from_slice(&encode(pixel)[..db]);
                             }
                         }
                     }

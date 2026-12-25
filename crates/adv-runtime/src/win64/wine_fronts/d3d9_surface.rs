@@ -395,7 +395,11 @@ impl Fronts {
         };
         if fill {
             let argb = a[3] as u32;
-            let raw = u32::from_le_bytes(self.store[dst.id].format.encode(argb.to_le_bytes()));
+            let raw = if dst.format == D3DFMT_R5G6B5 {
+                u32::from(adv_device::surface::d3d_rgb565(argb.to_le_bytes()))
+            } else {
+                u32::from_le_bytes(self.store[dst.id].format.encode(argb.to_le_bytes()))
+            };
             self.store.fill_raw(dst.id, dr, raw, &mut guest_memory(m))?;
         } else {
             let Some(src) = self.d3d_surfaces.get(&a[1]) else {
@@ -421,6 +425,12 @@ impl Fronts {
             let scaled = (sr.w, sr.h) != (dr.w, dr.h);
             if scaled && !dst.implicit {
                 return Ok(D3DERR_INVALIDCALL);
+            }
+            if src.format == D3DFMT_X8R8G8B8 && dst.format == D3DFMT_R5G6B5 {
+                // RGB565 is offscreen-only here, so a valid destination cannot scale.
+                self.store
+                    .copy_bgrx_to_d3d565(src.id, sr, dst.id, dr, &mut guest_memory(m))?;
+                return Ok(0);
             }
             if scaled && filter == 2 {
                 #[cfg(feature = "gpu")]

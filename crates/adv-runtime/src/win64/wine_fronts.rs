@@ -45,7 +45,10 @@ fn d3d_offscreen_format(format: u32) -> Option<PixelFormat> {
 // decoded by the shared SurfaceStore; the X byte is not destination alpha.
 fn d3d_stretch_formats(source: u32, destination: u32) -> bool {
     (source == destination && d3d_offscreen_format(source).is_some())
-        || (source == D3DFMT_R5G6B5 && destination == D3DFMT_X8R8G8B8)
+        || matches!(
+            (source, destination),
+            (D3DFMT_R5G6B5, D3DFMT_X8R8G8B8) | (D3DFMT_X8R8G8B8, D3DFMT_R5G6B5)
+        )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -3485,7 +3488,7 @@ mod tests {
             (13, &[22, 22], 0),
             (13, &[23, 23], 0),
             (13, &[23, 22], 0),
-            (13, &[22, 23], D3DERR_NOTAVAILABLE),
+            (13, &[22, 23], 0),
             (13, &[23, 21], D3DERR_NOTAVAILABLE),
             (13, &[21, 22], D3DERR_NOTAVAILABLE),
         ] {
@@ -3789,6 +3792,114 @@ mod tests {
         }
         assert_eq!(f.dispatch(DEV_VTBL[2], &mut m, &args(&[dev])).unwrap(), 0);
         assert!(f.d3d_surfaces.is_empty() && f.d3d_devices.is_empty());
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn stretch_packs_high_rgb_bits_into_plain_565_without_touching_padding() {
+        use d3d9_surface::VTABLE as SURF;
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let (pp, out, from, to) = (0x2100, 0x2180, 0x2200, 0x2210);
+        let call = |f: &mut Fronts, m: &mut GuestAddressSpace, c, a: &[u64]| {
+            f.dispatch(c, m, &args(a)).unwrap()
+        };
+        let put = |m: &mut GuestAddressSpace, at: u64, words: &[u32]| {
+            for (i, v) in words.iter().enumerate() {
+                m.write(at + 4 * i as u64, &v.to_le_bytes()).unwrap();
+            }
+        };
+        let factory = call(&mut f, &mut m, FrontCall::D3dCreate9, &[32]);
+        put(&mut m, pp, &[5, 2, 22, 1, 0, 0, 1]);
+        put(&mut m, pp + 40, &[1]);
+        assert_eq!(
+            call(
+                &mut f,
+                &mut m,
+                D3D_VTBL[16],
+                &[factory, 0, 1, 0, 0, pp, out]
+            ),
+            0
+        );
+        let dev = read_u64(&m, out).unwrap();
+        let create = |f: &mut Fronts, m: &mut GuestAddressSpace, fmt, pool| {
+            assert_eq!(call(f, m, DEV_VTBL[36], &[dev, 5, 2, fmt, pool, out, 0]), 0);
+            read_u64(m, out).unwrap()
+        };
+        let src = create(&mut f, &mut m, 22, 0);
+        let dst = create(&mut f, &mut m, 23, 0);
+        let alpha = create(&mut f, &mut m, 21, 0);
+        let sysx = create(&mut f, &mut m, 22, 2);
+        assert_eq!(call(&mut f, &mut m, SURF[13], &[src, out, 0, 0]), 0);
+        let p = read_u64(&m, out + 8).unwrap();
+        let stride = read_i32(&m, out).unwrap() as u64;
+        put(&mut m, p + 4, &[0x7f808080, 0x00070307, 0x00808080]);
+        put(
+            &mut m,
+            p + stride + 4,
+            &[0x12e1aa33, 0x56ffffff, 0x0000ffff],
+        );
+        assert_eq!(call(&mut f, &mut m, SURF[14], &[src]), 0);
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[35], &[dev, dst, 0, 0xff808080]),
+            0
+        );
+        assert_eq!(call(&mut f, &mut m, SURF[13], &[dst, out, 0, 0]), 0);
+        let dest = read_u64(&m, out + 8).unwrap();
+        let pitch = read_i32(&m, out).unwrap() as u64;
+        assert_eq!(pitch, 12);
+        m.write(dest + 10, &[0xab, 0xcd]).unwrap();
+        m.write(dest + pitch + 10, &[0xde, 0x12]).unwrap();
+        put(&mut m, from, &[1, 0, 4, 2]);
+        put(&mut m, to, &[2, 0, 5, 2]);
+        let copy = |f: &mut Fronts, m: &mut GuestAddressSpace, s, filter| {
+            call(f, m, DEV_VTBL[34], &[dev, s, from, dst, to, filter])
+        };
+        assert_eq!(copy(&mut f, &mut m, src, 1), D3DERR_INVALIDCALL);
+        assert_eq!(call(&mut f, &mut m, SURF[14], &[dst]), 0);
+        for (s, filter) in [(src, 2), (alpha, 0), (sysx, 0)] {
+            assert_eq!(copy(&mut f, &mut m, s, filter), D3DERR_INVALIDCALL);
+        }
+        assert_eq!(
+            call(&mut f, &mut m, DEV_VTBL[30], &[dev, sysx, 0, dst, 0]),
+            D3DERR_INVALIDCALL
+        );
+        put(&mut m, to, &[2, 0, 4, 2]); // scaled plain destination is not supported
+        assert_eq!(copy(&mut f, &mut m, src, 1), D3DERR_INVALIDCALL);
+        put(&mut m, to, &[2, 0, 5, 2]);
+        for filter in [0, 1] {
+            assert_eq!(copy(&mut f, &mut m, src, filter), 0);
+            assert_eq!(call(&mut f, &mut m, SURF[13], &[dst, out, 0, 0x10]), 0);
+            let mut bytes = [0; 24];
+            m.read(read_u64(&m, out + 8).unwrap(), &mut bytes).unwrap();
+            let words: Vec<_> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            // X is ignored. 0x808080 is 16/32/16, not the 15/31/15 of a normalized GDI encoder.
+            assert_eq!(
+                words,
+                [
+                    0x8410, 0x8410, 0x8410, 0, 0x8410, 0xcdab, 0x8410, 0x8410, 0xe546, 0xffff,
+                    0x07ff, 0x12de
+                ]
+            );
+            assert_eq!(call(&mut f, &mut m, SURF[14], &[dst]), 0);
+        }
+        for s in [src, dst, alpha, sysx] {
+            assert_eq!(call(&mut f, &mut m, SURF[2], &[s]), 0);
+        }
+        assert_eq!(call(&mut f, &mut m, DEV_VTBL[2], &[dev]), 0);
+        assert_eq!(call(&mut f, &mut m, D3D_VTBL[2], &[factory]), 0);
     }
 
     // spec: EXEC-AMD64-61
