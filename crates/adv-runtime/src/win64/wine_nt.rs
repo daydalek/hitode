@@ -188,7 +188,13 @@ impl Nt {
                 SyscallEffect::Status(self.query_volume(memory, &args)?)
             }
             "NtQueryAttributesFile" | "NtQueryFullAttributesFile" => {
-                SyscallEffect::Status(self.query_attributes(memory, &args)?)
+                SyscallEffect::Status(file_information::query_attributes(
+                    self,
+                    memory,
+                    args[0],
+                    args[1],
+                    name == "NtQueryFullAttributesFile",
+                ))
             }
             "NtQueryInformationProcess" => {
                 SyscallEffect::Status(self.query_process(memory, &args)?)
@@ -850,21 +856,6 @@ impl Nt {
             write_u64(memory, args[1] + 8, 8)?;
         }
         Ok(STATUS_SUCCESS)
-    }
-
-    fn query_attributes(
-        &mut self,
-        memory: &mut GuestAddressSpace,
-        args: &[u64; 8],
-    ) -> Result<u32, String> {
-        let path = object_name(memory, args[0])?;
-        Ok(
-            match self.open_guest_path(memory, args[0], &path, scoped_paths::OpenSpec::read_only())
-            {
-                Ok(_) => STATUS_SUCCESS,
-                Err(status) => status,
-            },
-        )
     }
 
     fn query_process(

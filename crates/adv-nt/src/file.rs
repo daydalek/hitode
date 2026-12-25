@@ -597,19 +597,25 @@ pub fn query_full_attributes(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             || basic_information(&host, &link, &metadata),
             |entry| entry.basic(),
         );
-        let mut bytes = [0u8; 56];
-        bytes[..32].copy_from_slice(&basic[..32]);
-        if let Some(entry) = volume::mounts(env).metadata(&metadata) {
-            bytes[32..40].copy_from_slice(&entry.allocated.to_le_bytes());
-            bytes[40..48].copy_from_slice(&entry.size.to_le_bytes());
-        } else {
-            bytes[32..40].copy_from_slice(&(metadata.blocks() * 512).to_le_bytes());
-            bytes[40..48].copy_from_slice(&metadata.size().to_le_bytes());
-        }
-        bytes[48..52].copy_from_slice(&basic[32..36]);
+        let (allocated, size) = volume::mounts(env).metadata(&metadata).map_or_else(
+            || (metadata.blocks().saturating_mul(512), metadata.size()),
+            |entry| (entry.allocated, entry.size),
+        );
+        let bytes = network_open_information(&basic, allocated, size);
         write_bytes(env, info, &bytes)?;
         Ok(())
     })())
+}
+
+/// Encode FILE_NETWORK_OPEN_INFORMATION using existing basic times and
+/// attributes alongside the queried allocation size and end-of-file offset.
+pub fn network_open_information(basic: &[u8; 40], allocated: u64, size: u64) -> [u8; 56] {
+    let mut bytes = [0; 56];
+    bytes[..32].copy_from_slice(&basic[..32]);
+    bytes[32..40].copy_from_slice(&allocated.to_le_bytes());
+    bytes[40..48].copy_from_slice(&size.to_le_bytes());
+    bytes[48..52].copy_from_slice(&basic[32..36]);
+    bytes
 }
 
 /// The host file the OBJECT_ATTRIBUTES at `attributes` name, with its own

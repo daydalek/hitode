@@ -1,12 +1,14 @@
 //! File metadata for existing scoped descriptors. Queries neither reopen host
 //! paths nor inspect a handle outside the file table created by scoped opens.
-use super::Nt;
+use super::{Nt, scoped_paths};
 use adv_cpu::amd64::{Access, GuestAddressSpace};
 use adv_nt::{
-    file::{descriptor_basic_information, descriptor_standard_information},
+    file::{
+        descriptor_basic_information, descriptor_standard_information, network_open_information,
+    },
     status,
 };
-use std::{fs::File, io::Seek};
+use std::{fs::File, io::Seek, os::unix::fs::MetadataExt};
 
 const ACCESS_DENIED: u32 = 0xc000_0022;
 const BUFFER_OVERFLOW: u32 = 0x8000_0005;
@@ -72,6 +74,94 @@ pub(super) fn query(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]
         return status::ACCESS_VIOLATION;
     }
     code
+}
+
+pub(super) fn query_attributes(
+    nt: &Nt,
+    memory: &mut GuestAddressSpace,
+    attributes: u64,
+    output: u64,
+    full: bool,
+) -> u32 {
+    let result = (|| {
+        let length = if full { 56 } else { 40 };
+        // There is no output size argument. Probe the entire fixed record
+        // before touching the host filesystem, including any trailing padding.
+        if output == 0 {
+            return Err(status::ACCESS_VIOLATION);
+        }
+        memory
+            .check(output, length, Access::Write)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let name = attributes_name(memory, attributes)?;
+        let opened = nt.open_guest_path(
+            memory,
+            attributes,
+            &name,
+            scoped_paths::OpenSpec::read_only(),
+        )?;
+        let metadata = opened.file.metadata().map_err(|_| ACCESS_DENIED)?;
+        let basic = descriptor_basic_information(&metadata);
+        let network;
+        let bytes: &[u8] = if full {
+            network = network_open_information(
+                &basic,
+                metadata.blocks().saturating_mul(512),
+                metadata.size(),
+            );
+            &network
+        } else {
+            &basic
+        };
+        memory
+            .write(output, bytes)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        Ok(status::SUCCESS)
+    })();
+    result.unwrap_or_else(|status| status)
+}
+
+fn attributes_name(memory: &GuestAddressSpace, attributes: u64) -> Result<String, u32> {
+    // OBJECT_ATTRIBUTES and UNICODE_STRING both use native Win64 alignment.
+    if attributes == 0 {
+        return Err(status::ACCESS_VIOLATION);
+    }
+    let mut object = [0; 48];
+    memory
+        .read(attributes, &mut object)
+        .map_err(|_| status::ACCESS_VIOLATION)?;
+    if u32::from_le_bytes(object[..4].try_into().unwrap()) != object.len() as u32 {
+        return Err(status::INVALID_PARAMETER);
+    }
+    let name = u64::from_le_bytes(object[16..24].try_into().unwrap());
+    if name == 0 {
+        return Err(status::INVALID_PARAMETER);
+    }
+    let mut string = [0; 16];
+    memory
+        .read(name, &mut string)
+        .map_err(|_| status::ACCESS_VIOLATION)?;
+    let length = u16::from_le_bytes(string[..2].try_into().unwrap());
+    let maximum = u16::from_le_bytes(string[2..4].try_into().unwrap());
+    if length == 0 || length % 2 != 0 || length > maximum {
+        return Err(status::OBJECT_NAME_INVALID);
+    }
+    let buffer = u64::from_le_bytes(string[8..16].try_into().unwrap());
+    if buffer == 0 {
+        return Err(status::ACCESS_VIOLATION);
+    }
+    let mut name = vec![0; length as usize];
+    memory
+        .read(buffer, &mut name)
+        .map_err(|_| status::ACCESS_VIOLATION)?;
+    let units: Vec<u16> = name
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect();
+    String::from_utf16(&units).map_err(|_| status::OBJECT_NAME_INVALID)
 }
 
 fn information(
@@ -233,15 +323,20 @@ mod tests {
             result
         }
 
-        fn open(&mut self, name: &str, access: u64, root: u64) -> u64 {
+        fn set_attributes(&mut self, name: &str, root: u64) {
             let bytes: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let length = (bytes.len() as u16).to_le_bytes();
+            self.memory.write(0x2000, &48u32.to_le_bytes()).unwrap();
             self.memory.write(0x2008, &root.to_le_bytes()).unwrap();
             self.memory.write(0x2010, &0x2040u64.to_le_bytes()).unwrap();
             self.memory.write(0x2040, &length).unwrap();
             self.memory.write(0x2042, &length).unwrap();
             self.memory.write(0x2048, &0x2060u64.to_le_bytes()).unwrap();
             self.memory.write(0x2060, &bytes).unwrap();
+        }
+
+        fn open(&mut self, name: &str, access: u64, root: u64) -> u64 {
+            self.set_attributes(name, root);
             assert_eq!(
                 self.call("NtOpenFile", &[0x2080, access, 0x2000, IO, 0, 0x20]),
                 status::SUCCESS
@@ -424,5 +519,161 @@ mod tests {
         assert_eq!(f.qword(IO + 8), 8);
         assert_eq!(f.call("NtClose", &[handle]), status::SUCCESS);
         assert_eq!(f.query(handle, 24, STANDARD), status::INVALID_HANDLE);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn named_basic_and_network_attributes_report_scoped_descriptor_metadata() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Movie.ARC");
+        fs::write(&path, b"real file metadata").unwrap();
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_200_000_000);
+        File::open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let host = fs::metadata(&path).unwrap();
+        let stamp = 116_444_736_000_000_000 + 1_200_000_000u64 * 10_000_000;
+
+        f.set_attributes(r"\??\C:\resources\movie.arc", 0);
+        f.memory.write(RESULT, &[0x52; 64]).unwrap();
+        assert_eq!(
+            f.call("NtQueryAttributesFile", &[0x2000, RESULT]),
+            status::SUCCESS
+        );
+        assert_eq!(f.qword(RESULT + 16), stamp);
+        assert_eq!(f.word(RESULT + 32), 0x21);
+        assert_eq!(f.get::<24>(RESULT + 40), [0x52; 24]);
+        assert!(f.nt.files.is_empty());
+
+        f.memory.write(RESULT, &[0xe1; 64]).unwrap();
+        assert_eq!(
+            f.call("NtQueryFullAttributesFile", &[0x2000, RESULT]),
+            status::SUCCESS
+        );
+        assert_eq!(f.qword(RESULT + 16), stamp);
+        assert_eq!(f.qword(RESULT + 32), host.blocks() * 512);
+        assert_eq!(f.qword(RESULT + 40), host.size());
+        assert_eq!(f.word(RESULT + 48), 0x21);
+        assert_eq!(f.word(RESULT + 52), 0);
+        assert_eq!(f.get::<8>(RESULT + 56), [0xe1; 8]);
+        assert!(f.nt.files.is_empty());
+
+        f.set_attributes(r"C:\RESOURCES\", 0);
+        let dir = fs::metadata(&f.dir).unwrap();
+        assert_eq!(
+            f.call("NtQueryFullAttributesFile", &[0x2000, RESULT]),
+            status::SUCCESS
+        );
+        assert_eq!(f.word(RESULT + 48), 0x10);
+        assert_eq!(f.qword(RESULT + 32), dir.blocks() * 512);
+        assert_eq!(f.qword(RESULT + 40), dir.size());
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn named_attributes_keep_rooted_scope_and_reject_links_and_other_drives() {
+        let mut f = Fixture::new();
+        fs::write(f.dir.join("Data.ARC"), b"authorized").unwrap();
+        let outside = f.root.join("Outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("Data.ARC"), b"outside replacement").unwrap();
+        symlink(outside.join("Data.ARC"), f.dir.join("Leaf.ARC")).unwrap();
+
+        let root = f.open(r"C:\resources", READ, 0);
+        fs::rename(&f.dir, f.dir.with_file_name("Renamed")).unwrap();
+        symlink(&outside, &f.dir).unwrap();
+        f.set_attributes("data.arc", root);
+        assert_eq!(
+            f.call("NtQueryFullAttributesFile", &[0x2000, RESULT]),
+            status::SUCCESS
+        );
+        assert_eq!(f.qword(RESULT + 40), 10);
+        assert_eq!(f.nt.files.len(), 1);
+
+        // Synthetic guest drive, not a host path.
+        let unmapped_drive = format!(r"{}:\Data.ARC", 'Z');
+        for (name, root, expected) in [
+            ("missing.arc", root, status::OBJECT_NAME_NOT_FOUND),
+            ("leaf.arc", root, ACCESS_DENIED),
+            (unmapped_drive.as_str(), 0, status::OBJECT_NAME_INVALID),
+            (r"..\Outside\Data.ARC", root, status::OBJECT_NAME_INVALID),
+            ("data.arc", u64::MAX - 1, status::INVALID_HANDLE),
+        ] {
+            f.set_attributes(name, root);
+            f.memory.write(RESULT, &[0x9e; 56]).unwrap();
+            assert_eq!(
+                f.call("NtQueryFullAttributesFile", &[0x2000, RESULT]),
+                expected
+            );
+            assert_eq!(f.get::<56>(RESULT), [0x9e; 56]);
+        }
+        f.set_attributes(r"C:\Resources\Data.ARC", 0);
+        assert!(matches!(
+            f.call("NtQueryAttributesFile", &[0x2000, RESULT]),
+            status::OBJECT_PATH_NOT_FOUND | ACCESS_DENIED
+        ));
+        assert_eq!(f.get::<40>(RESULT), [0x9e; 40]);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn named_attributes_reject_short_read_only_and_malformed_buffers() {
+        let mut f = Fixture::new();
+        f.memory.write(0x3ff0, &[0xb7; 16]).unwrap();
+        f.memory.write(0x2ff0, &[0xc8; 16]).unwrap();
+        f.memory.write(RESULT, &[0x16; 56]).unwrap();
+
+        // Both calls are fixed-size; a partially mapped or writable range must
+        // be rejected before even looking up this nonexistent test file.
+        f.set_attributes(r"C:\resources\missing.arc", 0);
+        for syscall in ["NtQueryAttributesFile", "NtQueryFullAttributesFile"] {
+            for address in [0, 0x3ff0, u64::MAX - 8] {
+                assert_eq!(
+                    f.call(syscall, &[0x2000, address]),
+                    status::ACCESS_VIOLATION
+                );
+                assert_eq!(f.get::<16>(0x3ff0), [0xb7; 16]);
+                assert_eq!(f.get::<16>(0x2ff0), [0xc8; 16]);
+            }
+        }
+        f.memory
+            .protect(
+                0x3000,
+                4096,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        for syscall in ["NtQueryAttributesFile", "NtQueryFullAttributesFile"] {
+            // The first page is writable; the second in this record is not.
+            assert_eq!(f.call(syscall, &[0x2000, 0x2ff0]), status::ACCESS_VIOLATION);
+            assert_eq!(f.get::<16>(0x2ff0), [0xc8; 16]);
+        }
+        for ptr in [0, 0x3ff8, u64::MAX - 16] {
+            assert_eq!(
+                f.call("NtQueryAttributesFile", &[ptr, RESULT]),
+                status::ACCESS_VIOLATION
+            );
+            assert_eq!(f.get::<56>(RESULT), [0x16; 56]);
+        }
+
+        f.memory.write(0x2000, &24u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.call("NtQueryAttributesFile", &[0x2000, RESULT]),
+            status::INVALID_PARAMETER
+        );
+        f.set_attributes(r"C:\resources\missing.arc", 0);
+        f.memory.write(0x2040, &3u16.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.call("NtQueryAttributesFile", &[0x2000, RESULT]),
+            status::OBJECT_NAME_INVALID
+        );
+        assert_eq!(f.get::<56>(RESULT), [0x16; 56]);
+        assert!(f.nt.files.is_empty());
     }
 }

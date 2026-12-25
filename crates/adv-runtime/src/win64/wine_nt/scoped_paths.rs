@@ -443,9 +443,11 @@ mod tests {
             .read_to_string(&mut got)
             .unwrap();
         assert_eq!(got, "synthetic resource");
+        m.write(attrs, &48u32.to_le_bytes()).unwrap();
+        m.write(unicode + 2, &(bytes.len() as u16).to_le_bytes())
+            .unwrap();
         assert_eq!(
-            nt.query_attributes(&mut m, &[attrs, 0, 0, 0, 0, 0, 0, 0])
-                .unwrap(),
+            super::super::file_information::query_attributes(&nt, &mut m, attrs, 0x2280, false),
             STATUS_SUCCESS
         );
     }
