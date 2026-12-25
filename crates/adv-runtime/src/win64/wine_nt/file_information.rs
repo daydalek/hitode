@@ -4,10 +4,13 @@ use super::{Nt, scoped_paths};
 use adv_cpu::amd64::{Access, GuestAddressSpace};
 use adv_nt::{
     file::{
-        descriptor_basic_information, descriptor_standard_information, network_open_information,
+        FILE_CASE_PRESERVED_NAMES, FILE_DEVICE_DISK_FILE_SYSTEM, FILE_FS_ATTRIBUTE_INFORMATION,
+        FILE_FS_DEVICE_INFORMATION, descriptor_basic_information, descriptor_standard_information,
+        network_open_information, volume_attribute_information, volume_device_information,
     },
     status,
 };
+use rustix::fs::{StatVfsMountFlags, fstatvfs};
 use std::{fs::File, io::Seek, os::unix::fs::MetadataExt};
 
 const ACCESS_DENIED: u32 = 0xc000_0022;
@@ -38,6 +41,88 @@ impl OpenInformation {
 }
 
 pub(super) fn query(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> u32 {
+    finish_query(memory, args, |handle, length, class| {
+        let info = nt
+            .file_information
+            .get(&handle)
+            .ok_or(status::INVALID_HANDLE)?;
+        let file = nt.files.get_mut(&handle).ok_or(status::INVALID_HANDLE)?;
+        if !nt.file_scopes.contains_key(&handle) {
+            return Err(ACCESS_DENIED);
+        }
+        information(file, info, length, class)
+    })
+}
+
+pub(super) fn query_volume(nt: &Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> u32 {
+    finish_query(memory, args, |handle, length, class| {
+        let file = nt.files.get(&handle).ok_or(status::INVALID_HANDLE)?;
+        let scope = *nt.file_scopes.get(&handle).ok_or(ACCESS_DENIED)?;
+        volume_information(file, scope, length, class)
+    })
+}
+
+fn volume_information(
+    file: &File,
+    scope: scoped_paths::Scope,
+    length: usize,
+    class: u32,
+) -> Result<(u32, Vec<u8>), u32> {
+    const FILE_READ_ONLY_DEVICE: u32 = 0x0000_0002;
+    const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+
+    let minimum = match class {
+        FILE_FS_DEVICE_INFORMATION => 8,
+        FILE_FS_ATTRIBUTE_INFORMATION => 16,
+        // Known volume-information classes are not automatically implemented.
+        // In particular host capacity and identity are not virtual volume data.
+        1..=14 => return Err(status::NOT_IMPLEMENTED),
+        _ => return Err(status::INVALID_INFO_CLASS),
+    };
+    if length < minimum {
+        return Err(status::INFO_LENGTH_MISMATCH);
+    }
+
+    let metadata = file.metadata().map_err(|_| status::INVALID_HANDLE)?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(status::INVALID_HANDLE);
+    }
+    // Only use per-descriptor capabilities, not the host's capacity, identity,
+    // volume label or mount name. Distribution objects remain read-only even
+    // when the underlying disk itself is writable.
+    let backing = fstatvfs(file).map_err(|_| status::NOT_SUPPORTED)?;
+    let read_only = scope == scoped_paths::Scope::Distribution
+        || backing.f_flag.contains(StatVfsMountFlags::RDONLY);
+    if class == FILE_FS_DEVICE_INFORMATION {
+        let characteristics = if read_only { FILE_READ_ONLY_DEVICE } else { 0 };
+        let bytes = volume_device_information(FILE_DEVICE_DISK_FILE_SYSTEM, characteristics);
+        return Ok((status::SUCCESS, bytes.to_vec()));
+    }
+
+    let flags = FILE_CASE_PRESERVED_NAMES | if read_only { FILE_READ_ONLY_VOLUME } else { 0 };
+    // The advertised ceiling agrees with scoped directory enumeration; the
+    // backing filesystem can additionally limit encoded byte length.
+    let max_component = backing.f_namemax.min(255) as u32;
+    if max_component == 0 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    // The name identifies Hitode's projection, not a claimed NTFS volume.
+    let name: Vec<u8> = "HITODE".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut bytes = volume_attribute_information(flags, max_component, &name);
+    let code = if bytes.len() > length {
+        bytes.truncate(length & !1);
+        BUFFER_OVERFLOW
+    } else {
+        status::SUCCESS
+    };
+    Ok((code, bytes))
+}
+
+fn finish_query(
+    memory: &mut GuestAddressSpace,
+    args: &[u64; 8],
+    read: impl FnOnce(u64, usize, u32) -> Result<(u32, Vec<u8>), u32>,
+) -> u32 {
     let [handle, io, buffer, length, class, ..] = *args;
     let (length, class) = (length as u32 as usize, class as u32);
     if io == 0 || buffer == 0 || memory.check(io, 16, Access::Write).is_err() {
@@ -50,18 +135,7 @@ pub(super) fn query(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]
     if buffer < io_end && io < buffer_end {
         return status::INVALID_PARAMETER;
     }
-    let result = (|| {
-        let info = nt
-            .file_information
-            .get(&handle)
-            .ok_or(status::INVALID_HANDLE)?;
-        let file = nt.files.get_mut(&handle).ok_or(status::INVALID_HANDLE)?;
-        if !nt.file_scopes.contains_key(&handle) {
-            return Err(ACCESS_DENIED);
-        }
-        information(file, info, length, class)
-    })();
-    let (code, bytes) = result.unwrap_or_else(|status| (status, Vec::new()));
+    let (code, bytes) = read(handle, length, class).unwrap_or_else(|status| (status, Vec::new()));
 
     // A bad data destination cannot leave a successful or partial IO_STATUS_BLOCK.
     if !bytes.is_empty() && memory.write(buffer, &bytes).is_err() {
@@ -675,5 +749,172 @@ mod tests {
         );
         assert_eq!(f.get::<56>(RESULT), [0x16; 56]);
         assert!(f.nt.files.is_empty());
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn volume_info_reports_virtual_disk_capabilities_of_authorized_handles() {
+        let mut f = Fixture::new();
+        let asset = f.dir.join("Asset.ARC");
+        fs::write(&asset, b"example").unwrap();
+        fs::set_permissions(&asset, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::create_dir_all(f.dist.join("Pack")).unwrap();
+        fs::write(f.dist.join("Pack/Builtin.DAT"), b"distribution").unwrap();
+
+        let prefix = f.open(r"C:\resources\asset.arc", READ, 0);
+        let dist_dir = f.open(r"C:\Windows\System32\pack", READ, 0);
+        let dist = f.open("builtin.dat", READ, dist_dir);
+        let high = 0xaabb_ccdd_0000_0000;
+        for (handle, distribution) in [(prefix, false), (dist_dir, true), (dist, true)] {
+            let host_caps = fstatvfs(&f.nt.files[&handle]).unwrap();
+            let read_only = distribution || host_caps.f_flag.contains(StatVfsMountFlags::RDONLY);
+            f.memory.write(RESULT, &[0xa6; 32]).unwrap();
+            assert_eq!(
+                f.call(
+                    "NtQueryVolumeInformationFile",
+                    &[
+                        handle,
+                        IO,
+                        RESULT,
+                        high | 32,
+                        high | u64::from(FILE_FS_DEVICE_INFORMATION)
+                    ]
+                ),
+                status::SUCCESS
+            );
+            assert_eq!(f.word(RESULT), 8); // FILE_DEVICE_DISK_FILE_SYSTEM, not the raw disk device
+            assert_eq!(f.word(RESULT + 4), if read_only { 2 } else { 0 });
+            assert_eq!(f.word(IO), status::SUCCESS);
+            assert_eq!(f.qword(IO + 8), 8);
+            assert_eq!(f.get::<24>(RESULT + 8), [0xa6; 24]);
+
+            assert_eq!(
+                f.call(
+                    "NtQueryVolumeInformationFile",
+                    &[
+                        handle,
+                        IO,
+                        RESULT,
+                        u64::MAX, // ULONG capacity can be huge; only the record is written.
+                        u64::from(FILE_FS_ATTRIBUTE_INFORMATION)
+                    ]
+                ),
+                status::SUCCESS
+            );
+            assert_eq!(f.word(RESULT), 2 | if read_only { 0x0008_0000 } else { 0 });
+            assert_eq!(f.word(RESULT + 4), host_caps.f_namemax.min(255) as u32);
+            assert_eq!(f.word(RESULT + 8), 12);
+            assert_eq!(
+                f.get::<12>(RESULT + 12),
+                [b'H', 0, b'I', 0, b'T', 0, b'O', 0, b'D', 0, b'E', 0]
+            );
+            assert_eq!(f.qword(IO + 8), 24);
+            assert_eq!(f.get::<8>(RESULT + 24), [0xa6; 8]);
+        }
+
+        // Keep the declared name length on a partial result, but never copy
+        // half of a wide character into the user buffer.
+        f.memory.write(RESULT, &[0xc5; 32]).unwrap();
+        assert_eq!(
+            f.call(
+                "NtQueryVolumeInformationFile",
+                &[
+                    dist_dir,
+                    IO,
+                    RESULT,
+                    17,
+                    u64::from(FILE_FS_ATTRIBUTE_INFORMATION)
+                ]
+            ),
+            BUFFER_OVERFLOW
+        );
+        assert_eq!(f.word(RESULT + 8), 12);
+        assert_eq!(f.get::<5>(RESULT + 12), [b'H', 0, b'I', 0, 0xc5]);
+        assert_eq!(f.word(IO), BUFFER_OVERFLOW);
+        assert_eq!(f.qword(IO + 8), 16);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn volume_info_rejects_unsupported_classes_invalid_handles_and_output_faults() {
+        let mut f = Fixture::new();
+        let dir = f.open(r"C:\resources", READ, 0);
+        let unscoped = f.open(r"C:\resources", READ, 0);
+        f.nt.file_scopes.remove(&unscoped);
+        f.memory.write(RESULT, &[0xb2; 32]).unwrap();
+        for (handle, class, length, expected) in [
+            (dir, 4, 7, status::INFO_LENGTH_MISMATCH),
+            (dir, 5, 15, status::INFO_LENGTH_MISMATCH),
+            (dir, 1, 32, status::NOT_IMPLEMENTED), // no volume serial, label or creation time
+            (dir, 3, 32, status::NOT_IMPLEMENTED), // no host space or fabricated quota
+            (dir, 7, 32, status::NOT_IMPLEMENTED),
+            (dir, 8, 32, status::NOT_IMPLEMENTED),
+            (dir, 15, 32, status::INVALID_INFO_CLASS),
+            (0, 4, 32, status::INVALID_HANDLE),
+            (unscoped, 4, 32, ACCESS_DENIED),
+        ] {
+            assert_eq!(
+                f.call(
+                    "NtQueryVolumeInformationFile",
+                    &[handle, IO, RESULT, length, class]
+                ),
+                expected
+            );
+            assert_eq!(f.word(IO), expected);
+            assert_eq!(f.qword(IO + 8), 0);
+            assert_eq!(f.get::<32>(RESULT), [0xb2; 32]);
+        }
+
+        f.memory.write(IO, &[0xc4; 16]).unwrap();
+        f.memory.write(0x3ffc, &[0xd4; 4]).unwrap();
+        // Short mapping, null pointers and overflow must not mutate the
+        // valid portion or falsely complete the I/O status block.
+        for (io, buffer) in [
+            (0, RESULT),
+            (IO, 0),
+            (0x3ffc, RESULT),
+            (IO, 0x3ffc),
+            (IO, u64::MAX - 4),
+        ] {
+            assert_eq!(
+                f.call("NtQueryVolumeInformationFile", &[dir, io, buffer, 8, 4]),
+                status::ACCESS_VIOLATION
+            );
+            assert_eq!(f.get::<16>(IO), [0xc4; 16]);
+            assert_eq!(f.get::<4>(0x3ffc), [0xd4; 4]);
+            assert_eq!(f.get::<32>(RESULT), [0xb2; 32]);
+        }
+
+        f.memory.write(0x2ffc, &[0xd5; 4]).unwrap();
+        f.memory
+            .protect(
+                0x3000,
+                4096,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            f.call("NtQueryVolumeInformationFile", &[dir, IO, 0x2ffc, 8, 4]),
+            status::ACCESS_VIOLATION
+        );
+        assert_eq!(f.get::<16>(IO), [0xc4; 16]);
+        assert_eq!(f.get::<4>(0x2ffc), [0xd5; 4]);
+        assert_eq!(
+            f.call("NtQueryVolumeInformationFile", &[dir, IO, IO + 8, 8, 4]),
+            status::INVALID_PARAMETER
+        );
+        assert_eq!(f.get::<16>(IO), [0xc4; 16]);
+
+        assert_eq!(f.call("NtClose", &[dir]), status::SUCCESS);
+        assert_eq!(
+            f.call("NtQueryVolumeInformationFile", &[dir, IO, RESULT, 8, 4]),
+            status::INVALID_HANDLE
+        );
+        assert_eq!(f.word(IO), status::INVALID_HANDLE);
+        assert_eq!(f.qword(IO + 8), 0);
     }
 }

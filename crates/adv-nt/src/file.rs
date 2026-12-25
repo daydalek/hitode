@@ -427,16 +427,34 @@ impl Open {
 }
 
 const FILE_FS_VOLUME_INFORMATION: u32 = 1;
-const FILE_FS_DEVICE_INFORMATION: u32 = 4;
-const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
-const FILE_CASE_PRESERVED_NAMES: u32 = 0x02;
+pub const FILE_FS_DEVICE_INFORMATION: u32 = 4;
+pub const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
+pub const FILE_CASE_PRESERVED_NAMES: u32 = 0x02;
 const FILE_PERSISTENT_ACLS: u32 = 0x08;
 /// Every volume's serial number, fixed as the machine's identity is.
 const VOLUME_SERIAL: u32 = 0x4854_4f44;
-const FILE_DEVICE_DISK_FILE_SYSTEM: u32 = 0x08;
+pub const FILE_DEVICE_DISK_FILE_SYSTEM: u32 = 0x08;
 const FILE_DEVICE_NAMED_PIPE: u32 = 0x11;
 const FILE_DEVICE_NULL: u32 = 0x15;
 const FILE_DEVICE_UNKNOWN: u32 = 0x22;
+
+/// Encode the two ULONG fields of FILE_FS_DEVICE_INFORMATION.
+pub fn volume_device_information(device: u32, characteristics: u32) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&device.to_le_bytes());
+    bytes[4..].copy_from_slice(&characteristics.to_le_bytes());
+    bytes
+}
+
+/// Encode FILE_FS_ATTRIBUTE_INFORMATION and its counted UTF-16LE name.
+pub fn volume_attribute_information(flags: u32, max_component: u32, name: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(12 + name.len());
+    for word in [flags, max_component, name.len() as u32] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(name);
+    bytes
+}
 
 /// NtQueryVolumeInformationFile(handle, *io, *buffer, length, class)
 pub fn query_volume(env: &mut Env<'_>, args: &[u32]) -> Outcome {
@@ -484,16 +502,11 @@ fn query_volume_in(
             server::handle_fd(env, handle)?;
             let name: Vec<u8> = "NTFS".encode_utf16().flat_map(u16::to_le_bytes).collect();
             let name = &name[..name.len().min(length as usize - 12)];
-            let mut bytes = Vec::with_capacity(12 + name.len());
-            for word in [
+            volume_attribute_information(
                 FILE_CASE_PRESERVED_NAMES | FILE_PERSISTENT_ACLS,
                 255,
-                name.len() as u32,
-            ] {
-                bytes.extend_from_slice(&word.to_le_bytes());
-            }
-            bytes.extend_from_slice(name);
-            bytes
+                name,
+            )
         }
         3 | 7 => {
             let size = if class == 3 { 24 } else { 32 };
@@ -524,10 +537,7 @@ fn query_volume_in(
             let device = device_type(fd.fd);
             drop(fd);
             // No removable or read-only media.
-            [device, 0]
-                .iter()
-                .flat_map(|word| word.to_le_bytes())
-                .collect()
+            volume_device_information(device, 0).to_vec()
         }
         _ => {
             return Err(Error::Unsupported(format!(

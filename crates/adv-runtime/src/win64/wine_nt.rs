@@ -185,7 +185,7 @@ impl Nt {
                 SyscallEffect::Status(file_information::query(self, memory, &args))
             }
             "NtQueryVolumeInformationFile" => {
-                SyscallEffect::Status(self.query_volume(memory, &args)?)
+                SyscallEffect::Status(file_information::query_volume(self, memory, &args))
             }
             "NtQueryAttributesFile" | "NtQueryFullAttributesFile" => {
                 SyscallEffect::Status(file_information::query_attributes(
@@ -838,22 +838,6 @@ impl Nt {
         if args[4] != 0 {
             write_u64(memory, args[4], 0)?;
             write_u64(memory, args[4] + 8, n as u64)?;
-        }
-        Ok(STATUS_SUCCESS)
-    }
-
-    fn query_volume(
-        &mut self,
-        memory: &mut GuestAddressSpace,
-        args: &[u64; 8],
-    ) -> Result<u32, String> {
-        if args[2] != 0 && args[3] >= 8 {
-            write_u32(memory, args[2], 7)?;
-            write_u32(memory, args[2] + 4, 0)?;
-        }
-        if args[1] != 0 {
-            write_u64(memory, args[1], 0)?;
-            write_u64(memory, args[1] + 8, 8)?;
         }
         Ok(STATUS_SUCCESS)
     }
