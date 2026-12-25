@@ -89,12 +89,38 @@ fn new_jit_engine(jit: bool) -> io::Result<Option<()>> {
     }
 }
 
+pub enum WineHostEvent {
+    Input {
+        message: u32,
+        wparam: u32,
+        lparam: u32,
+    },
+    Close,
+}
+
+pub struct WineHostBridge {
+    pub frames: std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>,
+    pub events: std::sync::mpsc::Receiver<WineHostEvent>,
+    pub wake: Box<dyn Fn() + Send>,
+}
+
 pub fn run_wine(
     exe: &Path,
     dist: &Path,
     prefix: &Path,
     limit: Duration,
     jit: bool,
+) -> io::Result<WineOutcome> {
+    run_wine_with_host(exe, dist, prefix, Some(limit), jit, None)
+}
+
+pub fn run_wine_with_host(
+    exe: &Path,
+    dist: &Path,
+    prefix: &Path,
+    limit: Option<Duration>,
+    jit: bool,
+    host: Option<WineHostBridge>,
 ) -> io::Result<WineOutcome> {
     let jit_engine = new_jit_engine(jit)?;
     let backend = if jit_engine.is_some() {
@@ -177,7 +203,7 @@ pub fn run_wine(
         started: Instant::now(),
         limit,
         retired: 0,
-        front_scan_at: 0,
+        front_scan_count: 0,
         elf_next: 0x0000_7f00_0000_0000,
         host_sysv: HashMap::new(),
         seh: super::seh::FunctionTableRegistry::default(),
@@ -187,6 +213,9 @@ pub fn run_wine(
             .unwrap_or("app.exe")
             .to_string(),
         backend,
+        host,
+        last_sent_present: 0,
+        host_closed: false,
         #[cfg(all(
             target_arch = "aarch64",
             any(
@@ -267,14 +296,17 @@ struct Session {
     peb: u64,
     teb: u64,
     started: Instant,
-    limit: Duration,
+    limit: Option<Duration>,
     retired: u64,
-    front_scan_at: u64,
+    front_scan_count: usize,
     elf_next: u64,
     host_sysv: HashMap<u64, String>,
     seh: super::seh::FunctionTableRegistry,
     exe_name: String,
     backend: &'static str,
+    host: Option<WineHostBridge>,
+    last_sent_present: u64,
+    host_closed: bool,
     #[cfg(all(
         target_arch = "aarch64",
         any(
@@ -696,14 +728,17 @@ impl Session {
             peb,
             teb,
             started: Instant::now(),
-            limit: Duration::from_secs(10),
+            limit: Some(Duration::from_secs(10)),
             retired: 0,
-            front_scan_at: u64::MAX,
+            front_scan_count: usize::MAX,
             elf_next: 0x0000_7f00_0000_0000,
             host_sysv: HashMap::new(),
             seh: super::seh::FunctionTableRegistry::default(),
             exe_name: "test.exe".to_string(),
             backend: "interpreter",
+            host: None,
+            last_sent_present: 0,
+            host_closed: false,
             #[cfg(all(
                 target_arch = "aarch64",
                 any(
@@ -779,7 +814,9 @@ impl Session {
         let mut shared_clock = clock::SharedClock::default();
         loop {
             let elapsed = self.started.elapsed();
-            if elapsed >= self.limit {
+            if let Some(limit) = self.limit
+                && elapsed >= limit
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -787,6 +824,10 @@ impl Session {
                         self.nt.missing
                     ),
                 ));
+            }
+            self.pump_host_bridge();
+            if self.host_closed {
+                return Ok(RunStop::Exited(0));
             }
             shared_clock.refresh(&mut self.memory, elapsed)?;
             let now = Instant::now();
@@ -802,7 +843,9 @@ impl Session {
                 if threads.live_count() == 0 {
                     return Ok(RunStop::Exited(threads.current().exit_code.unwrap_or(0)));
                 }
-                let remaining_limit = self.limit.saturating_sub(elapsed);
+                let remaining_limit = self
+                    .limit
+                    .map_or(Duration::from_millis(1), |l| l.saturating_sub(elapsed));
                 let sleep_for = threads
                     .nearest_deadline()
                     .map_or(Duration::from_millis(1), |d| {
@@ -820,7 +863,9 @@ impl Session {
             let mut yield_turn = false;
             while quantum < threads::QUANTUM_INSTRUCTIONS && !yield_turn {
                 let elapsed = self.started.elapsed();
-                if elapsed >= self.limit {
+                if let Some(limit) = self.limit
+                    && elapsed >= limit
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
@@ -2288,13 +2333,49 @@ impl Session {
         Ok(DispatchStep::Yield)
     }
 
+    fn pump_host_bridge(&mut self) {
+        let Some(host) = self.host.as_mut() else {
+            return;
+        };
+        while let Ok(event) = host.events.try_recv() {
+            match event {
+                WineHostEvent::Close => {
+                    self.host_closed = true;
+                    if let Some(fronts) = self.fronts.as_mut() {
+                        fronts.post_quit_message(0);
+                    }
+                }
+                WineHostEvent::Input {
+                    message,
+                    wparam,
+                    lparam,
+                } => {
+                    if let Some(fronts) = self.fronts.as_mut() {
+                        fronts.inject_host_input(message, wparam, lparam);
+                    }
+                }
+            }
+        }
+        if let Some(fronts) = self.fronts.as_ref() {
+            let presented = fronts.presented();
+            if presented > self.last_sent_present {
+                if let Some(frame) = fronts.read_primary_bgra(&self.memory) {
+                    let _ = host.frames.try_send(frame);
+                    (host.wake)();
+                }
+                self.last_sent_present = presented;
+            }
+        }
+    }
+
     fn patch_loaded_fronts(&mut self) -> io::Result<()> {
-        // Wine maps builtins after startup. Scan sparsely so each guest
-        // instruction does not reopen the distribution files.
-        if self.retired < self.front_scan_at {
+        // Scan immediately whenever NtMapViewOfSection records a new mapped image,
+        // and stay O(1) when the mapped image count is unchanged.
+        let mapped = self.nt.mapped_images.len();
+        if self.front_scan_count == usize::MAX || mapped == self.front_scan_count {
             return Ok(());
         }
-        self.front_scan_at = self.retired.saturating_add(256);
+        self.front_scan_count = mapped;
         for name in [
             "gdi32.dll",
             "user32.dll",

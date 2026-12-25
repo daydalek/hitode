@@ -577,6 +577,65 @@ impl Fronts {
         self.presented
     }
 
+    pub fn read_primary_bgra(&self, memory: &GuestAddressSpace) -> Option<(u32, u32, Vec<u8>)> {
+        let surface_id = self.store.primary_id().or_else(|| {
+            self.windows
+                .values()
+                .find(|w| w.visible)
+                .or_else(|| self.windows.values().next())
+                .map(|w| w.surface)
+        })?;
+        let surface = self.store.get(surface_id)?;
+        let (width, height) = (surface.width, surface.height);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let row_bytes = (width as usize).checked_mul(4)?;
+        let total = row_bytes.checked_mul(height as usize)?;
+        let mut pixels = vec![0u8; total];
+        for y in 0..height {
+            let src = surface.row(0, y);
+            let dst = (y as usize) * row_bytes;
+            if memory.read(src, &mut pixels[dst..dst + row_bytes]).is_err() {
+                return None;
+            }
+        }
+        Some((width, height, pixels))
+    }
+
+    pub fn inject_host_input(&mut self, message: u32, wparam: u32, lparam: u32) {
+        const WM_KEYDOWN: u32 = 0x0100;
+        const WM_KEYUP: u32 = 0x0101;
+        const WM_SYSKEYDOWN: u32 = 0x0104;
+        const WM_SYSKEYUP: u32 = 0x0105;
+        match message {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = (wparam & 0xff) as usize;
+                self.keys[vk] |= 0x80;
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                let vk = (wparam & 0xff) as usize;
+                self.keys[vk] &= !0x80;
+            }
+            _ => {}
+        }
+        let target = self
+            .windows
+            .iter()
+            .find_map(|(&hwnd, w)| w.visible.then_some(hwnd))
+            .or_else(|| self.windows.keys().next().copied())
+            .unwrap_or(0);
+        if self.posted.len() < POSTED_MESSAGE_LIMIT {
+            self.posted.push_back(PostedMessage {
+                hwnd: target,
+                id: message,
+                wparam: u64::from(wparam),
+                lparam: u64::from(lparam),
+                time: self.message_clock.elapsed().as_millis() as u32,
+            });
+        }
+    }
+
     pub fn create_bitmap(
         &mut self,
         memory: &mut GuestAddressSpace,

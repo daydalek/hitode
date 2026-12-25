@@ -35,7 +35,9 @@ mod wine_nt;
 #[cfg(unix)]
 mod wine_server;
 #[cfg(unix)]
-pub use wine::{WineOutcome, dist_ready, run_wine};
+pub use wine::{
+    WineHostBridge, WineHostEvent, WineOutcome, dist_ready, run_wine, run_wine_with_host,
+};
 
 use adv_cpu::amd64::{
     GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions, ScalarState, ScalarStep,

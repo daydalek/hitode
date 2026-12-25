@@ -5,6 +5,8 @@ use adv_runtime::win64::{
     Amd64Source, ConsoleResult, ConsoleStop, JitConsoleResult, console_failure_reason, dist_ready,
     run_wine,
 };
+#[cfg(target_os = "macos")]
+use adv_runtime::win64::{WineHostBridge, WineHostEvent, run_wine_with_host};
 use std::{
     fs::{File, Metadata, OpenOptions},
     io::{self, Seek, Write},
@@ -123,9 +125,128 @@ fn run_wine_session(options: &Options, exe: &Path) -> io::Result<adv_runtime::wi
         .seconds
         .map(Duration::try_from_secs_f64)
         .transpose()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?
-        .unwrap_or(Duration::from_secs(30));
-    run_wine(exe, dist, &prefix, limit, options.win64_jit_requested)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    #[cfg(target_os = "macos")]
+    if !options.headless {
+        return run_wine_windowed(options, exe, dist, &prefix, limit);
+    }
+    run_wine(
+        exe,
+        dist,
+        &prefix,
+        limit.unwrap_or(Duration::from_secs(30)),
+        options.win64_jit_requested,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn run_wine_windowed(
+    options: &Options,
+    exe: &Path,
+    dist: &Path,
+    prefix: &Path,
+    limit: Option<Duration>,
+) -> io::Result<adv_runtime::win64::WineOutcome> {
+    use crate::window::{Event, WakeEvent, Window};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    let title = format!(
+        "ADV — {}",
+        exe.file_name().and_then(|n| n.to_str()).unwrap_or("Win64")
+    );
+    let mut window = Window::new(&title, options.width, options.height, options.hidden)
+        .map_err(io::Error::other)?;
+    let wake = WakeEvent::new()?;
+    let (mut startup, mut ui) = window
+        .create_display(options.gpu_software, wake.clone())
+        .map_err(io::Error::other)?;
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
+    let (event_tx, event_rx) = mpsc::channel::<WineHostEvent>();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_worker = done.clone();
+    let wake_worker = wake.clone();
+    let exe_owned = exe.to_path_buf();
+    let dist_owned = dist.to_path_buf();
+    let prefix_owned = prefix.to_path_buf();
+    let jit = options.win64_jit_requested;
+
+    let worker = std::thread::Builder::new()
+        .name("win64-wine".into())
+        .spawn(move || {
+            let wake_cb = wake_worker.clone();
+            let bridge = WineHostBridge {
+                frames: frame_tx,
+                events: event_rx,
+                wake: Box::new(move || wake_cb.signal()),
+            };
+            let res = run_wine_with_host(
+                &exe_owned,
+                &dist_owned,
+                &prefix_owned,
+                limit,
+                jit,
+                Some(bridge),
+            );
+            done_worker.store(true, Ordering::Release);
+            wake_worker.signal();
+            res
+        })?;
+
+    let mut serial = 1u64;
+    let mut latest_frame: Option<(u32, u32, Vec<u8>)> = None;
+    while !done.load(Ordering::Acquire) {
+        for ev in window.pump() {
+            match ev {
+                Event::Close => {
+                    let _ = event_tx.send(WineHostEvent::Close);
+                }
+                Event::Input {
+                    message,
+                    wparam,
+                    lparam,
+                }
+                | Event::WindowInput {
+                    message,
+                    wparam,
+                    lparam,
+                    ..
+                } => {
+                    let _ = event_tx.send(WineHostEvent::Input {
+                        message,
+                        wparam,
+                        lparam,
+                    });
+                }
+                Event::Repaint => {
+                    if let Some((w, h, ref pixels)) = latest_frame {
+                        let _ = startup.present_bgra(w, h, pixels, serial);
+                        serial += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut newest = None;
+        while let Ok(frame) = frame_rx.try_recv() {
+            newest = Some(frame);
+        }
+        if let Some((w, h, pixels)) = newest {
+            let _ = window.native_canvas((w, h));
+            let _ = startup.present_bgra(w, h, &pixels, serial);
+            serial += 1;
+            latest_frame = Some((w, h, pixels));
+        }
+        let _ = ui.poll();
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    window.finish_termination();
+    worker
+        .join()
+        .map_err(|_| io::Error::other("Win64 Wine guest thread panicked"))?
 }
 
 /// Preformatted numeric telemetry from a completed console JIT call. Only
