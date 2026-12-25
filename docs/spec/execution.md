@@ -419,6 +419,7 @@ Setting the file position MUST require an authorized buffered synchronous regula
 Buffered synchronous resource reads MUST validate inputs and outputs before advancing the file cursor. They MUST return the actual byte count or EOF. This subset covers .arc, .dat, .ini, .txt and .g00 resources in the non-system C: namespace. Execution-capable opens, distribution handles and other modes retain the existing path.
 Buffered synchronous writes to non-system C: .ini, .log, .sav and .dat files MUST validate access, offset, payload and status output before seeking or writing. They MUST report the actual written count. Append-only handles, atomic append requests and writes creating holes are outside this subset.
 Explicit flushes in this save-data subset MUST check write or append access and the status block before syncing the existing regular-file descriptor. They MUST return the host sync result without changing the cursor or contents. Extended flushes are unsupported.
+End-of-file updates to non-system C: .ini, .log, .sav and .dat files MUST validate write access, size and status output before trimming. End-of-file updates MUST NOT move the cursor, change other handles or extend a file. Other set information classes MUST NOT report success.
 **Verification**: Test
 
 ### EXEC-AMD64-69 Win64 server synchronization objects

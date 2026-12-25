@@ -1,13 +1,13 @@
 //! File metadata for existing scoped descriptors. Queries neither reopen host
 //! paths nor inspect a handle outside the file table created by scoped opens.
-use super::{Nt, scoped_paths};
+use super::{Nt, resource_write, scoped_paths};
 use adv_cpu::amd64::{Access, GuestAddressSpace};
 use adv_nt::{
     file::{
         FILE_ATTRIBUTE_TAG_INFORMATION, FILE_CASE_PRESERVED_NAMES, FILE_DEVICE_DISK_FILE_SYSTEM,
         FILE_FS_ATTRIBUTE_INFORMATION, FILE_FS_DEVICE_INFORMATION, FILE_NETWORK_OPEN_INFORMATION,
         descriptor_attribute_tag_information, descriptor_basic_information,
-        descriptor_network_open_information, descriptor_standard_information,
+        descriptor_network_open_information, descriptor_standard_information, host_file_error,
         network_open_information, volume_attribute_information, volume_device_information,
     },
     status,
@@ -27,6 +27,7 @@ const STANDARD: u32 = 5;
 const NAME: u32 = 9;
 const POSITION: u32 = 14;
 const ALL: u32 = 18;
+const END_OF_FILE: u32 = 20;
 
 pub(super) struct OpenInformation {
     name: Option<String>,
@@ -99,15 +100,16 @@ pub(super) fn query(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]
     })
 }
 
-/// Only the cursor of an existing scoped, buffered synchronous regular file
-/// can be changed here. This never changes file data or opens a path.
+/// Only the cursor or the end-of-file size of an existing scoped, buffered
+/// synchronous regular file can be changed here. Neither path opens a host
+/// pathname or touches descriptors other than the addressed one.
 pub(super) fn set(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> u32 {
+    let [handle, io, buffer, length, class, ..] = *args;
+    let (length, class) = (length as u32, class as u32);
+    if !matches!(class, POSITION | END_OF_FILE) {
+        return status::NOT_IMPLEMENTED;
+    }
     let result = (|| {
-        let [handle, io, buffer, length, class, ..] = *args;
-        let (length, class) = (length as u32, class as u32);
-        if class != POSITION {
-            return Err(status::NOT_IMPLEMENTED);
-        }
         if length < 8 {
             return Err(status::INVALID_PARAMETER_3);
         }
@@ -119,7 +121,7 @@ pub(super) fn set(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) 
         if buffer < io_end && io < buffer_end {
             return Err(status::INVALID_PARAMETER);
         }
-        // No pointer validation can be left until after the cursor moves.
+        // No pointer validation can be left until after the descriptor moves.
         memory
             .check(io, 16, Access::Write)
             .map_err(|_| status::ACCESS_VIOLATION)?;
@@ -127,30 +129,79 @@ pub(super) fn set(nt: &mut Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) 
         memory
             .read(buffer, &mut bytes)
             .map_err(|_| status::ACCESS_VIOLATION)?;
-        let offset =
-            u64::try_from(i64::from_le_bytes(bytes)).map_err(|_| status::INVALID_PARAMETER)?;
-
-        let info = nt
-            .file_information
-            .get(&handle)
-            .ok_or(status::INVALID_HANDLE)?;
-        let file = nt.files.get_mut(&handle).ok_or(status::INVALID_HANDLE)?;
-        if !nt.file_scopes.contains_key(&handle) || !info.data_access() {
-            return Err(ACCESS_DENIED);
+        match class {
+            POSITION => set_position(nt, memory, handle, io, bytes),
+            END_OF_FILE => set_end_of_file(nt, memory, handle, io, bytes),
+            _ => unreachable!(),
         }
-        if !info.buffered_synchronous()
-            || !file
-                .metadata()
-                .map_err(|_| status::INVALID_HANDLE)?
-                .is_file()
-        {
-            return Err(status::NOT_IMPLEMENTED);
-        }
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|_| status::INVALID_PARAMETER)?;
-        write_io_status(memory, io, status::SUCCESS, 0)
     })();
     result.map_or_else(|status| status, |()| status::SUCCESS)
+}
+
+fn set_position(
+    nt: &mut Nt,
+    memory: &mut GuestAddressSpace,
+    handle: u64,
+    io: u64,
+    bytes: [u8; 8],
+) -> Result<(), u32> {
+    let offset = u64::try_from(i64::from_le_bytes(bytes)).map_err(|_| status::INVALID_PARAMETER)?;
+    let info = nt
+        .file_information
+        .get(&handle)
+        .ok_or(status::INVALID_HANDLE)?;
+    let file = nt.files.get_mut(&handle).ok_or(status::INVALID_HANDLE)?;
+    if !nt.file_scopes.contains_key(&handle) || !info.data_access() {
+        return Err(ACCESS_DENIED);
+    }
+    if !info.buffered_synchronous()
+        || !file
+            .metadata()
+            .map_err(|_| status::INVALID_HANDLE)?
+            .is_file()
+    {
+        return Err(status::NOT_IMPLEMENTED);
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| status::INVALID_PARAMETER)?;
+    write_io_status(memory, io, status::SUCCESS, 0)
+}
+
+fn set_end_of_file(
+    nt: &mut Nt,
+    memory: &mut GuestAddressSpace,
+    handle: u64,
+    io: u64,
+    bytes: [u8; 8],
+) -> Result<(), u32> {
+    let size = i64::from_le_bytes(bytes);
+    if size < 0 {
+        return Err(status::INVALID_PARAMETER);
+    }
+    let info = nt
+        .file_information
+        .get(&handle)
+        .ok_or(status::INVALID_HANDLE)?;
+    if nt.file_scopes.get(&handle) != Some(&scoped_paths::Scope::Prefix) {
+        return Err(ACCESS_DENIED);
+    }
+    if !resource_write::save_data(info) {
+        return Err(status::NOT_IMPLEMENTED);
+    }
+    if info.append_only_access() {
+        return Err(status::NOT_IMPLEMENTED);
+    }
+    if !info.write_data_access() {
+        return Err(ACCESS_DENIED);
+    }
+    let file = nt.files.get(&handle).ok_or(status::INVALID_HANDLE)?;
+    let metadata = file.metadata().map_err(|_| status::INVALID_HANDLE)?;
+    if !metadata.is_file() || size as u64 > metadata.len() {
+        return Err(status::NOT_IMPLEMENTED);
+    }
+    file.set_len(size as u64)
+        .map_err(|error| host_file_error(&error))?;
+    write_io_status(memory, io, status::SUCCESS, 0)
 }
 
 pub(super) fn query_volume(nt: &Nt, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> u32 {
@@ -424,8 +475,11 @@ mod tests {
         fs::{self, FileTimes},
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
         time::{Duration, SystemTime},
     };
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
     const IO: u64 = 0x2100;
     const RESULT: u64 = 0x2200;
@@ -451,8 +505,9 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let root = std::env::temp_dir().join(format!(
-                "hitode-file-information-{}-{unique}",
-                std::process::id()
+                "hitode-file-information-{}-{unique}-{}",
+                std::process::id(),
+                NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
             ));
             let prefix = root.join("prefix");
             let dist = root.join("dist");
@@ -560,6 +615,16 @@ mod tests {
             self.call(
                 "NtSetInformationFile",
                 &[handle, IO, input, high | 8, high | u64::from(POSITION)],
+            )
+        }
+
+        fn set_eof(&mut self, handle: u64, size: i64) -> u32 {
+            let input = 0x2360;
+            self.memory.write(input, &size.to_le_bytes()).unwrap();
+            let high = 0xaabb_ccdd_0000_0000;
+            self.call(
+                "NtSetInformationFile",
+                &[handle, IO, input, high | 8, high | u64::from(END_OF_FILE)],
             )
         }
 
@@ -1287,7 +1352,7 @@ mod tests {
             ),
             status::INVALID_PARAMETER_3
         );
-        for class in [4, 10, 13, 20, 64] {
+        for class in [4, 10, 13, 64] {
             assert_eq!(
                 f.call("NtSetInformationFile", &[file, IO, input, 8, class]),
                 status::NOT_IMPLEMENTED
@@ -1393,6 +1458,211 @@ mod tests {
             5
         );
         assert_eq!(f.get::<16>(IO), [0; 16]);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn set_file_end_of_file_trims_only_target_file_and_keeps_cursors() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Save.SAV");
+        fs::write(&path, b"0123456789").unwrap();
+        let file = f.open(r"C:\resources\save.sav", READ | 0x4000_0000, 0);
+        let other = f.open(r"C:\resources\save.sav", READ, 0);
+        assert_eq!(f.seek(file, 7), status::SUCCESS);
+        assert_eq!(f.seek(other, 2), status::SUCCESS);
+
+        f.memory.write(IO, &[0xa3; 16]).unwrap();
+        assert_eq!(f.set_eof(file, 4), status::SUCCESS);
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        assert_eq!(fs::read(&path).unwrap(), b"0123");
+        assert_eq!(f.query(file, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 7);
+        assert_eq!(f.query(other, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 2);
+
+        assert_eq!(f.set_eof(file, 4), status::SUCCESS);
+        assert_eq!(fs::read(&path).unwrap(), b"0123");
+        assert_eq!(f.set_eof(file, 0), status::SUCCESS);
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        assert_eq!(f.query(file, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 7);
+        assert_eq!(f.query(other, 8, POSITION), status::SUCCESS);
+        assert_eq!(f.qword(RESULT), 2);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn set_file_end_of_file_rejects_other_modes_scopes_and_extensions() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Config.ini");
+        fs::write(&path, b"012345").unwrap();
+        let handle = f.open(r"C:\resources\config.ini", READ | 0x4000_0000, 0);
+        let read_only = f.open(r"C:\resources\config.ini", READ, 0);
+        let append_only = f.open(r"C:\resources\config.ini", 4, 0);
+        let attributes_only = f.open(r"C:\resources\config.ini", 0x80, 0);
+        let unscoped = f.open(r"C:\resources\config.ini", READ | 0x4000_0000, 0);
+        f.nt.file_scopes.remove(&unscoped);
+        let distribution = f.open(r"C:\resources\config.ini", READ | 0x4000_0000, 0);
+        f.nt.file_scopes
+            .insert(distribution, scoped_paths::Scope::Distribution);
+        let no_buffering =
+            f.open_with_options(r"C:\resources\config.ini", READ | 0x4000_0000, 0, 0x28);
+        let asynchronous = f.create_open_existing(r"C:\resources\config.ini", 0);
+        fs::write(f.dir.join("Asset.ARC"), b"resource").unwrap();
+        let unsupported_suffix = f.open(r"C:\resources\asset.arc", READ | 0x4000_0000, 0);
+        fs::create_dir(f.dir.join("Store.sav")).unwrap();
+        let directory = f.open(r"C:\resources\store.sav", READ, 0);
+        f.nt.file_information
+            .get_mut(&directory)
+            .unwrap()
+            .desired_access = (READ | 0x4000_0000) as u32;
+        let closed = f.open(r"C:\resources\config.ini", READ | 0x4000_0000, 0);
+        assert_eq!(f.call("NtClose", &[closed]), status::SUCCESS);
+
+        assert_eq!(f.seek(handle, 3), status::SUCCESS);
+        f.memory.write(IO, &[0xfe; 16]).unwrap();
+        for (candidate, expected) in [
+            (read_only, ACCESS_DENIED),
+            (append_only, status::NOT_IMPLEMENTED),
+            (attributes_only, ACCESS_DENIED),
+            (unscoped, ACCESS_DENIED),
+            (distribution, ACCESS_DENIED),
+            (no_buffering, status::NOT_IMPLEMENTED),
+            (asynchronous, status::NOT_IMPLEMENTED),
+            (unsupported_suffix, status::NOT_IMPLEMENTED),
+            (directory, status::NOT_IMPLEMENTED),
+            (closed, status::INVALID_HANDLE),
+            (0, status::INVALID_HANDLE),
+        ] {
+            assert_eq!(f.set_eof(candidate, 4), expected);
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+            assert_eq!(f.get::<8>(0x2360), 4i64.to_le_bytes());
+            assert_eq!(fs::read(&path).unwrap(), b"012345");
+            assert_eq!(
+                f.nt.files
+                    .get_mut(&handle)
+                    .unwrap()
+                    .stream_position()
+                    .unwrap(),
+                3
+            );
+        }
+        for (size, expected) in [
+            (7i64, status::NOT_IMPLEMENTED),
+            (-1, status::INVALID_PARAMETER),
+            (i64::MIN, status::INVALID_PARAMETER),
+        ] {
+            assert_eq!(f.set_eof(handle, size), expected);
+            assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+            assert_eq!(fs::read(&path).unwrap(), b"012345");
+            assert_eq!(
+                f.nt.files
+                    .get_mut(&handle)
+                    .unwrap()
+                    .stream_position()
+                    .unwrap(),
+                3
+            );
+        }
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[handle, IO, 0x2360, 7, u64::from(END_OF_FILE)]
+            ),
+            status::INVALID_PARAMETER_3
+        );
+        assert_eq!(f.get::<16>(IO), [0xfe; 16]);
+        assert_eq!(fs::read(&path).unwrap(), b"012345");
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn set_file_end_of_file_checks_all_memory_before_trimming() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Config.ini");
+        fs::write(&path, b"012345").unwrap();
+        let file = f.open(r"C:\resources\config.ini", READ | 0x4000_0000, 0);
+        assert_eq!(f.seek(file, 2), status::SUCCESS);
+        let input = 0x3100;
+        f.memory.write(input, &4i64.to_le_bytes()).unwrap();
+        f.memory.write(0x3ffc, &[0xba; 4]).unwrap();
+        f.memory.write(0x2ffc, &[0xca; 4]).unwrap();
+        f.memory
+            .protect(
+                0x3000,
+                4096,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        f.memory.write(IO, &[0x91; 16]).unwrap();
+        for (io, buffer) in [
+            (0, input),
+            (IO, 0),
+            (0x2ffc, input),
+            (0x3ffc, input),
+            (IO, 0x3ffc),
+            (IO, u64::MAX - 4),
+        ] {
+            assert_eq!(
+                f.call(
+                    "NtSetInformationFile",
+                    &[file, io, buffer, 8, u64::from(END_OF_FILE)]
+                ),
+                status::ACCESS_VIOLATION
+            );
+            assert_eq!(f.get::<16>(IO), [0x91; 16]);
+            assert_eq!(f.get::<4>(0x2ffc), [0xca; 4]);
+            assert_eq!(f.get::<4>(0x3ffc), [0xba; 4]);
+            assert_eq!(fs::read(&path).unwrap(), b"012345");
+            assert_eq!(
+                f.nt.files
+                    .get_mut(&file)
+                    .unwrap()
+                    .stream_position()
+                    .unwrap(),
+                2
+            );
+        }
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[file, IO, IO + 8, 8, u64::from(END_OF_FILE)]
+            ),
+            status::INVALID_PARAMETER
+        );
+        assert_eq!(f.get::<16>(IO), [0x91; 16]);
+        assert_eq!(fs::read(&path).unwrap(), b"012345");
+        assert_eq!(
+            f.nt.files
+                .get_mut(&file)
+                .unwrap()
+                .stream_position()
+                .unwrap(),
+            2
+        );
+
+        // Input need only be readable.
+        assert_eq!(
+            f.call(
+                "NtSetInformationFile",
+                &[file, IO, input, 8, u64::from(END_OF_FILE)]
+            ),
+            status::SUCCESS
+        );
+        assert_eq!(f.get::<16>(IO), [0; 16]);
+        assert_eq!(fs::read(&path).unwrap(), b"0123");
+        assert_eq!(
+            f.nt.files
+                .get_mut(&file)
+                .unwrap()
+                .stream_position()
+                .unwrap(),
+            2
+        );
     }
 
     // spec: EXEC-AMD64-70

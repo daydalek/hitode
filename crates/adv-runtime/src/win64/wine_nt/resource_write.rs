@@ -23,7 +23,7 @@ const ACCESS_DENIED: u32 = 0xc000_0022;
 const IO_DEVICE_ERROR: u32 = 0xc000_0185;
 const MAX_WRITE: usize = 16 * 1024 * 1024;
 
-fn save_data(info: &OpenInformation) -> bool {
+pub(super) fn save_data(info: &OpenInformation) -> bool {
     // Suffixes select the ordinary API subset, not a security boundary. The
     // authority comes only from the already-scoped, mode-checked descriptor.
     info.resource_data_mode()
