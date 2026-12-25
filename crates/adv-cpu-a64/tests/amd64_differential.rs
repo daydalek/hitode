@@ -844,12 +844,13 @@ fn high_sparse_addresses_cross_page_smc_and_small_cache_limits() {
     };
     assert_4way(&s);
 
-    // Verify 8 KiB and 16 KiB code cache limits behave identically across all engines.
-    s.name = "small_cache_8k";
-    s = s.with_cache_limits(8 << 10, 8 << 10, 8 << 10);
+    // Verify small host-page-aligned code cache limits behave identically across all engines.
+    let host_page = adv_cpu_core::virtual_memory::host_page_size().unwrap();
+    s.name = "small_cache_one_page";
+    s = s.with_cache_limits(host_page, host_page, host_page);
     assert_4way(&s);
-    s.name = "small_cache_16k";
-    s = s.with_cache_limits(16 << 10, 16 << 10, 16 << 10);
+    s.name = "small_cache_two_pages";
+    s = s.with_cache_limits(host_page * 2, host_page * 2, host_page * 2);
     assert_4way(&s);
 
     // SMC self-patch: patch immediate byte of `mov eax, 1; ret` at CODE_BASE+0x20 to 9.

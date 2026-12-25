@@ -510,11 +510,13 @@ mod bench {
             }
         }
         let wall = t0.elapsed();
-        let mut stats = Amd64Stats::default();
-        stats.guest_instructions = retired;
-        stats.interpreter_instructions = retired;
-        stats.dispatches = retired;
-        stats.interpreter_execution_time = wall;
+        let stats = Amd64Stats {
+            guest_instructions: retired,
+            interpreter_instructions: retired,
+            dispatches: retired,
+            interpreter_execution_time: wall,
+            ..Default::default()
+        };
         RunOutput {
             rax: state.regs[0],
             retired,
