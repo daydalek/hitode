@@ -74,7 +74,7 @@ pub fn run_wine(
     let ntdll_bytes = fs::read(windows.join("ntdll.dll"))?;
     let ntdll_image = Pe64Image::parse(&ntdll_bytes).map_err(invalid_pe)?;
 
-    let mut memory = GuestAddressSpace::new(262_144);
+    let mut memory = GuestAddressSpace::new(1_048_576);
     let map_rw = Permissions {
         read: true,
         write: true,
@@ -165,6 +165,11 @@ pub fn run_wine(
     }
     session.patch_dispatchers(ntdll_base, &ntdll_image)?;
     session.install_process(exe_base)?;
+    let apiset_path = session.windows.join("apisetschema.dll");
+    if apiset_path.is_file() {
+        let bytes = fs::read(&apiset_path)?;
+        session.install_api_set_map(&bytes)?;
+    }
     session.install_fronts()?;
     session.load_unix_libraries()?;
     if let Some(client) = client.as_mut() {
@@ -372,7 +377,7 @@ impl Session {
         write_u32(&mut self.memory, self.peb + 0x120, 19045)?;
         write_u32(&mut self.memory, self.peb + 0x124, 2)?;
         write_u64(&mut self.memory, self.peb + 0x20, params)?;
-        let path = format!("C:\\windows\\system32\\{}", self.exe_name);
+        let path = format!("C:\\{}", self.exe_name);
         self.nt.image_path = format!(r"\??\{path}");
         // UNICODE_STRING headers sit inside RTL_USER_PROCESS_PARAMETERS.
         // Keep each Buffer after the 1040-byte structure so ImagePathName
@@ -381,13 +386,7 @@ impl Session {
         write_u32(&mut self.memory, params + 4, 0x410)?;
         write_u32(&mut self.memory, params + 8, 1)?;
         // RtlSetCurrentDirectory_U appends a trailing slash into DosPath.
-        data = write_unicode_at(
-            &mut self.memory,
-            params + 0x38,
-            data,
-            r"C:\windows\system32",
-            260 * 2,
-        )?;
+        data = write_unicode_at(&mut self.memory, params + 0x38, data, r"C:\", 260 * 2)?;
         data = write_unicode_at(&mut self.memory, params + 0x60, data, &path, 260 * 2)?;
         data = write_unicode_at(&mut self.memory, params + 0x70, data, &path, 260 * 2)?;
         data = write_unicode_at(&mut self.memory, params + 0xb0, data, &path, 260 * 2)?;
@@ -399,6 +398,43 @@ impl Session {
         self.nt.peb = self.peb;
         self.nt.teb = self.teb;
         Ok(())
+    }
+
+    fn install_api_set_map(&mut self, bytes: &[u8]) -> io::Result<u64> {
+        let Some(map) = extract_apiset_section(bytes) else {
+            return Err(unsupported(
+                "apisetschema.dll holds no valid v6 API set map",
+            ));
+        };
+        let size = (map.len() as u64).div_ceil(PAGE).max(1) * PAGE;
+        let base = self.nt.next_alloc;
+        self.nt.next_alloc = base.saturating_add(size);
+        self.memory
+            .map_zeroed(
+                base,
+                size,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .map_err(map_error)?;
+        self.memory.write(base, map).map_err(map_error)?;
+        self.memory
+            .protect(
+                base,
+                size,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .map_err(map_error)?;
+        // PEB.ApiSetMap sits at offset 0x68 on Win64.
+        write_u64(&mut self.memory, self.peb + 0x68, base)?;
+        Ok(base)
     }
 
     fn install_fronts(&mut self) -> io::Result<()> {
@@ -1682,9 +1718,26 @@ fn copy_exe(prefix: &Path, exe: &Path) -> io::Result<()> {
     let name = exe
         .file_name()
         .ok_or_else(|| unsupported("AMD64 image has no file name"))?;
-    fs::copy(exe, prefix.join("drive_c/windows/system32").join(name))?;
     fs::copy(exe, prefix.join("drive_c").join(name))?;
     Ok(())
+}
+
+fn extract_apiset_section(bytes: &[u8]) -> Option<&[u8]> {
+    let pe = Pe64Image::parse(bytes).ok()?;
+    let section = pe
+        .headers()
+        .sections
+        .iter()
+        .find(|section| section.name == ".apiset")?;
+    let start = section.raw_offset as usize;
+    let end = start.checked_add(section.virtual_size as usize)?;
+    let map = bytes.get(start..end)?;
+    if map.len() < 8 {
+        return None;
+    }
+    let version = u32::from_le_bytes(map[0..4].try_into().ok()?);
+    let size = u32::from_le_bytes(map[4..8].try_into().ok()?) as usize;
+    (version == 6 && size <= map.len()).then_some(map)
 }
 
 fn win64_args(memory: &GuestAddressSpace, state: &ScalarState) -> [u64; 8] {
@@ -2756,5 +2809,302 @@ mod tests {
         assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 640);
         assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 480);
         assert!(session.nt.missing.is_empty(), "{:?}", session.nt.missing);
+    }
+
+    fn minimal_pe64_with_section(section_name: &[u8; 8], body: &[u8]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x400 + body.len().div_ceil(0x200) * 0x200];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        // PE signature
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        // COFF header at 0x44
+        pe[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        pe[0x54..0x56].copy_from_slice(&0xf0u16.to_le_bytes()); // SizeOfOptionalHeader
+        pe[0x56..0x58].copy_from_slice(&0x22u16.to_le_bytes()); // ExecutableImage | LargeAddressAware
+        // Optional header PE32+ at 0x58
+        pe[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[0x58 + 16..0x58 + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // EntryRVA
+        pe[0x58 + 24..0x58 + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // ImageBase
+        pe[0x58 + 32..0x58 + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        pe[0x58 + 36..0x58 + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        pe[0x58 + 56..0x58 + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        pe[0x58 + 60..0x58 + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+        pe[0x58 + 108..0x58 + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Section header at 0x58 + 0xf0 = 0x148
+        let sh = 0x148;
+        pe[sh..sh + 8].copy_from_slice(section_name);
+        pe[sh + 8..sh + 12].copy_from_slice(&(body.len() as u32).to_le_bytes()); // VirtualSize
+        pe[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        pe[sh + 16..sh + 20]
+            .copy_from_slice(&((body.len().div_ceil(0x200) * 0x200) as u32).to_le_bytes());
+        pe[sh + 20..sh + 24].copy_from_slice(&0x400u32.to_le_bytes()); // PointerToRawData
+        pe[sh + 36..sh + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+        pe[0x400..0x400 + body.len()].copy_from_slice(body);
+        pe
+    }
+
+    // spec: EXEC-AMD64-75
+    #[test]
+    fn memory_apiset_and_paths_vm_ex_release_and_high_reservation() {
+        let (mut session, _code_base, data_base, _stack_base) = m2_fixture();
+        let base_ptr = data_base;
+        let size_ptr = data_base + 8;
+
+        // 1. NtAllocateVirtualMemoryEx with MEM_RESERVE | MEM_COMMIT (0x3000) and PAGE_READWRITE (4).
+        write_u64(&mut session.memory, base_ptr, 0).unwrap();
+        write_u64(&mut session.memory, size_ptr, PAGE * 2).unwrap();
+        let mut st = ScalarState::new(0);
+        st.regs[0] = u64::from(nt_nr("NtAllocateVirtualMemoryEx"));
+        st.regs[RCX] = u64::MAX;
+        st.regs[RDX] = base_ptr;
+        st.regs[R8] = size_ptr;
+        st.regs[R9] = 0x3000;
+        st.regs[RSP] = data_base + 0x1000;
+        write_u64(&mut session.memory, st.regs[RSP] + 0x28, 4).unwrap(); // protect
+        write_u64(&mut session.memory, st.regs[RSP] + 0x30, 0).unwrap(); // ext_params
+        write_u64(&mut session.memory, st.regs[RSP] + 0x38, 0).unwrap(); // ext_count
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        let alloc = read_u64(&session.memory, base_ptr).unwrap();
+        assert!(session.memory.page_permissions(alloc).is_some());
+        assert!(session.memory.page_permissions(alloc + PAGE).is_some());
+        session.memory.write(alloc, b"hi").unwrap();
+
+        // 2. MEM_DECOMMIT unmaps only requested page, keeping reservation.
+        write_u64(&mut session.memory, base_ptr, alloc).unwrap();
+        write_u64(&mut session.memory, size_ptr, PAGE).unwrap();
+        st.regs[0] = u64::from(nt_nr("NtFreeVirtualMemory"));
+        st.regs[RCX] = u64::MAX;
+        st.regs[RDX] = base_ptr;
+        st.regs[R8] = size_ptr;
+        st.regs[R9] = 0x4000; // MEM_DECOMMIT
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        assert!(session.memory.page_permissions(alloc).is_none());
+        assert!(session.memory.page_permissions(alloc + PAGE).is_some());
+
+        // 3. MEM_RELEASE unmaps remaining pages and removes vm_allocs record.
+        write_u64(&mut session.memory, base_ptr, alloc).unwrap();
+        write_u64(&mut session.memory, size_ptr, 0).unwrap();
+        st.regs[R9] = 0x8000; // MEM_RELEASE
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        assert!(session.memory.page_permissions(alloc + PAGE).is_none());
+
+        // 4. Private reservation arena extends beyond 4 GiB (0x4_0000_0000).
+        write_u64(&mut session.memory, base_ptr, 0).unwrap();
+        write_u64(&mut session.memory, size_ptr, 0x1_2000_0000).unwrap(); // 4.5 GiB VA reservation
+        st.regs[0] = u64::from(nt_nr("NtAllocateVirtualMemory"));
+        st.regs[RCX] = u64::MAX;
+        st.regs[RDX] = base_ptr;
+        st.regs[R8] = 0; // ZeroBits
+        st.regs[R9] = size_ptr;
+        write_u64(&mut session.memory, st.regs[RSP] + 0x28, 0x2000).unwrap(); // MEM_RESERVE
+        write_u64(&mut session.memory, st.regs[RSP] + 0x30, 4).unwrap(); // PAGE_READWRITE
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        let high = read_u64(&session.memory, base_ptr).unwrap();
+        assert!(high >= 0x3_0000_0000);
+        write_u64(&mut session.memory, base_ptr, high + 0x1_1000_0000).unwrap();
+        write_u64(&mut session.memory, size_ptr, PAGE).unwrap();
+        write_u64(&mut session.memory, st.regs[RSP] + 0x28, 0x1000).unwrap(); // MEM_COMMIT
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        assert!(
+            session
+                .memory
+                .page_permissions(high + 0x1_1000_0000)
+                .is_some()
+        );
+    }
+
+    // spec: EXEC-AMD64-75
+    #[test]
+    fn memory_apiset_and_paths_apiset_and_game_root_plugins() {
+        let dir = std::env::temp_dir().join(format!("hitode-m3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let prefix = dir.join("prefix");
+        let game = dir.join("game");
+        let dist_win = dir.join("dist_win");
+        fs::create_dir_all(prefix.join("drive_c")).unwrap();
+        fs::create_dir_all(game.join("sub")).unwrap();
+        fs::create_dir_all(&dist_win).unwrap();
+
+        let exe_bytes = minimal_pe64_with_section(b".text\0\0\0", &[0xc3]);
+        fs::write(game.join("sample.exe"), &exe_bytes).unwrap();
+        fs::write(game.join("plugin.dll"), b"MZ-plugin").unwrap();
+        fs::write(game.join("sub/mod.dll"), b"MZ-mod").unwrap();
+        copy_exe(&prefix, &game.join("sample.exe")).unwrap();
+        assert!(prefix.join("drive_c/sample.exe").is_file());
+        assert!(!prefix.join("drive_c/windows/system32/sample.exe").exists());
+
+        let mut apiset_body = vec![0u8; 32];
+        apiset_body[0..4].copy_from_slice(&6u32.to_le_bytes()); // version 6
+        apiset_body[4..8].copy_from_slice(&32u32.to_le_bytes()); // size
+        let apiset_dll = minimal_pe64_with_section(b".apiset\0", &apiset_body);
+
+        let mut memory = GuestAddressSpace::new(4096);
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let rx = Permissions {
+            read: true,
+            write: false,
+            execute: true,
+        };
+        let thunk_base = STACK_TOP - 0x40_0000;
+        memory.map_zeroed(thunk_base, 0x10_0000, rx).unwrap();
+        memory.map_zeroed(0x50_0000, 0x4000, rw).unwrap();
+        let mut nt = Nt::new(prefix, dist_win);
+        nt.set_game_root(game);
+        let mut session = Session::for_unit_test(memory, nt, thunk_base, 0, 0);
+        session.exe_name = "sample.exe".to_string();
+        session.install_process(0x1_4000_0000).unwrap();
+        assert_eq!(session.nt.image_path, r"\??\C:\sample.exe");
+
+        // Verify CurrentDirectory (params+0x38) is C:\ and ImagePathName (params+0x60) is C:\sample.exe.
+        let params = read_u64(&session.memory, session.peb + 0x20).unwrap();
+        let read_us = |addr: u64| {
+            let mut hdr = [0u8; 16];
+            session.memory.read(addr, &mut hdr).unwrap();
+            let len = u16::from_le_bytes(hdr[0..2].try_into().unwrap()) as usize;
+            let ptr = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            let mut raw = vec![0u8; len];
+            session.memory.read(ptr, &mut raw).unwrap();
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).unwrap()
+        };
+        assert_eq!(read_us(params + 0x38), r"C:\");
+        assert_eq!(read_us(params + 0x60), r"C:\sample.exe");
+
+        // Install v6 .apiset section into PEB + 0x68.
+        let api_va = session.install_api_set_map(&apiset_dll).unwrap();
+        assert_eq!(
+            read_u64(&session.memory, session.peb + 0x68).unwrap(),
+            api_va
+        );
+        let mut hdr = [0u8; 8];
+        session.memory.read(api_va, &mut hdr).unwrap();
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), 6);
+        assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 32);
+
+        // Remove prefix copy of sample.exe to prove query_process(37) resolves from game_root.
+        fs::remove_file(dir.join("prefix/drive_c/sample.exe")).unwrap();
+        let mut st = ScalarState::new(0);
+        st.regs[0] = u64::from(nt_nr("NtQueryInformationProcess"));
+        st.regs[RCX] = u64::MAX;
+        st.regs[RDX] = 37;
+        st.regs[R8] = 0x50_0000;
+        st.regs[R9] = 64;
+        st.regs[RSP] = 0x50_2000;
+        write_u64(&mut session.memory, st.regs[RSP] + 0x28, 0x50_0100).unwrap();
+        assert!(matches!(
+            session
+                .nt
+                .syscall(&mut session.memory, &mut st, None)
+                .unwrap(),
+            SyscallEffect::Status(0)
+        ));
+        assert_eq!(read_u64(&session.memory, 0x50_0100).unwrap(), 64);
+        assert_eq!(read_u64(&session.memory, 0x50_0000).unwrap(), 0x1_4000_1000);
+
+        // Open sibling and nested plugin DLLs from game_root via \??\C:\...
+        for (guest_path, expected) in [
+            (r"\??\C:\plugin.dll", b"MZ-plugin".as_slice()),
+            (r"\??\C:\sub\mod.dll", b"MZ-mod".as_slice()),
+        ] {
+            let mut oa_buf = [0u8; 48];
+            oa_buf[0..4].copy_from_slice(&48u32.to_le_bytes());
+            let us_va = 0x50_0400;
+            let name_va = 0x50_0500;
+            let h_out = 0x50_0600;
+            let iosb = 0x50_0610;
+            let utf16: Vec<u8> = guest_path
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            session.memory.write(name_va, &utf16).unwrap();
+            let mut us = [0u8; 16];
+            us[0..2].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
+            us[2..4].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
+            us[8..16].copy_from_slice(&name_va.to_le_bytes());
+            session.memory.write(us_va, &us).unwrap();
+            oa_buf[16..24].copy_from_slice(&us_va.to_le_bytes());
+            session.memory.write(0x50_0300, &oa_buf).unwrap();
+
+            let mut ost = ScalarState::new(0);
+            ost.regs[0] = u64::from(nt_nr("NtOpenFile"));
+            ost.regs[RCX] = h_out;
+            ost.regs[RDX] = 0x8000_0000; // GENERIC_READ
+            ost.regs[R8] = 0x50_0300;
+            ost.regs[R9] = iosb;
+            ost.regs[RSP] = 0x50_2000;
+            write_u64(&mut session.memory, ost.regs[RSP] + 0x28, 1).unwrap();
+            write_u64(&mut session.memory, ost.regs[RSP] + 0x30, 0).unwrap();
+            assert!(matches!(
+                session
+                    .nt
+                    .syscall(&mut session.memory, &mut ost, None)
+                    .unwrap(),
+                SyscallEffect::Status(0)
+            ));
+            let h = read_u64(&session.memory, h_out).unwrap();
+            let read_buf = 0x50_0700;
+            let mut rst = ScalarState::new(0);
+            rst.regs[0] = u64::from(nt_nr("NtReadFile"));
+            rst.regs[RCX] = h;
+            rst.regs[RSP] = 0x50_2000;
+            write_u64(&mut session.memory, rst.regs[RSP] + 0x28, iosb).unwrap();
+            write_u64(&mut session.memory, rst.regs[RSP] + 0x30, read_buf).unwrap();
+            write_u64(
+                &mut session.memory,
+                rst.regs[RSP] + 0x38,
+                expected.len() as u64,
+            )
+            .unwrap();
+            write_u64(&mut session.memory, rst.regs[RSP] + 0x40, 0).unwrap();
+            assert!(matches!(
+                session
+                    .nt
+                    .syscall(&mut session.memory, &mut rst, None)
+                    .unwrap(),
+                SyscallEffect::Status(0)
+            ));
+            let mut actual = vec![0u8; expected.len()];
+            session.memory.read(read_buf, &mut actual).unwrap();
+            assert_eq!(actual.as_slice(), expected);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,7 @@ const GRANULARITY: u64 = 65536;
 // A bounded private-data arena, disjoint from the existing low image and
 // software surface arenas. Reservation alone consumes no guest pages.
 const START: u64 = 0x3_0000_0000;
-const END: u64 = 0x4_0000_0000;
+const END: u64 = 0x10_0000_0000;
 const RW: Permissions = Permissions {
     read: true,
     write: true,

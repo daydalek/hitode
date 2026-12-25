@@ -70,7 +70,7 @@ impl Views {
         );
     }
 
-    fn overlap_end(&self, base: u64, end: u64) -> Option<u64> {
+    pub(super) fn overlap_end(&self, base: u64, end: u64) -> Option<u64> {
         let (_, view) = self.0.range(..end).next_back()?;
         (view.end > base).then_some(view.end)
     }

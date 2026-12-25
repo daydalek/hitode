@@ -460,6 +460,11 @@ The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. De
 **Rule**: Wine64 events MUST support manual-reset, auto-reset, pulse, query, and cooperative multi-object waits. `NtDuplicateObject` MUST duplicate thread, event, server sync, file, and section handles, and bootstrap images MUST record file provenance. Win32k MUST serve pattern brushes, display monitor callbacks, system parameters, window positioning, and `NtUserCallTwoParam`.
 **Verification**: Test — `adv-runtime --lib -- win64::wine::tests::events_dup_and_win32k`
 
+### EXEC-AMD64-75 Wine64 memory headroom, ApiSetMap, and game paths
+
+**Rule**: Wine64 MUST allow up to 4 GiB of sparse committed guest pages and a 52 GiB private reservation arena. General allocations MUST support `NtAllocateVirtualMemoryEx`, `MEM_RESERVE | MEM_COMMIT`, and real page release on `NtFreeVirtualMemory`. Wine64 MUST map the v6 `.apiset` section into `PEB + 0x68`, run from `C:\`, and resolve sibling plugin DLLs from the game root.
+**Verification**: Test — `adv-runtime --lib -- win64::wine::tests::memory_apiset_and_paths`
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

@@ -83,6 +83,7 @@ pub struct Nt {
     mapped_names: HashMap<u64, String>,
     section_views: mapped_files::Views,
     private_data: data_reservations::DataReservations,
+    vm_allocs: std::collections::BTreeMap<u64, u64>,
     sync_objects: sync_objects::Objects,
     unix_funcs: HashMap<String, u64>,
     next_handle: u64,
@@ -125,6 +126,7 @@ impl Nt {
             mapped_names: HashMap::new(),
             section_views: mapped_files::Views::default(),
             private_data: data_reservations::DataReservations::default(),
+            vm_allocs: std::collections::BTreeMap::new(),
             sync_objects: sync_objects::Objects::default(),
             unix_funcs: HashMap::new(),
             next_handle: 0x100,
@@ -327,6 +329,12 @@ impl Nt {
         };
         let effect = match name {
             "NtAllocateVirtualMemory" => SyscallEffect::Status(self.allocate(memory, &args)?),
+            "NtAllocateVirtualMemoryEx" => {
+                // NtAllocateVirtualMemoryEx omits ZeroBits:
+                // (process, base_ptr, size_ptr, alloc_type, protect, ext_params, ext_count).
+                let mapped = [args[0], args[1], 0, args[2], args[3], args[4], 0, 0];
+                SyscallEffect::Status(self.allocate(memory, &mapped)?)
+            }
             "NtFreeVirtualMemory" => SyscallEffect::Status(self.free_data(memory, &args)?),
             "NtProtectVirtualMemory" => SyscallEffect::Status(self.protect(memory, &args)?),
             "NtQueryVirtualMemory" => SyscallEffect::Status(self.query_virtual(memory, &args)?),
@@ -682,6 +690,17 @@ impl Nt {
         Ok(STATUS_SUCCESS)
     }
 
+    fn vm_alloc_overlap_end(&self, base: u64, end: u64) -> Option<u64> {
+        let (&start, &size) = self.vm_allocs.range(..end).next_back()?;
+        let alloc_end = start.saturating_add(size);
+        (alloc_end > base).then_some(alloc_end)
+    }
+
+    fn vm_alloc_at(&self, address: u64) -> Option<(u64, u64)> {
+        let (&start, &size) = self.vm_allocs.range(..=address).next_back()?;
+        (address < start.saturating_add(size)).then_some((start, size))
+    }
+
     fn allocate(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u32, String> {
         let base_ptr = args[1];
         let size_ptr = args[3];
@@ -716,27 +735,52 @@ impl Nt {
             size = PAGE;
         }
         size = size.div_ceil(PAGE) * PAGE;
-        let mut base = requested;
-        if base == 0 {
+        let mut base = requested & !(PAGE - 1);
+        if requested == 0 {
             base = self.next_alloc;
-            self.next_alloc += size;
+            loop {
+                let Some(end) = base.checked_add(size) else {
+                    return Ok(adv_nt::status::NO_MEMORY);
+                };
+                let mapped = memory.next_mapped_page(base).filter(|&page| page < end);
+                let blocked_until = [
+                    self.private_data.overlap_end(base, end),
+                    self.section_views.overlap_end(base, end),
+                    self.vm_alloc_overlap_end(base, end),
+                    mapped.map(|page| page.saturating_add(PAGE)),
+                ]
+                .into_iter()
+                .flatten()
+                .max();
+                match blocked_until {
+                    None => break,
+                    Some(next) => {
+                        base = next.div_ceil(PAGE) * PAGE;
+                    }
+                }
+            }
+            self.next_alloc = base.saturating_add(size);
         }
-        base &= !(PAGE - 1);
         if self.private_data.overlaps(base, size) {
             return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
         }
-        if memory.page_permissions(base).is_none() {
-            memory
-                .map_zeroed(
-                    base,
-                    size,
-                    Permissions {
-                        read: true,
-                        write: true,
-                        execute: args[5] & 0xf0 != 0,
-                    },
-                )
-                .map_err(|error| format!("NtAllocateVirtualMemory: {error:?}"))?;
+        let commit = flags & data_reservations::MEM_COMMIT != 0 || flags == 0;
+        let perms = Permissions {
+            read: true,
+            write: args[5] & 0x02 == 0 || args[5] & 0xcc != 0 || args[5] & 0x04 != 0,
+            execute: args[5] & 0xf0 != 0,
+        };
+        if commit {
+            for page in (base..base.saturating_add(size)).step_by(PAGE as usize) {
+                if memory.page_permissions(page).is_none() {
+                    memory
+                        .map_zeroed(page, PAGE, perms)
+                        .map_err(|error| format!("NtAllocateVirtualMemory: {error:?}"))?;
+                }
+            }
+        }
+        if requested == 0 || (flags & data_reservations::MEM_RESERVE != 0) {
+            self.vm_allocs.insert(base, size);
         }
         write_u64(memory, base_ptr, base)?;
         write_u64(memory, size_ptr, size)?;
@@ -748,21 +792,56 @@ impl Nt {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u32, String> {
-        if args[3] as u32 == data_reservations::MEM_DECOMMIT {
+        let free_type = args[3] as u32;
+        if free_type == data_reservations::MEM_DECOMMIT {
+            if let Ok(base) = read_u64(memory, args[1])
+                && !self.private_data.contains(base)
+                && let Some((alloc_base, alloc_size)) = self.vm_alloc_at(base)
+            {
+                let req_size = read_u64(memory, args[2]).unwrap_or(0);
+                let (start, end) = if req_size == 0 {
+                    (alloc_base, alloc_base.saturating_add(alloc_size))
+                } else {
+                    let s = base & !(PAGE - 1);
+                    let e = base
+                        .saturating_add(req_size)
+                        .div_ceil(PAGE)
+                        .saturating_mul(PAGE)
+                        .min(alloc_base.saturating_add(alloc_size));
+                    (s, e)
+                };
+                for page in (start..end).step_by(PAGE as usize) {
+                    if memory.page_permissions(page).is_some() {
+                        let _ = memory.unmap(page, PAGE);
+                    }
+                }
+                write_u64(memory, args[1], start)?;
+                write_u64(memory, args[2], end.saturating_sub(start))?;
+                return Ok(STATUS_SUCCESS);
+            }
             return self.decommit_data(memory, args[0], args[1], args[2]);
         }
         let base = read_u64(memory, args[1])?;
         if !self.private_data.contains(base) {
+            if free_type == data_reservations::MEM_RELEASE
+                && let Some((alloc_base, alloc_size)) = self.vm_alloc_at(base)
+            {
+                for page in
+                    (alloc_base..alloc_base.saturating_add(alloc_size)).step_by(PAGE as usize)
+                {
+                    if memory.page_permissions(page).is_some() {
+                        let _ = memory.unmap(page, PAGE);
+                    }
+                }
+                self.vm_allocs.remove(&alloc_base);
+            }
             return Ok(STATUS_SUCCESS);
         }
         if args[0] != u64::MAX {
             return Ok(STATUS_INVALID_PARAMETER);
         }
         let size = read_u64(memory, args[2])?;
-        match self
-            .private_data
-            .release(memory, base, size, args[3] as u32)
-        {
+        match self.private_data.release(memory, base, size, free_type) {
             Ok(()) => Ok(STATUS_SUCCESS),
             Err(status) => Ok(status),
         }
@@ -1207,9 +1286,10 @@ impl Nt {
             }
             37 => {
                 let mut bytes = Vec::new();
-                if let Ok(mut opened) = scoped_paths::open(
+                if let Ok(mut opened) = scoped_paths::open_with_game(
                     &self.prefix,
                     &self.dist_windows,
+                    self.game_root.as_deref(),
                     &self.image_path,
                     scoped_paths::OpenSpec::read_only(),
                 ) && opened.file.read_to_end(&mut bytes).is_ok()
