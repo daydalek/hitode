@@ -430,6 +430,9 @@ impl Nt {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u32, String> {
+        if args[3] as u32 == data_reservations::MEM_DECOMMIT {
+            return self.decommit_data(memory, args[0], args[1], args[2]);
+        }
         let base = read_u64(memory, args[1])?;
         if !self.private_data.contains(base) {
             return Ok(STATUS_SUCCESS);

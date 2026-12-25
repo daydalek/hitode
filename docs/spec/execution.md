@@ -414,7 +414,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-68 Win64 private data reservations
 
-**Rule**: A null-base Wine64 read-write data reservation MUST occupy a disjoint range and consume no backing pages until commit. Overlapping commits MUST preserve bytes and roll back newly committed pages on failure. Release MUST free only the pages owned by the reservation.
+**Rule**: A null-base Wine64 read-write data reservation MUST occupy a disjoint range and consume no backing pages until commit. Overlapping commits MUST preserve bytes and roll back newly committed pages on failure. Release and decommit MUST free only owned pages, with decommit keeping the reservation and subsequent recommit returning zeroed bytes.
 **Verification**: Test
 
 ### EXEC-AMD64-67 Wine64 global atoms

@@ -1,7 +1,11 @@
 //! Non-executable private data reservations for the Wine64 application front.
 //! The sparse store remains the owner of committed bytes and permissions.
-use adv_cpu::amd64::{GuestAddressSpace, MemoryError, Permissions};
-use adv_nt::status::{CONFLICTING_ADDRESSES, INVALID_PARAMETER, MEMORY_NOT_ALLOCATED, NO_MEMORY};
+use super::{Nt, read_u64, write_u64};
+use adv_cpu::amd64::{Access, GuestAddressSpace, MemoryError, Permissions};
+use adv_nt::status::{
+    ACCESS_VIOLATION, CONFLICTING_ADDRESSES, FREE_VM_NOT_AT_BASE, INVALID_HANDLE,
+    INVALID_PARAMETER, MEMORY_NOT_ALLOCATED, NO_MEMORY, SUCCESS, UNABLE_TO_FREE_VM,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PAGE: u64 = 4096;
@@ -18,6 +22,7 @@ const RW: Permissions = Permissions {
 
 pub(super) const MEM_COMMIT: u32 = 0x1000;
 pub(super) const MEM_RESERVE: u32 = 0x2000;
+pub(super) const MEM_DECOMMIT: u32 = 0x4000;
 pub(super) const MEM_RELEASE: u32 = 0x8000;
 pub(super) const PAGE_NOACCESS: u32 = 1;
 pub(super) const PAGE_READONLY: u32 = 2;
@@ -35,6 +40,14 @@ fn page_span(address: u64, bytes: u64) -> Result<(u64, u64), u32> {
         .ok_or(INVALID_PARAMETER)?;
     Ok((base, end))
 }
+fn push_page_run(runs: &mut Vec<(u64, u64)>, page: u64) {
+    if let Some((_, len)) = runs.last_mut().filter(|(base, len)| *base + *len == page) {
+        *len += PAGE;
+    } else {
+        runs.push((page, PAGE));
+    }
+}
+
 fn permission(protection: u32) -> Option<Permissions> {
     match protection {
         PAGE_NOACCESS => Some(Permissions::default()),
@@ -170,14 +183,7 @@ impl DataReservations {
                 return Err(CONFLICTING_ADDRESSES);
             }
             if !owned {
-                if let Some((_, len)) = pending
-                    .last_mut()
-                    .filter(|(base, len)| *base + *len == cursor)
-                {
-                    *len += PAGE;
-                } else {
-                    pending.push((cursor, PAGE));
-                }
+                push_page_run(&mut pending, cursor);
             }
             cursor += PAGE;
         }
@@ -229,6 +235,63 @@ impl DataReservations {
         }
         self.0.remove(&base);
         Ok(())
+    }
+
+    fn decommit(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        address: u64,
+        bytes: u64,
+        outputs: [u64; 2],
+    ) -> Result<(u64, u64), u32> {
+        let (allocation, reservation) = self.at(address).ok_or(MEMORY_NOT_ALLOCATED)?;
+        let (start, end) = if bytes == 0 {
+            if address & !(PAGE - 1) != allocation {
+                return Err(FREE_VM_NOT_AT_BASE);
+            }
+            (allocation, reservation.end)
+        } else {
+            page_span(address, bytes)?
+        };
+        if end > reservation.end {
+            return Err(UNABLE_TO_FREE_VM);
+        }
+        if outputs
+            .into_iter()
+            .any(|ptr| ptr < end && ptr.saturating_add(7) >= start)
+        {
+            // Never invalidate an in/out pointer before writing the result.
+            return Err(ACCESS_VIOLATION);
+        }
+
+        // Compare the owned and actual sparse runs before touching anything:
+        // holes in the reservation are fine, missing or foreign pages are not.
+        let mut cursor = start;
+        let mut runs = Vec::new();
+        for &page in reservation.committed.range(start..end) {
+            if memory.next_mapped_page(cursor) != Some(page)
+                || memory.page_permissions(page).is_none_or(|p| p.execute)
+            {
+                return Err(CONFLICTING_ADDRESSES);
+            }
+            push_page_run(&mut runs, page);
+            cursor = page + PAGE;
+        }
+        if memory
+            .next_mapped_page(cursor)
+            .is_some_and(|page| page < end)
+        {
+            return Err(CONFLICTING_ADDRESSES);
+        }
+
+        let reservation = self.0.get_mut(&allocation).unwrap();
+        for (base, len) in runs {
+            memory.unmap(base, len).expect("preflighted owned data run");
+            for page in (base..base + len).step_by(PAGE as usize) {
+                reservation.committed.remove(&page);
+            }
+        }
+        Ok((start, if bytes == 0 { 0 } else { end - start }))
     }
 
     pub(super) fn protect(
@@ -292,6 +355,44 @@ impl DataReservations {
             state: MEM_COMMIT,
             protect,
         })
+    }
+}
+
+impl Nt {
+    pub(super) fn decommit_data(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        process: u64,
+        base_ptr: u64,
+        size_ptr: u64,
+    ) -> Result<u32, String> {
+        if process != u64::MAX {
+            return Ok(INVALID_HANDLE);
+        }
+        let outputs = [base_ptr, size_ptr];
+        for ptr in outputs {
+            let Some(last) = ptr.checked_add(7) else {
+                return Ok(ACCESS_VIOLATION);
+            };
+            if ptr == 0
+                || memory.check(ptr, 8, Access::Write).is_err()
+                || [ptr, last]
+                    .into_iter()
+                    .any(|p| memory.page_permissions(p).is_some_and(|p| p.execute))
+            {
+                return Ok(ACCESS_VIOLATION);
+            }
+        }
+        let (Ok(base), Ok(size)) = (read_u64(memory, base_ptr), read_u64(memory, size_ptr)) else {
+            return Ok(ACCESS_VIOLATION);
+        };
+        let (start, len) = match self.private_data.decommit(memory, base, size, outputs) {
+            Ok(range) => range,
+            Err(status) => return Ok(status),
+        };
+        write_u64(memory, base_ptr, start)?;
+        write_u64(memory, size_ptr, len)?;
+        Ok(SUCCESS)
     }
 }
 
@@ -382,6 +483,220 @@ mod tests {
         assert_eq!(r.release(&mut m, base, 0, MEM_RELEASE), Ok(()));
         m.read(base, &mut v).unwrap();
         assert_eq!(v, [0x22]);
+    }
+
+    fn free_call(
+        nt: &mut Nt,
+        memory: &mut GuestAddressSpace,
+        process: u64,
+        base_ptr: u64,
+        size_ptr: u64,
+    ) -> u32 {
+        use super::super::{R8, R9, RCX, RDX, RSP, SYSCALLS, SyscallEffect};
+        use adv_cpu::amd64::ScalarState;
+        let mut state = ScalarState::new(0);
+        state.regs[0] = SYSCALLS
+            .iter()
+            .position(|&(name, _)| name == "NtFreeVirtualMemory")
+            .unwrap() as u64;
+        state.regs[RCX] = process;
+        state.regs[RDX] = base_ptr;
+        state.regs[R8] = size_ptr;
+        state.regs[R9] = u64::from(MEM_DECOMMIT);
+        state.regs[RSP] = 0x2100;
+        match nt.syscall(memory, &mut state, None).unwrap() {
+            SyscallEffect::Status(status) => status,
+            _ => panic!("unexpected syscall effect"),
+        }
+    }
+
+    const BASE_OUT: u64 = 0x2000;
+    const SIZE_OUT: u64 = 0x2008;
+
+    fn decommit_fixture(pages: u64) -> (Nt, GuestAddressSpace, u64) {
+        let mut memory = GuestAddressSpace::new(8);
+        memory.map_zeroed(BASE_OUT, PAGE, RW).unwrap();
+        let mut nt = Nt::new(std::path::PathBuf::new(), std::path::PathBuf::new());
+        let (base, _) = nt
+            .private_data
+            .allocate(&mut memory, 0, pages * PAGE, MEM_RESERVE)
+            .unwrap();
+        (nt, memory, base)
+    }
+
+    // spec: EXEC-AMD64-68
+    #[test]
+    fn nt_data_decommit_keeps_reservation_and_recommit_zeroes_only_retired_bytes() {
+        use super::super::read_u32;
+        let (mut nt, mut memory, base) = decommit_fixture(5);
+        let middle = base + 2 * PAGE;
+        let tail = base + 4 * PAGE;
+        for (address, marker) in [(base, 0x11), (middle, 0x22), (tail, 0x33)] {
+            nt.private_data
+                .allocate(&mut memory, address, PAGE, MEM_COMMIT)
+                .unwrap();
+            memory.write(address, &[marker]).unwrap();
+        }
+        memory.write(middle + PAGE - 1, &[0x44]).unwrap();
+        nt.private_data
+            .protect(&mut memory, middle, PAGE, PAGE_READONLY)
+            .unwrap();
+
+        // Round the requested range outward, including committed and uncommitted pages.
+        write_u64(&mut memory, BASE_OUT, base + PAGE + 7).unwrap();
+        write_u64(&mut memory, SIZE_OUT, 2 * PAGE).unwrap();
+        assert_eq!(
+            free_call(&mut nt, &mut memory, u64::MAX, BASE_OUT, SIZE_OUT),
+            SUCCESS
+        );
+        assert_eq!(read_u64(&memory, BASE_OUT).unwrap(), base + PAGE);
+        assert_eq!(read_u64(&memory, SIZE_OUT).unwrap(), 3 * PAGE);
+        assert!(memory.page_permissions(middle).is_none());
+
+        let generation = memory.mapping_generation();
+        assert_eq!(
+            free_call(&mut nt, &mut memory, u64::MAX, BASE_OUT, SIZE_OUT),
+            SUCCESS
+        );
+        assert_eq!(memory.mapping_generation(), generation);
+        let info = 0x2200;
+        assert_eq!(
+            nt.query_virtual(&mut memory, &[u64::MAX, middle, 0, info, 48, 0, 0, 0])
+                .unwrap(),
+            SUCCESS,
+        );
+        assert_eq!(read_u64(&memory, info + 8).unwrap(), base);
+        assert_eq!(read_u32(&memory, info + 32).unwrap(), MEM_RESERVE);
+        assert_eq!(read_u32(&memory, info + 36).unwrap(), 0);
+
+        write_u64(&mut memory, BASE_OUT, middle).unwrap();
+        write_u64(&mut memory, SIZE_OUT, PAGE).unwrap();
+        assert_eq!(
+            nt.allocate(
+                &mut memory,
+                &[
+                    u64::MAX,
+                    BASE_OUT,
+                    0,
+                    SIZE_OUT,
+                    u64::from(MEM_COMMIT),
+                    u64::from(PAGE_READWRITE),
+                    0,
+                    0
+                ],
+            )
+            .unwrap(),
+            SUCCESS,
+        );
+        let mut restored = [0xff; PAGE as usize];
+        memory.read(middle, &mut restored).unwrap();
+        assert_eq!(restored, [0; PAGE as usize]);
+        for (address, marker) in [(base, 0x11), (tail, 0x33)] {
+            let mut actual = [0; 1];
+            memory.read(address, &mut actual).unwrap();
+            assert_eq!(actual, [marker]);
+        }
+
+        // Size zero at the allocation base decommits the whole range, including holes.
+        write_u64(&mut memory, BASE_OUT, base).unwrap();
+        write_u64(&mut memory, SIZE_OUT, 0).unwrap();
+        assert_eq!(
+            free_call(&mut nt, &mut memory, u64::MAX, BASE_OUT, SIZE_OUT),
+            SUCCESS
+        );
+        assert_eq!(read_u64(&memory, BASE_OUT).unwrap(), base);
+        assert_eq!(read_u64(&memory, SIZE_OUT).unwrap(), 0);
+        for page in (base..base + 5 * PAGE).step_by(PAGE as usize) {
+            assert_eq!(memory.page_permissions(page), None);
+            assert!(nt.private_data.contains(page));
+        }
+    }
+
+    // spec: EXEC-AMD64-68
+    #[test]
+    fn nt_data_decommit_failures_leave_pages_reservation_and_outputs_intact() {
+        let (mut nt, mut memory, base) = decommit_fixture(3);
+        for (page, marker) in [(base, 1), (base + 2 * PAGE, 2)] {
+            nt.private_data
+                .allocate(&mut memory, page, PAGE, MEM_COMMIT)
+                .unwrap();
+            memory.write(page, &[marker]).unwrap();
+        }
+        let foreign = base + PAGE;
+        memory.map_zeroed(foreign, PAGE, RW).unwrap();
+        memory.write(foreign, &[3]).unwrap();
+        let self_retiring_size_out = base + 16;
+        write_u64(&mut memory, self_retiring_size_out, PAGE).unwrap();
+        let generation = memory.mapping_generation();
+        for (address, size, process, base_out, size_out, expected) in [
+            (base, PAGE, 0x100, BASE_OUT, SIZE_OUT, INVALID_HANDLE),
+            (base, PAGE, u64::MAX, 0, SIZE_OUT, ACCESS_VIOLATION),
+            (base, PAGE, u64::MAX, BASE_OUT, 0, ACCESS_VIOLATION),
+            (base, PAGE, u64::MAX, BASE_OUT, 0x3000, ACCESS_VIOLATION),
+            (
+                0x4000,
+                PAGE,
+                u64::MAX,
+                BASE_OUT,
+                SIZE_OUT,
+                MEMORY_NOT_ALLOCATED,
+            ),
+            (
+                base + PAGE,
+                0,
+                u64::MAX,
+                BASE_OUT,
+                SIZE_OUT,
+                FREE_VM_NOT_AT_BASE,
+            ),
+            (
+                base,
+                4 * PAGE,
+                u64::MAX,
+                BASE_OUT,
+                SIZE_OUT,
+                UNABLE_TO_FREE_VM,
+            ),
+            (
+                base,
+                u64::MAX,
+                u64::MAX,
+                BASE_OUT,
+                SIZE_OUT,
+                INVALID_PARAMETER,
+            ),
+            (base, 0, u64::MAX, BASE_OUT, SIZE_OUT, CONFLICTING_ADDRESSES),
+            (
+                base,
+                PAGE,
+                u64::MAX,
+                BASE_OUT,
+                self_retiring_size_out,
+                ACCESS_VIOLATION,
+            ),
+        ] {
+            write_u64(&mut memory, BASE_OUT, address).unwrap();
+            write_u64(&mut memory, SIZE_OUT, size).unwrap();
+            assert_eq!(
+                free_call(&mut nt, &mut memory, process, base_out, size_out),
+                expected
+            );
+            assert_eq!(read_u64(&memory, BASE_OUT).unwrap(), address);
+            assert_eq!(read_u64(&memory, SIZE_OUT).unwrap(), size);
+            assert_eq!(memory.mapping_generation(), generation);
+        }
+        for (page, marker) in [(base, 1), (foreign, 3), (base + 2 * PAGE, 2)] {
+            let mut actual = [0; 1];
+            memory.read(page, &mut actual).unwrap();
+            assert_eq!(actual, [marker]);
+        }
+        assert_eq!(read_u64(&memory, self_retiring_size_out).unwrap(), PAGE);
+        let owned = &nt.private_data.0[&base];
+        assert_eq!(owned.end, base + 3 * PAGE);
+        assert_eq!(
+            owned.committed.iter().copied().collect::<Vec<_>>(),
+            [base, base + 2 * PAGE]
+        );
     }
 
     // spec: EXEC-AMD64-68
