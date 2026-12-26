@@ -440,17 +440,17 @@ pub extern "C" fn default_maskmov_helper(
     };
     let cg_before = memory.code_generation();
     // Check only selected bytes before committing any write (matching x86 MASKMOVDQU).
-    for i in 0..16 {
-        if mask[i] & 0x80 != 0
+    for (i, &m) in mask.iter().enumerate() {
+        if m & 0x80 != 0
             && let Err(err) = memory.check(addr.wrapping_add(i as u64), 1, Access::Write)
         {
             record_memory_error(rt, err, Access::Write);
             return 1;
         }
     }
-    for i in 0..16 {
-        if mask[i] & 0x80 != 0
-            && let Err(err) = memory.write(addr.wrapping_add(i as u64), &data[i..=i])
+    for (i, (&m, &b)) in mask.iter().zip(data.iter()).enumerate() {
+        if m & 0x80 != 0
+            && let Err(err) = memory.write(addr.wrapping_add(i as u64), &[b])
         {
             record_memory_error(rt, err, Access::Write);
             return 1;

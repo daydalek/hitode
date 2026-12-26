@@ -125,6 +125,8 @@ pub fn run_wine_with_host(
     run_wine_with_capture(exe, dist, prefix, limit, jit, host).0
 }
 
+pub type CapturedFrame = (u32, u32, Vec<u8>);
+
 pub fn run_wine_with_capture(
     exe: &Path,
     dist: &Path,
@@ -132,7 +134,7 @@ pub fn run_wine_with_capture(
     limit: Option<Duration>,
     jit: bool,
     host: Option<WineHostBridge>,
-) -> (io::Result<WineOutcome>, Option<(u32, u32, Vec<u8>)>) {
+) -> (io::Result<WineOutcome>, Option<CapturedFrame>) {
     let mut captured = None;
     let res = run_wine_inner(exe, dist, prefix, limit, jit, host, &mut captured);
     (res, captured)
@@ -145,7 +147,7 @@ fn run_wine_inner(
     limit: Option<Duration>,
     jit: bool,
     host: Option<WineHostBridge>,
-    captured: &mut Option<(u32, u32, Vec<u8>)>,
+    captured: &mut Option<CapturedFrame>,
 ) -> io::Result<WineOutcome> {
     let jit_engine = new_jit_engine(jit)?;
     let backend = if jit_engine.is_some() {
