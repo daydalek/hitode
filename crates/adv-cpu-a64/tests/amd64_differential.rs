@@ -1064,3 +1064,176 @@ fn high_sparse_addresses_cross_page_smc_and_small_cache_limits() {
     page[0x20..0x26].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xc3]);
     assert_4way(&Scenario::simple("smc_self_patch", page, 100).with_code_perms(RWX));
 }
+
+#[test]
+fn rep_string_ops_preserve_progress_overlaps_budget_and_faults() {
+    // 1. Forward REP STOSB/STOSW/STOSD/STOSQ + zero-count REP STOSB on unmapped RDI + REP MOVSB/MOVSQ.
+    let fwd = assemble(CODE_BASE, |a| {
+        a.cld().unwrap();
+        a.mov(rax, 0x1122_3344_5566_7788u64).unwrap();
+        a.mov(rdi, DATA_BASE).unwrap();
+        a.mov(rcx, 19u64).unwrap();
+        a.rep().stosb().unwrap();
+        a.mov(rcx, 5u64).unwrap();
+        a.rep().stosw().unwrap();
+        a.mov(rcx, 4u64).unwrap();
+        a.rep().stosd().unwrap();
+        a.mov(rcx, 3u64).unwrap();
+        a.rep().stosq().unwrap();
+        // Zero-count REP STOSB on unmapped address must not fault.
+        a.mov(rdi, 0x0000_5555_0000_0000u64).unwrap();
+        a.xor(ecx, ecx).unwrap();
+        a.rep().stosb().unwrap();
+        // Cross-page REP MOVSB and same-page forward overlapping REP MOVSB (pattern repeat).
+        a.mov(rsi, DATA_BASE).unwrap();
+        a.mov(rdi, DATA_BASE + PAGE_SIZE as u64 - 8).unwrap();
+        a.mov(rcx, 24u64).unwrap();
+        a.rep().movsb().unwrap();
+        a.mov(rsi, DATA_BASE).unwrap();
+        a.mov(rdi, DATA_BASE + 3).unwrap();
+        a.mov(rcx, 15u64).unwrap();
+        a.rep().movsb().unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(&Scenario::simple("rep_string_forward", fwd, 10_000));
+
+    // Confirm REP STOSB executes inside the block engine with zero fallbacks.
+    let bulk_stos = assemble(CODE_BASE, |a| {
+        a.mov(al, 0x5au32).unwrap();
+        a.mov(rdi, DATA_BASE).unwrap();
+        a.mov(rcx, 512u64).unwrap();
+        a.rep().stosb().unwrap();
+        a.ret().unwrap();
+    });
+    let mut mem = GuestAddressSpace::new(16);
+    mem.map_zeroed(CODE_BASE, PAGE_SIZE as u64, RW).unwrap();
+    mem.write(CODE_BASE, &bulk_stos).unwrap();
+    mem.protect(CODE_BASE, PAGE_SIZE as u64, RX).unwrap();
+    mem.map_zeroed(DATA_BASE, PAGE_SIZE as u64, RW).unwrap();
+    mem.map_zeroed(STACK_BASE, STACK_SIZE, RW).unwrap();
+    mem.write(ROOT_RSP, &ROOT_RET.to_le_bytes()).unwrap();
+    let mut state = ScalarState::new(CODE_BASE);
+    state.regs[4] = ROOT_RSP;
+    let mut engine = Amd64BlockEngine::new().unwrap();
+    let out = engine
+        .run_slice(
+            &mut state,
+            &mut mem,
+            1000,
+            ROOT_RSP,
+            STACK_BASE,
+            STACK_BASE + STACK_SIZE,
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(out, Amd64SliceOutcome::RootReturn { retired: 515 }),
+        "{out:?}"
+    );
+    assert_eq!(engine.stats.fallback_count, 1); // RootReturn only
+    let mut check = [0u8; 512];
+    mem.read(DATA_BASE, &mut check).unwrap();
+    assert!(check.iter().all(|&b| b == 0x5a));
+
+    // 2. Backward (DF=1) REP STOSB and REP MOVSB.
+    let bwd = assemble(CODE_BASE, |a| {
+        a.std().unwrap();
+        a.mov(al, 0x33u32).unwrap();
+        a.mov(rdi, DATA_BASE + 31).unwrap();
+        a.mov(rcx, 12u64).unwrap();
+        a.rep().stosb().unwrap();
+        a.mov(rsi, DATA_BASE + 31).unwrap();
+        a.mov(rdi, DATA_BASE_2 + 31).unwrap();
+        a.mov(rcx, 12u64).unwrap();
+        a.rep().movsb().unwrap();
+        a.cld().unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(&Scenario::simple("rep_string_backward", bwd, 1000));
+
+    // 3. Mid-REP budget cutoff must match interpreter element-for-element.
+    let budget_cut = assemble(CODE_BASE, |a| {
+        a.mov(al, 0x77u32).unwrap();
+        a.mov(rdi, DATA_BASE).unwrap();
+        a.mov(rcx, 200u64).unwrap();
+        a.rep().stosb().unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(&Scenario::simple("rep_string_budget_cut", budget_cut, 25));
+
+    // 4. Mid-REP write fault crossing from RW DATA_BASE_2 into RO_BASE preserves partial writes.
+    let fault_mid = assemble(CODE_BASE, |a| {
+        a.mov(al, 0x99u32).unwrap();
+        a.mov(rdi, DATA_BASE_2 + PAGE_SIZE as u64 - 5).unwrap();
+        a.mov(rcx, 10u64).unwrap();
+        a.rep().stosb().unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(&Scenario::simple("rep_string_mid_fault", fault_mid, 100));
+}
+
+#[test]
+fn lock_atomics_xchg_cmpxchg_tzcnt_and_rep_ret_match_across_tiers() {
+    // Include REP RET (0xf3 0xc3), LOCK ALU, XCHG mem, CMPXCHG match/mismatch, and TZCNT.
+    let mut code = assemble(CODE_BASE, |a| {
+        a.mov(rbx, 0x1122_3344_5566_7788u64).unwrap();
+        a.mov(qword_ptr(rdi), rbx).unwrap();
+        a.mov(rax, 0xdead_beef_cafe_babeu64).unwrap();
+        a.xchg(qword_ptr(rdi), rax).unwrap();
+        a.mov(rbx, qword_ptr(rdi)).unwrap();
+        a.lock().and(dword_ptr(rdi + 8), 0x0f0f_0f0fu32).unwrap();
+        a.lock().add(dword_ptr(rdi + 8), 7u32).unwrap();
+        // CMPXCHG match
+        a.mov(dword_ptr(rdi + 16), 0x1234_5678u32).unwrap();
+        a.mov(eax, 0x1234_5678u32).unwrap();
+        a.mov(ecx, 0x9abc_def0u32).unwrap();
+        a.lock().cmpxchg(dword_ptr(rdi + 16), ecx).unwrap();
+        a.setz(r8b).unwrap();
+        // CMPXCHG mismatch (loads memory into EAX, clears ZF)
+        a.mov(eax, 0x1111_1111u32).unwrap();
+        a.lock().cmpxchg(dword_ptr(rdi + 16), ecx).unwrap();
+        a.setz(r9b).unwrap();
+        // TZCNT: non-zero, bit 0 set, and zero
+        a.mov(edx, 0x0001_0000u32).unwrap();
+        a.tzcnt(r10d, edx).unwrap();
+        a.mov(edx, 0x0000_0001u32).unwrap();
+        a.tzcnt(r11d, edx).unwrap();
+        a.xor(edx, edx).unwrap();
+        a.tzcnt(r12d, edx).unwrap();
+        a.mov(r13, 0x0000_0008_0000_0000u64).unwrap();
+        a.tzcnt(r14, r13).unwrap();
+    });
+    // Append REP RET (0xf3, 0xc3).
+    code.extend_from_slice(&[0xf3, 0xc3]);
+    assert_4way(
+        &Scenario::simple("atomics_tzcnt_rep_ret", code, 1000)
+            .with_init(|s| {
+                s.regs[7] = DATA_BASE;
+            })
+            .with_data(DATA_BASE, RW, vec![0xffu8; PAGE_SIZE]),
+    );
+
+    // Fault on RO page during XCHG and CMPXCHG mismatch must not modify registers or flags.
+    let ro_xchg = assemble(CODE_BASE, |a| {
+        a.mov(rax, 0x42u64).unwrap();
+        a.xchg(qword_ptr(rdi), rax).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("ro_xchg_fault", ro_xchg, 100).with_init(|s| {
+            s.regs[7] = RO_BASE;
+        }),
+    );
+
+    let ro_cmpxchg = assemble(CODE_BASE, |a| {
+        a.mov(eax, 0x1234u32).unwrap();
+        a.mov(ecx, 0x5678u32).unwrap();
+        a.cmpxchg(dword_ptr(rdi), ecx).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("ro_cmpxchg_mismatch_fault", ro_cmpxchg, 100).with_init(|s| {
+            s.regs[7] = RO_BASE;
+        }),
+    );
+}

@@ -148,6 +148,10 @@ fn can_lower(block: &Amd64Block) -> bool {
             | Amd64Op::Imul1 { .. }
             | Amd64Op::BitTestR { .. }
             | Amd64Op::BitScan { .. }
+            | Amd64Op::StringOp { .. }
+            | Amd64Op::XchgMR { .. }
+            | Amd64Op::CmpxchgRR { .. }
+            | Amd64Op::CmpxchgMR { .. }
             | Amd64Op::Rdtsc
             | Amd64Op::Cpuid
             | Amd64Op::SseIntArith {

@@ -11,8 +11,9 @@ use super::abi::{
     RT_OFF_CHECKED_READS, RT_OFF_CHECKED_WRITES, RT_OFF_CPUID_HELPER, RT_OFF_DIV_HELPER,
     RT_OFF_EXECUTED_BLOCKS, RT_OFF_INDIRECT_TABLE, RT_OFF_PREV_RSP, RT_OFF_PURE_NATIVE,
     RT_OFF_RDTSC_HELPER, RT_OFF_ROOT_RSP, RT_OFF_SELF_LOOP_ITERS, RT_OFF_STACK_COMMITTED_LOW,
-    RT_REG, SCRATCH, SP, VAL_REG, emit_add_u32, emit_jump_exit, emit_jump_exit_dyn_rip, emit_ldr_x,
-    emit_mov_imm64, emit_save_and_call_helper, emit_str_x, gpr_reg,
+    RT_OFF_STRING_HELPER, RT_REG, SCRATCH, SP, VAL_REG, emit_add_u32, emit_jump_exit,
+    emit_jump_exit_dyn_rip, emit_ldr_x, emit_mov_imm64, emit_save_and_call_helper, emit_str_x,
+    gpr_reg,
 };
 use super::mem::{emit_addr, emit_tlb_read, emit_tlb_write_smc};
 use super::simd;
@@ -1380,6 +1381,189 @@ impl BlockCompiler<'_> {
                     self.write_reg(src, Reg::new(0));
                 }
             }
+            Amd64Op::XchgMR { addr, reg } => {
+                self.flush_pending_flags();
+                let gs = self.new_cold(ColdKind::ZeroGs {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let fault = self.new_cold(ColdKind::Fault {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let smc_cold = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
+                let smc = self.a.label();
+                let done = self.a.label();
+                emit_addr(&mut self.a, addr, false, Some(gs));
+                // Read old memory value into x5, write register value to memory first
+                // so a write fault commits no register change.
+                emit_tlb_read(
+                    &mut self.a,
+                    reg.width.bytes() as usize,
+                    Some(Reg::new(5)),
+                    None,
+                    true,
+                    fault,
+                );
+                self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                self.a.emit(encode::str(Size::X, Reg::new(5), SP, 0));
+                self.read_reg(reg, Reg::new(5));
+                let wfault = self.a.label();
+                emit_tlb_write_smc(
+                    &mut self.a,
+                    reg.width.bytes() as usize,
+                    Some(Reg::new(5)),
+                    None,
+                    true,
+                    wfault,
+                    Some(smc),
+                );
+                self.a.emit(encode::ldr(Size::X, Reg::new(0), SP, 0));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.write_reg(reg, Reg::new(0));
+                self.a.b(done);
+                self.a.bind(wfault);
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(fault);
+                self.a.bind(smc);
+                self.a.emit(encode::ldr(Size::X, Reg::new(0), SP, 0));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.write_reg(reg, Reg::new(0));
+                self.a.b(smc_cold);
+                self.a.bind(done);
+            }
+            Amd64Op::CmpxchgRR { dst, src } => {
+                let acc = Amd64Reg {
+                    index: 0,
+                    width: dst.width,
+                    high_byte: false,
+                };
+                self.read_reg(acc, Reg::new(0));
+                self.read_reg(dst, Reg::new(1));
+                self.emit_alu(
+                    Amd64Alu::Cmp,
+                    dst.width,
+                    Reg::new(0),
+                    Reg::new(1),
+                    Reg::new(2),
+                    live_after | FLAG_ZF,
+                );
+                self.flush_pending_flags();
+                let ne = self.a.label();
+                let done = self.a.label();
+                self.a.tbz(false, RFLAGS_REG, 6, ne);
+                self.read_reg(src, Reg::new(0));
+                self.write_reg(dst, Reg::new(0));
+                self.a.b(done);
+                self.a.bind(ne);
+                self.write_reg(acc, Reg::new(1));
+                self.a.bind(done);
+            }
+            Amd64Op::CmpxchgMR { addr, src } => {
+                self.flush_pending_flags();
+                let gs = self.new_cold(ColdKind::ZeroGs {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let fault = self.new_cold(ColdKind::Fault {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let smc_cold = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
+                let acc = Amd64Reg {
+                    index: 0,
+                    width: src.width,
+                    high_byte: false,
+                };
+                emit_addr(&mut self.a, addr, false, Some(gs));
+                emit_tlb_read(
+                    &mut self.a,
+                    src.width.bytes() as usize,
+                    Some(Reg::new(1)),
+                    None,
+                    true,
+                    fault,
+                );
+                // Preserve old RFLAGS and loaded memory value on the stack until the
+                // architectural write cycle succeeds.
+                self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                self.a.emit(encode::stp(
+                    Size::X,
+                    encode::Index::Offset,
+                    RFLAGS_REG,
+                    Reg::new(1),
+                    SP,
+                    0,
+                ));
+                self.read_reg(acc, Reg::new(0));
+                self.emit_alu(
+                    Amd64Alu::Cmp,
+                    src.width,
+                    Reg::new(0),
+                    Reg::new(1),
+                    Reg::new(2),
+                    live_after | FLAG_ZF,
+                );
+                self.flush_pending_flags();
+                self.a.emit(encode::ldr(Size::X, Reg::new(1), SP, 8));
+                self.read_reg(src, Reg::new(0));
+                // Select src when ZF==1, else write back original dst_val (architectural write cycle).
+                self.a.emit(encode::tst_imm(Size::X, RFLAGS_REG, RFLAGS_ZF));
+                self.a.emit(encode::csel(
+                    Size::X,
+                    Reg::new(5),
+                    Reg::new(0),
+                    Reg::new(1),
+                    Cond::Ne,
+                ));
+                let wfault = self.a.label();
+                let wsmc = self.a.label();
+                let wdone = self.a.label();
+                emit_tlb_write_smc(
+                    &mut self.a,
+                    src.width.bytes() as usize,
+                    Some(Reg::new(5)),
+                    None,
+                    true,
+                    wfault,
+                    Some(wsmc),
+                );
+                let eq_ok = self.a.label();
+                self.a.tbz(true, RFLAGS_REG, 6, eq_ok);
+                self.a.emit(encode::ldr(Size::X, Reg::new(1), SP, 8));
+                self.write_reg(acc, Reg::new(1));
+                self.a.bind(eq_ok);
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(wdone);
+
+                self.a.bind(wfault);
+                self.a.emit(encode::ldr(Size::X, RFLAGS_REG, SP, 0));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(fault);
+
+                self.a.bind(wsmc);
+                let eq_smc = self.a.label();
+                self.a.tbz(true, RFLAGS_REG, 6, eq_smc);
+                self.a.emit(encode::ldr(Size::X, Reg::new(1), SP, 8));
+                self.write_reg(acc, Reg::new(1));
+                self.a.bind(eq_smc);
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(smc_cold);
+
+                self.a.bind(wdone);
+            }
             Amd64Op::CmovRR { cc, dst, src } => {
                 let d = gpr_reg(dst.index);
                 if self.can_branch_from_nzcv(cc) {
@@ -2119,18 +2303,49 @@ impl BlockCompiler<'_> {
                     self.write_reg(dst, Reg::new(0));
                 }
             }
-            Amd64Op::BitScan { dst, src, reverse } => {
+            Amd64Op::BitScan {
+                dst,
+                src,
+                addr,
+                reverse,
+                tzcnt,
+            } => {
                 self.flush_pending_flags();
-                self.read_reg(src, Reg::new(0));
+                if let Some(src_reg) = src {
+                    self.read_reg(src_reg, Reg::new(0));
+                } else if let Some(mem) = addr {
+                    let gs = self.new_cold(ColdKind::ZeroGs {
+                        inst_idx: idx,
+                        rip,
+                        refund: self.inst_count - idx,
+                    });
+                    let fault = self.new_cold(ColdKind::Fault {
+                        inst_idx: idx,
+                        rip,
+                        refund: self.inst_count - idx,
+                    });
+                    emit_addr(&mut self.a, mem, false, Some(gs));
+                    emit_tlb_read(
+                        &mut self.a,
+                        dst.width.bytes() as usize,
+                        Some(Reg::new(0)),
+                        None,
+                        true,
+                        fault,
+                    );
+                }
                 let zero = self.a.label();
                 let done = self.a.label();
-                self.a.cbz(Size::X, false, Reg::new(0), zero);
-                self.a.emit(encode::bfi(Size::X, RFLAGS_REG, Reg::ZR, 6, 1));
                 let size = if dst.width == OperandWidth::Bits64 {
                     Size::X
                 } else {
                     Size::W
                 };
+                self.a.cbz(Size::X, false, Reg::new(0), zero);
+                self.a.emit(encode::bfi(Size::X, RFLAGS_REG, Reg::ZR, 6, 1));
+                if tzcnt {
+                    self.a.emit(encode::bfi(Size::X, RFLAGS_REG, Reg::ZR, 0, 1));
+                }
                 if reverse {
                     self.a.emit(encode::clz(size, Reg::new(1), Reg::new(0)));
                     let top = if dst.width == OperandWidth::Bits64 {
@@ -2152,10 +2367,176 @@ impl BlockCompiler<'_> {
                     self.a.emit(encode::clz(size, Reg::new(1), Reg::new(1)));
                 }
                 self.write_reg(dst, Reg::new(1));
+                if tzcnt {
+                    let nz_idx = self.a.label();
+                    self.a.cbz(Size::X, true, Reg::new(1), nz_idx);
+                    self.a
+                        .emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_ZF));
+                    self.a.bind(nz_idx);
+                }
                 self.a.b(done);
                 self.a.bind(zero);
-                self.a
-                    .emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_ZF));
+                if tzcnt {
+                    emit_mov_imm64(&mut self.a, Reg::new(1), u64::from(dst.width.bytes()) * 8);
+                    self.write_reg(dst, Reg::new(1));
+                    self.a
+                        .emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_CF));
+                    self.a
+                        .emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_ZF));
+                } else {
+                    self.a
+                        .emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_ZF));
+                }
+                self.a.bind(done);
+            }
+            Amd64Op::StringOp {
+                kind,
+                width,
+                repeated,
+            } => {
+                self.flush_pending_flags();
+                // Stage StringRegs (56 bytes -> 64-byte aligned stack frame).
+                self.a.emit(encode::sub_imm(Size::X, SP, SP, 64, false));
+                self.a.emit(encode::stp(
+                    Size::X,
+                    encode::Index::Offset,
+                    gpr_reg(0), // rax
+                    gpr_reg(1), // rcx
+                    SP,
+                    0,
+                ));
+                self.a.emit(encode::stp(
+                    Size::X,
+                    encode::Index::Offset,
+                    gpr_reg(6), // rsi
+                    gpr_reg(7), // rdi
+                    SP,
+                    16,
+                ));
+                if repeated {
+                    // Block entry already deducted 1 for this REP instruction; total
+                    // available iterations in this slice = COUNTDOWN_REG + 1.
+                    self.a
+                        .emit(encode::add_imm(Size::X, SCRATCH, COUNTDOWN_REG, 1, false));
+                } else {
+                    self.a.emit(encode::movz(Size::X, SCRATCH, 1, 0));
+                }
+                self.a.emit(encode::stp(
+                    Size::X,
+                    encode::Index::Offset,
+                    RFLAGS_REG,
+                    SCRATCH,
+                    SP,
+                    32,
+                ));
+                self.a.emit(encode::str(Size::X, Reg::ZR, SP, 48));
+
+                let op_code = (kind as u64) | (u64::from(width) << 4) | (u64::from(repeated) << 8);
+                self.a.emit(encode::mov(Size::X, Reg::new(0), RT_REG));
+                emit_mov_imm64(&mut self.a, Reg::new(1), op_code);
+                self.a.emit(encode::mov_sp(Reg::new(2), SP));
+                emit_save_and_call_helper(&mut self.a, RT_OFF_STRING_HELPER, true);
+
+                // Reload updated rcx, rsi, rdi and completed count from StringRegs.
+                self.a.emit(encode::ldr(Size::X, gpr_reg(1), SP, 8));
+                self.a.emit(encode::ldp(
+                    Size::X,
+                    encode::Index::Offset,
+                    gpr_reg(6),
+                    gpr_reg(7),
+                    SP,
+                    16,
+                ));
+                self.a.emit(encode::ldr(Size::X, Reg::new(5), SP, 48)); // completed
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 64, false));
+
+                let done = self.a.label();
+                if repeated {
+                    // status: 0 = ok, 1 = budget, 2 = fault, 3 = smc.
+                    let not_ok = self.a.label();
+                    self.a.cbz(Size::X, true, Reg::new(0), not_ok);
+                    // Completed all iterations (or rcx==0 -> completed==0).
+                    // Deduct extra (completed - 1) when completed > 1.
+                    self.a.emit(encode::cmp_imm(Size::X, Reg::new(5), 1, false));
+                    self.a.b_cond(Cond::Ls, done);
+                    self.a
+                        .emit(encode::sub_imm(Size::X, Reg::new(5), Reg::new(5), 1, false));
+                    self.a.emit(encode::sub(
+                        Size::X,
+                        COUNTDOWN_REG,
+                        COUNTDOWN_REG,
+                        Reg::new(5),
+                        Shift::Lsl,
+                        0,
+                    ));
+                    self.a.b(done);
+
+                    self.a.bind(not_ok);
+                    let not_budget = self.a.label();
+                    self.a.emit(encode::cmp_imm(Size::X, Reg::new(0), 1, false));
+                    self.a.b_cond(Cond::Ne, not_budget);
+                    self.a.emit(encode::movz(Size::X, COUNTDOWN_REG, 0, 0));
+                    self.emit_flush_counts_partial(idx);
+                    emit_jump_exit(&mut self.a, Amd64Exit::Budget, rip, idx, self.block_id);
+
+                    self.a.bind(not_budget);
+                    // Both fault (2) and SMC (3) adjust COUNTDOWN_REG = (COUNTDOWN_REG + 1) - completed.
+                    self.a.emit(encode::add_imm(
+                        Size::X,
+                        COUNTDOWN_REG,
+                        COUNTDOWN_REG,
+                        1,
+                        false,
+                    ));
+                    self.a.emit(encode::sub(
+                        Size::X,
+                        COUNTDOWN_REG,
+                        COUNTDOWN_REG,
+                        Reg::new(5),
+                        Shift::Lsl,
+                        0,
+                    ));
+                    let is_smc = self.a.label();
+                    self.a.emit(encode::cmp_imm(Size::X, Reg::new(0), 3, false));
+                    self.a.b_cond(Cond::Eq, is_smc);
+                    self.emit_flush_counts_partial(idx);
+                    emit_jump_exit(&mut self.a, Amd64Exit::Fault, rip, idx, self.block_id);
+
+                    self.a.bind(is_smc);
+                    self.emit_flush_counts_partial(idx);
+                    let smc_cont = self.a.label();
+                    self.a.cbz(Size::X, true, gpr_reg(1), smc_cont);
+                    emit_jump_exit(
+                        &mut self.a,
+                        Amd64Exit::SelfModifyingCode,
+                        next_rip,
+                        idx + 1,
+                        self.block_id,
+                    );
+                    self.a.bind(smc_cont);
+                    emit_jump_exit(
+                        &mut self.a,
+                        Amd64Exit::SelfModifyingCode,
+                        rip,
+                        idx,
+                        self.block_id,
+                    );
+                } else {
+                    let fault = self.new_cold(ColdKind::Fault {
+                        inst_idx: idx,
+                        rip,
+                        refund: self.inst_count - idx,
+                    });
+                    let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                        inst_idx: idx + 1,
+                        rip: next_rip,
+                        refund: self.inst_count - (idx + 1),
+                    });
+                    self.a.cbz(Size::X, false, Reg::new(0), done);
+                    self.a.emit(encode::cmp_imm(Size::X, Reg::new(0), 3, false));
+                    self.a.b_cond(Cond::Eq, smc);
+                    self.a.b(fault);
+                }
                 self.a.bind(done);
             }
             Amd64Op::PushR(src) => {

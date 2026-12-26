@@ -125,6 +125,19 @@ pub type RdtscHelperFn = extern "C" fn(*mut Amd64Runtime) -> u64;
 pub type CpuidHelperFn = extern "C" fn(*mut Amd64Runtime, u32, u32, *mut u32);
 pub type DivHelperFn = extern "C" fn(*mut Amd64Runtime, u64, u64, u64, u64, u64, *mut u64) -> u64;
 
+#[repr(C)]
+pub struct StringRegs {
+    pub rax: u64,
+    pub rcx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rflags: u64,
+    pub max_iters: u64,
+    pub completed: u64,
+}
+
+pub type StringHelperFn = extern "C" fn(*mut Amd64Runtime, u64, *mut StringRegs) -> u64;
+
 #[repr(C, align(64))]
 pub struct Amd64Runtime {
     pub state: *mut ScalarState,
@@ -158,6 +171,7 @@ pub struct Amd64Runtime {
     pub rdtsc_helper: RdtscHelperFn,
     pub cpuid_helper: CpuidHelperFn,
     pub div_helper: DivHelperFn,
+    pub string_helper: StringHelperFn,
 
     /// Last memory/code generations observed by the TLBs.
     pub observed_space_id: u64,
@@ -191,6 +205,7 @@ pub const RT_OFF_MEM_WRITE_SLOW: u32 = offset_of!(Amd64Runtime, mem_write_slow) 
 pub const RT_OFF_RDTSC_HELPER: u32 = offset_of!(Amd64Runtime, rdtsc_helper) as u32;
 pub const RT_OFF_CPUID_HELPER: u32 = offset_of!(Amd64Runtime, cpuid_helper) as u32;
 pub const RT_OFF_DIV_HELPER: u32 = offset_of!(Amd64Runtime, div_helper) as u32;
+pub const RT_OFF_STRING_HELPER: u32 = offset_of!(Amd64Runtime, string_helper) as u32;
 pub const RT_OFF_READ_TLB: u32 = offset_of!(Amd64Runtime, read_tlb) as u32;
 pub const RT_OFF_WRITE_TLB: u32 = offset_of!(Amd64Runtime, write_tlb) as u32;
 pub const RT_OFF_INDIRECT_TABLE: u32 = offset_of!(Amd64Runtime, indirect_table) as u32;
@@ -231,6 +246,7 @@ impl Amd64Runtime {
             rdtsc_helper: default_rdtsc_helper,
             cpuid_helper: default_cpuid_helper,
             div_helper: default_div_helper,
+            string_helper: default_string_helper,
             observed_space_id: 0,
             observed_mapping_gen: 0,
             observed_code_gen: 0,
@@ -541,6 +557,186 @@ pub extern "C" fn default_div_helper(
         *out_q_r.add(1) = r;
     }
     0
+}
+
+/// Checked page-chunked string fill/copy helper for `STOS*` and `MOVS*` (including `REP`).
+/// `op_code`: bits 0..4 = kind (0 = Stos, 1 = Movs), bits 4..8 = width (1/2/4/8),
+/// bit 8 = repeated.
+/// Returns: 0 = done, 1 = budget exhausted (`rcx > 0`), 2 = fault, 3 = SMC.
+pub extern "C" fn default_string_helper(
+    rt: *mut Amd64Runtime,
+    op_code: u64,
+    regs_ptr: *mut StringRegs,
+) -> u64 {
+    let rt = unsafe { &mut *rt };
+    let memory = unsafe { &mut *rt.memory };
+    let regs = unsafe { &mut *regs_ptr };
+    let kind = op_code & 0xf;
+    let width = ((op_code >> 4) & 0xf) as usize;
+    let repeated = (op_code & 0x100) != 0;
+
+    if repeated && regs.rcx == 0 {
+        rt.pure_native_insts += 1;
+        regs.completed = 0;
+        return 0;
+    }
+
+    let limit = if repeated {
+        regs.rcx.min(regs.max_iters)
+    } else {
+        1
+    };
+    let df = (regs.rflags & (1 << 10)) != 0;
+    let step_bytes = width as u64;
+    let delta = if df {
+        step_bytes.wrapping_neg()
+    } else {
+        step_bytes
+    };
+    let val_bytes = regs.rax.to_le_bytes();
+    let mut rsi = regs.rsi;
+    let mut rdi = regs.rdi;
+    let mut done = 0u64;
+    let mut remaining = limit;
+    let mut status = 0u64;
+
+    while remaining > 0 {
+        if kind == 0 {
+            // STOS
+            if !df {
+                let page = rdi & !(PAGE_SIZE as u64 - 1);
+                let off = (rdi & (PAGE_SIZE as u64 - 1)) as usize;
+                if off + width <= PAGE_SIZE
+                    && let Some(host_page) = memory.translate_fast(page, true)
+                {
+                    let avail = ((PAGE_SIZE - off) / width) as u64;
+                    let chunk = remaining.min(avail) as usize;
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(host_page.add(off), chunk * width)
+                    };
+                    match width {
+                        1 => dst.fill(val_bytes[0]),
+                        2 => {
+                            let pat: [u8; 2] = [val_bytes[0], val_bytes[1]];
+                            for slot in dst.as_chunks_mut::<2>().0 {
+                                *slot = pat;
+                            }
+                        }
+                        4 => {
+                            let pat: [u8; 4] = val_bytes[..4].try_into().unwrap();
+                            for slot in dst.as_chunks_mut::<4>().0 {
+                                *slot = pat;
+                            }
+                        }
+                        8 => {
+                            for slot in dst.as_chunks_mut::<8>().0 {
+                                *slot = val_bytes;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    rdi = rdi.wrapping_add((chunk * width) as u64);
+                    done += chunk as u64;
+                    remaining -= chunk as u64;
+                    continue;
+                }
+            }
+            let cg_before = memory.code_generation();
+            if let Err(err) = memory.write(rdi, &val_bytes[..width]) {
+                record_memory_error(rt, err, Access::Write);
+                status = 2;
+                break;
+            }
+            rdi = rdi.wrapping_add(delta);
+            done += 1;
+            remaining -= 1;
+            if memory.code_generation() != cg_before {
+                status = 3;
+                break;
+            }
+        } else {
+            // MOVS
+            if !df {
+                let src_page = rsi & !(PAGE_SIZE as u64 - 1);
+                let dst_page = rdi & !(PAGE_SIZE as u64 - 1);
+                let src_off = (rsi & (PAGE_SIZE as u64 - 1)) as usize;
+                let dst_off = (rdi & (PAGE_SIZE as u64 - 1)) as usize;
+                if src_off + width <= PAGE_SIZE
+                    && dst_off + width <= PAGE_SIZE
+                    && let (Some(src_ptr), Some(dst_ptr)) = (
+                        memory.translate_fast(src_page, false),
+                        memory.translate_fast(dst_page, true),
+                    )
+                {
+                    let avail = ((PAGE_SIZE - src_off) / width).min((PAGE_SIZE - dst_off) / width);
+                    let chunk = remaining.min(avail as u64) as usize;
+                    let bytes = chunk * width;
+                    unsafe {
+                        if src_page != dst_page {
+                            std::ptr::copy_nonoverlapping(
+                                src_ptr.add(src_off),
+                                dst_ptr.add(dst_off),
+                                bytes,
+                            );
+                        } else if dst_off <= src_off || dst_off >= src_off + bytes {
+                            std::ptr::copy(src_ptr.add(src_off), dst_ptr.add(dst_off), bytes);
+                        } else {
+                            // Forward overlapping copy on the same page repeats the prefix element-by-element.
+                            for k in 0..chunk {
+                                let d = k * width;
+                                std::ptr::copy(
+                                    src_ptr.add(src_off + d),
+                                    dst_ptr.add(dst_off + d),
+                                    width,
+                                );
+                            }
+                        }
+                    }
+                    rsi = rsi.wrapping_add(bytes as u64);
+                    rdi = rdi.wrapping_add(bytes as u64);
+                    done += chunk as u64;
+                    remaining -= chunk as u64;
+                    continue;
+                }
+            }
+            let mut buf = [0u8; 8];
+            if let Err(err) = memory.read(rsi, &mut buf[..width]) {
+                record_memory_error(rt, err, Access::Read);
+                status = 2;
+                break;
+            }
+            let cg_before = memory.code_generation();
+            if let Err(err) = memory.write(rdi, &buf[..width]) {
+                record_memory_error(rt, err, Access::Write);
+                status = 2;
+                break;
+            }
+            rsi = rsi.wrapping_add(delta);
+            rdi = rdi.wrapping_add(delta);
+            done += 1;
+            remaining -= 1;
+            if memory.code_generation() != cg_before {
+                status = 3;
+                break;
+            }
+        }
+    }
+
+    regs.rsi = rsi;
+    regs.rdi = rdi;
+    if repeated {
+        regs.rcx = regs.rcx.wrapping_sub(done);
+    }
+    regs.completed = done;
+    rt.checked_writes += done;
+    if kind == 1 {
+        rt.checked_reads += done;
+    }
+    if status == 0 && repeated && regs.rcx != 0 {
+        1
+    } else {
+        status
+    }
 }
 
 /// Emit `mov` of an arbitrary 64-bit constant into `rd` using minimal `movz`/`movk`.
