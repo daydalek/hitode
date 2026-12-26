@@ -23,7 +23,7 @@ use crate::translate::opt::front::amd64::{
     Amd64SsaExit, Amd64SsaUnit, BackedgeFlagFixup, ReversibleFlagOp,
 };
 use crate::translate::opt::ir::{
-    Block, End, FlagKind, FpOp, IntOp, IntUnary, Op, RecordId, Source, Type, Value, VecOp,
+    End, FlagKind, FpOp, IntOp, IntUnary, Op, RecordId, Source, Type, Value, VecOp,
 };
 use crate::translate::opt::recovery::{
     Amd64Record, FlagRecipe, Host, Location, Recipe, flag_base, lower_amd64_record, lower_flags,
@@ -589,7 +589,7 @@ impl Amd64SsaEmitter<'_> {
                 }
             }
             End::Exit(rec_id) => {
-                self.emit_normal_exit(Block(b as u32), rec_id);
+                self.emit_normal_exit(rec_id);
             }
             End::Unset => unreachable!("verified"),
         }
@@ -1391,8 +1391,8 @@ impl Amd64SsaEmitter<'_> {
         }
     }
 
-    fn emit_normal_exit(&mut self, block: Block, rec_id: RecordId) {
-        let exit = self.unit.exits[&block];
+    fn emit_normal_exit(&mut self, rec_id: RecordId) {
+        let exit = self.unit.exits[&rec_id];
         if self.use_loop_counter {
             self.emit_flush_loop_counter();
         } else if !self.unit.is_self_loop {

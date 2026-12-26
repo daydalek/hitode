@@ -1332,3 +1332,76 @@ fn packed_converts_pshufd_movd_cmpps_and_reciprocals_match_across_tiers() {
         }),
     );
 }
+
+#[test]
+fn constant_folded_branches_and_self_loops_preserve_exit_targets() {
+    // 1. Always-not-taken branch (dead taken block pruned by reachable() must not remap fallthrough exit).
+    let fallthrough = assemble(CODE_BASE, |a| {
+        let mut taken = a.create_label();
+        a.xor(ecx, ecx).unwrap();
+        a.mov(qword_ptr(rdi + 0x78), rcx).unwrap();
+        a.test(rcx, rcx).unwrap();
+        a.jne(taken).unwrap();
+        a.mov(eax, 0x1111_2222u32).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut taken).unwrap();
+        a.mov(eax, 0xdead_beefu32).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("const_fold_jcc_fallthrough", fallthrough.clone(), 100)
+            .with_init(|s| s.regs[7] = DATA_BASE),
+    );
+    // Same sequence with faulting store (rdi = 0) must preserve RFLAGS from xor before the fault.
+    assert_4way(&Scenario::simple(
+        "const_fold_jcc_fault_preserves_rflags",
+        fallthrough,
+        100,
+    ));
+
+    // 2. Always-taken branch.
+    let taken = assemble(CODE_BASE, |a| {
+        let mut target = a.create_label();
+        a.mov(ecx, 1u32).unwrap();
+        a.test(rcx, rcx).unwrap();
+        a.jne(target).unwrap();
+        a.mov(eax, 0xdead_beefu32).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut target).unwrap();
+        a.mov(eax, 0x3333_4444u32).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(&Scenario::simple("const_fold_jcc_taken", taken, 100));
+
+    // 3. Constant-folded 1-iteration self-loop (always falls through).
+    let one_iter_loop = assemble(CODE_BASE, |a| {
+        let mut head = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.xor(ecx, ecx).unwrap();
+        a.mov(qword_ptr(rdi + 0x10), rcx).unwrap();
+        a.test(rcx, rcx).unwrap();
+        a.jne(head).unwrap();
+        a.mov(eax, 0x5555_6666u32).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("const_fold_self_loop_fallthrough", one_iter_loop, 100)
+            .with_init(|s| s.regs[7] = DATA_BASE),
+    );
+
+    // 4. Constant-folded infinite self-loop bounded by slice budget.
+    let inf_loop = assemble(CODE_BASE, |a| {
+        let mut head = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.add(rax, 1).unwrap();
+        a.xor(ecx, ecx).unwrap();
+        a.test(rcx, rcx).unwrap();
+        a.je(head).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(&Scenario::simple(
+        "const_fold_self_loop_infinite",
+        inf_loop,
+        40,
+    ));
+}

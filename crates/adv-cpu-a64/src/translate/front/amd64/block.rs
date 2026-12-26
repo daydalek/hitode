@@ -881,7 +881,13 @@ fn compute_flag_liveness(insts: &mut [Amd64Inst], is_self_loop: bool) {
         };
         for inst in insts.iter_mut().rev() {
             inst.live_flags_after = live;
-            live = (live & !inst.writes_flags) | inst.reads_flags;
+            if inst.can_fault {
+                // Precise architectural RFLAGS must be materialized before any
+                // instruction that may fault and exit via a cold stub.
+                live = ARITH_FLAGS;
+            } else {
+                live = (live & !inst.writes_flags) | inst.reads_flags;
+            }
         }
         if is_self_loop {
             // Fallthrough exit conservatively requires all arithmetic flags.

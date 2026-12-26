@@ -402,14 +402,24 @@ impl BlockCompiler<'_> {
                     if self.loop_counter_active {
                         self.a
                             .emit(encode::add_imm(Size::X, Reg::new(5), Reg::new(5), 1, false));
+                        let fall_lbl = self.a.label();
                         let head = self.loop_head.unwrap();
                         if self.can_branch_from_nzcv(cc) {
-                            let cond = self.cond_from_nzcv(cc);
-                            self.a.b_cond(cond, head);
+                            let cond = self.cond_from_nzcv(cc).invert();
+                            self.a.b_cond(cond, fall_lbl);
                         } else {
                             self.flush_pending_flags();
-                            self.emit_branch_from_rflags(cc, head);
+                            self.emit_cond_bit(cc, Reg::new(0));
+                            self.a.cbz(Size::W, false, Reg::new(0), fall_lbl);
                         }
+                        let saved_nzcv = self.nzcv;
+                        let saved_mask = self.pending_flags_mask;
+                        self.flush_pending_flags();
+                        self.a.b(head);
+
+                        self.a.bind(fall_lbl);
+                        self.nzcv = saved_nzcv;
+                        self.pending_flags_mask = saved_mask;
                         self.flush_pending_flags();
                         self.emit_flush_counts();
                         self.emit_direct_link(next_rip, Amd64LinkKind::BranchFallthrough);

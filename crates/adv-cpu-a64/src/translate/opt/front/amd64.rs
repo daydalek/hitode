@@ -74,7 +74,7 @@ pub(crate) struct Amd64SsaUnit {
     pub uses_gs: bool,
     pub needs_default_mxcsr: bool,
     pub prefix_counts: Vec<BlockPrefixCounts>,
-    pub exits: BTreeMap<Block, Amd64SsaExit>,
+    pub exits: BTreeMap<RecordId, Amd64SsaExit>,
     /// Exact state at `entry_rip` after completing one self-loop iteration
     /// (used when the backedge countdown check runs out of budget).
     pub backedge_record: Option<RecordId>,
@@ -1808,7 +1808,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
         };
         low.func.end(b_fall, End::Exit(fall_rec));
         exits.insert(
-            b_fall,
+            fall_rec,
             Amd64SsaExit::Direct {
                 record: fall_rec,
                 target_rip: fallthrough,
@@ -1881,7 +1881,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
                 low.func.end(b_taken, End::Exit(taken_rec));
                 low.func.end(b_fall, End::Exit(fall_rec));
                 exits.insert(
-                    b_taken,
+                    taken_rec,
                     Amd64SsaExit::Direct {
                         record: taken_rec,
                         target_rip: taken,
@@ -1889,7 +1889,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
                     },
                 );
                 exits.insert(
-                    b_fall,
+                    fall_rec,
                     Amd64SsaExit::Direct {
                         record: fall_rec,
                         target_rip: fallthrough,
@@ -1917,7 +1917,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
                 let rec = low.snapshot_record(target, n, 0);
                 low.func.end(b0, End::Exit(rec));
                 exits.insert(
-                    b0,
+                    rec,
                     Amd64SsaExit::Direct {
                         record: rec,
                         target_rip: target,
@@ -1929,7 +1929,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
                 let rec = low.snapshot_record(next_rip, n, 0);
                 low.func.end(b0, End::Exit(rec));
                 exits.insert(
-                    b0,
+                    rec,
                     Amd64SsaExit::Direct {
                         record: rec,
                         target_rip: next_rip,
@@ -1940,7 +1940,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             Amd64Terminator::Fallback { rip, .. } => {
                 let rec = low.snapshot_record(rip, n, 0);
                 low.func.end(b0, End::Exit(rec));
-                exits.insert(b0, Amd64SsaExit::Fallback { record: rec, rip });
+                exits.insert(rec, Amd64SsaExit::Fallback { record: rec, rip });
             }
             Amd64Terminator::IndirectJump => {
                 let Amd64Op::JmpIndR(target_gpr) = block.insts.last().unwrap().op else {
@@ -1949,7 +1949,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
                 let rec = low.snapshot_record(block.end_rip, n, 0);
                 low.func.end(b0, End::Exit(rec));
                 exits.insert(
-                    b0,
+                    rec,
                     Amd64SsaExit::IndirectJump {
                         record: rec,
                         target_gpr,
@@ -1967,6 +1967,18 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
     verify::verify(&func).expect("AMD64 SSA pre-opt verify");
     passes::run_amd64(&mut func);
     verify::verify(&func).expect("AMD64 SSA post-opt verify");
+
+    // If constant folding collapsed a self-loop's conditional backedge into an
+    // unconditional jump (either 1-iteration exit or infinite loop), fall back
+    // to the baseline emitter so budget checks and block counters stay exact.
+    if block.is_self_loop
+        && !matches!(
+            func.blocks.get(1).map(|b| &b.end),
+            Some(End::Branch { taken, .. }) if taken.block == Block(1)
+        )
+    {
+        return None;
+    }
 
     Some(Amd64SsaUnit {
         func,
