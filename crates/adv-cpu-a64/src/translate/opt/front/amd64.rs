@@ -154,8 +154,28 @@ fn can_lower(block: &Amd64Block) -> bool {
             | Amd64Op::CmpxchgMR { .. }
             | Amd64Op::Rdtsc
             | Amd64Op::Cpuid
+            | Amd64Op::SseMove {
+                kind: Amd64SseMoveKind::MovqZeroHi,
+                ..
+            }
+            | Amd64Op::SseMovGpr { .. }
+            | Amd64Op::SsePackedCmp { .. }
+            | Amd64Op::SseArith {
+                kind:
+                    Amd64SseArithKind::Rcpps
+                    | Amd64SseArithKind::Rcpss
+                    | Amd64SseArithKind::Rsqrtps
+                    | Amd64SseArithKind::Rsqrtss,
+                ..
+            }
+            | Amd64Op::SseLogic {
+                kind:
+                    Amd64SseLogicKind::Andnps | Amd64SseLogicKind::Andnpd | Amd64SseLogicKind::Pandn,
+                ..
+            }
             | Amd64Op::SseIntArith {
-                kind: Amd64SseIntKind::Shift(..) | Amd64SseIntKind::Shufps(_),
+                kind:
+                    Amd64SseIntKind::Shift(..) | Amd64SseIntKind::Shufps(_) | Amd64SseIntKind::Pshufd(_),
                 ..
             }
             | Amd64Op::SseExtractWord { .. }
@@ -1424,6 +1444,9 @@ impl<'a> Lowerer<'a> {
                     Mulpd => (16, true, false, FpOp::Mul, false),
                     Divpd => (16, true, false, FpOp::Div, false),
                     Sqrtpd => (16, true, false, FpOp::Add, true),
+                    Rcpss | Rsqrtss | Rcpps | Rsqrtps => {
+                        unreachable!("reciprocal op stays on Tier-1")
+                    }
                 };
                 let vs = self.lower_sse_src(src, width, aligned, inst_idx);
                 let vd = self.xmm[dst as usize].expect("XMM dst");
@@ -1471,6 +1494,9 @@ impl<'a> Lowerer<'a> {
                     Amd64SseLogicKind::Orps | Amd64SseLogicKind::Orpd | Amd64SseLogicKind::Por => {
                         VecOp::Or(true)
                     }
+                    Amd64SseLogicKind::Andnps
+                    | Amd64SseLogicKind::Andnpd
+                    | Amd64SseLogicKind::Pandn => unreachable!("and-not op stays on Tier-1"),
                 };
                 let res = self.push(Op::Vec(vop, vd, vs));
                 self.xmm[dst as usize] = Some(res);
@@ -1487,7 +1513,9 @@ impl<'a> Lowerer<'a> {
                     Amd64SseIntKind::Same(op, size) => VecOp::Same(op, size, true),
                     Amd64SseIntKind::Unpack(op, size) => VecOp::Unpack(op, size, true),
                     Amd64SseIntKind::Pack(op, size) => VecOp::Pack(op, size, true),
-                    Amd64SseIntKind::Shift(..) | Amd64SseIntKind::Shufps(_) => {
+                    Amd64SseIntKind::Shift(..)
+                    | Amd64SseIntKind::Shufps(_)
+                    | Amd64SseIntKind::Pshufd(_) => {
                         unreachable!("immediate operation stays on Tier-1")
                     }
                 };

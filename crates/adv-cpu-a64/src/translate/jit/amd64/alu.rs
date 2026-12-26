@@ -2908,6 +2908,62 @@ impl BlockCompiler<'_> {
                 });
                 simd::emit_insert_word(&mut self.a, dst, src, lane, gs, fault);
             }
+            Amd64Op::SseMovGpr {
+                to_xmm,
+                wide,
+                xmm,
+                gpr,
+            } => {
+                let size = if wide { Size::X } else { Size::W };
+                let vx = super::abi::xmm_reg(xmm);
+                let gr = gpr_reg(gpr.index);
+                if to_xmm {
+                    self.a.emit(encode::fmov_to_v(size, vx, gr));
+                } else {
+                    self.a.emit(encode::fmov_from_v(size, gr, vx));
+                }
+            }
+            Amd64Op::SsePackedCmp {
+                pred,
+                double,
+                packed,
+                dst,
+                src,
+            } => {
+                self.flush_pending_flags();
+                let mx = self.new_cold(ColdKind::MxcsrFallback {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let gs = self.new_cold(ColdKind::ZeroGs {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let mis = self.new_cold(ColdKind::Misaligned {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let fault = self.new_cold(ColdKind::Fault {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                simd::emit_sse_packed_cmp(
+                    &mut self.a,
+                    pred,
+                    double,
+                    packed,
+                    dst,
+                    src,
+                    mx,
+                    gs,
+                    mis,
+                    fault,
+                );
+            }
             Amd64Op::SseCvt { kind, dst, src } => {
                 self.flush_pending_flags();
                 let mx = self.new_cold(ColdKind::MxcsrFallback {
@@ -2920,12 +2976,17 @@ impl BlockCompiler<'_> {
                     rip,
                     refund: self.inst_count - idx,
                 });
+                let mis = self.new_cold(ColdKind::Misaligned {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
                 let fault = self.new_cold(ColdKind::Fault {
                     inst_idx: idx,
                     rip,
                     refund: self.inst_count - idx,
                 });
-                simd::emit_sse_cvt(&mut self.a, kind, dst, src, mx, gs, fault);
+                simd::emit_sse_cvt(&mut self.a, kind, dst, src, mx, gs, mis, fault);
             }
             Amd64Op::Jcc { .. }
             | Amd64Op::JmpRel { .. }

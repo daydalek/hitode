@@ -4813,7 +4813,7 @@ mod tests {
         )
     ))]
     #[test]
-    fn jit_console_falls_back_to_the_interpreter_for_a_declined_movd() {
+    fn jit_console_falls_back_to_the_interpreter_for_a_declined_simd_op() {
         let mut file = console_image();
         put(
             &mut file,
@@ -4821,6 +4821,8 @@ mod tests {
             &[
                 0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax, 42
                 0x66, 0x0f, 0x6e, 0xc0, // movd xmm0, eax
+                0x66, 0x0f, 0x73, 0xf8,
+                0x00, // pslldq xmm0, 0 (declined -> interpreter fallback)
                 0x31, 0xc0, // xor eax, eax
                 0x66, 0x0f, 0x7e, 0xc0, // movd eax, xmm0
                 0xc3, // ret
@@ -4835,8 +4837,8 @@ mod tests {
         );
         let result = exe.run_jit_console(Duration::from_secs(1)).unwrap();
         assert_eq!(result.outcome.stop, ConsoleStop::GuestExit(42));
-        assert_eq!(result.outcome.instructions, 5);
-        assert_eq!(result.native_instructions, 2);
+        assert_eq!(result.outcome.instructions, 6);
+        assert_eq!(result.native_instructions, 4);
     }
 
     // spec: EXEC-AMD64-55

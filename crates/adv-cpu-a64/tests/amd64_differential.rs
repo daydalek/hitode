@@ -1237,3 +1237,98 @@ fn lock_atomics_xchg_cmpxchg_tzcnt_and_rep_ret_match_across_tiers() {
         }),
     );
 }
+
+#[test]
+fn packed_converts_pshufd_movd_cmpps_and_reciprocals_match_across_tiers() {
+    // 1. Register MOVD/MOVQ, PSHUFD, PSLLQ/PSRAD/PACKSSWB, PANDN, CVTDQ2PS, CVTTPS2DQ, CVTPS2PD, CVTPD2PS, RCPPS/RSQRTPS.
+    let code = assemble(CODE_BASE, |a| {
+        a.mov(eax, 0x1234_5678u32).unwrap();
+        a.movd(xmm0, eax).unwrap();
+        a.mov(rbx, 0xdead_beef_cafe_babeu64).unwrap();
+        a.movq(xmm1, rbx).unwrap();
+        a.movq(xmm2, xmm1).unwrap();
+        a.movd(ecx, xmm0).unwrap();
+        a.movq(rdx, xmm2).unwrap();
+        a.pshufd(xmm3, xmm4, 0b10_01_11_00).unwrap();
+        a.psllq(xmm5, 7).unwrap();
+        a.psllq(xmm6, 64).unwrap();
+        a.psrad(xmm7, 3).unwrap();
+        a.packsswb(xmm8, xmm9).unwrap();
+        a.pandn(xmm10, xmm11).unwrap();
+        a.cvtdq2ps(xmm12, xmm4).unwrap();
+        a.cvttps2dq(xmm13, xmm12).unwrap();
+        a.cvtps2pd(xmm14, xmm12).unwrap();
+        a.cvtpd2ps(xmm15, xmm14).unwrap();
+        a.rcpps(xmm0, xmm12).unwrap();
+        a.ret().unwrap();
+    });
+    let init = |s: &mut ScalarState| {
+        let ints: [i32; 4] = [-1024, 7, 42, 16384];
+        for (i, v) in ints.iter().enumerate() {
+            s.xmm[4][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        s.xmm[5] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 1, 2, 3, 4, 5, 6, 7, 8,
+        ];
+        s.xmm[6] = [0xff; 16];
+        for (i, v) in [-16i32, -1, 0, 1024].iter().enumerate() {
+            s.xmm[7][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [-500i16, -128, 0, 127, 500, -1, 42, 32767]
+            .iter()
+            .enumerate()
+        {
+            s.xmm[8][i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+            s.xmm[9][i * 2..i * 2 + 2].copy_from_slice(&(-v).to_le_bytes());
+        }
+        s.xmm[10] = [0xf0; 16];
+        s.xmm[11] = [0xaa; 16];
+    };
+    assert_4way(&Scenario::simple("packed_converts_and_simd_hot", code, 1000).with_init(init));
+
+    // 2. CVTTPS2DQ overflow / NaN must bail to interpreter and produce 0x8000_0000.
+    let overflow = assemble(CODE_BASE, |a| {
+        a.cvttps2dq(xmm0, xmm1).unwrap();
+        a.cvtps2dq(xmm2, xmm1).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("cvttps2dq_overflow_and_nan", overflow, 100).with_init(|s| {
+            let vals: [f32; 4] = [f32::NAN, f32::INFINITY, 3.0e9, -2.5];
+            for (i, v) in vals.iter().enumerate() {
+                s.xmm[1][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }),
+    );
+
+    // 3. CMPPS all 8 predicates including NaN lanes.
+    let cmpps_code = assemble(CODE_BASE, |a| {
+        a.movaps(xmm2, xmm0).unwrap();
+        a.cmpps(xmm2, xmm1, 0).unwrap();
+        a.movaps(xmm3, xmm0).unwrap();
+        a.cmpps(xmm3, xmm1, 1).unwrap();
+        a.movaps(xmm4, xmm0).unwrap();
+        a.cmpps(xmm4, xmm1, 2).unwrap();
+        a.movaps(xmm5, xmm0).unwrap();
+        a.cmpps(xmm5, xmm1, 3).unwrap();
+        a.movaps(xmm6, xmm0).unwrap();
+        a.cmpps(xmm6, xmm1, 4).unwrap();
+        a.movaps(xmm7, xmm0).unwrap();
+        a.cmpps(xmm7, xmm1, 5).unwrap();
+        a.movaps(xmm8, xmm0).unwrap();
+        a.cmpps(xmm8, xmm1, 6).unwrap();
+        a.movaps(xmm9, xmm0).unwrap();
+        a.cmpps(xmm9, xmm1, 7).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("cmpps_all_predicates_with_nan", cmpps_code, 100).with_init(|s| {
+            let a_vals: [f32; 4] = [1.0, 2.0, 3.0, f32::NAN];
+            let b_vals: [f32; 4] = [2.0, 2.0, 1.0, 1.0];
+            for i in 0..4 {
+                s.xmm[0][i * 4..i * 4 + 4].copy_from_slice(&a_vals[i].to_le_bytes());
+                s.xmm[1][i * 4..i * 4 + 4].copy_from_slice(&b_vals[i].to_le_bytes());
+            }
+        }),
+    );
+}
