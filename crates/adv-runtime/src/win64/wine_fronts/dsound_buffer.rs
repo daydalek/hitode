@@ -337,6 +337,10 @@ impl Fronts {
                             0x85, 0xfa, 0x9a, 0x27, 0x81, 0x49, 0xce, 0x11, 0xa5, 0x21, 0, 0x20,
                             0xaf, 0x0b, 0xe5, 0x60
                         ]
+                        | [
+                            0x49, 0xa4, 0x25, 0x68, 0x24, 0x75, 0x82, 0x4d, 0x92, 0x0f, 0x50, 0xe3,
+                            0x6a, 0xb3, 0xab, 0x1e
+                        ]
                 );
                 write_u64(m, a[2], if ok { a[0] } else { 0 })?;
                 if !ok {
@@ -431,17 +435,28 @@ impl Fronts {
         if !(1..=0x0fff_ffff).contains(&len) {
             return Ok(INVALID);
         }
-        if flags & !(2 | 8 | 0xe0 | 0x10000) != 0 {
+        if flags & !(2 | 8 | 0xe0 | 0x4000 | 0x8000 | 0x10000 | 0x40000) != 0 {
             return Ok(UNSUPPORTED);
         }
         if fmt == 0 {
             return Ok(INVALID);
         }
-        let mut f = [0; 16];
-        m.read(fmt, &mut f).map_err(|e| format!("{e:?}"))?;
+        let mut f = [0; 40];
+        m.read(fmt, &mut f[..16]).map_err(|e| format!("{e:?}"))?;
         let word = |i: usize| u16::from_le_bytes(f[i..i + 2].try_into().unwrap());
         let (tag, channels, bits) = (word(0), word(2), word(14));
-        if !matches!(tag, 1 | 3) || !matches!(channels, 1 | 2) || !mixable_sample(tag == 3, bits) {
+        if !matches!(channels, 1 | 2) {
+            return Ok(UNSUPPORTED);
+        }
+        if tag == 0xfffe {
+            m.read(fmt + 16, &mut f[16..18])
+                .map_err(|e| format!("{e:?}"))?;
+            if u16::from_le_bytes([f[16], f[17]]) < 22 {
+                return Ok(INVALID);
+            }
+            m.read(fmt + 18, &mut f[18..])
+                .map_err(|e| format!("{e:?}"))?;
+        } else if !matches!(tag, 1 | 3) || !mixable_sample(tag == 3, bits) {
             return Ok(UNSUPPORTED);
         }
         let Ok(format) = Format::from_wave(&f) else {
@@ -667,6 +682,10 @@ impl Fronts {
                         | [
                             0x85, 0xfa, 0x9a, 0x27, 0x81, 0x49, 0xce, 0x11, 0xa5, 0x21, 0, 0x20,
                             0xaf, 0x0b, 0xe5, 0x60
+                        ]
+                        | [
+                            0x49, 0xa4, 0x25, 0x68, 0x24, 0x75, 0x82, 0x4d, 0x92, 0x0f, 0x50, 0xe3,
+                            0x6a, 0xb3, 0xab, 0x1e
                         ]
                 );
                 write_u64(m, a[2], if ok { id } else { 0 })?;
@@ -1331,7 +1350,7 @@ mod tests {
 
     // spec: DEV-AUDIO-13
     #[test]
-    fn wide_classic_formats_round_trip_and_mix_their_numeric_samples() {
+    fn wide_formats_round_trip_and_mix_their_numeric_samples() {
         for (tag, bits, frame) in [
             (1u16, 24u16, vec![0, 0, 0x40, 0, 0, 0xe0]),
             (
@@ -1343,96 +1362,117 @@ mod tests {
             ),
             (3, 32, [0.5f32, -0.25].map(f32::to_le_bytes).concat()),
         ] {
-            let mut m = GuestAddressSpace::new(8192);
-            let thunks = FRONT_CALLS
-                .iter()
-                .enumerate()
-                .map(|(i, call)| (*call, 0x1000 + 8 * i as u64))
-                .collect();
-            let mut f = Fronts::new(&mut m, 0x1_0000_0000, 1 << 20, thunks).unwrap();
-            m.map_zeroed(
-                0x2000,
-                PAGE,
-                Permissions {
-                    read: true,
-                    write: true,
-                    execute: false,
-                },
-            )
-            .unwrap();
-            f.audio_out = AudioControl::new(false);
-            let (desc, fmt, out, data, count) = (0x2100, 0x2140, 0x2180, 0x21a0, 0x21c0);
-            let block = bits / 4; // stereo
-            let len = u32::from(block) * 256;
-            for (i, v) in [40u32, 0, len, 0].iter().enumerate() {
-                put32(&mut m, desc + 4 * i as u64, *v).unwrap();
-            }
-            write_u64(&mut m, desc + 16, fmt).unwrap();
-            let mut wave = [0u8; 18];
-            wave[0..2].copy_from_slice(&tag.to_le_bytes());
-            wave[2..4].copy_from_slice(&2u16.to_le_bytes());
-            wave[4..8].copy_from_slice(&44_100u32.to_le_bytes());
-            wave[8..12].copy_from_slice(&(44_100u32 * u32::from(block)).to_le_bytes());
-            wave[12..14].copy_from_slice(&block.to_le_bytes());
-            wave[14..16].copy_from_slice(&bits.to_le_bytes());
-            m.write(fmt, &wave).unwrap();
-            assert_eq!(
-                f.dispatch(FrontCall::DsCreate, &mut m, &[0, out, 0, 0, 0, 0, 0, 0])
-                    .unwrap(),
-                0
-            );
-            let sound = read_u64(&m, out).unwrap();
-            assert_eq!(
-                f.dispatch(DS_VTBL[3], &mut m, &[sound, desc, out, 0, 0, 0, 0, 0])
-                    .unwrap(),
-                0
-            );
-            let id = read_u64(&m, out).unwrap();
-            assert_eq!(
-                f.dispatch(
-                    DSBUF_VTBL[5],
-                    &mut m,
-                    &[id, fmt + 32, 18, count, 0, 0, 0, 0]
-                )
-                .unwrap(),
-                0
-            );
-            assert_eq!(read_i32(&m, count).unwrap(), 18);
-            let mut returned = [0u8; 18];
-            m.read(fmt + 32, &mut returned).unwrap();
-            assert_eq!(returned, wave);
-            assert_eq!(
-                f.dispatch(DSBUF_VTBL[11], &mut m, &[id, 0, 0, data, count, 0, 0, 2])
-                    .unwrap(),
-                0
-            );
-            let ptr = read_u64(&m, data).unwrap();
-            m.write(ptr, &frame.repeat(256)).unwrap();
-            assert_eq!(
-                f.dispatch(
-                    DSBUF_VTBL[19],
-                    &mut m,
-                    &[id, ptr, len.into(), 0, 0, 0, 0, 0]
-                )
-                .unwrap(),
-                0
-            );
-            assert_eq!(
-                f.dispatch(DSBUF_VTBL[12], &mut m, &[id, 0, 0, 1, 0, 0, 0, 0])
-                    .unwrap(),
-                0
-            );
-            let mut reader = f.audio_out.stream().device_reader(44_100, 2).unwrap();
-            let mut samples = [0f32; 512];
-            reader.read(&mut samples, 0);
-            assert!(
-                samples
-                    .as_chunks::<2>()
-                    .0
+            for extended in [false, true] {
+                let mut m = GuestAddressSpace::new(8192);
+                let thunks = FRONT_CALLS
                     .iter()
-                    .any(|v| (v[0] - 0.5).abs() < 0.001 && (v[1] + 0.25).abs() < 0.001),
-                "format {tag}/{bits} must reach the shared ring as the requested encoding"
-            );
+                    .enumerate()
+                    .map(|(i, call)| (*call, 0x1000 + 8 * i as u64))
+                    .collect();
+                let mut f = Fronts::new(&mut m, 0x1_0000_0000, 1 << 20, thunks).unwrap();
+                m.map_zeroed(
+                    0x2000,
+                    PAGE,
+                    Permissions {
+                        read: true,
+                        write: true,
+                        execute: false,
+                    },
+                )
+                .unwrap();
+                f.audio_out = AudioControl::new(false);
+                let (desc, fmt, out, data, count) = (0x2100, 0x2140, 0x2180, 0x21a0, 0x21c0);
+                let block = bits / 4; // stereo
+                let len = u32::from(block) * 256;
+                for (i, v) in [40u32, 0, len, 0].iter().enumerate() {
+                    put32(&mut m, desc + 4 * i as u64, *v).unwrap();
+                }
+                write_u64(&mut m, desc + 16, fmt).unwrap();
+                let mut wave = [0u8; 18];
+                wave[0..2].copy_from_slice(&tag.to_le_bytes());
+                wave[2..4].copy_from_slice(&2u16.to_le_bytes());
+                wave[4..8].copy_from_slice(&44_100u32.to_le_bytes());
+                wave[8..12].copy_from_slice(&(44_100u32 * u32::from(block)).to_le_bytes());
+                wave[12..14].copy_from_slice(&block.to_le_bytes());
+                wave[14..16].copy_from_slice(&bits.to_le_bytes());
+                let mut wave = wave.to_vec();
+                if extended {
+                    wave[..2].copy_from_slice(&0xfffeu16.to_le_bytes());
+                    wave[16..18].copy_from_slice(&22u16.to_le_bytes());
+                    wave.extend_from_slice(&bits.to_le_bytes());
+                    wave.extend_from_slice(&3u32.to_le_bytes()); // front left and right
+                    wave.extend_from_slice(&u32::from(tag).to_le_bytes());
+                    wave.extend_from_slice(&[0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+                }
+                m.write(fmt, &wave).unwrap();
+                assert_eq!(
+                    f.dispatch(FrontCall::DsCreate, &mut m, &[0, out, 0, 0, 0, 0, 0, 0])
+                        .unwrap(),
+                    0
+                );
+                let sound = read_u64(&m, out).unwrap();
+                if extended {
+                    m.write(fmt + 16, &21u16.to_le_bytes()).unwrap();
+                    assert_eq!(
+                        f.dispatch(DS_VTBL[3], &mut m, &[sound, desc, out, 0, 0, 0, 0, 0])
+                            .unwrap(),
+                        INVALID
+                    );
+                    assert_eq!(read_u64(&m, out).unwrap(), 0);
+                    m.write(fmt, &wave).unwrap();
+                }
+                assert_eq!(
+                    f.dispatch(DS_VTBL[3], &mut m, &[sound, desc, out, 0, 0, 0, 0, 0])
+                        .unwrap(),
+                    0
+                );
+                let id = read_u64(&m, out).unwrap();
+                assert_eq!(
+                    f.dispatch(
+                        DSBUF_VTBL[5],
+                        &mut m,
+                        &[id, 0x2200, wave.len() as u64, count, 0, 0, 0, 0]
+                    )
+                    .unwrap(),
+                    0
+                );
+                assert_eq!(read_i32(&m, count).unwrap(), wave.len() as i32);
+                let mut returned = vec![0u8; wave.len()];
+                m.read(0x2200, &mut returned).unwrap();
+                assert_eq!(returned, wave);
+                assert_eq!(
+                    f.dispatch(DSBUF_VTBL[11], &mut m, &[id, 0, 0, data, count, 0, 0, 2])
+                        .unwrap(),
+                    0
+                );
+                let ptr = read_u64(&m, data).unwrap();
+                m.write(ptr, &frame.repeat(256)).unwrap();
+                assert_eq!(
+                    f.dispatch(
+                        DSBUF_VTBL[19],
+                        &mut m,
+                        &[id, ptr, len.into(), 0, 0, 0, 0, 0]
+                    )
+                    .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    f.dispatch(DSBUF_VTBL[12], &mut m, &[id, 0, 0, 1, 0, 0, 0, 0])
+                        .unwrap(),
+                    0
+                );
+                let mut reader = f.audio_out.stream().device_reader(44_100, 2).unwrap();
+                let mut samples = [0f32; 512];
+                reader.read(&mut samples, 0);
+                assert!(
+                    samples
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .any(|v| (v[0] - 0.5).abs() < 0.001 && (v[1] + 0.25).abs() < 0.001),
+                    "format {tag}/{bits} must reach the shared ring as the requested encoding"
+                );
+            }
         }
     }
 }

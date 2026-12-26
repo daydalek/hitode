@@ -56,6 +56,8 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 ### DEV-FRAME-17 Win64 D3D9 software surface transfers
 
 **Rule**: UpdateSurface MUST copy matching system-memory RGB pixels into a default-pool surface at the specified point. Point and GPU-backed linear stretching MUST preserve pixels outside the destination rectangle without substituting point sampling when linear filtering is unavailable. Incompatible or locked surfaces MUST fail, and readback MUST preserve the full target without scaling or format conversion.
+
+For single-level software textures, `UpdateTexture` MUST copy dirty pixels from a matching system-memory texture to a default-pool texture on the same device. Locked or incompatible textures MUST fail without clearing pending damage.
 **Verification**: Test
 
 ### DEV-FRAME-6 Full-frame transitions
@@ -268,7 +270,9 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 
 ### DEV-AUDIO-13 Win64 secondary PCM buffers
 
-**Rule**: A Win64 software PCM buffer MUST commit unlocked sample bytes to its own shared mixer ring and retain its rate and channel layout. Looping, stopping and seeking MUST operate on that same voice. Classic mono/stereo PCM (8/16/24/32-bit integer or 32-bit IEEE float) MUST retain its encoding in format queries and in the mixed output.
+**Rule**: A Win64 software PCM buffer MUST commit unlocked sample bytes to its own shared mixer ring and retain its rate and channel layout. Looping, stopping and seeking MUST operate on that same voice. Classic and extensible mono/stereo PCM (8/16/24/32-bit integer or 32-bit IEEE float) MUST retain their encoding in format queries and in the mixed output.
+
+An extensible format MUST include a complete extension with a supported subtype.
 **Verification**: Test
 
 ### DEV-AUDIO-5 Owned PCM timing

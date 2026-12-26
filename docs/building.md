@@ -197,25 +197,34 @@ Solid GDI stock brushes use their actual colors for `PatBlt` and `FillRect`,
 including hollow brushes and signed clipping. Pattern brush creation and
 unsupported brush families and raster operations remain incomplete.
 Virtual window drawing contexts now have matching release and paint lifetimes.
-Destroying a window retires its contexts and software surface; this is not a
-physical window event pump or native window-procedure dispatch.
+Destroying a window retires its contexts and software surface.
+On macOS, omit `--headless` to run Wine64 with a native window. AppKit
+dispatches input on the main thread. Window events, frame deliveries and
+worker completion wake the same run loop. A visible window alone does
+not establish that the guest has presented a frame.
 The Wine64 Direct3D9 factory reports one virtual adapter and its current
 software desktop mode. It does not enumerate physical adapters or promise
 fullscreen display-mode switching.
+Single-level software textures support dirty-region uploads from system
+memory to a matching default-pool texture through `UpdateTexture`.
 The windowed COPY swap effect composes translated regions into the virtual
 client surface, preserving pixels outside the copied area. In-bounds scaled
-copies use the shared linear GPU sampler when available; clipped scaling and
-physical host window presentation remain unsupported.
+copies use the shared linear GPU sampler when available. Clipped scaling
+remains unsupported. The macOS window displays the latest presented frame.
 DirectSound exposes cooperative level selection and one cached primary
 buffer per device, with priority-gated classic format descriptions. Secondary
-PCM still uses the shared mixer; direct primary playback and writes remain
-unsupported.
+PCM uses the shared mixer for classic and extensible mono and stereo
+formats. Direct primary playback and writes remain unsupported.
 
 `adv-run --wine DIST` starts an AMD64 image when `DIST` is a Wine64
 distribution. It runs on the interpreter by default; `--backend jit` runs
 the session on the AArch64 AMD64 block engine where supported, with the
 interpreter retained for block-engine fallbacks, faults and re-entrant
-guest callbacks. SYSCALL and thunk entries still leave native slices
+guest callbacks. Streaming stores, prefetch hints and common packed-pixel
+operations run in translated blocks. The performance counter uses the
+same monotonic origin as the shared tick counts and runs at 10 MHz.
+Guest threads share the process synchronization device and handle cache.
+SYSCALL and thunk entries still leave native slices
 through the session dispatchers. The session relocates a builtin whose preferred base is
 already taken and returns that module's Unix function table. Win32k
 system calls from guest `win32u` go through the same GDI, user and
@@ -299,11 +308,11 @@ explicit `--backend jit` for import-bearing and import-free images, covering
 register MOVZX, MOVSX and MOVSXD,
 canonical register or memory ADD, ADC, SUB, SBB, CMP, TEST, XOR, AND, OR, INC, DEC, NOT or NEG,
 including 8-bit and 16-bit forms, sign-extended immediate forms, shifts and rotates by 1, CL or imm8,
-IMUL, XCHG, BSWAP, CBW, CWDE, CDQE, CWD, CDQ, CQO, bit tests, bit scans and NOP,
+IMUL, XCHG, BSWAP, CBW, CWDE, CDQE, CWD, CDQ, CQO, bit tests, bit scans, NOP and prefetch hints,
 register CMOVcc, SETcc, CLC, STC, CMC, CLD and STD,
 direct Jcc or JMP with 8-bit or 32-bit displacements, and register or memory JMP,
 legacy register MOVSS, PXOR, XORPS, XORPD, PAND, ANDPS, ANDPD, POR, ORPS, ORPD, PANDN, ANDNPS or ANDNPD,
-MOV, LEA, MOVZX, MOVSX, MOVSXD, CMOVcc, immediate stores, XCHG, XADD, CMPXCHG and CMPXCHG8B with a canonical memory operand,
+MOV, LEA, MOVZX, MOVSX, MOVSXD, CMOVcc, immediate stores, MOVNTI stores, XCHG, XADD, CMPXCHG and CMPXCHG8B with a canonical memory operand,
 GS memory operands and GS LEA, absolute addresses, memory PUSH or POP, memory CALL,
 one-operand MUL, IMUL, DIV and IDIV, three-operand IMUL with a memory source,
 MOVSB through MOVSQ, STOS, CMPS and SCAS, including one element of a REP or REPNE form,

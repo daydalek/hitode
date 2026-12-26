@@ -85,6 +85,8 @@ pub enum FrontCall {
     UserMoveWindow,
     UserGetAsyncKeyState,
     UserGetKeyboardState,
+    UserMessageBoxA,
+    UserMessageBoxW,
     DdCreate,
     DdQuery,
     DdAddRef,
@@ -168,6 +170,7 @@ pub enum FrontCall {
     DevSetViewport,
     DevGetViewport,
     DevCreateTexture,
+    DevUpdateTexture,
     DevCreateVertexBuffer,
     DevCreateIndexBuffer,
     DevCreateRenderTarget,
@@ -208,6 +211,7 @@ pub enum FrontCall {
     TexGetSurfaceLevel,
     TexLockRect,
     TexUnlockRect,
+    TexAddDirtyRect,
     BufQuery,
     BufAddRef,
     BufRelease,
@@ -294,6 +298,8 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::UserMoveWindow,
     FrontCall::UserGetAsyncKeyState,
     FrontCall::UserGetKeyboardState,
+    FrontCall::UserMessageBoxA,
+    FrontCall::UserMessageBoxW,
     FrontCall::DdCreate,
     FrontCall::DdQuery,
     FrontCall::DdAddRef,
@@ -377,6 +383,7 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DevSetViewport,
     FrontCall::DevGetViewport,
     FrontCall::DevCreateTexture,
+    FrontCall::DevUpdateTexture,
     FrontCall::DevCreateVertexBuffer,
     FrontCall::DevCreateIndexBuffer,
     FrontCall::DevCreateRenderTarget,
@@ -417,6 +424,7 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::TexGetSurfaceLevel,
     FrontCall::TexLockRect,
     FrontCall::TexUnlockRect,
+    FrontCall::TexAddDirtyRect,
     FrontCall::BufQuery,
     FrontCall::BufAddRef,
     FrontCall::BufRelease,
@@ -713,9 +721,16 @@ impl Fronts {
     }
 
     pub fn read_primary_bgra(&self, memory: &GuestAddressSpace) -> Option<(u32, u32, Vec<u8>)> {
+        // Present can publish a backbuffer distinct from the window's GDI
+        // surface. Prefer the store's converted pixels, frozen at Present.
+        let frame = &self.store.presenter;
+        if self.presented != 0 && frame.frames == self.presented {
+            return Some((frame.width, frame.height, frame.bgra.clone()));
+        }
         let surface_id = self
             .store
-            .primary_id()
+            .base_source()
+            .or_else(|| self.store.primary_id())
             .or_else(|| {
                 self.windows
                     .values()
@@ -1035,6 +1050,7 @@ impl Fronts {
             FrontCall::UserGetAsyncKeyState => {
                 Ok(u64::from(self.keys[(args[0] as usize) & 255] != 0) * 0x8000)
             }
+            FrontCall::UserMessageBoxA | FrontCall::UserMessageBoxW => Ok(1),
             FrontCall::UserGetKeyboardState => {
                 if args[0] != 0 {
                     memory
@@ -1238,6 +1254,7 @@ impl Fronts {
                 self.dev_viewport(memory, args, call)
             }
             FrontCall::DevCreateTexture
+            | FrontCall::DevUpdateTexture
             | FrontCall::DevCreateVertexBuffer
             | FrontCall::DevCreateIndexBuffer
             | FrontCall::DevCreateRenderTarget
@@ -1278,6 +1295,7 @@ impl Fronts {
             | FrontCall::TexGetSurfaceLevel
             | FrontCall::TexLockRect
             | FrontCall::TexUnlockRect
+            | FrontCall::TexAddDirtyRect
             | FrontCall::BufQuery
             | FrontCall::BufAddRef
             | FrontCall::BufRelease
@@ -3260,7 +3278,7 @@ const DEV_VTBL: &[FrontCall] = &[
     FrontCall::DevCreateRenderTarget,
     FrontCall::DevCreateUnsupportedTarget,
     FrontCall::DevUpdateSurface,
-    FrontCall::ReturnZero,
+    FrontCall::DevUpdateTexture,
     FrontCall::DevReadback,
     FrontCall::ReturnZero,
     FrontCall::DevStretchRect,
@@ -3314,6 +3332,10 @@ const DSBUF_VTBL: &[FrontCall] = &[
     FrontCall::DsBufFrequency,
     FrontCall::DsBufStop,
     FrontCall::DsBufUnlock,
+    FrontCall::ReturnZero,     // Restore
+    FrontCall::NotImplemented, // SetFX
+    FrontCall::NotImplemented, // AcquireResources
+    FrontCall::NotImplemented, // GetObjectInPath
 ];
 const GRAPH_VTBL: &[FrontCall] = &[
     FrontCall::GraphQuery,
@@ -5193,6 +5215,11 @@ mod tests {
             );
             assert!(fronts.presented() > old);
             assert_eq!(fronts.store.base_source(), Some(surface));
+            // The host must receive the presented backbuffer, even when the
+            // window's drawing surface has a different height.
+            let (width, height, pixels) = fronts.read_primary_bgra(&memory).unwrap();
+            assert_eq!((width, height), (701, 47));
+            assert_eq!(&pixels[pixels.len() - 4..], &color.to_le_bytes());
             let last = fronts.store[surface].pixels
                 + 46 * u64::from(fronts.store[surface].pitch)
                 + 700 * 4;

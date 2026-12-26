@@ -167,8 +167,16 @@ fn run_wine_windowed(
     let (frame_tx, frame_rx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
     let (event_tx, event_rx) = mpsc::channel::<WineHostEvent>();
     let done = Arc::new(AtomicBool::new(false));
-    let done_worker = done.clone();
-    let wake_worker = wake.clone();
+    struct Completion(Arc<AtomicBool>, WakeEvent);
+    impl Drop for Completion {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            self.1.signal();
+        }
+    }
+    let completion = Completion(done.clone(), wake.clone());
+    window.view.watch(wake.clone());
+
     let exe_owned = exe.to_path_buf();
     let dist_owned = dist.to_path_buf();
     let prefix_owned = prefix.to_path_buf();
@@ -177,31 +185,31 @@ fn run_wine_windowed(
     let worker = std::thread::Builder::new()
         .name("win64-wine".into())
         .spawn(move || {
-            let wake_cb = wake_worker.clone();
+            let wake_cb = completion.1.clone();
+            let _completion = completion;
             let bridge = WineHostBridge {
                 frames: frame_tx,
                 events: event_rx,
                 wake: Box::new(move || wake_cb.signal()),
             };
-            let res = run_wine_with_host(
+            run_wine_with_host(
                 &exe_owned,
                 &dist_owned,
                 &prefix_owned,
                 limit,
                 jit,
                 Some(bridge),
-            );
-            done_worker.store(true, Ordering::Release);
-            wake_worker.signal();
-            res
+            )
         })?;
 
     let mut serial = 1u64;
     let mut latest_frame: Option<(u32, u32, Vec<u8>)> = None;
-    while !done.load(Ordering::Acquire) {
+    let display = run_wine_appkit(&wake, || {
+        let finished = done.load(Ordering::Acquire);
+        let mut repaint = false;
         for ev in window.pump() {
             match ev {
-                Event::Close => {
+                Event::Close | Event::ForceClose => {
                     let _ = event_tx.send(WineHostEvent::Close);
                 }
                 Event::Input {
@@ -221,32 +229,111 @@ fn run_wine_windowed(
                         lparam,
                     });
                 }
-                Event::Repaint => {
-                    if let Some((w, h, ref pixels)) = latest_frame {
-                        let _ = startup.present_bgra(w, h, pixels, serial);
-                        serial += 1;
-                    }
-                }
+                Event::Repaint => repaint = true,
                 _ => {}
             }
         }
-        let mut newest = None;
-        while let Ok(frame) = frame_rx.try_recv() {
-            newest = Some(frame);
+        if let Some(frame) = frame_rx.try_iter().last() {
+            window.native_canvas((frame.0, frame.1))?;
+            latest_frame = Some(frame);
+            repaint = true;
         }
-        if let Some((w, h, pixels)) = newest {
-            let _ = window.native_canvas((w, h));
-            let _ = startup.present_bgra(w, h, &pixels, serial);
+        if repaint && let Some((w, h, ref pixels)) = latest_frame {
+            ui.update(window.native_client_size()?, window.view.native_scale());
+            startup.present_bgra(w, h, pixels, serial)?;
             serial += 1;
-            latest_frame = Some((w, h, pixels));
         }
-        let _ = ui.poll();
-        std::thread::sleep(Duration::from_millis(8));
+        while ui.poll()?.is_some() {}
+        Ok(finished)
+    });
+    if display.is_err() {
+        let _ = event_tx.send(WineHostEvent::Close);
     }
+    let outcome = worker.join();
     window.finish_termination();
-    worker
-        .join()
-        .map_err(|_| io::Error::other("Win64 Wine guest thread panicked"))?
+    display?;
+    outcome.map_err(|_| io::Error::other("Win64 Wine guest thread panicked"))?
+}
+
+/// Window::pump drains translated input. AppKit owns native dispatch, including
+/// during a live resize. The view, display and Wine worker share one wake pipe.
+#[cfg(target_os = "macos")]
+fn run_wine_appkit(
+    wake: &crate::window::WakeEvent,
+    mut tick: impl FnMut() -> Result<bool, String>,
+) -> io::Result<()> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+    use objc2_core_foundation::{
+        CFFileDescriptor, CFFileDescriptorContext, CFOptionFlags, CFRunLoop,
+        kCFFileDescriptorReadCallBack, kCFRunLoopCommonModes,
+    };
+    use std::ffi::c_void;
+
+    unsafe extern "C-unwind" fn dispatch(
+        fd: *mut CFFileDescriptor,
+        _: CFOptionFlags,
+        info: *mut c_void,
+    ) {
+        // SAFETY: the source is installed only on the main loop. Read callbacks
+        // are one-shot and remain disabled until the mutable borrow ends.
+        let again = unsafe { &mut *info.cast::<&mut dyn FnMut() -> bool>() }();
+        if again {
+            unsafe { &*fd }.enable_call_backs(kCFFileDescriptorReadCallBack);
+        }
+    }
+
+    let main =
+        MainThreadMarker::new().ok_or_else(|| io::Error::other("AppKit needs the main thread"))?;
+    let app = NSApplication::sharedApplication(main);
+    let run_loop = CFRunLoop::main().ok_or_else(|| io::Error::other("no main run loop"))?;
+    let mut result = None;
+    let mut callback: &mut dyn FnMut() -> bool = &mut || {
+        let state = wake
+            .wait(Some(Duration::ZERO))
+            .and_then(|_| tick().map_err(io::Error::other));
+        if matches!(state, Ok(false)) {
+            return true;
+        }
+        result = Some(state.map(|_| ()));
+        app.stop(None);
+        if let Some(event) = crate::window::macos::wake_event() {
+            app.postEvent_atStart(&event, false);
+        }
+        false
+    };
+    let context = CFFileDescriptorContext {
+        version: 0,
+        info: std::ptr::from_mut(&mut callback).cast(),
+        retain: None,
+        release: None,
+        copyDescription: None,
+    };
+    // SAFETY: the callback and pipe outlive the source, invalidated before
+    // returning to the caller. Core Foundation does not own the pipe.
+    let fd =
+        unsafe { CFFileDescriptor::new(None, wake.as_raw_fd(), false, Some(dispatch), &context) }
+            .ok_or_else(|| io::Error::other("CFFileDescriptorCreate failed"))?;
+    let source = CFFileDescriptor::new_run_loop_source(None, Some(&fd), 0)
+        .ok_or_else(|| io::Error::other("CFFileDescriptorCreateRunLoopSource failed"))?;
+    // The run loop retains its source even if app.run() unwinds.
+    struct Registration<'a>(
+        &'a CFFileDescriptor,
+        &'a objc2_core_foundation::CFRunLoopSource,
+    );
+    impl Drop for Registration<'_> {
+        fn drop(&mut self) {
+            self.0.invalidate();
+            self.1.invalidate();
+        }
+    }
+    let registration = Registration(&fd, &source);
+    run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+    fd.enable_call_backs(kCFFileDescriptorReadCallBack);
+    wake.signal();
+    app.run();
+    drop(registration);
+    result.unwrap_or_else(|| Err(io::Error::other("AppKit stopped before Wine finished")))
 }
 
 /// Preformatted numeric telemetry from a completed console JIT call. Only

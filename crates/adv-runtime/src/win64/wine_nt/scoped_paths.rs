@@ -189,6 +189,17 @@ fn entry(dir: &OwnedFd, name: &str) -> Result<Option<OsString>, u32> {
     }
 }
 
+pub(super) fn open_directory_under(root: &Path, parts: &[&str]) -> Option<File> {
+    open_under(
+        root,
+        parts,
+        true,
+        OpenSpec::read_only().with_create_options(0x1),
+    )
+    .ok()
+    .map(|resolved| resolved.file)
+}
+
 fn open_under(
     root: &Path,
     parts: &[&str],

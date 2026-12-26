@@ -1162,6 +1162,12 @@ mod tests {
             status::SUCCESS
         );
         let timer = read_u64(&m, out).unwrap();
+        // A worker waits on the process's timer through its own server channel.
+        let (_, thread_handle, _, mut worker) = client
+            .spawn_thread(u32::MAX, 0x1f_ffff, 0, &[], 2, 0x5000, 0x6000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wait(&nt, &m, &mut worker, timer, timeout), TIMEOUT);
         let (timer_info, timer_length) = (0x2020, 0x2030);
         assert_eq!(
             nt.sync_call(
@@ -1190,7 +1196,9 @@ mod tests {
             status::SUCCESS
         );
         write_u64(&mut m, timeout, (-20_000_000i64) as u64).unwrap();
+        assert_eq!(wait(&nt, &m, &mut worker, timer, timeout), status::SUCCESS);
         assert_eq!(wait(&nt, &m, &mut client, timer, timeout), status::SUCCESS);
+        assert_eq!(client.close_handle(thread_handle).unwrap(), status::SUCCESS);
         assert_eq!(
             nt.sync_call(
                 "NtCancelTimer",

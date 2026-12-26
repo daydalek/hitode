@@ -12,6 +12,7 @@ pub(super) struct Texture {
     pub(super) usage: u32,
     pub(super) pool: u32,
     pub(super) refs: u32,
+    dirty: Option<Rect>,
 }
 
 pub(super) struct Buffer {
@@ -53,7 +54,7 @@ pub(super) const TEX_VTBL: &[FrontCall] = &[
     FrontCall::TexGetSurfaceLevel, // 18 GetSurfaceLevel
     FrontCall::TexLockRect,        // 19 LockRect
     FrontCall::TexUnlockRect,      // 20 UnlockRect
-    FrontCall::ReturnZero,         // 21 AddDirtyRect
+    FrontCall::TexAddDirtyRect,    // 21 AddDirtyRect
 ];
 
 pub(super) const BUF_VTBL: &[FrontCall] = &[
@@ -99,6 +100,7 @@ impl Fronts {
     ) -> Result<u64, String> {
         use FrontCall::*;
         match call {
+            DevUpdateTexture => self.dev_update_texture(m, a),
             DevCreateTexture => self.dev_create_texture(m, a),
             DevCreateVertexBuffer => self.dev_create_buffer(m, a, false),
             DevCreateIndexBuffer => self.dev_create_buffer(m, a, true),
@@ -176,9 +178,8 @@ impl Fronts {
             DevDrawPrimitiveUp => self.dev_draw_primitive_up(m, a),
             DevDrawIndexedPrimitiveUp => self.dev_draw_indexed_primitive_up(m, a),
             TexQuery | TexAddRef | TexRelease | TexGetDevice | TexGetType | TexGetLevelCount
-            | TexGetLevelDesc | TexGetSurfaceLevel | TexLockRect | TexUnlockRect => {
-                self.tex_call(call, m, a)
-            }
+            | TexGetLevelDesc | TexGetSurfaceLevel | TexLockRect | TexUnlockRect
+            | TexAddDirtyRect => self.tex_call(call, m, a),
             BufQuery | BufAddRef | BufRelease | BufGetDevice | BufGetType | BufLock | BufUnlock
             | BufGetDesc => self.buf_call(call, m, a),
             DummyComQuery | DummyComAddRef | DummyComRelease | DummyComDevice => {
@@ -232,12 +233,49 @@ impl Fronts {
                 usage,
                 pool,
                 refs: 1,
+                dirty: Some(self.store[surface_id].rect()),
             },
         );
         if let Some(d) = self.d3d_devices.get_mut(&a[0]) {
             d.refs = d.refs.saturating_add(1);
         }
         write_u64(m, out_ptr, obj)?;
+        Ok(0)
+    }
+
+    // spec: DEV-FRAME-17 DEV-UPDATE-1
+    fn dev_update_texture(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let (Some(src), Some(dst)) = (self.d3d_textures.get(&a[1]), self.d3d_textures.get(&a[2]))
+        else {
+            return Ok(D3DERR_INVALIDCALL);
+        };
+        if src.device != a[0]
+            || dst.device != a[0]
+            || src.pool != 2
+            || dst.pool != 0
+            || (src.width, src.height, src.format) != (dst.width, dst.height, dst.format)
+            || !matches!(src.format, 21 | 22 | 23 | 25 | 28)
+            || self.store[src.surface_id].locked.is_some()
+            || self.store[dst.surface_id].locked.is_some()
+        {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        // The software frontend exposes one level. The store completes the
+        // copy synchronously before we retire the source's dirty region.
+        if let Some(rect) = src.dirty {
+            self.store.copy(
+                src.surface_id,
+                rect,
+                dst.surface_id,
+                rect,
+                &mut guest_memory(m),
+            )?;
+            self.d3d_textures.get_mut(&a[1]).unwrap().dirty = None;
+        }
         Ok(0)
     }
 
@@ -554,6 +592,43 @@ impl Fronts {
         a: &[u64; 8],
     ) -> Result<u64, String> {
         use FrontCall::*;
+        if matches!(call, TexLockRect | TexAddDirtyRect) {
+            let Some(tex) = self.d3d_textures.get(&a[0]) else {
+                return Ok(D3DERR_INVALIDCALL);
+            };
+            let id = tex.surface_id;
+            let dirty_only = call == TexAddDirtyRect;
+            let Some(rect) = self.surface_region(m, id, if dirty_only { a[1] } else { a[3] })
+            else {
+                return Ok(D3DERR_INVALIDCALL);
+            };
+            if !dirty_only {
+                if a[1] as u32 != 0
+                    || a[2] == 0
+                    || self.store[id].locked.is_some()
+                    || m.check(a[2], 16, adv_cpu::amd64::Access::Write).is_err()
+                {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                let read = a[4] & 0x10 != 0;
+                let access = if read { Access::Read } else { Access::Write };
+                let surface = self
+                    .store
+                    .cpu_access(id, rect, access, &mut guest_memory(m))?;
+                let mut out = [0; 16];
+                out[..4].copy_from_slice(&surface.pitch.to_le_bytes());
+                out[8..].copy_from_slice(&surface.row(rect.x, rect.y).to_le_bytes());
+                m.write(a[2], &out).map_err(|e| format!("{e:?}"))?;
+                self.store.get_mut(id).unwrap().locked = Some((rect, read));
+                if read || a[4] & 0x8000 != 0 {
+                    // D3DLOCK_NO_DIRTY_UPDATE
+                    return Ok(0);
+                }
+            }
+            let tex = self.d3d_textures.get_mut(&a[0]).unwrap();
+            tex.dirty = Some(tex.dirty.map_or(rect, |old| old.union(rect)));
+            return Ok(0);
+        }
         let Some(tex) = self.d3d_textures.get_mut(&a[0]) else {
             return Ok(D3DERR_INVALIDCALL);
         };
@@ -616,33 +691,19 @@ impl Fronts {
                 write_u64(m, a[2], surf)?;
                 Ok(0)
             }
-            TexLockRect => {
-                // LockRect(this, Level, pLockedRect, pRect, Flags)
-                if a[1] as u32 != 0 || a[2] == 0 {
+            TexUnlockRect => {
+                if a[1] as u32 != 0 {
                     return Ok(D3DERR_INVALIDCALL);
                 }
-                let sid = tex.surface_id;
-                let s = &self.store[sid];
-                let (rx, ry) = if a[3] != 0 {
-                    let mut r = [0u8; 16];
-                    m.read(a[3], &mut r).map_err(|e| format!("{e:?}"))?;
-                    let l = i32::from_le_bytes(r[0..4].try_into().unwrap()).max(0) as u32;
-                    let t = i32::from_le_bytes(r[4..8].try_into().unwrap()).max(0) as u32;
-                    (
-                        l.min(s.width.saturating_sub(1)),
-                        t.min(s.height.saturating_sub(1)),
-                    )
-                } else {
-                    (0, 0)
+                let surface = self.store.get_mut(tex.surface_id).unwrap();
+                let Some((_, read)) = surface.locked.take() else {
+                    return Ok(D3DERR_INVALIDCALL);
                 };
-                let bits = s.row(0, ry) + u64::from(s.format.byte_offset(rx));
-                let mut out = [0u8; 16];
-                out[0..4].copy_from_slice(&(s.pitch as i32).to_le_bytes());
-                out[8..16].copy_from_slice(&bits.to_le_bytes());
-                m.write(a[2], &out).map_err(|e| format!("{e:?}"))?;
+                if !read {
+                    surface.version += 1;
+                }
                 Ok(0)
             }
-            TexUnlockRect => Ok(0),
             _ => unreachable!(),
         }
     }
@@ -1233,8 +1294,7 @@ mod tests {
     use crate::win64::wine_fronts::{D3D_VTBL, DEV_VTBL};
     use adv_cpu::amd64::{PAGE_SIZE, Permissions};
 
-    #[test]
-    fn textured_quad_draw_primitive_up_rasterizes_into_backbuffer() {
+    fn small_device() -> (GuestAddressSpace, Fronts, u64) {
         let (mut m, mut f) = fronts();
         m.map_zeroed(
             0x2000,
@@ -1248,8 +1308,6 @@ mod tests {
         .unwrap();
         let pp = 0x2000u64;
         let out = 0x2200u64;
-        let locked = 0x2300u64;
-        let verts = 0x2400u64;
         // Backbuffer 4x4, D3DFMT_X8R8G8B8 (22)
         m.write(pp, &4u32.to_le_bytes()).unwrap();
         m.write(pp + 4, &4u32.to_le_bytes()).unwrap();
@@ -1265,6 +1323,76 @@ mod tests {
             0
         );
         let dev = read_u64(&m, out).unwrap();
+        (m, f, dev)
+    }
+
+    // spec: DEV-FRAME-17 DEV-UPDATE-1
+    #[test]
+    fn update_texture_copies_dirty_pixels_only_and_retains_failed_uploads() {
+        let (mut m, mut f, dev) = small_device();
+        let (out, locked, rect) = (0x2200, 0x2300, 0x2400);
+        let [src, dst, wrong] = [(2, 21), (0, 21), (0, 22)].map(|(pool, fmt)| {
+            assert_eq!(
+                f.dispatch(
+                    DEV_VTBL[23],
+                    &mut m,
+                    &args(&[dev, 2, 2, 1, 0, fmt, pool, out])
+                )
+                .unwrap(),
+                0
+            );
+            read_u64(&m, out).unwrap()
+        });
+        let upload = args(&[dev, src, dst]);
+        let lock = args(&[src, 0, locked, 0, 0]);
+        assert_eq!(f.dispatch(TEX_VTBL[19], &mut m, &lock).unwrap(), 0);
+        let bits = read_u64(&m, locked + 8).unwrap();
+        m.write(bits, &[1; 8]).unwrap();
+        assert_eq!(
+            f.dispatch(DEV_VTBL[31], &mut m, &upload).unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            f.dispatch(TEX_VTBL[20], &mut m, &args(&[src, 0])).unwrap(),
+            0
+        );
+        assert_eq!(f.dispatch(DEV_VTBL[31], &mut m, &upload).unwrap(), 0);
+        let target = f.store[f.d3d_textures[&dst].surface_id].row(0, 0);
+        assert_eq!(read_u64(&m, target).unwrap().to_le_bytes(), [1; 8]);
+        assert_eq!(
+            f.dispatch(TEX_VTBL[19], &mut m, &args(&[src, 0, locked, 0, 0x8000]))
+                .unwrap(),
+            0
+        );
+        m.write(bits, &[2; 8]).unwrap();
+        assert_eq!(
+            f.dispatch(TEX_VTBL[20], &mut m, &args(&[src, 0])).unwrap(),
+            0
+        );
+        m.write(rect, &[1i32, 0, 2, 1].map(i32::to_le_bytes).concat())
+            .unwrap();
+        assert_eq!(
+            f.dispatch(TEX_VTBL[21], &mut m, &args(&[src, rect]))
+                .unwrap(),
+            0
+        );
+        for invalid in [[dev, src, wrong], [dev, dst, src], [dev + 1, src, dst]] {
+            assert_eq!(
+                f.dispatch(DEV_VTBL[31], &mut m, &args(&invalid)).unwrap(),
+                D3DERR_INVALIDCALL
+            );
+        }
+        assert_eq!(f.dispatch(DEV_VTBL[31], &mut m, &upload).unwrap(), 0);
+        assert_eq!(
+            read_u64(&m, target).unwrap().to_le_bytes(),
+            [1, 1, 1, 1, 2, 2, 2, 2]
+        );
+    }
+
+    #[test]
+    fn textured_quad_draw_primitive_up_rasterizes_into_backbuffer() {
+        let (mut m, mut f, dev) = small_device();
+        let (out, locked, verts) = (0x2200, 0x2300, 0x2400);
         // CreateTexture(this, 2, 2, 1, 0, A8R8G8B8=21, POOL_MANAGED=1, out, 0)
         assert_eq!(
             f.dispatch(DEV_VTBL[23], &mut m, &args(&[dev, 2, 2, 1, 0, 21, 1, out]))

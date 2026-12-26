@@ -66,6 +66,7 @@ pub enum SyscallEffect {
 }
 
 pub struct Nt {
+    pub(super) started: std::time::Instant,
     pub next_alloc: u64,
     pub peb: u64,
     pub teb: u64,
@@ -110,6 +111,7 @@ impl Nt {
             .map(|dist| dist.join("share/wine/nls"))
             .unwrap_or_else(|| dist_windows.join("nls"));
         Self {
+            started: std::time::Instant::now(),
             next_alloc: 0x0000_0001_0000_0000,
             peb: 0,
             teb: 0,
@@ -763,19 +765,17 @@ impl Nt {
         let mut size = read_u64(memory, size_ptr)?;
         let requested = read_u64(memory, base_ptr)?;
         let flags = args[4] as u32;
+        let protect = args[5] as u32;
         let tracked = self.private_data.contains(requested);
         // Only ordinary non-executable application data enters this tier.
         if tracked
             || (requested == 0
                 && args[0] == u64::MAX
                 && args[2] == 0
-                && args[5] == u64::from(data_reservations::PAGE_READWRITE)
+                && protect == data_reservations::PAGE_READWRITE
                 && flags == data_reservations::MEM_RESERVE)
         {
-            if args[0] != u64::MAX
-                || args[2] != 0
-                || args[5] != u64::from(data_reservations::PAGE_READWRITE)
-            {
+            if args[0] != u64::MAX || args[2] != 0 || protect != data_reservations::PAGE_READWRITE {
                 return Ok(STATUS_INVALID_PARAMETER);
             }
             match self.private_data.allocate(memory, requested, size, flags) {
@@ -1483,15 +1483,22 @@ impl Nt {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u32, String> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        if args[0] != 0 {
-            write_u64(memory, args[0], now)?;
+        // Wine's PE RtlQueryPerformanceFrequency returns 10 MHz without
+        // consulting the syscall. Use the same origin as shared interrupt time.
+        if memory
+            .check(args[0], 8, adv_cpu::amd64::Access::Write)
+            .is_err()
+            || (args[1] != 0
+                && memory
+                    .check(args[1], 8, adv_cpu::amd64::Access::Write)
+                    .is_err())
+        {
+            return Ok(STATUS_ACCESS_VIOLATION);
         }
+        let ticks = self.started.elapsed().as_nanos() / 100;
+        write_u64(memory, args[0], ticks as u64)?;
         if args[1] != 0 {
-            write_u64(memory, args[1], 1_000_000_000)?;
+            write_u64(memory, args[1], 10_000_000)?;
         }
         Ok(STATUS_SUCCESS)
     }
@@ -1509,10 +1516,10 @@ impl Nt {
         };
         if out != 0 {
             if name == "NtQueryDefaultLocale" {
-                write_u32(memory, out, 0x0409)?;
+                write_u32(memory, out, 0x0411)?;
             } else {
                 memory
-                    .write(out, &0x0409u16.to_le_bytes())
+                    .write(out, &0x0411u16.to_le_bytes())
                     .map_err(|error| format!("{error:?}"))?;
             }
         }
@@ -1757,7 +1764,7 @@ impl Nt {
             write_u64(memory, args[0], base)?;
         }
         if args[1] != 0 {
-            write_u32(memory, args[1], 0x0409)?;
+            write_u32(memory, args[1], 0x0411)?;
         }
         if args[2] != 0 {
             write_u64(memory, args[2], bytes.len() as u64)?;
@@ -2181,6 +2188,47 @@ fn write_u64(memory: &mut GuestAddressSpace, address: u64, value: u64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: EXEC-AMD64-66
+    #[test]
+    fn performance_counter_uses_wine_ticks_from_the_session_clock() {
+        let mut nt = Nt::new(PathBuf::new(), PathBuf::new());
+        let mut memory = GuestAddressSpace::new(1);
+        memory
+            .map_zeroed(
+                PAGE,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        let mut args = [PAGE, PAGE + 8, 0, 0, 0, 0, 0, 0];
+        nt.started -= std::time::Duration::from_secs(2);
+        let before = nt.started.elapsed().as_nanos() / 100;
+        assert_eq!(
+            nt.query_counter(&mut memory, &args).unwrap(),
+            STATUS_SUCCESS
+        );
+        let after = nt.started.elapsed().as_nanos() / 100;
+        let value = read_u64(&memory, PAGE).unwrap();
+        assert!((before..=after).contains(&u128::from(value)));
+        assert_eq!(read_u64(&memory, PAGE + 8).unwrap(), 10_000_000);
+        args[1] = 2 * PAGE;
+        assert_eq!(
+            nt.query_counter(&mut memory, &args).unwrap(),
+            STATUS_ACCESS_VIOLATION
+        );
+        assert_eq!(read_u64(&memory, PAGE).unwrap(), value);
+        args[1] = 0;
+        assert_eq!(
+            nt.query_counter(&mut memory, &args).unwrap(),
+            STATUS_SUCCESS
+        );
+        assert!(read_u64(&memory, PAGE).unwrap() >= value);
+    }
 
     #[test]
     fn query_system_basic_information_uses_win64_offsets_and_checks_length() {

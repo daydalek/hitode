@@ -14,6 +14,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use adv_cpu::backend::Guest;
@@ -136,7 +137,7 @@ pub struct Link {
     fds: HashMap<u32, Cached>,
     pub(crate) files: Rc<crate::file::state::States>,
     threads: HashMap<CtxId, Thread>,
-    inproc_device: Option<crate::ntsync::Fd>,
+    inproc_device: Option<Arc<crate::ntsync::Fd>>,
     inproc: HashMap<u32, InprocFd>,
     ready: Box<UnsafeCell<HashSet<CtxId>>>,
     /// Requests sent, by number; see [`crate::counters`].
@@ -891,7 +892,7 @@ static NEXT_PROCESS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32
 pub struct Connection {
     socket: UnixStream,
     channel: Channel,
-    inproc_device: Option<crate::ntsync::Fd>,
+    inproc_device: Option<Arc<crate::ntsync::Fd>>,
 }
 
 /// A thread's pipes to the server.
@@ -1007,7 +1008,7 @@ impl Connection {
             machines,
         };
         let inproc_device = if answer.inproc_device != 0 {
-            Some(receive_fd(&socket, progress, time)?.1.into())
+            Some(Arc::new(receive_fd(&socket, progress, time)?.1.into()))
         } else {
             None
         };
@@ -1064,7 +1065,7 @@ impl Connection {
 
     /// Host file descriptor of the server's in-process synchronization device, if enabled.
     pub fn inproc_device_fd(&self) -> Option<RawFd> {
-        self.inproc_device.as_ref().map(AsRawFd::as_raw_fd)
+        self.inproc_device.as_deref().map(AsRawFd::as_raw_fd)
     }
 
     /// Requests the in-process synchronization descriptor, type and access mask for `handle`.
@@ -1109,6 +1110,7 @@ impl Connection {
         let server_request_fd = send_thread_pipe(&self.socket, tid, server_request)
             .map_err(|status| Error::Io(io::Error::other(format!("server status {status:?}"))))?;
         Ok(StandaloneNewThread {
+            inproc_device: self.inproc_device.clone(),
             channel: Channel {
                 request,
                 reply,
@@ -1123,6 +1125,9 @@ impl Connection {
 
 /// Pipes for a thread being registered on a standalone [`Connection`].
 pub struct StandaloneNewThread {
+    // Wine negotiates one synchronization device per process. Only the
+    // request, reply and wake pipes are private to the new thread.
+    inproc_device: Option<Arc<crate::ntsync::Fd>>,
     channel: Channel,
     server_request: RawFd,
     reply_write: PipeFd,
@@ -1177,7 +1182,7 @@ impl StandaloneNewThread {
             Connection {
                 socket,
                 channel,
-                inproc_device: None,
+                inproc_device: self.inproc_device,
             },
             answer.suspend != 0,
         ))
@@ -1496,7 +1501,7 @@ pub(crate) fn inproc_device(env: &mut Env<'_>) -> Option<RawFd> {
     env.ext
         .try_get::<Link>()?
         .inproc_device
-        .as_ref()
+        .as_deref()
         .map(AsRawFd::as_raw_fd)
 }
 

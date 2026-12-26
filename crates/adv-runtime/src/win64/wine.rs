@@ -138,7 +138,7 @@ pub fn run_wine_with_host(
     populate_system32(prefix, &windows)?;
     copy_exe(prefix, exe)?;
     let server = ServerProcess::start(dist, prefix)?;
-    let mut client = Some(Client::connect(server.shared(), &server.socket_dir)?);
+    let mut client = Client::connect(server.shared(), &server.socket_dir)?;
 
     let exe_bytes = fs::read(exe)?;
     let exe_image = Pe64Image::parse(&exe_bytes).map_err(invalid_pe)?;
@@ -200,7 +200,6 @@ pub fn run_wine_with_host(
         callback_return_thunk: 0,
         peb: 0,
         teb: 0,
-        started: Instant::now(),
         limit,
         retired: 0,
         front_scan_count: 0,
@@ -252,7 +251,7 @@ pub fn run_wine_with_host(
             .record_bootstrap_image(exe_base, u64::from(exe_image.mapped_size()), &file);
     }
     session.patch_dispatchers(ntdll_base, &ntdll_image)?;
-    session.install_process(exe_base)?;
+    session.install_process(exe_base, client.pid, client.tid)?;
     let apiset_path = session.windows.join("apisetschema.dll");
     if apiset_path.is_file() {
         let bytes = fs::read(&apiset_path)?;
@@ -260,14 +259,13 @@ pub fn run_wine_with_host(
     }
     session.install_fronts()?;
     session.load_unix_libraries()?;
-    if let Some(client) = client.as_mut() {
-        client.init_process_done(session.teb, session.peb)?;
-    }
+    let _ = client.seed_japanese_locale();
+    client.init_process_done(session.teb, session.peb)?;
 
     let ldr = session.export(ntdll_base, &ntdll_image, "LdrInitializeThunk")?;
     let rtl = session.export(ntdll_base, &ntdll_image, "RtlUserThreadStart")?;
     let entry = exe_base + u64::from(exe_image.headers().entry_rva);
-    let exit = session.start_thread(ldr, rtl, entry, client)?;
+    let exit = session.start_thread(ldr, rtl, entry, Some(client))?;
     let missing = session.nt.missing.clone();
     let presented = session.fronts.as_ref().map(Fronts::presented).unwrap_or(0);
     drop(server);
@@ -295,7 +293,6 @@ struct Session {
     callback_return_thunk: u64,
     peb: u64,
     teb: u64,
-    started: Instant,
     limit: Option<Duration>,
     retired: u64,
     front_scan_count: usize,
@@ -426,7 +423,7 @@ impl Session {
         Ok(())
     }
 
-    fn install_process(&mut self, exe_base: u64) -> io::Result<()> {
+    fn install_process(&mut self, exe_base: u64, pid: u32, tid: u32) -> io::Result<()> {
         let stack_size = 0x20_0000;
         let stack_base = STACK_TOP;
         let stack_limit = stack_base - stack_size;
@@ -463,8 +460,8 @@ impl Session {
         write_u64(&mut self.memory, self.teb + 0x08, stack_base)?;
         write_u64(&mut self.memory, self.teb + 0x10, stack_limit)?;
         write_u64(&mut self.memory, self.teb + 0x30, self.teb)?;
-        write_u64(&mut self.memory, self.teb + 0x40, 1)?;
-        write_u64(&mut self.memory, self.teb + 0x48, 1)?;
+        write_u64(&mut self.memory, self.teb + 0x40, u64::from(pid))?;
+        write_u64(&mut self.memory, self.teb + 0x48, u64::from(tid))?;
         write_u64(&mut self.memory, self.teb + 0x58, self.teb + 0x1480)?;
         write_u64(&mut self.memory, self.teb + 0x60, self.peb)?;
         write_u64(&mut self.memory, self.teb + 0x298, self.teb + 0x298)?;
@@ -735,7 +732,6 @@ impl Session {
             callback_return_thunk: 0,
             peb,
             teb,
-            started: Instant::now(),
             limit: Some(Duration::from_secs(10)),
             retired: 0,
             front_scan_count: usize::MAX,
@@ -821,7 +817,7 @@ impl Session {
     ) -> io::Result<RunStop> {
         let mut shared_clock = clock::SharedClock::default();
         loop {
-            let elapsed = self.started.elapsed();
+            let elapsed = self.nt.started.elapsed();
             if let Some(limit) = self.limit
                 && elapsed >= limit
             {
@@ -870,7 +866,7 @@ impl Session {
             let mut quantum = 0u64;
             let mut yield_turn = false;
             while quantum < threads::QUANTUM_INSTRUCTIONS && !yield_turn {
-                let elapsed = self.started.elapsed();
+                let elapsed = self.nt.started.elapsed();
                 if let Some(limit) = self.limit
                     && elapsed >= limit
                 {
@@ -1984,8 +1980,41 @@ impl Session {
             "NtUserEnableWindow" => return Ok(0),
             "NtUserRedrawWindow" => return Ok(1),
             "NtUserModifyUserStartupInfoFlags" | "NtUserGetThreadState" => return Ok(0),
+            "NtUserQueryWindow" => {
+                return Ok(win32k_query_window(
+                    &self.memory,
+                    state.gs_base,
+                    args[0],
+                    args[1] as u32,
+                ));
+            }
+            "NtUserGetSystemMenu" => return Ok(if args[1] != 0 { 0 } else { 0x10001 }),
+            "NtUserEnableMenuItem" | "NtUserAssociateInputContext" => return Ok(0),
             "NtGdiGetDCDword" => return Ok(1),
             "NtGdiHfontCreate" => return Ok(0x000a_0001),
+            "NtGdiEnumFonts" => {
+                return win32k_enum_fonts(
+                    &mut self.memory,
+                    args[3] as u32,
+                    args[4],
+                    args[5] as u32,
+                    args[6],
+                    args[7],
+                );
+            }
+            "NtGdiGetOutlineTextMetricsInternalW" => {
+                return win32k_get_outline_text_metrics(&mut self.memory, args[1] as u32, args[2]);
+            }
+            "NtGdiGetCharABCWidthsW" => {
+                return win32k_get_char_abc_widths(
+                    &mut self.memory,
+                    args[1] as u32,
+                    args[2] as u32,
+                    args[3],
+                    args[4] as u32,
+                    args[5],
+                );
+            }
             "NtUserFindExistingCursorIcon" => return Ok(fronts.find_cursor(args[2])),
             "NtUserSetCursorIconData" => {
                 return fronts.set_cursor_data(&self.memory, args[0], args[3]);
@@ -2528,6 +2557,12 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("user32.dll", "MoveWindow") => FrontCall::UserMoveWindow,
         ("user32.dll", "GetAsyncKeyState") => FrontCall::UserGetAsyncKeyState,
         ("user32.dll", "GetKeyboardState") => FrontCall::UserGetKeyboardState,
+        ("user32.dll", "MessageBoxA") | ("user32.dll", "MessageBoxExA") => {
+            FrontCall::UserMessageBoxA
+        }
+        ("user32.dll", "MessageBoxW") | ("user32.dll", "MessageBoxExW") => {
+            FrontCall::UserMessageBoxW
+        }
         ("ddraw.dll", "DirectDrawCreate") | ("ddraw.dll", "DirectDrawCreateEx") => {
             FrontCall::DdCreate
         }
@@ -2915,6 +2950,260 @@ fn win32k_enum_display_devices(
         )?;
     }
     Ok(0)
+}
+
+fn win32k_query_window(
+    memory: &adv_cpu::amd64::GuestAddressSpace,
+    teb: u64,
+    hwnd: u64,
+    cls: u32,
+) -> u64 {
+    if hwnd == 0 {
+        return 0;
+    }
+    match cls {
+        // WindowProcess / WindowProcess2
+        0 | 1 => read_u64(memory, teb + 0x40).unwrap_or(0x20),
+        // WindowThread
+        2 => read_u64(memory, teb + 0x48).unwrap_or(0x24),
+        // WindowActiveWindow / WindowFocusWindow
+        3 | 4 => hwnd,
+        // WindowIsHung
+        5 => 0,
+        // WindowIsForegroundThread
+        6 => 1,
+        _ => 0,
+    }
+}
+
+fn write_utf16_fixed(dst: &mut [u8], text: &str) {
+    let max_units = (dst.len() / 2).saturating_sub(1);
+    for (i, unit) in text.encode_utf16().take(max_units).enumerate() {
+        dst[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+}
+
+fn fill_text_metric_w(dst: &mut [u8], charset: u8) {
+    // TEXTMETRICW (60 bytes)
+    let write_i32 = |buf: &mut [u8], off: usize, v: i32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    write_i32(dst, 0, 16); // tmHeight
+    write_i32(dst, 4, 13); // tmAscent
+    write_i32(dst, 8, 3); // tmDescent
+    write_i32(dst, 12, 0); // tmInternalLeading
+    write_i32(dst, 16, 0); // tmExternalLeading
+    write_i32(dst, 20, 8); // tmAveCharWidth
+    write_i32(dst, 24, 16); // tmMaxCharWidth
+    write_i32(dst, 28, 400); // tmWeight
+    write_i32(dst, 32, 0); // tmOverhang
+    write_i32(dst, 36, 96); // tmDigitizedAspectX
+    write_i32(dst, 40, 96); // tmDigitizedAspectY
+    dst[44..46].copy_from_slice(&0x0020u16.to_le_bytes()); // tmFirstChar
+    dst[46..48].copy_from_slice(&0xfffdu16.to_le_bytes()); // tmLastChar
+    dst[48..50].copy_from_slice(&0x003fu16.to_le_bytes()); // tmDefaultChar
+    dst[50..52].copy_from_slice(&0x0020u16.to_le_bytes()); // tmBreakChar
+    dst[52] = 0; // tmItalic
+    dst[53] = 0; // tmUnderlined
+    dst[54] = 0; // tmStruckOut
+    dst[55] = 0x36; // TMPF_TRUETYPE | TMPF_VECTOR | TMPF_FIXED_PITCH | FF_MODERN
+    dst[56] = charset; // tmCharSet
+}
+
+fn win32k_enum_fonts(
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    face_name_len: u32,
+    face_name_ptr: u64,
+    charset: u32,
+    count_ptr: u64,
+    buf_ptr: u64,
+) -> Result<u64, String> {
+    const ENTRY_SIZE: usize = 452;
+    const DEFAULT_FACES: &[&str] = &[
+        "ＭＳ ゴシック",
+        "ＭＳ Ｐゴシック",
+        "ＭＳ 明朝",
+        "ＭＳ Ｐ明朝",
+        "MS Gothic",
+        "MS PGothic",
+        "MS Mincho",
+        "MS PMincho",
+        "MS UI Gothic",
+        "Meiryo",
+        "Yu Gothic",
+        "Arial",
+        "Tahoma",
+    ];
+    if count_ptr == 0 {
+        return Ok(0);
+    }
+    let mut capacity_bytes = [0u8; 4];
+    if memory.read(count_ptr, &mut capacity_bytes).is_err() {
+        return Ok(0);
+    }
+    let capacity = u32::from_le_bytes(capacity_bytes) as usize;
+    let requested_face = if face_name_len > 0 && face_name_ptr != 0 {
+        let len = (face_name_len as usize).min(31);
+        let mut raw = vec![0u8; len * 2];
+        if memory.read(face_name_ptr, &mut raw).is_ok() {
+            let units: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .take_while(|&u| u != 0)
+                .collect();
+            let s = String::from_utf16_lossy(&units);
+            if s.is_empty() { None } else { Some(s) }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let faces: Vec<String> = if let Some(req) = requested_face {
+        vec![req]
+    } else {
+        DEFAULT_FACES.iter().map(|s| (*s).to_string()).collect()
+    };
+    let needed = faces.len() * ENTRY_SIZE;
+    memory
+        .write(count_ptr, &(needed as u32).to_le_bytes())
+        .map_err(|error| format!("{error:?}"))?;
+    if buf_ptr == 0 || capacity < needed {
+        return Ok(0);
+    }
+    // 1 = DEFAULT_CHARSET -> report SHIFTJIS_CHARSET (128)
+    let cs = if charset == 1 || charset == 0 {
+        128u8
+    } else {
+        charset as u8
+    };
+    let mut out = vec![0u8; needed];
+    for (idx, face) in faces.iter().enumerate() {
+        let e = &mut out[idx * ENTRY_SIZE..(idx + 1) * ENTRY_SIZE];
+        // type = TRUETYPE_FONTTYPE (4)
+        e[0..4].copy_from_slice(&4u32.to_le_bytes());
+        // ENUMLOGFONTEXW at offset 4: LOGFONTW (92B)
+        e[4..8].copy_from_slice(&16i32.to_le_bytes()); // lfHeight
+        e[8..12].copy_from_slice(&8i32.to_le_bytes()); // lfWidth
+        e[20..24].copy_from_slice(&400i32.to_le_bytes()); // lfWeight
+        e[27] = cs; // lfCharSet
+        e[28] = 3; // OUT_STROKE_PRECIS
+        e[29] = 2; // CLIP_STROKE_PRECIS
+        e[30] = 1; // DRAFT_QUALITY
+        e[31] = 0x31; // FIXED_PITCH | FF_MODERN
+        write_utf16_fixed(&mut e[32..96], face); // lfFaceName
+        write_utf16_fixed(&mut e[96..224], face); // elfFullName
+        write_utf16_fixed(&mut e[224..288], "Regular"); // elfStyle
+        // Wine's EnumFontFamiliesExW passes elfScript[0] as charset to load_script_name
+        e[288..290].copy_from_slice(&(u16::from(cs)).to_le_bytes());
+        // NEWTEXTMETRICEXW at offset 352: TEXTMETRICW (60B) + 4 DWORDs + FONTSIGNATURE (24B)
+        fill_text_metric_w(&mut e[352..412], cs);
+        e[412..416].copy_from_slice(&0x0000_0040u32.to_le_bytes()); // NTM_REGULAR
+        e[416..420].copy_from_slice(&2048u32.to_le_bytes()); // ntmSizeEM
+        e[420..424].copy_from_slice(&2048u32.to_le_bytes()); // ntmCellHeight
+        e[424..428].copy_from_slice(&1024u32.to_le_bytes()); // ntmAvgWidth
+        // FONTSIGNATURE: fsUsb[0..4] (428..444), fsCsb[0..2] (444..452)
+        e[428..432].copy_from_slice(&0x0000_0003u32.to_le_bytes());
+        e[444..448].copy_from_slice(&0x0002_0001u32.to_le_bytes()); // Latin1 | JIS/Japan
+    }
+    memory
+        .write(buf_ptr, &out)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(1)
+}
+
+fn win32k_get_outline_text_metrics(
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    cb_data: u32,
+    otm_ptr: u64,
+) -> Result<u64, String> {
+    const TOTAL: usize = 296;
+    if otm_ptr == 0 || cb_data == 0 {
+        return Ok(TOTAL as u64);
+    }
+    let mut buf = vec![0u8; TOTAL];
+    buf[0..4].copy_from_slice(&(TOTAL as u32).to_le_bytes()); // otmSize
+    fill_text_metric_w(&mut buf[4..64], 128);
+    buf[76..80].copy_from_slice(&0x40u32.to_le_bytes()); // otmfsSelection = REGULAR
+    buf[84..88].copy_from_slice(&1i32.to_le_bytes()); // otmsCharSlopeRise
+    buf[96..100].copy_from_slice(&2048u32.to_le_bytes()); // otmEMSquare
+    buf[100..104].copy_from_slice(&13i32.to_le_bytes()); // otmAscent
+    buf[104..108].copy_from_slice(&(-3i32).to_le_bytes()); // otmDescent
+    buf[112..116].copy_from_slice(&12u32.to_le_bytes()); // otmsCapEmHeight
+    buf[116..120].copy_from_slice(&8u32.to_le_bytes()); // otmsXHeight
+    buf[128..132].copy_from_slice(&16i32.to_le_bytes()); // otmrcFontBox.right
+    buf[132..136].copy_from_slice(&16i32.to_le_bytes()); // otmrcFontBox.bottom
+    buf[136..140].copy_from_slice(&13i32.to_le_bytes()); // otmMacAscent
+    buf[140..144].copy_from_slice(&(-3i32).to_le_bytes()); // otmMacDescent
+    buf[148..152].copy_from_slice(&8u32.to_le_bytes()); // otmusMinimumPPEM
+    // String offsets relative to struct base
+    buf[200..208].copy_from_slice(&232u64.to_le_bytes()); // otmpFamilyName
+    buf[208..216].copy_from_slice(&232u64.to_le_bytes()); // otmpFaceName
+    buf[216..224].copy_from_slice(&264u64.to_le_bytes()); // otmpStyleName
+    buf[224..232].copy_from_slice(&232u64.to_le_bytes()); // otmpFullName
+    write_utf16_fixed(&mut buf[232..264], "MS Gothic");
+    write_utf16_fixed(&mut buf[264..296], "Regular");
+    let to_write = (cb_data as usize).min(TOTAL);
+    memory
+        .write(otm_ptr, &buf[..to_write])
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(to_write as u64)
+}
+
+fn win32k_get_char_abc_widths(
+    memory: &mut adv_cpu::amd64::GuestAddressSpace,
+    first: u32,
+    last: u32,
+    chars_ptr: u64,
+    flags: u32,
+    buf_ptr: u64,
+) -> Result<u64, String> {
+    if buf_ptr == 0 {
+        return Ok(0);
+    }
+    let is_int = (flags & 1) != 0;
+    let is_indices = (flags & 2) != 0;
+    let count = if is_indices || chars_ptr != 0 {
+        last as usize
+    } else if last >= first {
+        (last - first + 1) as usize
+    } else {
+        return Ok(0);
+    };
+    if count == 0 || count > 65536 {
+        return Ok(0);
+    }
+    let mut out = vec![0u8; count * 12];
+    for i in 0..count {
+        let ch = if chars_ptr != 0 {
+            let mut b = [0u8; 2];
+            if memory.read(chars_ptr + (i * 2) as u64, &mut b).is_ok() {
+                u32::from(u16::from_le_bytes(b))
+            } else {
+                0x20
+            }
+        } else {
+            first + i as u32
+        };
+        let width: u32 = if ch < 0x80 { 8 } else { 16 };
+        let off = i * 12;
+        if is_int {
+            out[off..off + 4].copy_from_slice(&0i32.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&width.to_le_bytes());
+            out[off + 8..off + 12].copy_from_slice(&0i32.to_le_bytes());
+        } else {
+            out[off..off + 4].copy_from_slice(&0.0f32.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&(width as f32).to_le_bytes());
+            out[off + 8..off + 12].copy_from_slice(&0.0f32.to_le_bytes());
+        }
+    }
+    memory
+        .write(buf_ptr, &out)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(1)
 }
 
 fn win32k_system_parameters_info(
@@ -4144,7 +4433,9 @@ mod tests {
         nt.set_game_root(game);
         let mut session = Session::for_unit_test(memory, nt, thunk_base, 0, 0);
         session.exe_name = "sample.exe".to_string();
-        session.install_process(0x1_4000_0000).unwrap();
+        session.install_process(0x1_4000_0000, 0x48, 0x54).unwrap();
+        assert_eq!(read_u64(&session.memory, session.teb + 0x40).unwrap(), 0x48);
+        assert_eq!(read_u64(&session.memory, session.teb + 0x48).unwrap(), 0x54);
         assert_eq!(session.nt.image_path, r"\??\C:\sample.exe");
 
         // Verify CurrentDirectory (params+0x38) is C:\ and ImagePathName (params+0x60) is C:\sample.exe.

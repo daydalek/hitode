@@ -28,7 +28,8 @@ pub(super) struct Scans {
 }
 
 struct Scan {
-    names: Vec<String>,
+    entries: Vec<(String, bool)>,
+    game_dir: Option<File>,
     next: usize,
 }
 
@@ -118,6 +119,7 @@ fn query_directory(
     memory
         .check(buffer, length, Access::Write)
         .map_err(|_| status::ACCESS_VIOLATION)?;
+    let game_overlay_path = open_game_overlay(nt, handle);
     let file = nt.files.get(&handle).ok_or(status::INVALID_HANDLE)?;
     if !nt.file_scopes.contains_key(&handle) {
         return Err(ACCESS_DENIED);
@@ -139,8 +141,29 @@ fn query_directory(
         if nt.directory_scans.cached >= MAX_CACHED_SCANS {
             return Err(status::NO_MEMORY);
         }
+        let mask_units = read_mask(memory, mask)?;
+        let prefix_names = names(file, &mask_units)?;
+        let mut entries: Vec<(String, bool)> =
+            prefix_names.into_iter().map(|n| (n, false)).collect();
+        let game_dir = game_overlay_path;
+        if let Some(ref gdir) = game_dir
+            && let Ok(game_names) = names(gdir, &mask_units)
+        {
+            let seen: std::collections::HashSet<String> =
+                entries.iter().map(|(n, _)| n.to_lowercase()).collect();
+            for gname in game_names {
+                if !seen.contains(&gname.to_lowercase()) {
+                    if entries.len() >= MAX_NAMES {
+                        break;
+                    }
+                    entries.push((gname, true));
+                }
+            }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
         Some(Scan {
-            names: names(file, &read_mask(memory, mask)?)?,
+            entries,
+            game_dir,
             next: 0,
         })
     } else {
@@ -151,10 +174,15 @@ fn query_directory(
     let mut bytes = Vec::new();
     let mut last: Option<usize> = None;
     let mut code = status::SUCCESS;
-    while let Some(name) = scan.names.get(next) {
+    while let Some((name, from_game)) = scan.entries.get(next) {
         // A renamed or replaced entry must not permit even a metadata lookup
         // through a symlink. Skip entries removed since the snapshot.
-        let Some(stat) = ordinary_stat(file, name)? else {
+        let dir_file = if *from_game {
+            scan.game_dir.as_ref().unwrap_or(file)
+        } else {
+            file
+        };
+        let Some(stat) = ordinary_stat(dir_file, name)? else {
             next += 1;
             continue;
         };
@@ -184,7 +212,7 @@ fn query_directory(
             break;
         }
     }
-    if last.is_none() && next == scan.names.len() {
+    if last.is_none() && next == scan.entries.len() {
         code = if first {
             status::NO_SUCH_FILE
         } else {
@@ -285,6 +313,31 @@ fn names(file: &File, mask: &[u16]) -> Result<Vec<String>, u32> {
     }
     names.sort_unstable();
     Ok(names)
+}
+
+fn open_game_overlay(nt: &Nt, handle: u64) -> Option<File> {
+    if nt.file_scopes.get(&handle) != Some(&super::scoped_paths::Scope::Prefix) {
+        return None;
+    }
+    let game_root = nt.game_root.as_deref()?;
+    let rel = nt
+        .file_information
+        .get(&handle)
+        .and_then(|info| info.name())
+        .unwrap_or("");
+    let trimmed = rel.trim_matches('\\');
+    if trimmed
+        .split('\\')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("windows"))
+    {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.iter().any(|part| !path::valid_component(part)) {
+        return None;
+    }
+    super::scoped_paths::open_directory_under(game_root, &parts)
 }
 
 fn dir_error(error: Errno) -> u32 {

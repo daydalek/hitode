@@ -175,6 +175,13 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-21 Extended AMD64 SSE moves, arithmetic, comparisons and conversions
 
 **Rule**: AMD64 `MOVUPS`, `MOVUPD`, `MOVDQU`, `MOVAPD`, `MOVDQA`, `MOVD`, `MOVSS`, `MOVSD` and 128-bit bitwise SSE ops MUST obey alignment and zeroing rules. Scalar `CVT` MUST honor MXCSR rounding and preserve upper lanes. Narrowing packed `CVT` MUST clear the high 64 bits, `LDMXCSR` MUST reject reserved bits above 15, and `STMXCSR` MUST store MXCSR.
+
+`MASKMOVDQU` MUST write only the bytes selected by the high bits of the mask to the implicit destination, leaving the index unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-77 Legacy SSE comparison masks
+
+**Rule**: `CMPPS`, `CMPPD`, `CMPSS` and `CMPSD` MUST write all-ones or all-zero masks according to the low three predicate bits. Scalar forms MUST preserve the upper lanes. Signaling NaNs MUST raise invalid for every predicate, and quiet NaNs MUST raise invalid for predicates 1, 2, 5 and 6.
 **Verification**: Test
 
 ### EXEC-AMD64-22 GS segment base and minimal Win64 TEB/PEB
@@ -190,6 +197,8 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-24 Packed SSE2 integer, shuffle, mask, shift and float ops
 
 **Rule**: AMD64 packed SSE2 integer arithmetic, comparisons, bitmasks, shuffles, unpacks, shifts, half-lane moves and packed float ops MUST require 16-byte alignment on 128-bit memory operands. Packed float ops MUST honor MXCSR across all lanes and MUST NOT commit destination bytes on unmasked exceptions. `PEXTRW`, `PINSRW` and `PMINSW` MUST extract, insert and take signed word minima.
+
+`PAVGB` and `PAVGW` MUST round unsigned lane averages upward without overflow.
 **Verification**: Test
 
 ### EXEC-AMD64-25 Builtin Win64 kernel32 console thunks
@@ -405,6 +414,8 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-66 Wine64 elapsed clocks
 
 **Rule**: While a Wine64 session executes, the shared tick counts MUST reflect elapsed monotonic session time in milliseconds. The low 32-bit count MUST wrap without resetting the 64-bit count, and interrupt time MUST use 100 ns units. Waiting or polling MUST NOT freeze the published clock indefinitely.
+
+`NtQueryPerformanceCounter` MUST use the same monotonic origin and report 10,000,000 ticks per second, matching Wine's `RtlQueryPerformanceFrequency`.
 **Verification**: Test
 
 ### EXEC-AMD64-70 Win64 scoped file name lookup
@@ -431,6 +442,8 @@ An unmapped C: read request MAY fall back to the executable's directory as a rea
 ### EXEC-AMD64-69 Win64 server synchronization objects
 
 **Rule**: Wine64 mutexes, semaphores and timers MUST retain real server object identity and report the server status for supported waits. A non-alertable immediate wait MUST NOT invent a signal for an unsignaled object. Unsupported synchronization, including timer queries with an unknown clock basis, MUST NOT report success.
+
+A worker MUST be able to wait on a timer opened by another thread in the same process.
 **Verification**: Test
 
 ### EXEC-AMD64-68 Win64 private data reservations
@@ -446,6 +459,8 @@ An unmapped C: read request MAY fall back to the executable's directory as a rea
 ### EXEC-AMD64-72 Continuous AMD64 block JIT and shared SSA tier
 
 **Rule**: AMD64 JIT MUST run validated blocks natively and promote hot blocks via `translate::opt`. Writes, permission changes, and `FreeLibrary` MUST invalidate affected blocks. Instruction budgets and per-instruction fallback MUST preserve `EXEC-AMD64-26`, `ScalarState`, and `RegisterJit`.
+
+Prefetch hints MUST NOT fault on the hinted address. Non-temporal stores MUST preserve write checks and the alignment requirements of their scalar or vector forms.
 **Verification**: Test — `adv-cpu-a64 --test amd64_differential`, `adv-runtime --lib -- win64::tests::jit_`
 
 The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. Declined instructions fall back individually without disabling compiled execution.
@@ -453,6 +468,8 @@ The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. De
 ### EXEC-AMD64-73 Wine64 cooperative guest threads and sleep
 
 **Rule**: Wine64 MUST create, suspend, resume, query, and exit guest threads independently. Threads MUST schedule cooperatively with true sleep, keyed events, and alert-by-id waits. Waiting on a thread handle MUST wake upon exit.
+
+The process and thread IDs in each TEB MUST match the server IDs used for wakeups.
 **Verification**: Test — `adv-runtime --lib -- win64::wine::threads::tests`
 
 ### EXEC-AMD64-74 Wine64 events, handle duplication, and Win32k calls

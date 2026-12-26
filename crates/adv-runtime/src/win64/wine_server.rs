@@ -9,7 +9,7 @@
 use adv_nt::protocol::{
     CloseHandleReply, CloseHandleRequest, CreateKeyReply, CreateKeyRequest, FIXED_SIZE,
     GetKeyValueReply, GetKeyValueRequest, InitProcessDoneReply, InitProcessDoneRequest,
-    OpenKeyReply, OpenKeyRequest, Request,
+    OpenKeyReply, OpenKeyRequest, Request, SetKeyValueReply, SetKeyValueRequest,
 };
 use adv_nt::server::{Connection, Progress, Time};
 use std::{
@@ -146,7 +146,8 @@ struct CachedInproc {
 pub struct Client {
     connection: Connection,
     progress: Shared,
-    inproc: HashMap<u32, CachedInproc>,
+    // Handles can be closed and reused by any thread in this process.
+    inproc: Rc<RefCell<HashMap<u32, CachedInproc>>>,
     pub pid: u32,
     pub tid: u32,
 }
@@ -160,7 +161,7 @@ impl Client {
         Ok(Self {
             connection,
             progress: shared,
-            inproc: HashMap::new(),
+            inproc: Rc::default(),
             pid: first.pid,
             tid: first.tid,
         })
@@ -237,8 +238,62 @@ impl Client {
         Ok((reply.header.error, reply.r#type, reply.total, size))
     }
 
+    pub fn set_key_value(
+        &mut self,
+        hkey: u32,
+        r#type: i32,
+        name: &[u8],
+        data: &[u8],
+    ) -> io::Result<u32> {
+        let mut request = SetKeyValueRequest {
+            hkey,
+            r#type,
+            namelen: name.len() as u32,
+            ..Default::default()
+        };
+        let reply: SetKeyValueReply = self.request(&mut request, &[name, data], &mut [])?;
+        Ok(reply.header.error)
+    }
+
+    pub fn seed_japanese_locale(&mut self) -> io::Result<()> {
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let utf16z = |s: &str| -> Vec<u8> {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        let set_strings =
+            |this: &mut Self, key_path: &str, pairs: &[(&str, &str)]| -> io::Result<()> {
+                let path_bytes = utf16(key_path);
+                let mut attrs = [0u8; 16];
+                // rootdir=0, attributes=OBJ_CASE_INSENSITIVE(0x40), sd_len=0, name_len=path_bytes.len()
+                attrs[4..8].copy_from_slice(&0x40u32.to_le_bytes());
+                attrs[12..16].copy_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+                let (err, hkey) = this.create_key(0x000f_003f, 0, &attrs, &path_bytes)?;
+                if err == 0 && hkey != 0 {
+                    for &(name, val) in pairs {
+                        let _ = this.set_key_value(hkey, 1, &utf16(name), &utf16z(val));
+                    }
+                    let _ = this.close_handle(hkey);
+                }
+                Ok(())
+            };
+        set_strings(
+            self,
+            r"\Registry\Machine\System\CurrentControlSet\Control\Nls\Codepage",
+            &[("ACP", "932"), ("OEMCP", "932"), ("MACCP", "10001")],
+        )?;
+        set_strings(
+            self,
+            r"\Registry\Machine\System\CurrentControlSet\Control\Nls\Language",
+            &[("Default", "0411"), ("InstallLanguage", "0411")],
+        )?;
+        Ok(())
+    }
+
     pub fn close_handle(&mut self, handle: u32) -> io::Result<u32> {
-        self.inproc.remove(&handle);
+        self.inproc.borrow_mut().remove(&handle);
         let mut request = CloseHandleRequest {
             handle,
             ..Default::default()
@@ -315,7 +370,7 @@ impl Client {
             Self {
                 connection,
                 progress: self.progress.clone(),
-                inproc: HashMap::new(),
+                inproc: self.inproc.clone(),
                 pid: self.pid,
                 tid,
             },
@@ -374,7 +429,7 @@ impl Client {
         };
         let reply = self.request(&mut req, &[], &mut [])?;
         if options & 1 != 0 {
-            self.inproc.remove(&src_handle);
+            self.inproc.borrow_mut().remove(&src_handle);
         }
         Ok((reply.header.error, reply.handle))
     }
@@ -384,7 +439,7 @@ impl Client {
     }
 
     fn inproc_fd(&mut self, handle: u32) -> io::Result<Result<CachedInproc, u32>> {
-        if let Some(cached) = self.inproc.get(&handle) {
+        if let Some(cached) = self.inproc.borrow().get(&handle) {
             return Ok(Ok(cached.clone()));
         }
         let time = self.progress.time();
@@ -400,7 +455,7 @@ impl Client {
                     access,
                 };
                 if handle < 0xffff_fffa {
-                    self.inproc.insert(handle, entry.clone());
+                    self.inproc.borrow_mut().insert(handle, entry.clone());
                 }
                 Ok(Ok(entry))
             }
