@@ -7,8 +7,10 @@ use super::stats::Amd64Stats;
 use crate::translate::front::amd64::block::{
     Amd64Block, Amd64BlockBuilder, Amd64BlockConfig, Amd64Terminator, FallbackReason,
 };
-use crate::translate::jit::amd64::{Amd64Exit, Amd64FaultKind, Amd64Runtime, compile_block};
-use crate::translate::opt::back::amd64::compile_amd64_ssa;
+use crate::translate::jit::amd64::{
+    Amd64Exit, Amd64FaultKind, Amd64Runtime, compile_block_with_options,
+};
+use crate::translate::opt::back::amd64::compile_amd64_ssa_with_options;
 use crate::translate::opt::front::amd64::lower_amd64_block;
 use adv_cpu_core::GuestMode;
 use adv_cpu_core::amd64::{Access, GuestAddressSpace, MemoryError, ScalarState, ScalarStepError};
@@ -74,6 +76,7 @@ pub struct Amd64BlockEngine {
     decoded: HashMap<u32, Amd64Block>,
     tier2_enabled: bool,
     tier2_threshold: u32,
+    detailed_counters: bool,
     declined_tier2: HashSet<u32>,
 }
 
@@ -114,6 +117,7 @@ impl Amd64BlockEngine {
             decoded: HashMap::new(),
             tier2_enabled: true,
             tier2_threshold: DEFAULT_TIER2_THRESHOLD,
+            detailed_counters: true,
             declined_tier2: HashSet::new(),
         })
     }
@@ -125,6 +129,18 @@ impl Amd64BlockEngine {
 
     pub fn with_tier2_threshold(mut self, threshold: u32) -> Self {
         self.tier2_threshold = threshold;
+        self
+    }
+
+    /// Enable or disable per-block execution telemetry counters in emitted
+    /// native code. Architectural retirement counts (`retired`) stay exact.
+    pub fn with_detailed_counters(mut self, enabled: bool) -> Self {
+        self.detailed_counters = enabled;
+        if enabled {
+            self.config_flags &= !0x2;
+        } else {
+            self.config_flags |= 0x2;
+        }
         self
     }
 
@@ -269,17 +285,20 @@ impl Amd64BlockEngine {
             }
 
             // Enter native ARM64 code.
-            self.runtime.reset_counters();
+            if self.detailed_counters {
+                self.runtime.reset_counters();
+            }
             self.runtime.state = state as *mut ScalarState;
             self.runtime.memory = memory as *mut GuestAddressSpace;
             self.runtime.fault_kind = Amd64FaultKind::None as u32;
             self.runtime.fault_addr = 0;
 
-            let exec_start = Instant::now();
+            let exec_start = self.detailed_counters.then(Instant::now);
             let new_remaining =
                 (self.entry_fn)(&mut *self.runtime, exec_addr as *const u32, remaining);
-            let exec_elapsed = exec_start.elapsed();
-            self.stats.jit_execution_time += exec_elapsed;
+            if let Some(exec_start) = exec_start {
+                self.stats.jit_execution_time += exec_start.elapsed();
+            }
             self.stats.dispatches += 1;
 
             let retired = (remaining - new_remaining).max(0) as u64;
@@ -287,19 +306,21 @@ impl Amd64BlockEngine {
             total_retired += retired;
 
             self.stats.guest_instructions += retired;
-            self.stats.native_instructions += self.runtime.pure_native_insts;
-            self.stats.checked_read_instructions += self.runtime.checked_reads;
-            self.stats.checked_write_instructions += self.runtime.checked_writes;
-            self.stats.executed_blocks += self.runtime.executed_blocks;
-            let indirect_hits = self.runtime.block_link_hits;
-            let direct_hits = self
-                .runtime
-                .executed_blocks
-                .saturating_sub(1)
-                .saturating_sub(self.runtime.self_loop_iterations)
-                .saturating_sub(indirect_hits);
-            self.stats.block_link_hits += indirect_hits + direct_hits;
-            self.stats.memory_slow_paths += self.runtime.memory_slow_paths;
+            if self.detailed_counters {
+                self.stats.native_instructions += self.runtime.pure_native_insts;
+                self.stats.checked_read_instructions += self.runtime.checked_reads;
+                self.stats.checked_write_instructions += self.runtime.checked_writes;
+                self.stats.executed_blocks += self.runtime.executed_blocks;
+                let indirect_hits = self.runtime.block_link_hits;
+                let direct_hits = self
+                    .runtime
+                    .executed_blocks
+                    .saturating_sub(1)
+                    .saturating_sub(self.runtime.self_loop_iterations)
+                    .saturating_sub(indirect_hits);
+                self.stats.block_link_hits += indirect_hits + direct_hits;
+                self.stats.memory_slow_paths += self.runtime.memory_slow_paths;
+            }
 
             let exit_reason = self.runtime.exit_reason;
             let exit_block_id = self.runtime.exit_block_id;
@@ -430,9 +451,9 @@ impl Amd64BlockEngine {
                 {
                     let promote_start = Instant::now();
                     let next_id = self.cache.next_id();
-                    if let Some(compiled) = lower_amd64_block(&decoded_block)
-                        .and_then(|unit| compile_amd64_ssa(&unit, next_id))
-                    {
+                    if let Some(compiled) = lower_amd64_block(&decoded_block).and_then(|unit| {
+                        compile_amd64_ssa_with_options(&unit, next_id, self.detailed_counters)
+                    }) {
                         let code_bytes = compiled.words.len() * 4;
                         let (new_id, evicted) = self
                             .cache
@@ -506,16 +527,16 @@ impl Amd64BlockEngine {
         let try_ssa = self.tier2_enabled && (block.is_self_loop || self.tier2_threshold == 0);
         let mut ssa_declined = false;
         let compiled = if try_ssa {
-            if let Some(opt) =
-                lower_amd64_block(&block).and_then(|unit| compile_amd64_ssa(&unit, next_id))
-            {
+            if let Some(opt) = lower_amd64_block(&block).and_then(|unit| {
+                compile_amd64_ssa_with_options(&unit, next_id, self.detailed_counters)
+            }) {
                 opt
             } else {
                 ssa_declined = true;
-                compile_block(&block, next_id)
+                compile_block_with_options(&block, next_id, self.detailed_counters)
             }
         } else {
-            compile_block(&block, next_id)
+            compile_block_with_options(&block, next_id, self.detailed_counters)
         };
         let is_optimized = compiled.optimized;
         let code_bytes = compiled.words.len() * 4;

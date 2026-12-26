@@ -1548,3 +1548,107 @@ fn maskmovdqu_cvttpd2dq_minmax_pshuflw_and_bt_mem_match_across_tiers() {
             .with_init(|s| s.regs[7] = RO_BASE),
     );
 }
+
+#[test]
+fn detailed_counters_disabled_matches_interpreter() {
+    // Exercise arithmetic, loop, memory, indirect call, and REP STOS/MOVS with
+    // per-block telemetry disabled and verify bit-exact state, memory, and retired count.
+    let code = assemble(CODE_BASE, |a| {
+        let mut loop_head = a.create_label();
+        let mut callee = a.create_label();
+        a.mov(rdi, DATA_BASE).unwrap();
+        a.mov(al, 0x3cu32).unwrap();
+        a.mov(rcx, 64u64).unwrap();
+        a.rep().stosb().unwrap();
+        a.mov(rsi, DATA_BASE).unwrap();
+        a.mov(rdi, DATA_BASE + 128).unwrap();
+        a.mov(rcx, 64u64).unwrap();
+        a.rep().movsb().unwrap();
+        a.lea(r10, ptr(callee)).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.mov(rcx, 40u64).unwrap();
+        a.set_label(&mut loop_head).unwrap();
+        a.call(r10).unwrap();
+        a.mov(dword_ptr(DATA_BASE + 256), eax).unwrap();
+        a.dec(rcx).unwrap();
+        a.jnz(loop_head).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut callee).unwrap();
+        a.add(eax, 7u32).unwrap();
+        a.ret().unwrap();
+    });
+
+    let sc = Scenario::simple("no_detailed_counters", code, 50_000);
+    let want = run_engine(&sc, EngineKind::Interpreter);
+
+    let (mut mem, mut state, watch_ranges) = build_env(&sc);
+    let mut engine = Amd64BlockEngine::new()
+        .unwrap()
+        .with_detailed_counters(false);
+    let mut retired = 0u64;
+    let mut stop = RunStop::Budget;
+    while retired < sc.budget {
+        match engine
+            .run_slice(
+                &mut state,
+                &mut mem,
+                sc.budget - retired,
+                ROOT_RSP,
+                STACK_BASE,
+                STACK_BASE + STACK_SIZE,
+                None,
+            )
+            .unwrap()
+        {
+            Amd64SliceOutcome::RootReturn { retired: r } => {
+                retired += r;
+                if state.rip == ROOT_RET {
+                    stop = RunStop::Returned;
+                    break;
+                }
+                match state.step(&mut mem) {
+                    Ok(ScalarStep::Returned | ScalarStep::Advanced) => retired += 1,
+                    Err(e) => {
+                        stop = RunStop::Fault(classify_error(&e));
+                        break;
+                    }
+                }
+                if state.rip == ROOT_RET {
+                    stop = RunStop::Returned;
+                    break;
+                }
+            }
+            Amd64SliceOutcome::BudgetExhausted { retired: r } => {
+                retired += r;
+                break;
+            }
+            Amd64SliceOutcome::BudgetPartial { retired: r, .. } => {
+                retired += r;
+                match state.step(&mut mem) {
+                    Ok(ScalarStep::Returned | ScalarStep::Advanced) => retired += 1,
+                    Err(e) => {
+                        stop = RunStop::Fault(classify_error(&e));
+                        break;
+                    }
+                }
+            }
+            Amd64SliceOutcome::Fault { error, retired: r } => {
+                retired += r;
+                stop = RunStop::Fault(classify_error(&error));
+                break;
+            }
+            other => panic!("unexpected slice outcome: {other:?}"),
+        }
+    }
+    assert_eq!(stop, want.stop);
+    assert_eq!(retired, want.retired);
+    assert_eq!(state.rip, want.state.rip);
+    assert_eq!(state.regs, want.state.regs);
+    assert_eq!(
+        state.rflags & DEFINED_RFLAGS,
+        want.state.rflags & DEFINED_RFLAGS
+    );
+    assert_eq!(engine.stats.executed_blocks, 0);
+    assert_eq!(engine.stats.native_instructions, 0);
+    assert_eq!(snapshot_ranges(&mem, &watch_ranges), want.snapshots);
+}

@@ -63,7 +63,9 @@ pub fn dist_ready(dist: &Path) -> bool {
 ))]
 fn new_jit_engine(jit: bool) -> io::Result<Option<adv_cpu::amd64_jit::Amd64BlockEngine>> {
     if jit {
-        Ok(Some(jit_console::new_block_engine()?))
+        Ok(Some(
+            jit_console::new_block_engine()?.with_detailed_counters(false),
+        ))
     } else {
         Ok(None)
     }

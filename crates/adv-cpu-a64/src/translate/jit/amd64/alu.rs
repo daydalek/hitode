@@ -41,7 +41,18 @@ enum NzcvMode {
 }
 
 /// Compile one validated `Amd64Block` into continuous AArch64 machine code.
+#[cfg(test)]
 pub fn compile_block(block: &Amd64Block, block_id: u32) -> CompiledAmd64Block {
+    compile_block_with_options(block, block_id, true)
+}
+
+/// Compile one validated `Amd64Block`, optionally omitting per-block telemetry
+/// counters (`EXEC-AMD64-26` console execution keeps them enabled).
+pub fn compile_block_with_options(
+    block: &Amd64Block,
+    block_id: u32,
+    detailed_counters: bool,
+) -> CompiledAmd64Block {
     let mut c = BlockCompiler {
         a: Asm::new(),
         block,
@@ -50,7 +61,8 @@ pub fn compile_block(block: &Amd64Block, block_id: u32) -> CompiledAmd64Block {
         pending_flags_mask: 0,
         links: Vec::new(),
         cold: Vec::new(),
-        use_loop_counter: block.is_self_loop && can_use_loop_counter(block),
+        detailed_counters,
+        use_loop_counter: detailed_counters && block.is_self_loop && can_use_loop_counter(block),
         loop_counter_active: false,
         loop_head: None,
         inst_count: block.insts.len() as u32,
@@ -144,6 +156,7 @@ struct BlockCompiler<'a> {
     pending_flags_mask: u8,
     links: Vec<Amd64LinkSite>,
     cold: Vec<(Label, ColdKind)>,
+    detailed_counters: bool,
     use_loop_counter: bool,
     loop_counter_active: bool,
     loop_head: Option<Label>,
@@ -328,7 +341,9 @@ impl BlockCompiler<'_> {
             .emit(encode::cmp(Size::X, Reg::new(2), rip_reg, Shift::Lsl, 0));
         self.a.b_cond(Cond::Ne, miss);
         self.a.cbz(Size::X, false, Reg::new(3), miss);
-        emit_inc_counter(&mut self.a, RT_OFF_BLOCK_LINK_HITS, 1);
+        if self.detailed_counters {
+            emit_inc_counter(&mut self.a, RT_OFF_BLOCK_LINK_HITS, 1);
+        }
         self.a.emit(encode::br(Reg::new(3)));
 
         self.a.bind(miss);
@@ -342,6 +357,9 @@ impl BlockCompiler<'_> {
     }
 
     fn emit_flush_counts(&mut self) {
+        if !self.detailed_counters {
+            return;
+        }
         let total = self.block.total_counts();
         if self.loop_counter_active {
             let skip = self.a.label();
@@ -450,7 +468,9 @@ impl BlockCompiler<'_> {
                     let saved_mask = self.pending_flags_mask;
                     self.flush_pending_flags();
                     self.emit_flush_counts();
-                    emit_inc_counter(&mut self.a, RT_OFF_SELF_LOOP_ITERS, 1);
+                    if self.detailed_counters {
+                        emit_inc_counter(&mut self.a, RT_OFF_SELF_LOOP_ITERS, 1);
+                    }
                     self.a.b(head);
 
                     self.a.bind(fall_lbl);
@@ -698,6 +718,9 @@ impl BlockCompiler<'_> {
     }
 
     fn emit_flush_counts_partial(&mut self, retired: u32) {
+        if !self.detailed_counters {
+            return;
+        }
         let counts = self.block.prefix_counts[retired as usize];
         if self.loop_counter_active {
             self.emit_flush_counts();

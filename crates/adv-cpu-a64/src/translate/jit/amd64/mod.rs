@@ -10,7 +10,9 @@ pub use crate::translate::lower::amd64::{
     Amd64Exit, Amd64FaultKind, Amd64LinkKind, Amd64LinkSite, Amd64Runtime, CompiledAmd64Block, abi,
     emit_entry_trampoline, emit_exit_trampoline, mem,
 };
+#[cfg(test)]
 pub use alu::compile_block;
+pub use alu::compile_block_with_options;
 
 #[cfg(all(test, emulator))]
 mod tests;

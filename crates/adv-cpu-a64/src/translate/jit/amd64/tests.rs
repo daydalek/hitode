@@ -369,3 +369,24 @@ fn budget_exhaustion_inside_self_loop_refunds_exact_count() {
     assert_eq!(got.regs[1], expected.regs[1]);
     assert_eq!(counters, (3, 9, 0, 0));
 }
+
+#[test]
+fn disabling_detailed_counters_emits_fewer_words() {
+    // mov rax, [rdi]; add rax, rbx; ret
+    let code = [0x48, 0x8b, 0x07, 0x48, 0x01, 0xd8, 0xc3];
+    let mut mem = GuestAddressSpace::new(4);
+    mem.map_zeroed(GUEST_CODE, PAGE_SIZE as u64, RW).unwrap();
+    mem.write(GUEST_CODE, &code).unwrap();
+    mem.protect(GUEST_CODE, PAGE_SIZE as u64, RX).unwrap();
+    let block = Amd64BlockBuilder::new(Amd64BlockConfig::default())
+        .build(&mem, GUEST_CODE, |_| false)
+        .unwrap();
+    let with_counters = super::compile_block_with_options(&block, 7, true);
+    let without_counters = super::compile_block_with_options(&block, 7, false);
+    assert!(
+        without_counters.words.len() < with_counters.words.len(),
+        "expected fewer words without detailed counters: {} vs {}",
+        without_counters.words.len(),
+        with_counters.words.len()
+    );
+}

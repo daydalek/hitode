@@ -57,6 +57,16 @@ enum ColdStub {
 /// Compile an optimized `Amd64SsaUnit` into continuous AArch64 machine code.
 /// Returns `None` if the stack frame exceeds the inline offset budget.
 pub(crate) fn compile_amd64_ssa(unit: &Amd64SsaUnit, block_id: u32) -> Option<CompiledAmd64Block> {
+    compile_amd64_ssa_with_options(unit, block_id, true)
+}
+
+/// Compile an optimized `Amd64SsaUnit`, optionally omitting per-block telemetry
+/// counters.
+pub(crate) fn compile_amd64_ssa_with_options(
+    unit: &Amd64SsaUnit,
+    block_id: u32,
+    detailed_counters: bool,
+) -> Option<CompiledAmd64Block> {
     let alloc = allocate_amd64(&unit.func);
     let flags = lower_flags(&alloc.flag_defs, &alloc.defs, &alloc.locations);
     let records: Vec<Amd64Record<Host>> = unit
@@ -105,7 +115,7 @@ pub(crate) fn compile_amd64_ssa(unit: &Amd64SsaUnit, block_id: u32) -> Option<Co
         return None;
     }
 
-    let use_loop_counter = unit.is_self_loop && !unit.uses_mem;
+    let use_loop_counter = detailed_counters && unit.is_self_loop && !unit.uses_mem;
     let mut e = Amd64SsaEmitter {
         unit,
         block_id,
@@ -119,6 +129,7 @@ pub(crate) fn compile_amd64_ssa(unit: &Amd64SsaUnit, block_id: u32) -> Option<Co
         spill_bytes,
         kept_gpr_bytes,
         total_frame,
+        detailed_counters,
         use_loop_counter,
         block_labels: Vec::new(),
         links: Vec::new(),
@@ -154,6 +165,7 @@ struct Amd64SsaEmitter<'a> {
     spill_bytes: usize,
     kept_gpr_bytes: usize,
     total_frame: usize,
+    detailed_counters: bool,
     use_loop_counter: bool,
     block_labels: Vec<Label>,
     links: Vec<Amd64LinkSite>,
@@ -548,7 +560,7 @@ impl Amd64SsaEmitter<'_> {
                     let no_edge_moves = taken.args.iter().zip(&dst_params).all(|(&a, &p)| {
                         self.locations[a.0 as usize] == self.locations[p.0 as usize]
                     });
-                    if self.use_loop_counter && no_edge_moves {
+                    if (self.use_loop_counter || !self.detailed_counters) && no_edge_moves {
                         emit_subs_countdown(&mut self.a, n);
                         self.a
                             .b_cond(Cond::Pl, self.block_labels[taken.block.0 as usize]);
@@ -556,7 +568,7 @@ impl Amd64SsaEmitter<'_> {
                     } else {
                         emit_sub_countdown(&mut self.a, n);
                         self.a.tbz(true, COUNTDOWN_REG, 63, budget_cold);
-                        if !self.use_loop_counter {
+                        if !self.use_loop_counter && self.detailed_counters {
                             emit_inc_counter(&mut self.a, RT_OFF_SELF_LOOP_ITERS, 1);
                         }
                         self.emit_edge_moves(&taken.args, &dst_params);
@@ -1262,6 +1274,9 @@ impl Amd64SsaEmitter<'_> {
     }
 
     fn emit_flush_loop_counter(&mut self) {
+        if !self.detailed_counters {
+            return;
+        }
         let total = self.total_counts();
         let skip = self.a.label();
         self.a.cbz(Size::X, false, LOOP_CTR, skip);
@@ -1369,6 +1384,9 @@ impl Amd64SsaEmitter<'_> {
     }
 
     fn emit_inc_counts(&mut self, counts: BlockPrefixCounts, blocks: u64) {
+        if !self.detailed_counters {
+            return;
+        }
         if blocks > 0 {
             emit_inc_counter(&mut self.a, RT_OFF_EXECUTED_BLOCKS, blocks);
         }
@@ -1479,7 +1497,9 @@ impl Amd64SsaEmitter<'_> {
             .emit(encode::cmp(Size::X, Reg::new(2), rip_reg, Shift::Lsl, 0));
         self.a.b_cond(Cond::Ne, miss);
         self.a.cbz(Size::X, false, Reg::new(3), miss);
-        emit_inc_counter(&mut self.a, RT_OFF_BLOCK_LINK_HITS, 1);
+        if self.detailed_counters {
+            emit_inc_counter(&mut self.a, RT_OFF_BLOCK_LINK_HITS, 1);
+        }
         self.a.emit(encode::br(Reg::new(3)));
 
         self.a.bind(miss);
