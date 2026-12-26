@@ -503,6 +503,8 @@ pub struct Fronts {
     cursor_cache: HashMap<u64, u64>,
     keys: [u8; 256],
     posted: VecDeque<PostedMessage>,
+    timers: Vec<WindowTimer>,
+    next_timer_id: u64,
     message_clock: Instant,
     process_dpi_context: Option<u32>,
     sound_devices: HashMap<u64, dsound_buffer::Device>,
@@ -514,7 +516,18 @@ pub struct Fronts {
 }
 
 const WM_QUIT: u32 = 0x0012;
+const WM_TIMER: u32 = 0x0113;
+const USER_TIMER_MIN_MS: u32 = 10;
+const USER_TIMER_MAX_MS: u32 = 0x7fff_ffff;
 const POSTED_MESSAGE_LIMIT: usize = 10_000;
+
+struct WindowTimer {
+    hwnd: u64,
+    id: u64,
+    proc: u64,
+    interval: std::time::Duration,
+    next_fire: Instant,
+}
 
 #[derive(Clone, Copy)]
 struct PostedMessage {
@@ -671,6 +684,8 @@ impl Fronts {
             cursor_cache: HashMap::new(),
             keys: [0; 256],
             posted: VecDeque::new(),
+            timers: Vec::new(),
+            next_timer_id: 1,
             message_clock: Instant::now(),
             process_dpi_context: None,
             sound_devices: HashMap::new(),
@@ -985,11 +1000,27 @@ impl Fronts {
             FrontCall::UserDefWindowProc | FrontCall::UserDispatchMessage => Ok(0),
             FrontCall::UserGetMessage | FrontCall::UserPeekMessage => {
                 let get = call == FrontCall::UserGetMessage;
-                let Some(index) = self
+                let remove = get || args[4] & 1 != 0;
+                let message = if let Some(index) = self
                     .posted
                     .iter()
                     .position(|m| m.matches(args[1], args[2] as u32, args[3] as u32))
-                else {
+                {
+                    let m = self.posted[index];
+                    m.write(memory, args[0])?;
+                    if remove {
+                        self.posted.remove(index);
+                    }
+                    Some(m)
+                } else if let Some(m) =
+                    self.next_expired_timer(args[1], args[2] as u32, args[3] as u32, remove)
+                {
+                    m.write(memory, args[0])?;
+                    Some(m)
+                } else {
+                    None
+                };
+                let Some(message) = message else {
                     if get {
                         // No host wake source is attached to this front yet: don't invent WM_QUIT.
                         return Err(
@@ -999,11 +1030,6 @@ impl Fronts {
                     }
                     return Ok(0);
                 };
-                let message = self.posted[index];
-                message.write(memory, args[0])?;
-                if get || args[4] & 1 != 0 {
-                    self.posted.remove(index);
-                }
                 Ok(u64::from(!get || message.id != WM_QUIT))
             }
             FrontCall::UserPostMessage => {
@@ -1750,6 +1776,7 @@ impl Fronts {
         };
         self.dcs.retain(|_, dc| dc.window != Some(hwnd));
         self.posted.retain(|m| m.hwnd != hwnd);
+        self.timers.retain(|t| t.hwnd != hwnd);
         self.store.delete(window.surface);
         1
     }
@@ -1870,13 +1897,127 @@ impl Fronts {
         min: u32,
         max: u32,
     ) -> Result<Option<u64>, String> {
-        let Some(index) = self.posted.iter().position(|m| m.matches(hwnd, min, max)) else {
-            return Ok(None);
+        if let Some(index) = self.posted.iter().position(|m| m.matches(hwnd, min, max)) {
+            let message = self.posted[index];
+            message.write(memory, msg_ptr)?;
+            self.posted.remove(index);
+            return Ok(Some(u64::from(message.id != WM_QUIT)));
+        }
+        if let Some(message) = self.next_expired_timer(hwnd, min, max, true) {
+            message.write(memory, msg_ptr)?;
+            return Ok(Some(1));
+        }
+        Ok(None)
+    }
+
+    pub fn set_timer(&mut self, hwnd: u64, id: u64, timeout_ms: u32, proc: u64) -> u64 {
+        if hwnd != 0 && !self.windows.contains_key(&hwnd) {
+            return 0;
+        }
+        let clamped = timeout_ms.clamp(USER_TIMER_MIN_MS, USER_TIMER_MAX_MS);
+        let interval = std::time::Duration::from_millis(u64::from(clamped));
+        let next_fire = Instant::now() + interval;
+        if hwnd == 0 {
+            if id != 0
+                && let Some(existing) = self.timers.iter_mut().find(|t| t.hwnd == 0 && t.id == id)
+            {
+                existing.proc = proc;
+                existing.interval = interval;
+                existing.next_fire = next_fire;
+                return id;
+            }
+            let allocated = self.next_timer_id.max(1);
+            self.next_timer_id = allocated.wrapping_add(1).max(1);
+            self.timers.push(WindowTimer {
+                hwnd: 0,
+                id: allocated,
+                proc,
+                interval,
+                next_fire,
+            });
+            return allocated;
+        }
+        if let Some(existing) = self
+            .timers
+            .iter_mut()
+            .find(|t| t.hwnd == hwnd && t.id == id)
+        {
+            existing.proc = proc;
+            existing.interval = interval;
+            existing.next_fire = next_fire;
+        } else {
+            self.timers.push(WindowTimer {
+                hwnd,
+                id,
+                proc,
+                interval,
+                next_fire,
+            });
+        }
+        if id != 0 { id } else { 1 }
+    }
+
+    pub fn kill_timer(&mut self, hwnd: u64, id: u64) -> u64 {
+        let Some(pos) = self
+            .timers
+            .iter()
+            .position(|t| t.hwnd == hwnd && t.id == id)
+        else {
+            return 0;
         };
-        let message = self.posted[index];
-        message.write(memory, msg_ptr)?;
-        self.posted.remove(index);
-        Ok(Some(u64::from(message.id != WM_QUIT)))
+        self.timers.remove(pos);
+        1
+    }
+
+    pub fn nearest_timer_deadline(&self) -> Option<Instant> {
+        self.timers.iter().map(|t| t.next_fire).min()
+    }
+
+    pub fn message_tick_ms(&self) -> u32 {
+        self.message_clock.elapsed().as_millis() as u32
+    }
+
+    pub fn def_window_proc(&mut self, hwnd: u64, msg: u32) -> u64 {
+        match msg {
+            // WM_NCCREATE / WM_ERASEBKGND
+            0x0081 | 0x0014 => 1,
+            // WM_CLOSE destroys the window by default.
+            0x0010 => {
+                self.destroy_window(hwnd);
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    fn next_expired_timer(
+        &mut self,
+        hwnd: u64,
+        min: u32,
+        max: u32,
+        consume: bool,
+    ) -> Option<PostedMessage> {
+        let now = Instant::now();
+        let time = self.message_clock.elapsed().as_millis() as u32;
+        for timer in &mut self.timers {
+            if now < timer.next_fire {
+                continue;
+            }
+            let msg = PostedMessage {
+                hwnd: timer.hwnd,
+                id: WM_TIMER,
+                wparam: timer.id,
+                lparam: timer.proc,
+                time,
+            };
+            if msg.matches(hwnd, min, max) {
+                if consume {
+                    timer.next_fire = now + timer.interval;
+                }
+                return Some(msg);
+            }
+        }
+        None
     }
 
     pub fn has_window(&self, hwnd: u64) -> bool {

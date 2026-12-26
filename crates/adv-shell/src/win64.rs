@@ -3,10 +3,10 @@
 use super::Options;
 use adv_runtime::win64::{
     Amd64Source, ConsoleResult, ConsoleStop, JitConsoleResult, console_failure_reason, dist_ready,
-    run_wine,
+    run_wine_with_capture,
 };
 #[cfg(target_os = "macos")]
-use adv_runtime::win64::{WineHostBridge, WineHostEvent, run_wine_with_host};
+use adv_runtime::win64::{WineHostBridge, WineHostEvent};
 use std::{
     fs::{File, Metadata, OpenOptions},
     io::{self, Seek, Write},
@@ -130,13 +130,46 @@ fn run_wine_session(options: &Options, exe: &Path) -> io::Result<adv_runtime::wi
     if !options.headless {
         return run_wine_windowed(options, exe, dist, &prefix, limit);
     }
-    run_wine(
+    let (res, frame) = run_wine_with_capture(
         exe,
         dist,
         &prefix,
-        limit.unwrap_or(Duration::from_secs(30)),
+        Some(limit.unwrap_or(Duration::from_secs(30))),
         options.win64_jit_requested,
-    )
+        None,
+    );
+    if let Some(path) = options.screenshot.as_deref()
+        && let Some((w, h, bgra)) = frame
+    {
+        let _ = save_bgra_png(path, w, h, &bgra);
+    }
+    res
+}
+
+fn save_bgra_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<(), String> {
+    if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
+        return Err("empty frame".into());
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut rgba = bgra[..(width as usize) * (height as usize) * 4].to_vec();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+    let mut encoder = png::Encoder::new(
+        std::fs::File::create(path).map_err(|e| e.to_string())?,
+        width,
+        height,
+    );
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .map_err(|e| e.to_string())?
+        .write_image_data(&rgba)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -192,7 +225,7 @@ fn run_wine_windowed(
                 events: event_rx,
                 wake: Box::new(move || wake_cb.signal()),
             };
-            run_wine_with_host(
+            run_wine_with_capture(
                 &exe_owned,
                 &dist_owned,
                 &prefix_owned,
@@ -252,7 +285,14 @@ fn run_wine_windowed(
     let outcome = worker.join();
     window.finish_termination();
     display?;
-    outcome.map_err(|_| io::Error::other("Win64 Wine guest thread panicked"))?
+    let (res, captured) =
+        outcome.map_err(|_| io::Error::other("Win64 Wine guest thread panicked"))?;
+    if let Some(path) = options.screenshot.as_deref()
+        && let Some((w, h, bgra)) = captured.or(latest_frame)
+    {
+        let _ = save_bgra_png(path, w, h, &bgra);
+    }
+    res
 }
 
 /// Window::pump drains translated input. AppKit owns native dispatch, including

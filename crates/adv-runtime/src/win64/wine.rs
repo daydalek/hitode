@@ -122,6 +122,31 @@ pub fn run_wine_with_host(
     jit: bool,
     host: Option<WineHostBridge>,
 ) -> io::Result<WineOutcome> {
+    run_wine_with_capture(exe, dist, prefix, limit, jit, host).0
+}
+
+pub fn run_wine_with_capture(
+    exe: &Path,
+    dist: &Path,
+    prefix: &Path,
+    limit: Option<Duration>,
+    jit: bool,
+    host: Option<WineHostBridge>,
+) -> (io::Result<WineOutcome>, Option<(u32, u32, Vec<u8>)>) {
+    let mut captured = None;
+    let res = run_wine_inner(exe, dist, prefix, limit, jit, host, &mut captured);
+    (res, captured)
+}
+
+fn run_wine_inner(
+    exe: &Path,
+    dist: &Path,
+    prefix: &Path,
+    limit: Option<Duration>,
+    jit: bool,
+    host: Option<WineHostBridge>,
+    captured: &mut Option<(u32, u32, Vec<u8>)>,
+) -> io::Result<WineOutcome> {
     let jit_engine = new_jit_engine(jit)?;
     let backend = if jit_engine.is_some() {
         "jit"
@@ -265,7 +290,13 @@ pub fn run_wine_with_host(
     let ldr = session.export(ntdll_base, &ntdll_image, "LdrInitializeThunk")?;
     let rtl = session.export(ntdll_base, &ntdll_image, "RtlUserThreadStart")?;
     let entry = exe_base + u64::from(exe_image.headers().entry_rva);
-    let exit = session.start_thread(ldr, rtl, entry, Some(client))?;
+    let run = session.start_thread(ldr, rtl, entry, Some(client));
+    if let Some(fronts) = session.fronts.as_ref()
+        && fronts.presented() > 0
+    {
+        *captured = fronts.read_primary_bgra(&session.memory);
+    }
+    let exit = run?;
     let missing = session.nt.missing.clone();
     let presented = session.fronts.as_ref().map(Fronts::presented).unwrap_or(0);
     drop(server);
@@ -821,11 +852,12 @@ impl Session {
             if let Some(limit) = self.limit
                 && elapsed >= limit
             {
+                let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "AMD64 Wine guest reached the time limit; missing {:?}",
-                        self.nt.missing
+                        "AMD64 Wine guest reached the time limit (retired={}, presented={}); missing {:?}",
+                        self.retired, presented, self.nt.missing
                     ),
                 ));
             }
@@ -850,8 +882,16 @@ impl Session {
                 let remaining_limit = self
                     .limit
                     .map_or(Duration::from_millis(1), |l| l.saturating_sub(elapsed));
-                let sleep_for = threads
-                    .nearest_deadline()
+                let nearest = [
+                    threads.nearest_deadline(),
+                    self.fronts
+                        .as_ref()
+                        .and_then(Fronts::nearest_timer_deadline),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                let sleep_for = nearest
                     .map_or(Duration::from_millis(1), |d| {
                         d.saturating_duration_since(now)
                             .min(Duration::from_millis(1))
@@ -870,11 +910,12 @@ impl Session {
                 if let Some(limit) = self.limit
                     && elapsed >= limit
                 {
+                    let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
-                            "AMD64 Wine guest reached the time limit; missing {:?}",
-                            self.nt.missing
+                            "AMD64 Wine guest reached the time limit (retired={}, presented={}); missing {:?}",
+                            self.retired, presented, self.nt.missing
                         ),
                     ));
                 }
@@ -928,7 +969,8 @@ impl Session {
                     quantum += 1;
                     continue;
                 }
-                if stop.is_none() {
+                let thunk_range = self.thunks.base..self.thunks.base + 0x10_0000;
+                if stop.is_none() || stop.is_some_and(|(_, srip)| thunk_range.contains(&srip)) {
                     #[cfg(all(
                         target_arch = "aarch64",
                         any(
@@ -946,7 +988,6 @@ impl Session {
                                 let slot = threads.current();
                                 (slot.stack_limit, slot.stack_base, slot.state.regs[RSP])
                             };
-                            let thunk_range = self.thunks.base..self.thunks.base + 0x10_0000;
                             jit_console::run_slice(
                                 jit,
                                 &mut self.memory,
@@ -982,6 +1023,11 @@ impl Session {
                                         break;
                                     }
                                     let cur_rip = threads.current().state.rip;
+                                    if stop == Some((threads.current, cur_rip)) {
+                                        return Ok(RunStop::HitStop(
+                                            threads.current().state.regs[0],
+                                        ));
+                                    }
                                     if is_syscall(&self.memory, cur_rip) {
                                         match self.dispatch_syscall(threads).map_err(|error| {
                                             let cur = threads.current();
@@ -1172,6 +1218,9 @@ impl Session {
                             Amd64SliceOutcome::RootReturn { .. }
                             | Amd64SliceOutcome::Fallback { .. } => {
                                 let cur_rip = threads.current().state.rip;
+                                if stop == Some((threads.current, cur_rip)) {
+                                    return Ok(RunStop::HitStop(threads.current().state.regs[0]));
+                                }
                                 if is_syscall(&self.memory, cur_rip) {
                                     match self.dispatch_syscall(threads).map_err(|error| {
                                         let cur = threads.current();
@@ -1990,6 +2039,15 @@ impl Session {
             }
             "NtUserGetSystemMenu" => return Ok(if args[1] != 0 { 0 } else { 0x10001 }),
             "NtUserEnableMenuItem" | "NtUserAssociateInputContext" => return Ok(0),
+            "NtUserSetTimer" => {
+                return Ok(fronts.set_timer(args[0], args[1], args[2] as u32, args[3]));
+            }
+            "NtUserSetSystemTimer" => {
+                return Ok(fronts.set_timer(args[0], args[1], args[2] as u32, 0));
+            }
+            "NtUserKillTimer" | "NtUserKillSystemTimer" => {
+                return Ok(fronts.kill_timer(args[0], args[1]));
+            }
             "NtGdiGetDCDword" => return Ok(1),
             "NtGdiHfontCreate" => return Ok(0x000a_0001),
             "NtGdiEnumFonts" => {
@@ -2133,7 +2191,65 @@ impl Session {
         let msg = u32::from_le_bytes(raw[8..12].try_into().unwrap());
         let wparam = u64::from_le_bytes(raw[16..24].try_into().unwrap());
         let lparam = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+        // WM_TIMER with a non-null TIMERPROC invokes TIMERPROC(hwnd, WM_TIMER, id, tick).
+        if msg == 0x0113 && lparam != 0 {
+            let tick = u64::from(self.fronts.as_ref().map_or(0, Fronts::message_tick_ms));
+            return self.invoke_guest_callback(threads, lparam, [hwnd, 0x0113, wparam, tick]);
+        }
         self.dispatch_wndproc_message(threads, hwnd, msg, wparam, lparam)
+    }
+
+    fn dispatch_user_message_call(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        args: &[u64; 8],
+    ) -> io::Result<u64> {
+        let hwnd = args[0];
+        let msg = args[1] as u32;
+        let wparam = args[2];
+        let lparam = args[3];
+        let result_info = args[4];
+        let call_type = args[5] as u32;
+        match call_type {
+            // NtUserDefWindowProc
+            0x029e => Ok(self
+                .fronts
+                .as_mut()
+                .map_or(0, |f| f.def_window_proc(hwnd, msg))),
+            // NtUserCallWindowProc
+            0x02ab => {
+                if result_info != 0 {
+                    self.invoke_guest_callback(
+                        threads,
+                        result_info,
+                        [hwnd, u64::from(msg), wparam, lparam],
+                    )
+                } else {
+                    Ok(0)
+                }
+            }
+            // NtUserSendMessage
+            0x02b1 => self.dispatch_wndproc_message(threads, hwnd, msg, wparam, lparam),
+            // NtUserSendMessageTimeout
+            0x02b3 => {
+                let res = self.dispatch_wndproc_message(threads, hwnd, msg, wparam, lparam)?;
+                if result_info != 0
+                    && self
+                        .memory
+                        .check(result_info + 8, 8, adv_cpu::amd64::Access::Write)
+                        .is_ok()
+                {
+                    write_u64(&mut self.memory, result_info + 8, res)?;
+                }
+                Ok(1)
+            }
+            // NtUserSendNotifyMessage | NtUserSendMessageCallback
+            0x02b7 | 0x02b8 => {
+                let _ = self.dispatch_wndproc_message(threads, hwnd, msg, wparam, lparam)?;
+                Ok(1)
+            }
+            _ => Ok(0),
+        }
     }
 
     fn dispatch_wndproc_message(
@@ -2212,6 +2328,13 @@ impl Session {
                 if name == "NtUserDispatchMessage" {
                     let args = win64_args(&self.memory, &threads.current().state);
                     let value = self.dispatch_msg_ptr_wndproc(threads, args[0])?;
+                    threads.current_mut().state.regs[0] = value;
+                    advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                if name == "NtUserMessageCall" {
+                    let args = win64_args(&self.memory, &threads.current().state);
+                    let value = self.dispatch_user_message_call(threads, &args)?;
                     threads.current_mut().state.regs[0] = value;
                     advance_after_syscall(&self.memory, &mut threads.current_mut().state);
                     return Ok(DispatchStep::Continue);
@@ -4732,6 +4855,7 @@ mod tests {
         let cname: Vec<u8> = "ClsA\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         session.memory.write(class_name_va, &cname).unwrap();
         write_u32(&mut session.memory, wc_va, 80).unwrap();
+        write_u32(&mut session.memory, wc_va, 80).unwrap();
         write_u64(&mut session.memory, wc_va + 8, wndproc_va).unwrap();
         write_u64(&mut session.memory, wc_va + 64, class_name_va).unwrap();
 
@@ -4854,5 +4978,152 @@ mod tests {
         assert_eq!(read_u64(&session.memory, wp_log2).unwrap() as u32, 0x0401);
         assert_eq!(read_u64(&session.memory, wp_wparam).unwrap(), 0x77);
         assert_eq!(read_u64(&session.memory, wp_lparam).unwrap(), 0x88);
+    }
+
+    // spec: EXEC-AMD64-76
+    #[test]
+    fn timers_and_user_message_call_dispatch() {
+        let (mut session, code_base, data_base, stack_base) = m2_fixture();
+        session.register_front_thunks().unwrap();
+        let wndproc_va = code_base + 0x400;
+        let class_name_va = data_base + 0x20;
+        let wc_va = data_base + 0x40;
+        let msg_va = data_base + 0x100;
+        let timeout_params_va = data_base + 0x160;
+        let seen_msg_va = data_base + 0x200;
+        let seen_timer_va = data_base + 0x208;
+        let hwnd_ptr = data_base + 0x210;
+        let timer_id_ptr = data_base + 0x218;
+        let kill_ret_ptr = data_base + 0x220;
+
+        let name: Vec<u16> = "TmrCls\0".encode_utf16().collect();
+        for (i, u) in name.iter().enumerate() {
+            session
+                .memory
+                .write(class_name_va + i as u64 * 2, &u.to_le_bytes())
+                .unwrap();
+        }
+        write_u32(&mut session.memory, wc_va, 80).unwrap();
+        write_u64(&mut session.memory, wc_va + 8, wndproc_va).unwrap();
+        write_u64(&mut session.memory, wc_va + 64, class_name_va).unwrap();
+
+        let reg_class = *session
+            .front_thunks
+            .get(&FrontCall::UserRegisterClass)
+            .unwrap();
+        let create_win = *session
+            .front_thunks
+            .get(&FrontCall::UserCreateWindow)
+            .unwrap();
+
+        // WndProc(rcx=hwnd, rdx=msg, r8=wparam, r9=lparam):
+        // if msg == 0x0113 (WM_TIMER): store wparam at seen_timer_va, return 0x77
+        // else: store msg at seen_msg_va, return 0x55
+        let mut wp = Vec::new();
+        wp.extend_from_slice(&[0x48, 0x81, 0xfa, 0x13, 0x01, 0x00, 0x00]); // cmp rdx, 0x113
+        wp.extend_from_slice(&[0x75, 0x18]); // jne other (10 + 3 + 10 + 1 = 24 bytes)
+        emit_mov_imm64(&mut wp, 10, seen_timer_va);
+        wp.extend_from_slice(&[0x4d, 0x89, 0x02]); // mov [r10], r8
+        emit_mov_imm64(&mut wp, 0, 0x77);
+        wp.push(0xc3);
+        // other:
+        emit_mov_imm64(&mut wp, 10, seen_msg_va);
+        wp.extend_from_slice(&[0x49, 0x89, 0x12]); // mov [r10], rdx
+        emit_mov_imm64(&mut wp, 0, 0x55);
+        wp.push(0xc3);
+
+        // Main thread: register class, create window, call NtUserMessageCall(SendMessageTimeout),
+        // NtUserSetTimer(hwnd, 7, 10ms, 0, 0), sleep 25ms, NtUserPeekMessage + NtUserDispatchMessage,
+        // NtUserKillTimer(hwnd, 7), exit 0.
+        let mut main = vec![0x48, 0x83, 0xec, 0x70];
+        emit_mov_imm64(&mut main, 1, wc_va);
+        emit_mov_imm64(&mut main, 0, reg_class);
+        main.extend_from_slice(&[0xff, 0xd0]);
+        emit_mov_imm64(&mut main, 1, 0);
+        emit_mov_imm64(&mut main, 2, class_name_va);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_mov_imm64(&mut main, 9, 0);
+        for (off, val) in [(0x28u8, 0u32), (0x30, 0), (0x38, 100), (0x40, 80)] {
+            main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, off]);
+            main.extend_from_slice(&val.to_le_bytes());
+        }
+        emit_mov_imm64(&mut main, 0, create_win);
+        main.extend_from_slice(&[0xff, 0xd0]);
+        emit_mov_mem_rax(&mut main, hwnd_ptr);
+
+        // NtUserMessageCall(hwnd, 0x0405, 0, 0, timeout_params_va, 0x02b3, 0)
+        emit_load_reg_mem(&mut main, 1, hwnd_ptr);
+        emit_mov_imm64(&mut main, 2, 0x0405);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_mov_imm64(&mut main, 9, 0);
+        emit_mov_imm64(&mut main, 10, timeout_params_va);
+        main.extend_from_slice(&[0x4c, 0x89, 0x54, 0x24, 0x28]); // arg4 = result_info
+        emit_mov_imm64(&mut main, 10, 0x02b3); // NtUserSendMessageTimeout
+        main.extend_from_slice(&[0x4c, 0x89, 0x54, 0x24, 0x30]); // arg5 = type
+        main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x38, 0, 0, 0, 0]); // arg6 = ansi
+        emit_syscall(&mut main, w32k_nr("NtUserMessageCall"));
+
+        // NtUserSetTimer(hwnd, 7, 10, 0, 0)
+        emit_load_reg_mem(&mut main, 1, hwnd_ptr);
+        emit_mov_imm64(&mut main, 2, 7);
+        emit_mov_imm64(&mut main, 8, 10);
+        emit_mov_imm64(&mut main, 9, 0);
+        main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+        emit_syscall(&mut main, w32k_nr("NtUserSetTimer"));
+        emit_mov_mem_rax(&mut main, timer_id_ptr);
+
+        // Sleep 25ms via NtDelayExecution(0, &-250_000)
+        let delay_va = data_base + 0x230;
+        write_u64(&mut session.memory, delay_va, (-250_000i64) as u64).unwrap();
+        emit_mov_imm64(&mut main, 1, 0);
+        emit_mov_imm64(&mut main, 2, delay_va);
+        emit_syscall(&mut main, nt_nr("NtDelayExecution"));
+
+        // NtUserPeekMessage(msg_va, hwnd, 0, 0, PM_REMOVE=1)
+        emit_mov_imm64(&mut main, 1, msg_va);
+        emit_load_reg_mem(&mut main, 2, hwnd_ptr);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_mov_imm64(&mut main, 9, 0);
+        main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x28, 1, 0, 0, 0]);
+        emit_syscall(&mut main, w32k_nr("NtUserPeekMessage"));
+
+        // NtUserDispatchMessage(msg_va)
+        emit_mov_imm64(&mut main, 1, msg_va);
+        emit_syscall(&mut main, w32k_nr("NtUserDispatchMessage"));
+
+        // NtUserKillTimer(hwnd, 7)
+        emit_load_reg_mem(&mut main, 1, hwnd_ptr);
+        emit_mov_imm64(&mut main, 2, 7);
+        emit_syscall(&mut main, w32k_nr("NtUserKillTimer"));
+        emit_mov_mem_rax(&mut main, kill_ret_ptr);
+
+        emit_mov_imm64(&mut main, 1, u64::MAX);
+        emit_mov_imm64(&mut main, 2, 42);
+        emit_syscall(&mut main, nt_nr("NtTerminateProcess"));
+
+        session.memory.write(code_base, &main).unwrap();
+        session.memory.write(wndproc_va, &wp).unwrap();
+        session
+            .memory
+            .protect(
+                code_base,
+                0x4000,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(session.run_unit_test(code_base, stack_base).unwrap(), 42);
+        assert_eq!(read_u64(&session.memory, seen_msg_va).unwrap(), 0x0405);
+        assert_eq!(
+            read_u64(&session.memory, timeout_params_va + 8).unwrap(),
+            0x55
+        );
+        assert_eq!(read_u64(&session.memory, timer_id_ptr).unwrap(), 7);
+        assert_eq!(read_u64(&session.memory, seen_timer_va).unwrap(), 7);
+        assert_eq!(read_u64(&session.memory, kill_ret_ptr).unwrap(), 1);
+        assert!(session.nt.missing.is_empty(), "{:?}", session.nt.missing);
     }
 }
