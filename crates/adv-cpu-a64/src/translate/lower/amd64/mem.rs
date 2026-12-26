@@ -2,12 +2,12 @@
 //! fast paths for AMD64 native code (both Tier-1 and Tier-2 SSA).
 
 use super::abi::{
-    ADDR_REG, RT_OFF_MEM_READ_SLOW, RT_OFF_MEM_WRITE_SLOW, RT_OFF_READ_TLB, RT_OFF_WRITE_TLB,
-    RT_REG, SCRATCH, SP, STATE_OFF_GS_BASE, STATE_REG, TLB_ENTRIES, emit_add_u32, emit_mov_imm64,
-    emit_save_and_call_helper,
+    ADDR_REG, RT_OFF_MASKMOV_HELPER, RT_OFF_MEM_READ_SLOW, RT_OFF_MEM_WRITE_SLOW, RT_OFF_READ_TLB,
+    RT_OFF_WRITE_TLB, RT_REG, SCRATCH, SP, STATE_OFF_GS_BASE, STATE_REG, TLB_ENTRIES, emit_add_u32,
+    emit_mov_imm64, emit_save_and_call_helper,
 };
 use crate::asm::{Asm, Label};
-use crate::encode::{self, Cond, Index, Reg, Shift, Size, VReg, VSize};
+use crate::encode::{self, Arr, Cond, Index, Logic, Reg, Shift, ShiftImm, Size, VReg, VSize};
 use crate::translate::front::amd64::block::Amd64Addr;
 
 /// Emit effective address computation into `ADDR_REG` (`x16`).
@@ -318,6 +318,88 @@ pub fn emit_tlb_write_smc(
     a.emit(encode::mov_sp(Reg::new(3), SP));
     emit_save_and_call_helper(a, RT_OFF_MEM_WRITE_SLOW, save_xmm);
     a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+    a.emit(encode::cmp_imm(Size::X, Reg::new(0), 1, false));
+    a.b_cond(Cond::Eq, fault_exit);
+    if let Some(smc) = smc_exit {
+        a.emit(encode::cmp_imm(Size::X, Reg::new(0), 2, false));
+        a.b_cond(Cond::Eq, smc);
+    }
+    a.bind(done);
+}
+
+/// Probe `write_tlb` for 16-byte `MASKMOVDQU [ADDR_REG], data_xmm, mask_xmm`.
+/// On an in-page writable non-SMC hit, blends bytes selected by bit 7 of `mask_xmm`
+/// in NEON; otherwise delegates to `default_maskmov_helper` for exact per-byte checks.
+pub fn emit_tlb_maskmovdqu(
+    a: &mut Asm,
+    data_xmm: VReg,
+    mask_xmm: VReg,
+    fault_exit: Label,
+    smc_exit: Option<Label>,
+) {
+    let slow = a.label();
+    let done = a.label();
+    const VTMP0: VReg = VReg::new(16);
+    const VTMP1: VReg = VReg::new(17);
+
+    a.emit(encode::and_imm(Size::X, Reg::new(0), ADDR_REG, 0xfff));
+    a.emit(encode::cmp_imm(Size::X, Reg::new(0), 4096 - 16, false));
+    a.b_cond(Cond::Hi, slow);
+
+    a.emit(encode::ubfx(Size::X, Reg::new(1), ADDR_REG, 12, 10));
+    emit_add_u32(a, Reg::new(2), RT_REG, RT_OFF_WRITE_TLB);
+    a.emit(encode::add(
+        Size::X,
+        Reg::new(2),
+        Reg::new(2),
+        Reg::new(1),
+        Shift::Lsl,
+        4,
+    ));
+    a.emit(encode::ldp(
+        Size::X,
+        Index::Offset,
+        Reg::new(3),
+        Reg::new(4),
+        Reg::new(2),
+        0,
+    ));
+    a.emit(encode::and_imm(Size::X, Reg::new(1), ADDR_REG, !0xfffu64));
+    a.emit(encode::cmp(
+        Size::X,
+        Reg::new(3),
+        Reg::new(1),
+        Shift::Lsl,
+        0,
+    ));
+    a.b_cond(Cond::Ne, slow);
+
+    // Hit! Host pointer x0 = host_page + (addr & 0xfff).
+    a.emit(encode::add(
+        Size::X,
+        Reg::new(0),
+        Reg::new(4),
+        Reg::new(0),
+        Shift::Lsl,
+        0,
+    ));
+    a.emit(encode::ldr_v(VSize::Q, VTMP0, Reg::new(0), 0));
+    a.emit(encode::vshift(ShiftImm::Sshr, Arr::B16, VTMP1, mask_xmm, 7));
+    a.emit(encode::vlogic(Logic::Bsl, true, VTMP1, data_xmm, VTMP0));
+    a.emit(encode::str_v(VSize::Q, VTMP1, Reg::new(0), 0));
+    a.b(done);
+
+    // Slow path: default_maskmov_helper(rt, addr, &data, &mask).
+    a.bind(slow);
+    a.emit(encode::sub_imm(Size::X, SP, SP, 32, false));
+    a.emit(encode::str_v(VSize::Q, data_xmm, SP, 0));
+    a.emit(encode::str_v(VSize::Q, mask_xmm, SP, 16));
+    a.emit(encode::mov(Size::X, Reg::new(0), RT_REG));
+    a.emit(encode::mov(Size::X, Reg::new(1), ADDR_REG));
+    a.emit(encode::mov_sp(Reg::new(2), SP));
+    a.emit(encode::add_imm(Size::X, Reg::new(3), SP, 16, false));
+    emit_save_and_call_helper(a, RT_OFF_MASKMOV_HELPER, true);
+    a.emit(encode::add_imm(Size::X, SP, SP, 32, false));
     a.emit(encode::cmp_imm(Size::X, Reg::new(0), 1, false));
     a.b_cond(Cond::Eq, fault_exit);
     if let Some(smc) = smc_exit {

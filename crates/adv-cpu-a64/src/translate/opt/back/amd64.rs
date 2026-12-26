@@ -1444,9 +1444,20 @@ impl Amd64SsaEmitter<'_> {
 
     fn emit_indirect_branch(&mut self, rip_reg: Reg) {
         let miss = self.a.label();
-        let _ = INDIRECT_MASK;
-        self.a
-            .emit(encode::ubfx(Size::X, Reg::new(0), rip_reg, 2, 10));
+        self.a.emit(encode::eor(
+            Size::X,
+            Reg::new(0),
+            rip_reg,
+            rip_reg,
+            Shift::Lsr,
+            13,
+        ));
+        self.a.emit(encode::and_imm(
+            Size::X,
+            Reg::new(0),
+            Reg::new(0),
+            u64::from(INDIRECT_MASK),
+        ));
         emit_add_u32(&mut self.a, Reg::new(1), RT_REG, RT_OFF_INDIRECT_TABLE);
         self.a.emit(encode::add(
             Size::X,

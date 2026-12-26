@@ -8,7 +8,7 @@ use std::mem::offset_of;
 
 pub const TLB_ENTRIES: usize = 1024;
 pub const TLB_MASK: u32 = (TLB_ENTRIES as u32) - 1;
-pub const INDIRECT_ENTRIES: usize = 1024;
+pub const INDIRECT_ENTRIES: usize = 8192;
 pub const INDIRECT_MASK: u32 = (INDIRECT_ENTRIES as u32) - 1;
 
 /// Invalid guest-page tag (unaligned, so no real 4 KiB page can match).
@@ -137,6 +137,7 @@ pub struct StringRegs {
 }
 
 pub type StringHelperFn = extern "C" fn(*mut Amd64Runtime, u64, *mut StringRegs) -> u64;
+pub type MaskMovHelperFn = extern "C" fn(*mut Amd64Runtime, u64, *const u8, *const u8) -> u64;
 
 #[repr(C, align(64))]
 pub struct Amd64Runtime {
@@ -172,6 +173,7 @@ pub struct Amd64Runtime {
     pub cpuid_helper: CpuidHelperFn,
     pub div_helper: DivHelperFn,
     pub string_helper: StringHelperFn,
+    pub maskmov_helper: MaskMovHelperFn,
 
     /// Last memory/code generations observed by the TLBs.
     pub observed_space_id: u64,
@@ -206,6 +208,7 @@ pub const RT_OFF_RDTSC_HELPER: u32 = offset_of!(Amd64Runtime, rdtsc_helper) as u
 pub const RT_OFF_CPUID_HELPER: u32 = offset_of!(Amd64Runtime, cpuid_helper) as u32;
 pub const RT_OFF_DIV_HELPER: u32 = offset_of!(Amd64Runtime, div_helper) as u32;
 pub const RT_OFF_STRING_HELPER: u32 = offset_of!(Amd64Runtime, string_helper) as u32;
+pub const RT_OFF_MASKMOV_HELPER: u32 = offset_of!(Amd64Runtime, maskmov_helper) as u32;
 pub const RT_OFF_READ_TLB: u32 = offset_of!(Amd64Runtime, read_tlb) as u32;
 pub const RT_OFF_WRITE_TLB: u32 = offset_of!(Amd64Runtime, write_tlb) as u32;
 pub const RT_OFF_INDIRECT_TABLE: u32 = offset_of!(Amd64Runtime, indirect_table) as u32;
@@ -247,6 +250,7 @@ impl Amd64Runtime {
             cpuid_helper: default_cpuid_helper,
             div_helper: default_div_helper,
             string_helper: default_string_helper,
+            maskmov_helper: default_maskmov_helper,
             observed_space_id: 0,
             observed_mapping_gen: 0,
             observed_code_gen: 0,
@@ -276,7 +280,7 @@ impl Amd64Runtime {
     }
 
     pub fn record_indirect(&mut self, guest_rip: u64, host_target: usize) {
-        let idx = ((guest_rip >> 2) as usize) & INDIRECT_MASK as usize;
+        let idx = ((guest_rip ^ (guest_rip >> 13)) as usize) & INDIRECT_MASK as usize;
         self.indirect_table[idx] = IndirectEntry {
             guest_rip,
             host_target,
@@ -403,6 +407,57 @@ pub extern "C" fn default_mem_write_slow(
     }
     let page = addr & !(PAGE_SIZE as u64 - 1);
     if ((addr & (PAGE_SIZE as u64 - 1)) as usize) + len <= PAGE_SIZE
+        && let Some(host_page) = memory.translate_fast(page, true)
+    {
+        let idx = ((page >> 12) as usize) & TLB_MASK as usize;
+        rt.write_tlb[idx] = TlbEntry {
+            guest_page: page,
+            host_page: host_page as usize,
+        };
+    }
+    if memory.code_generation() != cg_before {
+        2
+    } else {
+        0
+    }
+}
+
+pub extern "C" fn default_maskmov_helper(
+    rt: *mut Amd64Runtime,
+    addr: u64,
+    data_ptr: *const u8,
+    mask_ptr: *const u8,
+) -> u64 {
+    // SAFETY: runtime owns live state/memory pointers and caller passes 16-byte stack buffers.
+    let rt = unsafe { &mut *rt };
+    rt.memory_slow_paths += 1;
+    let memory = unsafe { &mut *rt.memory };
+    let (data, mask) = unsafe {
+        (
+            std::slice::from_raw_parts(data_ptr, 16),
+            std::slice::from_raw_parts(mask_ptr, 16),
+        )
+    };
+    let cg_before = memory.code_generation();
+    // Check only selected bytes before committing any write (matching x86 MASKMOVDQU).
+    for i in 0..16 {
+        if mask[i] & 0x80 != 0
+            && let Err(err) = memory.check(addr.wrapping_add(i as u64), 1, Access::Write)
+        {
+            record_memory_error(rt, err, Access::Write);
+            return 1;
+        }
+    }
+    for i in 0..16 {
+        if mask[i] & 0x80 != 0
+            && let Err(err) = memory.write(addr.wrapping_add(i as u64), &data[i..=i])
+        {
+            record_memory_error(rt, err, Access::Write);
+            return 1;
+        }
+    }
+    let page = addr & !(PAGE_SIZE as u64 - 1);
+    if ((addr & (PAGE_SIZE as u64 - 1)) as usize) + 16 <= PAGE_SIZE
         && let Some(host_page) = memory.translate_fast(page, true)
     {
         let idx = ((page >> 12) as usize) & TLB_MASK as usize;

@@ -171,12 +171,16 @@ pub fn emit_sse_arith(
         | Amd64SseArithKind::Divss
         | Amd64SseArithKind::Sqrtss
         | Amd64SseArithKind::Rcpss
-        | Amd64SseArithKind::Rsqrtss => 4,
+        | Amd64SseArithKind::Rsqrtss
+        | Amd64SseArithKind::Minss
+        | Amd64SseArithKind::Maxss => 4,
         Amd64SseArithKind::Addsd
         | Amd64SseArithKind::Subsd
         | Amd64SseArithKind::Mulsd
         | Amd64SseArithKind::Divsd
-        | Amd64SseArithKind::Sqrtsd => 8,
+        | Amd64SseArithKind::Sqrtsd
+        | Amd64SseArithKind::Minsd
+        | Amd64SseArithKind::Maxsd => 8,
         _ => 16,
     };
     let vs = load_sse_src(a, src, width, aligned, gs_fault, misalign_fault, fault_exit);
@@ -215,6 +219,16 @@ pub fn emit_sse_arith(
             a.emit(encode::sfloat(Float::Fdiv, VTMP1, VTMP2, VTMP1));
             a.emit(encode::vins(2, vd, 0, VTMP1, 0));
         }
+        Amd64SseArithKind::Minss | Amd64SseArithKind::Maxss => {
+            let (rn, rm) = if kind == Amd64SseArithKind::Maxss {
+                (vd, vs)
+            } else {
+                (vs, vd)
+            };
+            a.emit(encode::vfloat(Float::Fcmgt, true, VTMP1, rn, rm));
+            a.emit(encode::vlogic(Logic::Bsl, true, VTMP1, vd, vs));
+            a.emit(encode::vins(2, vd, 0, VTMP1, 0));
+        }
         Amd64SseArithKind::Addsd => {
             a.emit(encode::dfloat(Float::Fadd, VTMP1, vd, vs));
             a.emit(encode::vins(3, vd, 0, VTMP1, 0));
@@ -233,6 +247,16 @@ pub fn emit_sse_arith(
         }
         Amd64SseArithKind::Sqrtsd => {
             a.emit(encode::fsqrt(true, true, VTMP1, vs));
+            a.emit(encode::vins(3, vd, 0, VTMP1, 0));
+        }
+        Amd64SseArithKind::Minsd | Amd64SseArithKind::Maxsd => {
+            let (rn, rm) = if kind == Amd64SseArithKind::Maxsd {
+                (vd, vs)
+            } else {
+                (vs, vd)
+            };
+            a.emit(encode::vfloat_2d(Float::Fcmgt, VTMP1, rn, rm));
+            a.emit(encode::vlogic(Logic::Bsl, true, VTMP1, vd, vs));
             a.emit(encode::vins(3, vd, 0, VTMP1, 0));
         }
         Amd64SseArithKind::Addps => a.emit(encode::vfloat(Float::Fadd, true, vd, vd, vs)),
@@ -256,6 +280,26 @@ pub fn emit_sse_arith(
         Amd64SseArithKind::Mulpd => a.emit(encode::vfloat_2d(Float::Fmul, vd, vd, vs)),
         Amd64SseArithKind::Divpd => a.emit(encode::vfloat_2d(Float::Fdiv, vd, vd, vs)),
         Amd64SseArithKind::Sqrtpd => a.emit(encode::fsqrt(false, true, vd, vs)),
+        Amd64SseArithKind::Minps | Amd64SseArithKind::Maxps => {
+            let (rn, rm) = if kind == Amd64SseArithKind::Maxps {
+                (vd, vs)
+            } else {
+                (vs, vd)
+            };
+            a.emit(encode::vfloat(Float::Fcmgt, true, VTMP1, rn, rm));
+            a.emit(encode::vlogic(Logic::Bsl, true, VTMP1, vd, vs));
+            a.emit(encode::vmov(true, vd, VTMP1));
+        }
+        Amd64SseArithKind::Minpd | Amd64SseArithKind::Maxpd => {
+            let (rn, rm) = if kind == Amd64SseArithKind::Maxpd {
+                (vd, vs)
+            } else {
+                (vs, vd)
+            };
+            a.emit(encode::vfloat_2d(Float::Fcmgt, VTMP1, rn, rm));
+            a.emit(encode::vlogic(Logic::Bsl, true, VTMP1, vd, vs));
+            a.emit(encode::vmov(true, vd, VTMP1));
+        }
     }
 }
 
@@ -337,6 +381,22 @@ pub fn emit_sse_int_arith(
             for lane in 0..4 {
                 let from = u32::from(imm >> (2 * lane)) & 3;
                 a.emit(encode::vins(2, VTMP1, lane, vs, from));
+            }
+            a.emit(encode::vmov(true, vd, VTMP1));
+        }
+        Amd64SseIntKind::Pshuflw(imm) => {
+            a.emit(encode::vmov(true, VTMP1, vs));
+            for lane in 0..4 {
+                let from = u32::from(imm >> (2 * lane)) & 3;
+                a.emit(encode::vins(1, VTMP1, lane, vs, from));
+            }
+            a.emit(encode::vmov(true, vd, VTMP1));
+        }
+        Amd64SseIntKind::Pshufhw(imm) => {
+            a.emit(encode::vmov(true, VTMP1, vs));
+            for lane in 0..4 {
+                let from = 4 + (u32::from(imm >> (2 * lane)) & 3);
+                a.emit(encode::vins(1, VTMP1, 4 + lane, vs, from));
             }
             a.emit(encode::vmov(true, vd, VTMP1));
         }
@@ -660,6 +720,37 @@ pub fn emit_sse_cvt(
             a.emit(encode::mrs_fpsr(Reg::new(0)));
             a.tbz(true, Reg::new(0), 0, mxcsr_fallback);
             a.emit(encode::vmov(true, xmm_reg(d), VTMP1));
+        }
+        Amd64SseCvtKind::Cvttpd2dq | Amd64SseCvtKind::Cvtpd2dq => {
+            let Amd64SseOperand::Xmm(d) = dst else {
+                unreachable!()
+            };
+            let vs = load_sse_src(a, src, 16, true, gs_fault, misalign_fault, fault_exit);
+            // Convert 2x f64 -> 2x i64, then verify both lanes fit in i32 and
+            // FPSR.IOC == 0; otherwise bail to interpreter for x86 0x8000_0000.
+            a.emit(encode::msr_fpsr(Reg::ZR));
+            if kind == Amd64SseCvtKind::Cvttpd2dq {
+                a.emit(encode::vfcvtzs_2d(VTMP1, vs));
+            } else {
+                a.emit(encode::vfcvtns_2d(VTMP1, vs));
+            }
+            a.emit(encode::mrs_fpsr(Reg::new(0)));
+            a.tbz(true, Reg::new(0), 0, mxcsr_fallback);
+            a.emit(encode::vxtn_2s(VTMP2, VTMP1));
+            a.emit(encode::vsxtl_2d(VTMP0, VTMP2));
+            a.emit(encode::vlogic(Logic::Eor, true, VTMP0, VTMP0, VTMP1));
+            a.emit(encode::vumov(3, Reg::new(0), VTMP0, 0));
+            a.emit(encode::vumov(3, Reg::new(1), VTMP0, 1));
+            a.emit(encode::orr(
+                Size::X,
+                Reg::new(0),
+                Reg::new(0),
+                Reg::new(1),
+                encode::Shift::Lsl,
+                0,
+            ));
+            a.cbz(Size::X, true, Reg::new(0), mxcsr_fallback);
+            a.emit(encode::vmov(true, xmm_reg(d), VTMP2));
         }
         Amd64SseCvtKind::Cvtps2pd => {
             let Amd64SseOperand::Xmm(d) = dst else {

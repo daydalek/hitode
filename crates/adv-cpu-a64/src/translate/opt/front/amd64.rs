@@ -147,6 +147,7 @@ fn can_lower(block: &Amd64Block) -> bool {
             | Amd64Op::Mul1 { .. }
             | Amd64Op::Imul1 { .. }
             | Amd64Op::BitTestR { .. }
+            | Amd64Op::BitTestMImm { .. }
             | Amd64Op::BitScan { .. }
             | Amd64Op::StringOp { .. }
             | Amd64Op::XchgMR { .. }
@@ -159,13 +160,22 @@ fn can_lower(block: &Amd64Block) -> bool {
                 ..
             }
             | Amd64Op::SseMovGpr { .. }
+            | Amd64Op::SseMaskMove { .. }
             | Amd64Op::SsePackedCmp { .. }
             | Amd64Op::SseArith {
                 kind:
                     Amd64SseArithKind::Rcpps
                     | Amd64SseArithKind::Rcpss
                     | Amd64SseArithKind::Rsqrtps
-                    | Amd64SseArithKind::Rsqrtss,
+                    | Amd64SseArithKind::Rsqrtss
+                    | Amd64SseArithKind::Minss
+                    | Amd64SseArithKind::Maxss
+                    | Amd64SseArithKind::Minsd
+                    | Amd64SseArithKind::Maxsd
+                    | Amd64SseArithKind::Minps
+                    | Amd64SseArithKind::Maxps
+                    | Amd64SseArithKind::Minpd
+                    | Amd64SseArithKind::Maxpd,
                 ..
             }
             | Amd64Op::SseLogic {
@@ -175,7 +185,11 @@ fn can_lower(block: &Amd64Block) -> bool {
             }
             | Amd64Op::SseIntArith {
                 kind:
-                    Amd64SseIntKind::Shift(..) | Amd64SseIntKind::Shufps(_) | Amd64SseIntKind::Pshufd(_),
+                    Amd64SseIntKind::Shift(..)
+                    | Amd64SseIntKind::Shufps(_)
+                    | Amd64SseIntKind::Pshufd(_)
+                    | Amd64SseIntKind::Pshuflw(_)
+                    | Amd64SseIntKind::Pshufhw(_),
                 ..
             }
             | Amd64Op::SseExtractWord { .. }
@@ -1444,7 +1458,8 @@ impl<'a> Lowerer<'a> {
                     Mulpd => (16, true, false, FpOp::Mul, false),
                     Divpd => (16, true, false, FpOp::Div, false),
                     Sqrtpd => (16, true, false, FpOp::Add, true),
-                    Rcpss | Rsqrtss | Rcpps | Rsqrtps => {
+                    Rcpss | Rsqrtss | Rcpps | Rsqrtps | Minss | Maxss | Minsd | Maxsd | Minps
+                    | Maxps | Minpd | Maxpd => {
                         unreachable!("reciprocal op stays on Tier-1")
                     }
                 };
@@ -1515,7 +1530,9 @@ impl<'a> Lowerer<'a> {
                     Amd64SseIntKind::Pack(op, size) => VecOp::Pack(op, size, true),
                     Amd64SseIntKind::Shift(..)
                     | Amd64SseIntKind::Shufps(_)
-                    | Amd64SseIntKind::Pshufd(_) => {
+                    | Amd64SseIntKind::Pshufd(_)
+                    | Amd64SseIntKind::Pshuflw(_)
+                    | Amd64SseIntKind::Pshufhw(_) => {
                         unreachable!("immediate operation stays on Tier-1")
                     }
                 };

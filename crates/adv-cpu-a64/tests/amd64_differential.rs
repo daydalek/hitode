@@ -1405,3 +1405,146 @@ fn constant_folded_branches_and_self_loops_preserve_exit_targets() {
         40,
     ));
 }
+
+#[test]
+fn maskmovdqu_cvttpd2dq_minmax_pshuflw_and_bt_mem_match_across_tiers() {
+    // 1. MASKMOVDQU: repeated in-page writes (TLB hit path), zero-mask on unmapped RDI,
+    //    and cross-page masked write.
+    let maskmov = assemble(CODE_BASE, |a| {
+        a.mov(rdi, DATA_BASE).unwrap();
+        a.maskmovdqu(xmm0, xmm1).unwrap();
+        // Second write hits warm write_tlb fast path!
+        a.add(rdi, 16).unwrap();
+        a.maskmovdqu(xmm0, xmm1).unwrap();
+        // Cross-page boundary between DATA_BASE and DATA_BASE_2
+        a.mov(rdi, DATA_BASE + PAGE_SIZE as u64 - 8).unwrap();
+        a.maskmovdqu(xmm0, xmm1).unwrap();
+        // Zero mask on unmapped address must NOT fault.
+        a.mov(rdi, 0x0000_5555_0000_0000u64).unwrap();
+        a.pxor(xmm2, xmm2).unwrap();
+        a.maskmovdqu(xmm0, xmm2).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("maskmovdqu_fast_cross_and_zero_mask", maskmov, 200).with_init(|s| {
+            s.xmm[0] = [
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+                0x1e, 0x1f,
+            ];
+            s.xmm[1] = [
+                0x80, 0x00, 0xff, 0x7f, 0x81, 0x01, 0x00, 0x80, 0x00, 0x80, 0x7f, 0xff, 0x00, 0x00,
+                0x80, 0x7f,
+            ];
+        }),
+    );
+
+    // MASKMOVDQU partial fault on RO boundary: selected byte in RO_BASE faults before committing any byte.
+    let maskmov_fault = assemble(CODE_BASE, |a| {
+        a.mov(rdi, DATA_BASE_2 + PAGE_SIZE as u64 - 8).unwrap();
+        a.maskmovdqu(xmm0, xmm1).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("maskmovdqu_partial_ro_fault", maskmov_fault, 100).with_init(|s| {
+            s.xmm[0] = [0xaa; 16];
+            s.xmm[1] = [0x80, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0];
+        }),
+    );
+
+    // 2. CVTTPD2DQ / CVTPD2DQ (normal + out-of-range/NaN) + PSHUFLW / PSHUFHW.
+    let cvt_and_shuf = assemble(CODE_BASE, |a| {
+        a.cvttpd2dq(xmm2, xmm0).unwrap();
+        a.cvtpd2dq(xmm3, xmm0).unwrap();
+        a.cvttpd2dq(xmm4, xmm1).unwrap(); // overflow + NaN -> 0x8000_0000
+        a.cvtpd2dq(xmm5, xmm1).unwrap();
+        a.pshuflw(xmm6, xmm7, 0b10_00_11_01).unwrap();
+        a.pshufhw(xmm8, xmm7, 0b01_11_00_10).unwrap();
+        a.pshuflw(xmm7, xmm7, 0b00_01_10_11).unwrap();
+        a.pshufhw(xmm7, xmm7, 0b11_10_01_00).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("cvttpd2dq_and_pshuflw_pshufhw", cvt_and_shuf, 200).with_init(|s| {
+            let ok: [f64; 2] = [-12.75, 42.6];
+            s.xmm[0][..8].copy_from_slice(&ok[0].to_le_bytes());
+            s.xmm[0][8..].copy_from_slice(&ok[1].to_le_bytes());
+            let bad: [f64; 2] = [3.0e10, f64::NAN];
+            s.xmm[1][..8].copy_from_slice(&bad[0].to_le_bytes());
+            s.xmm[1][8..].copy_from_slice(&bad[1].to_le_bytes());
+            s.xmm[2] = [0xff; 16]; // verify upper 64 bits are zeroed
+            s.xmm[3] = [0xff; 16];
+            for i in 0..8 {
+                let w = 0x1000u16 + i as u16 * 0x0111;
+                s.xmm[7][i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+            }
+        }),
+    );
+
+    // 3. MINSS/MINSD/MINPS/MINPD and MAXSS/MAXSD/MAXPS/MAXPD including NaN & signed zeros.
+    let minmax = assemble(CODE_BASE, |a| {
+        a.movaps(xmm2, xmm0).unwrap();
+        a.minps(xmm2, xmm1).unwrap();
+        a.movaps(xmm3, xmm0).unwrap();
+        a.maxps(xmm3, xmm1).unwrap();
+        a.movaps(xmm4, xmm0).unwrap();
+        a.minss(xmm4, xmm1).unwrap();
+        a.movaps(xmm5, xmm0).unwrap();
+        a.maxss(xmm5, xmm1).unwrap();
+        a.movaps(xmm8, xmm6).unwrap();
+        a.minpd(xmm8, xmm7).unwrap();
+        a.movaps(xmm9, xmm6).unwrap();
+        a.maxpd(xmm9, xmm7).unwrap();
+        a.movaps(xmm10, xmm6).unwrap();
+        a.minsd(xmm10, xmm7).unwrap();
+        a.movaps(xmm11, xmm6).unwrap();
+        a.maxsd(xmm11, xmm7).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("sse_min_max_nan_and_signed_zero", minmax, 200).with_init(|s| {
+            let a_f32: [f32; 4] = [-0.0, f32::NAN, 3.0, -5.0];
+            let b_f32: [f32; 4] = [0.0, 2.0, f32::NAN, -2.0];
+            for i in 0..4 {
+                s.xmm[0][i * 4..i * 4 + 4].copy_from_slice(&a_f32[i].to_le_bytes());
+                s.xmm[1][i * 4..i * 4 + 4].copy_from_slice(&b_f32[i].to_le_bytes());
+            }
+            let a_f64: [f64; 2] = [0.0, f64::NAN];
+            let b_f64: [f64; 2] = [-0.0, 7.5];
+            for i in 0..2 {
+                s.xmm[6][i * 8..i * 8 + 8].copy_from_slice(&a_f64[i].to_le_bytes());
+                s.xmm[7][i * 8..i * 8 + 8].copy_from_slice(&b_f64[i].to_le_bytes());
+            }
+        }),
+    );
+
+    // 4. BT / BTS / BTR / BTC memory + imm8, plus RO fault preserving RFLAGS.CF.
+    let bt_mem = assemble(CODE_BASE, |a| {
+        a.mov(dword_ptr(rdi), 0x0000_0024u32).unwrap();
+        a.bt(dword_ptr(rdi), 2).unwrap();
+        a.setc(al).unwrap();
+        a.bt(dword_ptr(rdi), 3).unwrap();
+        a.setc(ah).unwrap();
+        a.bts(dword_ptr(rdi), 3).unwrap();
+        a.setc(bl).unwrap();
+        a.btr(dword_ptr(rdi), 5).unwrap();
+        a.setc(bh).unwrap();
+        a.btc(dword_ptr(rdi), 0).unwrap();
+        a.setc(cl).unwrap();
+        a.mov(edx, dword_ptr(rdi)).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("bt_bts_btr_btc_mem_imm8", bt_mem, 200)
+            .with_init(|s| s.regs[7] = DATA_BASE),
+    );
+
+    let bts_ro_fault = assemble(CODE_BASE, |a| {
+        a.stc().unwrap();
+        a.bts(dword_ptr(rdi), 0).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("bts_mem_ro_fault_preserves_cf", bts_ro_fault, 100)
+            .with_init(|s| s.regs[7] = RO_BASE),
+    );
+}

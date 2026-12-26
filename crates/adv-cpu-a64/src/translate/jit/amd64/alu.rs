@@ -15,7 +15,7 @@ use super::abi::{
     emit_jump_exit_dyn_rip, emit_ldr_x, emit_mov_imm64, emit_save_and_call_helper, emit_str_x,
     gpr_reg,
 };
-use super::mem::{emit_addr, emit_tlb_read, emit_tlb_write_smc};
+use super::mem::{emit_addr, emit_tlb_maskmovdqu, emit_tlb_read, emit_tlb_write_smc};
 use super::simd;
 use super::{Amd64LinkKind, Amd64LinkSite, CompiledAmd64Block};
 use crate::asm::{Asm, Label};
@@ -291,11 +291,22 @@ impl BlockCompiler<'_> {
     }
 
     fn emit_indirect_branch(&mut self, rip_reg: Reg) {
-        // Probe indirect_table[(rip >> 2) & INDIRECT_MASK].
+        // Probe indirect_table[(rip ^ (rip >> 13)) & INDIRECT_MASK].
         let miss = self.a.label();
-        let _ = INDIRECT_MASK;
-        self.a
-            .emit(encode::ubfx(Size::X, Reg::new(0), rip_reg, 2, 10));
+        self.a.emit(encode::eor(
+            Size::X,
+            Reg::new(0),
+            rip_reg,
+            rip_reg,
+            Shift::Lsr,
+            13,
+        ));
+        self.a.emit(encode::and_imm(
+            Size::X,
+            Reg::new(0),
+            Reg::new(0),
+            u64::from(INDIRECT_MASK),
+        ));
         emit_add_u32(&mut self.a, Reg::new(1), RT_REG, RT_OFF_INDIRECT_TABLE);
         self.a.emit(encode::add(
             Size::X,
@@ -2313,6 +2324,100 @@ impl BlockCompiler<'_> {
                     self.write_reg(dst, Reg::new(0));
                 }
             }
+            Amd64Op::BitTestMImm {
+                op,
+                addr,
+                width,
+                bit_imm,
+            } => {
+                self.flush_pending_flags();
+                let gs = self.new_cold(ColdKind::ZeroGs {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let fault = self.new_cold(ColdKind::Fault {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                emit_addr(&mut self.a, addr, false, Some(gs));
+                emit_tlb_read(
+                    &mut self.a,
+                    width.bytes() as usize,
+                    Some(Reg::new(0)),
+                    None,
+                    true,
+                    fault,
+                );
+                let bit = u32::from(bit_imm) & (u32::from(width.bytes()) * 8 - 1);
+                if matches!(op, Amd64BitTest::Bt) {
+                    self.a
+                        .emit(encode::ubfx(Size::X, SCRATCH, Reg::new(0), bit, 1));
+                    self.a.emit(encode::bfi(Size::X, RFLAGS_REG, SCRATCH, 0, 1));
+                } else {
+                    let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                        inst_idx: idx + 1,
+                        rip: next_rip,
+                        refund: self.inst_count - (idx + 1),
+                    });
+                    self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                    self.a.emit(encode::str(Size::X, RFLAGS_REG, SP, 0));
+                    self.a
+                        .emit(encode::ubfx(Size::X, SCRATCH, Reg::new(0), bit, 1));
+                    self.a.emit(encode::bfi(Size::X, RFLAGS_REG, SCRATCH, 0, 1));
+                    emit_mov_imm64(&mut self.a, Reg::new(1), 1u64 << bit);
+                    match op {
+                        Amd64BitTest::Bts => self.a.emit(encode::orr(
+                            Size::X,
+                            Reg::new(5),
+                            Reg::new(0),
+                            Reg::new(1),
+                            Shift::Lsl,
+                            0,
+                        )),
+                        Amd64BitTest::Btr => self.a.emit(encode::bic(
+                            Size::X,
+                            Reg::new(5),
+                            Reg::new(0),
+                            Reg::new(1),
+                            Shift::Lsl,
+                            0,
+                        )),
+                        Amd64BitTest::Btc => self.a.emit(encode::eor(
+                            Size::X,
+                            Reg::new(5),
+                            Reg::new(0),
+                            Reg::new(1),
+                            Shift::Lsl,
+                            0,
+                        )),
+                        Amd64BitTest::Bt => unreachable!(),
+                    }
+                    let wfault = self.a.label();
+                    let wsmc = self.a.label();
+                    let wdone = self.a.label();
+                    emit_tlb_write_smc(
+                        &mut self.a,
+                        width.bytes() as usize,
+                        Some(Reg::new(5)),
+                        None,
+                        true,
+                        wfault,
+                        Some(wsmc),
+                    );
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(wdone);
+                    self.a.bind(wfault);
+                    self.a.emit(encode::ldr(Size::X, RFLAGS_REG, SP, 0));
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(fault);
+                    self.a.bind(wsmc);
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(smc);
+                    self.a.bind(wdone);
+                }
+            }
             Amd64Op::BitScan {
                 dst,
                 src,
@@ -2932,6 +3037,27 @@ impl BlockCompiler<'_> {
                 } else {
                     self.a.emit(encode::fmov_from_v(size, gr, vx));
                 }
+            }
+            Amd64Op::SseMaskMove { data, mask } => {
+                self.flush_pending_flags();
+                let fault = self.new_cold(ColdKind::Fault {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
+                self.a.emit(encode::mov(Size::X, ADDR_REG, gpr_reg(7)));
+                emit_tlb_maskmovdqu(
+                    &mut self.a,
+                    encode::VReg::new(data),
+                    encode::VReg::new(mask),
+                    fault,
+                    Some(smc),
+                );
             }
             Amd64Op::SsePackedCmp {
                 pred,
