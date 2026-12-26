@@ -2496,6 +2496,37 @@ impl BlockCompiler<'_> {
                 });
                 simd::emit_sse_cmp(&mut self.a, kind, dst, src, gs, fault);
             }
+            Amd64Op::SseExtractWord { dst, src, lane } => {
+                self.flush_pending_flags();
+                self.a.emit(encode::vumov(
+                    1,
+                    super::abi::gpr_reg(dst.index),
+                    super::abi::xmm_reg(src),
+                    lane.into(),
+                ));
+            }
+            Amd64Op::SseByteMask { dst, src } => {
+                self.flush_pending_flags();
+                simd::emit_byte_mask(
+                    &mut self.a,
+                    super::abi::gpr_reg(dst.index),
+                    super::abi::xmm_reg(src),
+                );
+            }
+            Amd64Op::SseInsertWord { dst, src, lane } => {
+                self.flush_pending_flags();
+                let gs = self.new_cold(ColdKind::ZeroGs {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let fault = self.new_cold(ColdKind::Fault {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                simd::emit_insert_word(&mut self.a, dst, src, lane, gs, fault);
+            }
             Amd64Op::SseCvt { kind, dst, src } => {
                 self.flush_pending_flags();
                 let mx = self.new_cold(ColdKind::MxcsrFallback {

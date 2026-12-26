@@ -5,6 +5,7 @@
 //! Performs backward flag liveness analysis (including a fixpoint pass on
 //! internal self-loops) and records exact `EXEC-AMD64-26` accounting prefixes.
 
+use crate::encode::{Narrowing, Permute, Same, ShiftImm};
 use adv_cpu_core::{
     OperandWidth,
     amd64::{GuestAddressSpace, MemoryError},
@@ -231,10 +232,11 @@ pub(crate) enum Amd64SseLogicKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Amd64SseIntKind {
-    Paddd,
-    Psubd,
-    Paddq,
-    Psubq,
+    Same(Same, u8),
+    Unpack(Permute, u8),
+    Pack(Narrowing, u8),
+    Shift(ShiftImm, u8, u8),
+    Shufps(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,6 +517,20 @@ pub(crate) enum Amd64Op {
         dst: u8,
         src: Amd64SseOperand,
     },
+    SseExtractWord {
+        dst: Amd64Reg,
+        src: u8,
+        lane: u8,
+    },
+    SseByteMask {
+        dst: Amd64Reg,
+        src: u8,
+    },
+    SseInsertWord {
+        dst: u8,
+        src: Amd64SseOperand,
+        lane: u8,
+    },
     SseCvt {
         kind: Amd64SseCvtKind,
         dst: Amd64SseOperand,
@@ -658,9 +674,10 @@ impl Amd64BlockBuilder {
                     };
                 }
                 let raw = &bytes[..insn.len()];
-                Ok((insn, raw.to_vec()))
+                let op = decode_op(&insn, raw).ok_or(FallbackReason::UnsupportedInstruction)?;
+                Ok((insn, op))
             });
-            let (insn, raw) = match fetched {
+            let (insn, op) = match fetched {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(reason)) => {
                     terminator = Amd64Terminator::Fallback { rip, reason };
@@ -675,14 +692,6 @@ impl Amd64BlockBuilder {
                 }
             };
 
-            let Some(op) = decode_op(&insn, &raw) else {
-                terminator = Amd64Terminator::Fallback {
-                    rip,
-                    reason: FallbackReason::UnsupportedInstruction,
-                };
-                break;
-            };
-
             let len = insn.len();
             let next_rip = insn.next_ip();
             push_span(&mut spans, rip, len);
@@ -695,6 +704,9 @@ impl Amd64BlockBuilder {
                     | Amd64Op::SseLogic { .. }
                     | Amd64Op::SseIntArith { .. }
                     | Amd64Op::SseCmp { .. }
+                    | Amd64Op::SseExtractWord { .. }
+                    | Amd64Op::SseByteMask { .. }
+                    | Amd64Op::SseInsertWord { .. }
                     | Amd64Op::SseCvt { .. }
             ) {
                 uses_xmm = true;
@@ -854,6 +866,7 @@ fn op_uses_gs(op: &Amd64Op) -> bool {
         Amd64Op::SseArith { src, .. }
         | Amd64Op::SseLogic { src, .. }
         | Amd64Op::SseIntArith { src, .. }
+        | Amd64Op::SseInsertWord { src, .. }
         | Amd64Op::SseCmp { src, .. } => matches!(src, Amd64SseOperand::Mem(a) if a.gs_relative),
         Amd64Op::SseCvt { dst, src, .. } => {
             matches!(dst, Amd64SseOperand::Mem(a) if a.gs_relative)
@@ -1047,6 +1060,13 @@ fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
                 false,
                 true,
             )
+        }
+        Amd64Op::SseExtractWord { dst, .. } | Amd64Op::SseByteMask { dst, .. } => {
+            (PureNative, 0, 0, rsp_eq(dst), false)
+        }
+        Amd64Op::SseInsertWord { src, .. } => {
+            let mem = matches!(src, Amd64SseOperand::Mem(_));
+            (if mem { CheckedRead } else { PureNative }, 0, 0, false, mem)
         }
         Amd64Op::SseCmp { src, .. } => {
             let mem = matches!(src, Amd64SseOperand::Mem(_));
@@ -1246,6 +1266,47 @@ fn imm_value(insn: &Instruction, op_idx: u32) -> Option<u64> {
     }
 }
 
+fn packed_int_kind(insn: &Instruction) -> Option<Amd64SseIntKind> {
+    use Amd64SseIntKind as K;
+    use Mnemonic as M;
+    Some(match insn.mnemonic() {
+        M::Paddb => K::Same(Same::Add, 0),
+        M::Paddw => K::Same(Same::Add, 1),
+        M::Paddd => K::Same(Same::Add, 2),
+        M::Paddq => K::Same(Same::Add, 3),
+        M::Psubb => K::Same(Same::Sub, 0),
+        M::Psubw => K::Same(Same::Sub, 1),
+        M::Psubd => K::Same(Same::Sub, 2),
+        M::Psubq => K::Same(Same::Sub, 3),
+        M::Paddusw => K::Same(Same::Uqadd, 1),
+        M::Pavgb => K::Same(Same::Urhadd, 0),
+        M::Pavgw => K::Same(Same::Urhadd, 1),
+        M::Pcmpeqb => K::Same(Same::Cmeq, 0),
+        M::Pmullw => K::Same(Same::Mul, 1),
+        M::Punpcklbw => K::Unpack(Permute::Zip1, 0),
+        M::Punpcklwd => K::Unpack(Permute::Zip1, 1),
+        M::Punpckldq | M::Unpcklps => K::Unpack(Permute::Zip1, 2),
+        M::Punpcklqdq | M::Unpcklpd => K::Unpack(Permute::Zip1, 3),
+        M::Punpckhbw => K::Unpack(Permute::Zip2, 0),
+        M::Punpckhwd => K::Unpack(Permute::Zip2, 1),
+        M::Punpckhdq | M::Unpckhps => K::Unpack(Permute::Zip2, 2),
+        M::Punpckhqdq | M::Unpckhpd => K::Unpack(Permute::Zip2, 3),
+        M::Shufps => K::Shufps(insn.immediate8()),
+        M::Packssdw => K::Pack(Narrowing::Sqxtn, 1),
+        M::Packuswb => K::Pack(Narrowing::Sqxtun, 0),
+        M::Psraw if insn.op1_kind() == OpKind::Immediate8 => {
+            K::Shift(ShiftImm::Sshr, 1, insn.immediate8())
+        }
+        M::Psrlw if insn.op1_kind() == OpKind::Immediate8 => {
+            K::Shift(ShiftImm::Ushr, 1, insn.immediate8())
+        }
+        M::Psrlq if insn.op1_kind() == OpKind::Immediate8 => {
+            K::Shift(ShiftImm::Ushr, 3, insn.immediate8())
+        }
+        _ => return None,
+    })
+}
+
 fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
     if insn.has_lock_prefix()
         || insn.has_rep_prefix()
@@ -1255,17 +1316,19 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
     {
         return None;
     }
-    // Keep MOVD declined so existing mixed-execution regression test stays intact.
-    if matches!(insn.mnemonic(), Mnemonic::Movd) {
-        return None;
-    }
     // Keep standalone REX-prefixed direct call fallback behavior deterministic.
     if matches!(insn.mnemonic(), Mnemonic::Call) && raw.first() == Some(&0x40) {
         return None;
     }
 
     match insn.mnemonic() {
-        Mnemonic::Nop => Some(Amd64Op::Nop),
+        // Cache hints do not access guest memory. Non-temporal writes below
+        // retain the same permission and alignment checks as ordinary stores.
+        Mnemonic::Nop
+        | Mnemonic::Prefetchnta
+        | Mnemonic::Prefetcht0
+        | Mnemonic::Prefetcht1
+        | Mnemonic::Prefetcht2 => Some(Amd64Op::Nop),
         Mnemonic::Pause | Mnemonic::Lfence | Mnemonic::Sfence | Mnemonic::Mfence => {
             Some(Amd64Op::Fence)
         }
@@ -1286,7 +1349,7 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
 
         Mnemonic::Bswap => Some(Amd64Op::Bswap(gpr_info(insn.op0_register())?)),
 
-        Mnemonic::Mov => match (insn.op0_kind(), insn.op1_kind()) {
+        Mnemonic::Mov | Mnemonic::Movnti => match (insn.op0_kind(), insn.op1_kind()) {
             (OpKind::Register, OpKind::Register) => Some(Amd64Op::MovRR {
                 dst: gpr_info(insn.op0_register())?,
                 src: gpr_info(insn.op1_register())?,
@@ -1804,6 +1867,25 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
         }
 
         // Legacy SSE / SSE2 scalar & packed operations.
+        // MOVD/Q transfer the low lane. Only memory forms share the
+        // zero-extending load and narrow store semantics of MOVSS/SD.
+        Mnemonic::Movd | Mnemonic::Movq
+            if insn.op0_kind() == OpKind::Memory || insn.op1_kind() == OpKind::Memory =>
+        {
+            let load = insn.op1_kind() == OpKind::Memory;
+            let xmm = xmm_index(insn.op_register(if load { 0 } else { 1 }))?;
+            Some(Amd64Op::SseMove {
+                kind: if insn.mnemonic() == Mnemonic::Movd {
+                    Amd64SseMoveKind::Movss
+                } else {
+                    Amd64SseMoveKind::Movsd
+                },
+                dst_xmm: load.then_some(xmm),
+                src_xmm: (!load).then_some(xmm),
+                addr: Some(mem_addr(insn, false)?),
+                aligned: false,
+            })
+        }
         Mnemonic::Movss
         | Mnemonic::Movsd
         | Mnemonic::Movaps
@@ -1811,15 +1893,18 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
         | Mnemonic::Movapd
         | Mnemonic::Movupd
         | Mnemonic::Movdqa
+        | Mnemonic::Movntps
+        | Mnemonic::Movntpd
+        | Mnemonic::Movntdq
         | Mnemonic::Movdqu => {
             let (kind, aligned) = match insn.mnemonic() {
                 Mnemonic::Movss => (Amd64SseMoveKind::Movss, false),
                 Mnemonic::Movsd => (Amd64SseMoveKind::Movsd, false),
-                Mnemonic::Movaps => (Amd64SseMoveKind::Movaps, true),
+                Mnemonic::Movaps | Mnemonic::Movntps => (Amd64SseMoveKind::Movaps, true),
                 Mnemonic::Movups => (Amd64SseMoveKind::Movups, false),
-                Mnemonic::Movapd => (Amd64SseMoveKind::Movapd, true),
+                Mnemonic::Movapd | Mnemonic::Movntpd => (Amd64SseMoveKind::Movapd, true),
                 Mnemonic::Movupd => (Amd64SseMoveKind::Movupd, false),
-                Mnemonic::Movdqa => (Amd64SseMoveKind::Movdqa, true),
+                Mnemonic::Movdqa | Mnemonic::Movntdq => (Amd64SseMoveKind::Movdqa, true),
                 Mnemonic::Movdqu => (Amd64SseMoveKind::Movdqu, false),
                 _ => unreachable!(),
             };
@@ -1938,18 +2023,12 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
                 aligned: true,
             })
         }
-        Mnemonic::Paddd | Mnemonic::Psubd | Mnemonic::Paddq | Mnemonic::Psubq => {
-            let kind = match insn.mnemonic() {
-                Mnemonic::Paddd => Amd64SseIntKind::Paddd,
-                Mnemonic::Psubd => Amd64SseIntKind::Psubd,
-                Mnemonic::Paddq => Amd64SseIntKind::Paddq,
-                Mnemonic::Psubq => Amd64SseIntKind::Psubq,
-                _ => unreachable!(),
-            };
+        _ if let Some(kind) = packed_int_kind(insn) => {
             let dst = xmm_index(insn.op0_register())?;
             let src = match insn.op1_kind() {
                 OpKind::Register => Amd64SseOperand::Xmm(xmm_index(insn.op1_register())?),
                 OpKind::Memory => Amd64SseOperand::Mem(mem_addr(insn, false)?),
+                OpKind::Immediate8 => Amd64SseOperand::Xmm(dst),
                 _ => return None,
             };
             Some(Amd64Op::SseIntArith {
@@ -1975,6 +2054,31 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
             };
             Some(Amd64Op::SseCmp { kind, dst, src })
         }
+        Mnemonic::Pmovmskb => Some(Amd64Op::SseByteMask {
+            dst: gpr_info(insn.op0_register())?,
+            src: xmm_index(insn.op1_register())?,
+        }),
+        Mnemonic::Pextrw
+            if matches!(
+                insn.code(),
+                Code::Pextrw_r32_xmm_imm8 | Code::Pextrw_r64_xmm_imm8
+            ) =>
+        {
+            Some(Amd64Op::SseExtractWord {
+                dst: gpr_info(insn.op0_register())?,
+                src: xmm_index(insn.op1_register())?,
+                lane: insn.immediate8() & 7,
+            })
+        }
+        Mnemonic::Pinsrw => Some(Amd64Op::SseInsertWord {
+            dst: xmm_index(insn.op0_register())?,
+            src: match insn.op1_kind() {
+                OpKind::Register => Amd64SseOperand::Gpr(gpr_info(insn.op1_register())?),
+                OpKind::Memory => Amd64SseOperand::Mem(mem_addr(insn, false)?),
+                _ => return None,
+            },
+            lane: insn.immediate8() & 7,
+        }),
         Mnemonic::Cvtsi2ss
         | Mnemonic::Cvtsi2sd
         | Mnemonic::Cvttss2si

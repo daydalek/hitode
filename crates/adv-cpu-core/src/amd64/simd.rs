@@ -1,5 +1,5 @@
 //! Legacy SSE/SSE2 forms for the AMD64 scalar execution slice.
-use super::{Gpr, GuestAddressSpace, ScalarState, ScalarStepError};
+use super::{Gpr, GuestAddressSpace, ScalarState, ScalarStepError, sign_extend_bits};
 use crate::floating::{SseArithmetic, arithmetic_lane, softfloat as sf};
 use iced_x86::{Code, Instruction, OpKind, Register};
 
@@ -31,7 +31,9 @@ pub(super) enum PackedIntOp {
     SubSatUnsigned,
     CmpEq,
     CmpGt,
+    AverageUnsigned,
     MinSigned,
+    MulLow,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +64,7 @@ pub(super) enum HalfMoveOp {
 }
 
 pub(super) enum Op {
+    MaskMove,
     MoveDword,
     MoveQword,
     MoveScalar {
@@ -89,6 +92,10 @@ pub(super) enum Op {
         signaling: bool,
         width: usize,
     },
+    PackedCompare {
+        width: usize,
+        packed: bool,
+    },
     Convert(ConvertOp),
     PackedConvert {
         from: u8,
@@ -102,6 +109,10 @@ pub(super) enum Op {
     PackedInt {
         op: PackedIntOp,
         width: usize,
+    },
+    Pack {
+        src_width: usize,
+        signed_out: bool,
     },
     MoveMask {
         width: usize,
@@ -121,6 +132,7 @@ pub(super) enum Op {
 impl Op {
     pub(super) fn decode(code: Code) -> Option<Self> {
         Some(match code {
+            Code::Maskmovdqu_rDI_xmm_xmm => Self::MaskMove,
             Code::Movd_xmm_rm32 | Code::Movd_rm32_xmm => Self::MoveDword,
             Code::Movq_xmm_rm64
             | Code::Movq_rm64_xmm
@@ -333,6 +345,22 @@ impl Op {
                 signaling: true,
                 width: 8,
             },
+            Code::Cmpps_xmm_xmmm128_imm8 => Self::PackedCompare {
+                width: 4,
+                packed: true,
+            },
+            Code::Cmppd_xmm_xmmm128_imm8 => Self::PackedCompare {
+                width: 8,
+                packed: true,
+            },
+            Code::Cmpss_xmm_xmmm32_imm8 => Self::PackedCompare {
+                width: 4,
+                packed: false,
+            },
+            Code::Cmpsd_xmm_xmmm64_imm8 => Self::PackedCompare {
+                width: 8,
+                packed: false,
+            },
             Code::Cvtss2sd_xmm_xmmm32 => Self::Convert(ConvertOp::Ss2Sd),
             Code::Cvtsd2ss_xmm_xmmm64 => Self::Convert(ConvertOp::Sd2Ss),
             Code::Cvtsi2ss_xmm_rm32 | Code::Cvtsi2ss_xmm_rm64 => Self::Convert(ConvertOp::Si2Ss),
@@ -463,12 +491,44 @@ impl Op {
                 op: PackedIntOp::SubSatUnsigned,
                 width: 2,
             },
+            Code::Pavgb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::AverageUnsigned,
+                width: 1,
+            },
+            Code::Pavgw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::AverageUnsigned,
+                width: 2,
+            },
             Code::Pminsw_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::MinSigned,
                 width: 2,
             },
             Code::Pextrw_r32_xmm_imm8 | Code::Pextrw_r64_xmm_imm8 => Self::ExtractWord,
             Code::Pinsrw_xmm_r32m16_imm8 | Code::Pinsrw_xmm_r64m16_imm8 => Self::InsertWord,
+            Code::Pmullw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MulLow,
+                width: 2,
+            },
+            Code::Pmulld_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MulLow,
+                width: 4,
+            },
+            Code::Packsswb_xmm_xmmm128 => Self::Pack {
+                src_width: 2,
+                signed_out: true,
+            },
+            Code::Packuswb_xmm_xmmm128 => Self::Pack {
+                src_width: 2,
+                signed_out: false,
+            },
+            Code::Packssdw_xmm_xmmm128 => Self::Pack {
+                src_width: 4,
+                signed_out: true,
+            },
+            Code::Packusdw_xmm_xmmm128 => Self::Pack {
+                src_width: 4,
+                signed_out: false,
+            },
             Code::Pcmpeqb_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::CmpEq,
                 width: 1,
@@ -587,6 +647,25 @@ impl Op {
     ) -> Result<(), ScalarStepError> {
         let unsupported = ScalarStepError::Unsupported(insn.code());
         match self {
+            Self::MaskMove => {
+                let space = space.ok_or(unsupported)?;
+                let data = &state.xmm[xmm(insn.op1_register()).ok_or(unsupported)?];
+                let mask = &state.xmm[xmm(insn.op2_register()).ok_or(unsupported)?];
+                let base = state.address(insn, 0, true)?;
+                // Check only selected bytes, before committing any of them.
+                let selected = (0..16).filter(|&i| mask[i] & 0x80 != 0);
+                for i in selected.clone() {
+                    space
+                        .check(base.wrapping_add(i as u64), 1, super::Access::Write)
+                        .map_err(ScalarStepError::Write)?;
+                }
+                for i in selected {
+                    space
+                        .write(base.wrapping_add(i as u64), &data[i..=i])
+                        .map_err(ScalarStepError::Write)?;
+                }
+                Ok(())
+            }
             Self::MoveDword => {
                 let input = read(state, insn, 4, false, space.as_deref())?;
                 write(state, insn, 4, false, true, &input, space)
@@ -729,7 +808,83 @@ impl Op {
                     };
                 Ok(())
             }
+            Self::PackedCompare { width, packed } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let input = if packed {
+                    read(state, insn, 16, true, space.as_deref())?
+                } else {
+                    read(state, insn, width, false, space.as_deref())?
+                };
+                let predicate = insn.immediate8() & 7;
+                let lanes = if packed { 16 / width } else { 1 };
+                let mut out = state.xmm[index];
+                let mut pre = 0u16;
+                for lane_idx in 0..lanes {
+                    let off = lane_idx * width;
+                    let raw_a = lane_at(&state.xmm[index], off, width);
+                    let raw_b = lane_at(&input, off, width);
+                    let report_de = !(is_nan(raw_a, width) || is_nan(raw_b, width));
+                    let (a, a_de) = input_denormal(state.mxcsr, raw_a, width, report_de);
+                    let (b, b_de) = input_denormal(state.mxcsr, raw_b, width, report_de);
+                    pre |= a_de | b_de;
+                    let c = compare_floats(a, b, width);
+                    if is_snan(a, width)
+                        || is_snan(b, width)
+                        || (matches!(predicate, 1 | 2 | 5 | 6) && c == 3)
+                    {
+                        pre |= 1;
+                    }
+                    let yes = match predicate {
+                        0 => c == 0,
+                        1 => c == 1,
+                        2 => c <= 1,
+                        3 => c == 3,
+                        4 => c != 0,
+                        5 => c != 1,
+                        6 => c > 1,
+                        _ => c != 3,
+                    };
+                    let mask = if yes { u64::MAX } else { 0 };
+                    out[off..off + width].copy_from_slice(&mask.to_le_bytes()[..width]);
+                }
+                commit_mxcsr(state, pre, 0)?;
+                state.xmm[index] = out;
+                Ok(())
+            }
             Self::Convert(op) => execute_convert(state, insn, op, space.as_deref()),
+            Self::Pack {
+                src_width,
+                signed_out,
+            } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let rhs = read(state, insn, 16, true, space.as_deref())?;
+                let dst_width = src_width / 2;
+                let (lo, hi): (i64, i64) = if signed_out {
+                    match dst_width {
+                        1 => (-128, 127),
+                        _ => (-32768, 32767),
+                    }
+                } else {
+                    match dst_width {
+                        1 => (0, 255),
+                        _ => (0, 65535),
+                    }
+                };
+                let mut out = [0u8; 16];
+                for n in 0..16 / dst_width {
+                    let (source, off) = if n < 16 / src_width {
+                        (state.xmm[index], n * src_width)
+                    } else {
+                        (rhs, (n - 16 / src_width) * src_width)
+                    };
+                    let raw = lane_at(&source, off, src_width);
+                    let value = (sign_extend_bits(raw, src_width) as i64).clamp(lo, hi);
+                    out[n * dst_width..(n + 1) * dst_width]
+                        .copy_from_slice(&value.to_le_bytes()[..dst_width]);
+                }
+                state.xmm[index] = out;
+                Ok(())
+            }
             Self::PackedConvert {
                 from,
                 to,
@@ -918,7 +1073,10 @@ fn apply_packed_int(lhs: [u8; 16], rhs: [u8; 16], op: PackedIntOp, width: usize)
                     0
                 }
             }
+            (PackedIntOp::AverageUnsigned, 1 | 2) => (a + b).div_ceil(2),
             (PackedIntOp::MinSigned, 2) => u64::from((a as i16).min(b as i16) as u16),
+            (PackedIntOp::MulLow, 2) => u64::from((a as u16).wrapping_mul(b as u16)),
+            (PackedIntOp::MulLow, 4) => u64::from((a as u32).wrapping_mul(b as u32)),
             _ => unreachable!("classified packed integer op"),
         };
         out[off..off + width].copy_from_slice(&res.to_le_bytes()[..width]);
@@ -1434,6 +1592,51 @@ mod tests {
     use super::*;
     use crate::amd64::{PAGE_SIZE, Permissions, ScalarStep};
 
+    // spec: EXEC-AMD64-21
+    #[test]
+    fn maskmovdqu_checks_only_selected_bytes_before_writing() {
+        let page = PAGE_SIZE as u64;
+        let mut space = GuestAddressSpace::new(1);
+        space
+            .map_zeroed(
+                page,
+                page,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        let insn = iced_x86::Decoder::new(
+            64,
+            &[0x66, 0x0f, 0xf7, 0xc1],
+            iced_x86::DecoderOptions::NONE,
+        )
+        .decode();
+        let mut state = ScalarState::new(0);
+        let base = page * 2 - 3;
+        state.regs[7] = base;
+        state.xmm[0] = [0xab; 16];
+        state.xmm[1][..4].copy_from_slice(&[0x80, 0x7f, 0xff, 0x80]);
+        let op = Op::decode(insn.code()).unwrap();
+        assert!(matches!(
+            op.execute(&mut state, &insn, Some(&mut space)),
+            Err(ScalarStepError::Write(_))
+        ));
+        let mut bytes = [0; 3];
+        space.read(base, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 3]);
+        state.xmm[1][3] = 0;
+        Op::decode(insn.code())
+            .unwrap()
+            .execute(&mut state, &insn, Some(&mut space))
+            .unwrap();
+        space.read(base, &mut bytes).unwrap();
+        assert_eq!(bytes, [0xab, 0, 0xab]);
+        assert_eq!(state.regs[7], base);
+    }
+
     // spec: EXEC-AMD64-10
     #[test]
     fn legacy_vector_moves_use_high_xmm_registers_and_require_alignment() {
@@ -1603,6 +1806,245 @@ mod tests {
         s.regs[0] = (-1_000_000_000_000_i64) as u64;
         s.step(&mut space).unwrap(); // cvtsi2sd xmm3, rax
         assert_eq!(low_lane(&s.xmm[3], 8), (-1_000_000_000_000.0f64).to_bits());
+    }
+
+    // spec: EXEC-AMD64-77
+    #[test]
+    fn packed_and_scalar_cmpps_family_write_predicate_masks() {
+        let code = 0x1_8000_0000_u64;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut space = GuestAddressSpace::new(1);
+        space.map_zeroed(code, page, rw).unwrap();
+        space
+            .write(
+                code,
+                &[
+                    0x0f, 0xc2, 0xc1, 0x01, // cmpps xmm0, xmm1, 1 (LT)
+                    0x66, 0x0f, 0xc2, 0xc1, 0x02, // cmppd xmm0, xmm1, 2 (LE)
+                    0xf3, 0x0f, 0xc2, 0xc1, 0x00, // cmpss xmm0, xmm1, 0 (EQ)
+                    0xf2, 0x0f, 0xc2, 0xc1, 0x01, // cmpsd xmm0, xmm1, 1 (LT)
+                ],
+            )
+            .unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+
+        let mut s = ScalarState::new(code);
+        for (i, v) in [1.0f32, 2.0, 3.0, 4.0].into_iter().enumerate() {
+            s.xmm[0][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            s.xmm[1][i * 4..i * 4 + 4].copy_from_slice(&2.0f32.to_le_bytes());
+        }
+        s.step(&mut space).unwrap(); // cmpps LT: only lane 0 below 2.0
+        assert_eq!(s.xmm[0][0..4], [0xff; 4]);
+        assert_eq!(s.xmm[0][4..], [0; 12]);
+        assert_eq!(s.mxcsr & 0x3f, 0);
+
+        s.xmm[0][..8].copy_from_slice(&1.0f64.to_le_bytes());
+        s.xmm[0][8..].copy_from_slice(&3.0f64.to_le_bytes());
+        s.xmm[1][..8].copy_from_slice(&2.0f64.to_le_bytes());
+        s.xmm[1][8..].copy_from_slice(&2.0f64.to_le_bytes());
+        s.step(&mut space).unwrap(); // cmppd LE: lane 0 only
+        assert_eq!(s.xmm[0][..8], [0xff; 8]);
+        assert_eq!(s.xmm[0][8..], [0; 8]);
+
+        // Scalar EQ against a quiet NaN: false mask, upper lanes kept, no IE.
+        s.xmm[0] = [0xaa; 16];
+        s.xmm[0][..4].copy_from_slice(&1.0f32.to_le_bytes());
+        s.xmm[1][..4].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+        s.step(&mut space).unwrap();
+        assert_eq!(s.xmm[0][..4], [0; 4]);
+        assert_eq!(s.xmm[0][4..], [0xaa; 12]);
+        assert_eq!(s.mxcsr & 1, 0);
+
+        // Scalar LT against a quiet NaN is an ordered predicate: IE rises.
+        s.xmm[0] = [0xbb; 16];
+        s.xmm[0][..8].copy_from_slice(&1.0f64.to_le_bytes());
+        s.xmm[1][..8].copy_from_slice(&f64::NAN.to_bits().to_le_bytes());
+        s.step(&mut space).unwrap();
+        assert_eq!(s.xmm[0][..8], [0; 8]);
+        assert_eq!(s.xmm[0][8..], [0xbb; 8]);
+        assert_eq!(s.mxcsr & 1, 1);
+    }
+
+    // spec: EXEC-AMD64-77, EXEC-AMD64-24
+    #[test]
+    fn cmpps_unordered_masks_and_unmasked_invalid_preserve_fault_state() {
+        for predicate in 0..8 {
+            let insn = [0x0f, 0xc2, 0xc1, 0xf8 | predicate]; // cmpps xmm0, xmm1, imm8
+            let mut s = ScalarState::new(0x1000);
+            s.xmm[1][12..].copy_from_slice(&f32::NAN.to_le_bytes());
+            s.step_scalar(&insn).unwrap();
+            let unordered = matches!(predicate, 3..=6);
+            assert_eq!(s.xmm[0][12..], [if unordered { 0xff } else { 0 }; 4]);
+            assert_eq!(s.mxcsr & 1 != 0, matches!(predicate, 1 | 2 | 5 | 6));
+
+            let mut s = ScalarState::new(0x1000);
+            s.mxcsr &= !(1 << 7);
+            s.xmm[1][12..].copy_from_slice(&0x7f80_0001u32.to_le_bytes()); // signaling NaN
+            let before = s.xmm;
+            assert_eq!(s.step_scalar(&insn), Err(ScalarStepError::SimdException));
+            assert_eq!(s.mxcsr & 1, 1);
+            assert_eq!(s.xmm, before);
+            assert_eq!(s.rip, 0x1000);
+        }
+    }
+
+    // spec: EXEC-AMD64-24
+    #[test]
+    fn pmullw_and_pmulld_keep_only_low_lanes() {
+        let code = 0x1_9000_0000_u64;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut space = GuestAddressSpace::new(1);
+        space.map_zeroed(code, page, rw).unwrap();
+        space
+            .write(
+                code,
+                &[
+                    0x66, 0x0f, 0xd5, 0xc1, // pmullw xmm0, xmm1
+                    0x66, 0x0f, 0x38, 0x40, 0xd3, // pmulld xmm2, xmm3
+                ],
+            )
+            .unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+
+        let mut s = ScalarState::new(code);
+        for (i, v) in [1000u16, 0xfffd, 0x8000, 0x7fff, 0, 0, 0, 0]
+            .into_iter()
+            .enumerate()
+        {
+            s.xmm[0][i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [1000u16, 0xfff9, 3, 2, 0, 0, 0, 0].into_iter().enumerate() {
+            s.xmm[1][i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [0x0001_0000u32, 0xffff_ffff, 12345, 0x8000_0000]
+            .into_iter()
+            .enumerate()
+        {
+            s.xmm[2][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            s.xmm[3][i * 4..i * 4 + 4].copy_from_slice(&0x0002_0001u32.to_le_bytes());
+        }
+        s.step(&mut space).unwrap();
+        let expect_w: Vec<u16> = [1000u16, 0xfffd, 0x8000, 0x7fff]
+            .into_iter()
+            .zip([1000u16, 0xfff9, 3, 2])
+            .map(|(a, b)| a.wrapping_mul(b))
+            .collect();
+        for (i, v) in expect_w.into_iter().enumerate() {
+            assert_eq!(
+                u16::from_le_bytes(s.xmm[0][i * 2..i * 2 + 2].try_into().unwrap()),
+                v
+            );
+        }
+        s.step(&mut space).unwrap();
+        for (i, v) in [0x0001_0000u32, 0xffff_ffff, 12345, 0x8000_0000]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                u32::from_le_bytes(s.xmm[2][i * 4..i * 4 + 4].try_into().unwrap()),
+                v.wrapping_mul(0x0002_0001)
+            );
+        }
+    }
+
+    // spec: EXEC-AMD64-24
+    #[test]
+    fn pack_saturates_signed_and_unsigned_in_dst_then_src_order() {
+        let code = 0x1_a000_0000_u64;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut space = GuestAddressSpace::new(1);
+        space.map_zeroed(code, page, rw).unwrap();
+        space
+            .write(
+                code,
+                &[
+                    0x66, 0x0f, 0x67, 0xc1, // packuswb xmm0, xmm1
+                    0x66, 0x0f, 0x6b, 0xc1, // packssdw xmm0, xmm1
+                ],
+            )
+            .unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+
+        let mut s = ScalarState::new(code);
+        // packuswb: dst words saturate to [0, 255], then src words likewise.
+        let dst_w: [i16; 8] = [-5, 0, 12, 255, 256, 1000, -1000, 127];
+        let src_w: [i16; 8] = [300, -1, 42, 0, 9999, -9999, 128, 7];
+        for (i, v) in dst_w.into_iter().enumerate() {
+            s.xmm[0][i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in src_w.into_iter().enumerate() {
+            s.xmm[1][i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        s.step(&mut space).unwrap();
+        assert_eq!(
+            s.xmm[0],
+            [
+                0, 0, 12, 255, 255, 255, 0, 127, 255, 0, 42, 0, 255, 0, 128, 7
+            ]
+        );
+
+        // packssdw: dst dwords saturate to i16 range, then src dwords.
+        let dst_d: [i32; 4] = [-40000, 0, 32767, 100000];
+        let src_d: [i32; 4] = [40000, -32768, 5, -1];
+        for (i, v) in dst_d.into_iter().enumerate() {
+            s.xmm[0][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in src_d.into_iter().enumerate() {
+            s.xmm[1][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        s.step(&mut space).unwrap();
+        let got: Vec<i16> = s.xmm[0]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
+            .collect();
+        assert_eq!(got, vec![-32768, 0, 32767, 32767, 32767, -32768, 5, -1]);
     }
 
     // spec: EXEC-AMD64-24

@@ -613,6 +613,10 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             | Code::Sfence
             | Code::Endbr64
             | Code::Endbr32
+            | Code::Prefetcht0_m8
+            | Code::Prefetcht1_m8
+            | Code::Prefetcht2_m8
+            | Code::Prefetchnta_m8
     ) {
         return Some(DecodedStep::Nop {
             next_rip: insn.next_ip(),
@@ -1649,7 +1653,14 @@ fn decode_memory_step(insn: &iced_x86::Instruction, raw: &[u8]) -> Option<Memory
             let dst = memory_reg_index(insn.op0_register(), width)?;
             (MemoryOp::Load { dst }, Some(dst))
         }
-        Code::Mov_rm8_r8 | Code::Mov_rm16_r16 | Code::Mov_rm32_r32 | Code::Mov_rm64_r64 => {
+        Code::Mov_rm8_r8
+        | Code::Mov_rm16_r16
+        | Code::Mov_rm32_r32
+        | Code::Mov_rm64_r64
+        // MOVNTI differs from MOV only in the cache hint, which has no
+        // guest-visible effect beyond the stored bytes.
+        | Code::Movnti_m32_r32
+        | Code::Movnti_m64_r64 => {
             let src = memory_reg_index(insn.op1_register(), width)?;
             (MemoryOp::Store { src }, Some(src))
         }

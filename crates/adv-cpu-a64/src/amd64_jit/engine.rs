@@ -53,6 +53,15 @@ pub enum Amd64SliceOutcome {
     },
 }
 
+enum BlockLookup {
+    Native {
+        id: u32,
+        exec_addr: usize,
+        inst_count: u32,
+    },
+    Fallback(FallbackReason),
+}
+
 pub struct Amd64BlockEngine {
     cache: Amd64BlockCache,
     runtime: Box<Amd64Runtime>,
@@ -217,22 +226,14 @@ impl Amd64BlockEngine {
                 });
             }
 
-            let (block_id, exec_addr, inst_count, prefix_counts) =
+            let (block_id, exec_addr, inst_count) =
                 match self.lookup_or_compile(state.rip, memory, &thunk_range) {
-                    Ok(Some(info)) => info,
-                    Ok(None) => {
-                        // 0-instruction block (declined at entry RIP).
-                        let reason = self
-                            .builder
-                            .build(memory, state.rip, |rip| {
-                                thunk_range.as_ref().is_some_and(|r| r.contains(&rip))
-                            })
-                            .ok()
-                            .and_then(|b| match b.terminator {
-                                Amd64Terminator::Fallback { reason, .. } => Some(reason),
-                                _ => None,
-                            })
-                            .unwrap_or(FallbackReason::UnsupportedInstruction);
+                    Ok(BlockLookup::Native {
+                        id,
+                        exec_addr,
+                        inst_count,
+                    }) => (id, exec_addr, inst_count),
+                    Ok(BlockLookup::Fallback(reason)) => {
                         self.stats.record_fallback(reason);
                         return Ok(Amd64SliceOutcome::Fallback {
                             reason,
@@ -303,7 +304,6 @@ impl Amd64BlockEngine {
             let exit_reason = self.runtime.exit_reason;
             let exit_block_id = self.runtime.exit_block_id;
             let exit_rip = self.runtime.exit_rip;
-            let _ = prefix_counts;
 
             match exit_reason {
                 r if r == Amd64Exit::LinkMiss as u32 => {
@@ -404,28 +404,18 @@ impl Amd64BlockEngine {
         })
     }
 
-    #[allow(clippy::type_complexity)]
     fn lookup_or_compile(
         &mut self,
         rip: u64,
         memory: &mut GuestAddressSpace,
         thunk_range: &Option<Range<u64>>,
-    ) -> Result<
-        Option<(
-            u32,
-            usize,
-            u32,
-            Vec<crate::translate::front::amd64::block::BlockPrefixCounts>,
-        )>,
-        MemoryError,
-    > {
+    ) -> Result<BlockLookup, MemoryError> {
         if let Some(hit) = self.cache.lookup(rip, memory.id(), self.config_flags, |p| {
             memory.page_version(p)
         }) {
             let hit_id = hit.id;
             let hit_exec = hit.exec_addr;
             let hit_inst_count = hit.inst_count;
-            let hit_prefix = hit.prefix_counts.clone();
             let hit_optimized = hit.optimized;
             self.stats.block_cache_hits += 1;
 
@@ -446,7 +436,7 @@ impl Amd64BlockEngine {
                         let code_bytes = compiled.words.len() * 4;
                         let (new_id, evicted) = self
                             .cache
-                            .promote_block(hit_id, compiled, &decoded_block, &mut self.runtime)
+                            .promote_block(hit_id, compiled, &mut self.runtime)
                             .expect("AMD64 block promotion");
                         if evicted {
                             self.stats.code_invalidations += 1;
@@ -459,12 +449,11 @@ impl Amd64BlockEngine {
                         self.stats.translated_code_bytes += code_bytes as u64;
                         self.stats.jit_compile_time += promote_start.elapsed();
                         let entry = self.cache.get(new_id).unwrap();
-                        return Ok(Some((
-                            new_id,
-                            entry.exec_addr,
-                            entry.inst_count,
-                            entry.prefix_counts.clone(),
-                        )));
+                        return Ok(BlockLookup::Native {
+                            id: new_id,
+                            exec_addr: entry.exec_addr,
+                            inst_count: entry.inst_count,
+                        });
                     } else {
                         self.declined_tier2.insert(hit_id);
                         self.decoded.remove(&hit_id);
@@ -472,7 +461,11 @@ impl Amd64BlockEngine {
                 }
             }
 
-            return Ok(Some((hit_id, hit_exec, hit_inst_count, hit_prefix)));
+            return Ok(BlockLookup::Native {
+                id: hit_id,
+                exec_addr: hit_exec,
+                inst_count: hit_inst_count,
+            });
         }
 
         self.stats.block_cache_misses += 1;
@@ -482,7 +475,11 @@ impl Amd64BlockEngine {
         })?;
         if block.insts.is_empty() {
             self.stats.jit_compile_time += compile_start.elapsed();
-            return Ok(None);
+            let reason = match block.terminator {
+                Amd64Terminator::Fallback { reason, .. } => reason,
+                _ => FallbackReason::UnsupportedInstruction,
+            };
+            return Ok(BlockLookup::Fallback(reason));
         }
 
         // Watch every code span for SMC invalidation and collect page versions.
@@ -524,7 +521,7 @@ impl Amd64BlockEngine {
         let code_bytes = compiled.words.len() * 4;
         let (id, evicted) = self
             .cache
-            .insert(key, compiled, &block, &mut self.runtime)
+            .insert(key, compiled, &mut self.runtime)
             .expect("AMD64 block insertion");
         if evicted {
             self.stats.code_invalidations += 1;
@@ -542,12 +539,11 @@ impl Amd64BlockEngine {
         self.stats.translated_code_bytes += code_bytes as u64;
         self.stats.jit_compile_time += compile_start.elapsed();
         let entry = self.cache.get(id).unwrap();
-        Ok(Some((
+        Ok(BlockLookup::Native {
             id,
-            entry.exec_addr,
-            entry.inst_count,
-            entry.prefix_counts.clone(),
-        )))
+            exec_addr: entry.exec_addr,
+            inst_count: entry.inst_count,
+        })
     }
 }
 

@@ -928,6 +928,21 @@ impl Amd64SsaEmitter<'_> {
                             vb,
                         ));
                     }
+                    VecOp::Unpack(op, size, true) => self.a.emit(encode::vpermute(
+                        op,
+                        Arr::new(size.into(), true),
+                        vd,
+                        va,
+                        vb,
+                    )),
+                    VecOp::Pack(op, size, true) => {
+                        let tmp = VReg::new(18);
+                        self.a
+                            .emit(encode::vnarrow(op, Arr::new(size.into(), false), tmp, va));
+                        self.a
+                            .emit(encode::vnarrow(op, Arr::new(size.into(), true), tmp, vb));
+                        self.a.emit(encode::vmov(true, vd, tmp));
+                    }
                     VecOp::MoveLow32 => {
                         let vs = if vb == vd && va != vd {
                             self.a.emit(encode::vmov(true, VReg::new(18), vb));

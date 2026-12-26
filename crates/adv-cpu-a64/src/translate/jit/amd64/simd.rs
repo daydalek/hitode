@@ -8,7 +8,7 @@ use super::abi::{
 };
 use super::mem::{emit_addr, emit_align_check, emit_tlb_read, emit_tlb_write_smc};
 use crate::asm::{Asm, Label};
-use crate::encode::{self, Arr, Cond, Float, Logic, Reg, Same, Size, Unary, VReg};
+use crate::encode::{self, Arr, Cond, Float, Logic, Reg, Size, Unary, VReg};
 use crate::translate::front::amd64::block::{
     Amd64SseArithKind, Amd64SseCmpKind, Amd64SseCvtKind, Amd64SseIntKind, Amd64SseLogicKind,
     Amd64SseMoveKind, Amd64SseOperand, RFLAGS_AF, RFLAGS_CF, RFLAGS_OF, RFLAGS_PF, RFLAGS_SF,
@@ -253,13 +253,44 @@ pub fn emit_sse_int_arith(
 ) {
     let vs = load_sse_src(a, src, 16, aligned, gs_fault, misalign_fault, fault_exit);
     let vd = xmm_reg(dst);
-    let (op, arr) = match kind {
-        Amd64SseIntKind::Paddd => (Same::Add, Arr::S4),
-        Amd64SseIntKind::Psubd => (Same::Sub, Arr::S4),
-        Amd64SseIntKind::Paddq => (Same::Add, Arr::D2),
-        Amd64SseIntKind::Psubq => (Same::Sub, Arr::D2),
-    };
-    a.emit(encode::vsame(op, arr, vd, vd, vs));
+    match kind {
+        Amd64SseIntKind::Same(op, size) => {
+            a.emit(encode::vsame(op, Arr::new(size.into(), true), vd, vd, vs))
+        }
+        Amd64SseIntKind::Unpack(op, size) => a.emit(encode::vpermute(
+            op,
+            Arr::new(size.into(), true),
+            vd,
+            vd,
+            vs,
+        )),
+        Amd64SseIntKind::Pack(op, size) => {
+            // The two operands can be the same XMM register.
+            a.emit(encode::vnarrow(op, Arr::new(size.into(), false), VTMP1, vd));
+            a.emit(encode::vnarrow(op, Arr::new(size.into(), true), VTMP1, vs));
+            a.emit(encode::vmov(true, vd, VTMP1));
+        }
+        Amd64SseIntKind::Shufps(imm) => {
+            for lane in 0..4 {
+                let src = if lane < 2 { vd } else { vs };
+                let from = u32::from(imm >> (2 * lane)) & 3;
+                a.emit(encode::vins(2, VTMP1, lane, src, from));
+            }
+            a.emit(encode::vmov(true, vd, VTMP1));
+        }
+        Amd64SseIntKind::Shift(op, size, count) => {
+            let arr = Arr::new(size.into(), true);
+            if count != 0 {
+                a.emit(encode::vshift(
+                    op,
+                    arr,
+                    vd,
+                    vd,
+                    u32::from(count).min(arr.bits()),
+                ));
+            }
+        }
+    }
 }
 
 /// Emit `UCOMISS`/`UCOMISD`/`COMISS`/`COMISD`, writing exact `ZF`, `PF`, `CF`
@@ -332,6 +363,54 @@ pub fn emit_sse_cmp(
     a.bind(is_lt);
     a.emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_CF));
     a.bind(cmp_done);
+}
+
+pub fn emit_byte_mask(a: &mut Asm, dst: Reg, src: VReg) {
+    // Gather eight byte sign bits into the top byte of each product.
+    emit_mov_imm64(a, SCRATCH, 0x0002_0408_1020_4081);
+    for half in 0..2 {
+        a.emit(encode::vumov(3, ADDR_REG, src, half));
+        a.emit(encode::and_imm(
+            Size::X,
+            ADDR_REG,
+            ADDR_REG,
+            0x8080_8080_8080_8080,
+        ));
+        a.emit(encode::mul(Size::X, ADDR_REG, ADDR_REG, SCRATCH));
+        if half == 0 {
+            a.emit(encode::lsr_imm(Size::X, dst, ADDR_REG, 56));
+        } else {
+            a.emit(encode::lsr_imm(Size::X, ADDR_REG, ADDR_REG, 56));
+            a.emit(encode::orr(
+                Size::W,
+                dst,
+                dst,
+                ADDR_REG,
+                encode::Shift::Lsl,
+                8,
+            ));
+        }
+    }
+}
+
+pub fn emit_insert_word(
+    a: &mut Asm,
+    dst: u8,
+    src: Amd64SseOperand,
+    lane: u8,
+    gs_fault: Label,
+    fault_exit: Label,
+) {
+    let word = match src {
+        Amd64SseOperand::Gpr(reg) => super::abi::gpr_reg(reg.index),
+        Amd64SseOperand::Mem(mem) => {
+            emit_addr(a, mem, false, Some(gs_fault));
+            emit_tlb_read(a, 2, Some(Reg::new(0)), None, true, fault_exit);
+            Reg::new(0)
+        }
+        Amd64SseOperand::Xmm(_) => unreachable!(),
+    };
+    a.emit(encode::vins_general(1, xmm_reg(dst), lane.into(), word));
 }
 
 pub fn emit_sse_cvt(

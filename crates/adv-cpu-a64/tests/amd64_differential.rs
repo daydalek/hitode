@@ -694,6 +694,201 @@ fn sse2_ops_and_non_default_mxcsr_fallback() {
     );
 }
 
+// spec: EXEC-AMD64-72 EXEC-AMD64-24
+#[test]
+fn streaming_stores_prefetch_and_unsigned_averages_stay_in_the_block() {
+    let code = assemble(CODE_BASE, |a| {
+        a.movnti(qword_ptr(r8), rcx).unwrap();
+        a.movnti(dword_ptr(r8 + 8), ecx).unwrap();
+        a.prefetchnta(byte_ptr(rax)).unwrap(); // unmapped
+        a.prefetcht0(byte_ptr(rax)).unwrap();
+        a.prefetcht1(byte_ptr(rax)).unwrap();
+        a.prefetcht2(byte_ptr(rax)).unwrap();
+        a.pavgb(xmm0, xmm1).unwrap();
+        a.movntps(xmmword_ptr(r8 + 16), xmm0).unwrap();
+        a.pavgw(xmm2, xmmword_ptr(r8 + 16)).unwrap();
+        a.movntpd(xmmword_ptr(r8 + 32), xmm2).unwrap();
+        a.movntdq(xmmword_ptr(r8 + 48), xmm1).unwrap();
+        a.ret().unwrap();
+    });
+    let scenario = Scenario::simple("streaming_stores", code, 1000).with_init(|s| {
+        s.regs[1] = 0x1122_3344_5566_7788;
+        s.regs[8] = DATA_BASE;
+        s.xmm[0] = [0xfe; 16];
+        s.xmm[1] = [0xff; 16];
+        s.xmm[2] = [0; 16];
+    });
+    assert_4way(&scenario);
+    let (mut mem, mut state, _) = build_env(&scenario);
+    let outcome = Amd64BlockEngine::new()
+        .unwrap()
+        .run_slice(
+            &mut state,
+            &mut mem,
+            scenario.budget,
+            scenario.root_rsp,
+            STACK_BASE,
+            STACK_BASE + STACK_SIZE,
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, Amd64SliceOutcome::RootReturn { retired: 11 }),
+        "{outcome:?}"
+    );
+    assert_eq!(state.xmm[0], [0xff; 16]);
+    assert_eq!(
+        state.xmm[2],
+        [0x8000u16.to_le_bytes(); 8].concat().as_slice()
+    );
+}
+
+// spec: EXEC-AMD64-24
+#[test]
+fn packed_pixel_operations_match_across_tiers() {
+    let code = assemble(CODE_BASE, |a| {
+        a.movd(xmm8, dword_ptr(r8 + 1)).unwrap();
+        a.movq(xmm9, qword_ptr(r8 + 3)).unwrap();
+        a.punpcklbw(xmm8, xmm10).unwrap();
+        a.paddb(xmm8, xmm9).unwrap();
+        a.paddw(xmm8, xmm11).unwrap();
+        a.psubw(xmm8, xmm12).unwrap();
+        a.pmullw(xmm8, xmm13).unwrap();
+        a.packuswb(xmm8, xmm8).unwrap();
+        a.movq(qword_ptr(r8 + 31), xmm8).unwrap();
+        a.pcmpeqb(xmm9, xmm11).unwrap();
+        a.movd(dword_ptr(r8 + 55), xmm9).unwrap();
+        a.jmp(CODE_BASE + 128).unwrap();
+    });
+    let scenario = Scenario::simple("packed_pixels", code, 12)
+        .with_init(|s| {
+            s.regs[8] = DATA_BASE;
+            for (i, reg) in s.xmm.iter_mut().enumerate().take(14).skip(8) {
+                *reg = std::array::from_fn(|j| (j * 17 + i) as u8);
+            }
+        })
+        .with_data(DATA_BASE, RW, (0..=255).collect());
+    // Include the jump so the SSA tier can lower the complete block.
+    assert_4way(&scenario);
+    let shifts = assemble(CODE_BASE, |a| {
+        a.psraw(xmm0, 0).unwrap();
+        a.psraw(xmm1, 31).unwrap();
+        a.psrlw(xmm2, 16).unwrap();
+        a.psrlq(xmm3, 11).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("packed_shifts", shifts, 10).with_init(|s| s.xmm = [[0xa5; 16]; 16]),
+    );
+}
+
+// spec: EXEC-AMD64-24
+#[test]
+fn packed_masks_word_lanes_and_shuffles_preserve_flags_and_upper_lanes() {
+    let code = assemble(CODE_BASE, |a| {
+        a.pmovmskb(r9d, xmm11).unwrap();
+        a.pextrw(ecx, xmm11, 0xfe).unwrap();
+        a.pinsrw(xmm10, ecx, 0xfa).unwrap();
+        a.pinsrw(xmm11, word_ptr(r8 + 1), 5).unwrap();
+        a.shufps(xmm11, xmm11, 0x1b).unwrap();
+        a.shufps(xmm10, xmm11, 0x39).unwrap();
+        a.punpckhwd(xmm11, xmm10).unwrap();
+        a.paddusw(xmm10, xmm11).unwrap();
+        a.packssdw(xmm10, xmm11).unwrap();
+        a.ret().unwrap();
+    });
+    let scenario = Scenario::simple("word_lanes", code, 100)
+        .with_init(|s| {
+            s.regs[8] = DATA_BASE;
+            s.regs[9] = u64::MAX;
+            s.xmm[10] = [0x63; 16];
+            s.xmm[11] = std::array::from_fn(|i| (i * 119) as u8);
+        })
+        .with_data(DATA_BASE, RW, vec![1, 2, 3]);
+    assert_4way(&scenario);
+    let (mut mem, mut state, _) = build_env(&scenario);
+    let outcome = Amd64BlockEngine::new()
+        .unwrap()
+        .run_slice(
+            &mut state,
+            &mut mem,
+            100,
+            scenario.root_rsp,
+            STACK_BASE,
+            STACK_BASE + STACK_SIZE,
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, Amd64SliceOutcome::RootReturn { retired: 9 }),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn streaming_stores_preserve_faults() {
+    let code = assemble(CODE_BASE, |a| {
+        a.movntdq(xmmword_ptr(r8), xmm1).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("misaligned_store", code.clone(), 10)
+            .with_init(|s| s.regs[8] = DATA_BASE + 1),
+    );
+    assert_4way(&Scenario::simple("read_only_store", code, 10).with_init(|s| s.regs[8] = RO_BASE));
+}
+
+#[test]
+fn cmpps_family_predicate_masks() {
+    let code = assemble(CODE_BASE, |a| {
+        a.cmpps(xmm0, xmm1, 1).unwrap();
+        a.cmppd(xmm2, xmm3, 2).unwrap();
+        a.cmpss(xmm4, xmm5, 0).unwrap();
+        a.cmpsd_3(xmm6, xmm7, 7).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("cmpps_family", code, 1000).with_init(|s| {
+            for (i, v) in [1.0f32, 2.0, 3.0, 4.0].into_iter().enumerate() {
+                s.xmm[0][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                s.xmm[1][i * 4..i * 4 + 4].copy_from_slice(&2.0f32.to_le_bytes());
+            }
+            s.xmm[2][..8].copy_from_slice(&3.0f64.to_le_bytes());
+            s.xmm[2][8..].copy_from_slice(&1.0f64.to_le_bytes());
+            s.xmm[3][..8].copy_from_slice(&2.0f64.to_le_bytes());
+            s.xmm[3][8..].copy_from_slice(&2.0f64.to_le_bytes());
+            s.xmm[4][..4].copy_from_slice(&1.0f32.to_le_bytes());
+            s.xmm[5][..4].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+            s.xmm[6][..8].copy_from_slice(&1.0f64.to_le_bytes());
+            s.xmm[7][..8].copy_from_slice(&2.0f64.to_le_bytes());
+        }),
+    );
+}
+
+#[test]
+fn pmullw_pmulld_low_products() {
+    let code = assemble(CODE_BASE, |a| {
+        a.pmullw(xmm0, xmm1).unwrap();
+        a.pmulld(xmm2, xmm3).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(&Scenario::simple("pmull_low", code, 1000).with_init(|s| {
+        for (i, v) in [1000u16, 0xfffd, 0x8000, 0x7fff].into_iter().enumerate() {
+            s.xmm[0][i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [1000u16, 0xfff9, 3, 2].into_iter().enumerate() {
+            s.xmm[1][i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [0x0001_0000u32, 0xffff_ffff, 12345, 0x8000_0000]
+            .into_iter()
+            .enumerate()
+        {
+            s.xmm[2][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            s.xmm[3][i * 4..i * 4 + 4].copy_from_slice(&0x0002_0001u32.to_le_bytes());
+        }
+    }));
+}
+
 #[test]
 fn mixed_fallback_lahf_sahf_pushfq_popfq_and_budget_cutoffs() {
     let mixed = assemble(CODE_BASE, |a| {

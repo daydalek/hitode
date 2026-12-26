@@ -7,7 +7,6 @@
 
 use crate::cache::CodeCache;
 use crate::encode;
-use crate::translate::front::amd64::block::{Amd64Block, BlockPrefixCounts};
 use crate::translate::jit::amd64::{
     Amd64LinkSite, Amd64Runtime, CompiledAmd64Block, emit_entry_trampoline, emit_exit_trampoline,
 };
@@ -32,7 +31,6 @@ pub struct CachedBlock {
     pub exec_addr: usize,
     pub code_bytes: usize,
     pub inst_count: u32,
-    pub(crate) prefix_counts: Vec<BlockPrefixCounts>,
     pub links: Vec<Amd64LinkSite>,
     pub is_self_loop: bool,
     pub optimized: bool,
@@ -162,7 +160,6 @@ impl Amd64BlockCache {
         &mut self,
         key: Amd64BlockKey,
         compiled: CompiledAmd64Block,
-        source: &Amd64Block,
         rt: &mut Amd64Runtime,
     ) -> Result<(u32, bool), String> {
         let mut evicted = false;
@@ -200,7 +197,6 @@ impl Amd64BlockCache {
                 exec_addr,
                 code_bytes,
                 inst_count: compiled.inst_count,
-                prefix_counts: source.prefix_counts.clone(),
                 links: compiled.links,
                 is_self_loop: compiled.is_self_loop,
                 optimized: compiled.optimized,
@@ -218,13 +214,12 @@ impl Amd64BlockCache {
         &mut self,
         old_id: u32,
         compiled: CompiledAmd64Block,
-        source: &Amd64Block,
         rt: &mut Amd64Runtime,
     ) -> Result<(u32, bool), String> {
         let Some(old) = self.blocks.get(&old_id).cloned() else {
             return Err("missing block to promote".into());
         };
-        let (new_id, evicted) = self.insert(old.key.clone(), compiled, source, rt)?;
+        let (new_id, evicted) = self.insert(old.key.clone(), compiled, rt)?;
         if evicted {
             return Ok((new_id, true));
         }

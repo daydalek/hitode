@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 
 use adv_cpu_core::{GuestMode, OperandWidth};
 
-use crate::encode::Same;
 use crate::translate::front::amd64::block::{
     ARITH_FLAGS, Amd64Addr, Amd64Alu, Amd64Block, Amd64Cond, Amd64FlagOp, Amd64Op, Amd64Reg,
     Amd64Shift, Amd64SignExtend, Amd64SseArithKind, Amd64SseCmpKind, Amd64SseIntKind,
@@ -151,6 +150,13 @@ fn can_lower(block: &Amd64Block) -> bool {
             | Amd64Op::BitScan { .. }
             | Amd64Op::Rdtsc
             | Amd64Op::Cpuid
+            | Amd64Op::SseIntArith {
+                kind: Amd64SseIntKind::Shift(..) | Amd64SseIntKind::Shufps(_),
+                ..
+            }
+            | Amd64Op::SseExtractWord { .. }
+            | Amd64Op::SseByteMask { .. }
+            | Amd64Op::SseInsertWord { .. }
             | Amd64Op::SseCvt { .. }
             | Amd64Op::JmpIndM(_)
             | Amd64Op::CallRel { .. }
@@ -1474,10 +1480,12 @@ impl<'a> Lowerer<'a> {
                 let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
                 let vd = self.xmm[dst as usize].expect("XMM dst");
                 let vop = match kind {
-                    Amd64SseIntKind::Paddd => VecOp::Same(Same::Add, 2, true),
-                    Amd64SseIntKind::Psubd => VecOp::Same(Same::Sub, 2, true),
-                    Amd64SseIntKind::Paddq => VecOp::Same(Same::Add, 3, true),
-                    Amd64SseIntKind::Psubq => VecOp::Same(Same::Sub, 3, true),
+                    Amd64SseIntKind::Same(op, size) => VecOp::Same(op, size, true),
+                    Amd64SseIntKind::Unpack(op, size) => VecOp::Unpack(op, size, true),
+                    Amd64SseIntKind::Pack(op, size) => VecOp::Pack(op, size, true),
+                    Amd64SseIntKind::Shift(..) | Amd64SseIntKind::Shufps(_) => {
+                        unreachable!("immediate operation stays on Tier-1")
+                    }
                 };
                 let res = self.push(Op::Vec(vop, vd, vs));
                 self.xmm[dst as usize] = Some(res);

@@ -124,6 +124,12 @@ impl ScalarState {
                 | Code::Sfence
                 | Code::Endbr64
                 | Code::Endbr32
+                // Prefetch hints never change guest state and do not fault
+                // on their address operand.
+                | Code::Prefetcht0_m8
+                | Code::Prefetcht1_m8
+                | Code::Prefetcht2_m8
+                | Code::Prefetchnta_m8
         ) {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
@@ -231,6 +237,11 @@ impl ScalarState {
                 (Some(self.address(insn, 1, false)?), self.rflags)
             }
             M::Mov => (Some(self.source(insn, 1, space.as_deref())?), self.rflags),
+            // MOVNTI is an ordinary store with a non-temporal hint; the
+            // hint has no guest-visible effect beyond the stored bytes.
+            M::Movnti if matches!(dst, Place::Memory(..)) => {
+                (Some(self.source(insn, 1, space.as_deref())?), self.rflags)
+            }
             M::Movzx if matches!(dst, Place::Register(_)) => {
                 let src = self.place(insn, 1)?;
                 if src.width() >= dst.width() {
@@ -2038,6 +2049,54 @@ mod tests {
         expected.rip = code + 3;
         assert_eq!(s.step(&mut memory), Ok(ScalarStep::Advanced));
         assert_eq!(s, expected);
+    }
+
+    // spec: EXEC-AMD64-1
+    #[test]
+    fn memory_movnti_stores_like_mov_at_both_widths() {
+        let base = 0x1_1234_0000;
+        let data = 0x2_3456_0000;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut memory = GuestAddressSpace::new(2);
+        memory.map_zeroed(base, page, rw).unwrap();
+        memory.map_zeroed(data, page, rw).unwrap();
+        // movnti [r8], rcx ; movnti dword [r8+8], ecx
+        memory
+            .write(
+                base,
+                &[0x49, 0x0f, 0xc3, 0x08, 0x41, 0x0f, 0xc3, 0x48, 0x08],
+            )
+            .unwrap();
+        memory
+            .protect(
+                base,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+
+        let mut s = ScalarState::new(base);
+        s.rflags = 0xed7;
+        s.regs[1] = 0x1122_3344_5566_7788;
+        s.regs[8] = data;
+        assert_eq!(s.step(&mut memory), Ok(ScalarStep::Advanced));
+        assert_eq!(s.step(&mut memory), Ok(ScalarStep::Advanced));
+        let mut stored = [0u8; 16];
+        memory.read(data, &mut stored).unwrap();
+        assert_eq!(&stored[..8], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&stored[8..12], &0x5566_7788u32.to_le_bytes());
+        assert_eq!(&stored[12..], &[0, 0, 0, 0]);
+        assert_eq!(s.regs[1], 0x1122_3344_5566_7788);
+        assert_eq!((s.rflags, s.rip), (0xed7, base + 9));
     }
 
     // spec: EXEC-AMD64-1
