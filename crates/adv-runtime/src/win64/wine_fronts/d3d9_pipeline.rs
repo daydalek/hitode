@@ -1008,20 +1008,6 @@ impl Fronts {
             verts.push(v);
         }
 
-        // Snapshot texture pixels if bound (for fast inner-loop sampling).
-        let tex_snap = tex_surface_id.and_then(|tid| {
-            let s = self.store.get(tid)?;
-            let row_bytes = (s.width as usize).checked_mul(4)?;
-            let mut buf = vec![0u8; row_bytes.checked_mul(s.height as usize)?];
-            for y in 0..s.height {
-                let dst = (y as usize) * row_bytes;
-                if m.read(s.row(0, y), &mut buf[dst..dst + row_bytes]).is_err() {
-                    return None;
-                }
-            }
-            Some((s.width, s.height, buf))
-        });
-
         let Some(rt) = self.store.get(rt_id) else {
             return Ok(0);
         };
@@ -1060,6 +1046,49 @@ impl Fronts {
         let y_min_clip = clip.y.min(rt_h) as i32;
         let x_max_clip = (clip.x + clip.w).min(rt_w) as i32;
         let y_max_clip = (clip.y + clip.h).min(rt_h) as i32;
+
+        // Fast path for axis-aligned 2D quads (the dominant D3D9 2D blit workload):
+        // single pass over the rectangle without barycentrics or full-texture snapshots.
+        if let Some(quad) = detect_axis_aligned_quad(&tris)
+            && tex_surface_id != Some(rt_id)
+        {
+            let tex_meta = tex_surface_id.and_then(|tid| {
+                let s = self.store.get(tid)?;
+                if s.width == 0 || s.height == 0 {
+                    return None;
+                }
+                let rows: Vec<u64> = (0..s.height).map(|y| s.row(0, y)).collect();
+                Some((s.width, s.height, rows))
+            });
+            rasterize_axis_aligned_quad(
+                m,
+                &rt_rows,
+                quad,
+                x_min_clip,
+                y_min_clip,
+                x_max_clip,
+                y_max_clip,
+                tex_meta.as_ref(),
+                alpha_blend,
+                src_blend,
+                dst_blend,
+            );
+            return Ok(0);
+        }
+
+        // Snapshot texture pixels if bound (for general triangle rasterization).
+        let tex_snap = tex_surface_id.and_then(|tid| {
+            let s = self.store.get(tid)?;
+            let row_bytes = (s.width as usize).checked_mul(4)?;
+            let mut buf = vec![0u8; row_bytes.checked_mul(s.height as usize)?];
+            for y in 0..s.height {
+                let dst = (y as usize) * row_bytes;
+                if m.read(s.row(0, y), &mut buf[dst..dst + row_bytes]).is_err() {
+                    return None;
+                }
+            }
+            Some((s.width, s.height, buf))
+        });
 
         for [v0, v1, v2] in tris {
             let min_x = (v0.x.min(v1.x).min(v2.x).floor() as i32).max(x_min_clip);
@@ -1140,6 +1169,312 @@ impl Fronts {
             }
         }
         Ok(0)
+    }
+}
+
+#[inline(always)]
+fn div255(x: u16) -> u8 {
+    // Bit-exact equal to (x / 255) for all 0..=65025 (255 * 255).
+    ((u32::from(x) + 1 + (u32::from(x) >> 8)) >> 8) as u8
+}
+
+#[derive(Clone, Copy)]
+struct AxisAlignedQuad {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    u0: f32,
+    u1: f32,
+    v0: f32,
+    v1: f32,
+    color: [u8; 4],
+}
+
+fn detect_axis_aligned_quad(tris: &[[RasterVertex; 3]]) -> Option<AxisAlignedQuad> {
+    if tris.len() != 2 {
+        return None;
+    }
+    let all = [
+        tris[0][0], tris[0][1], tris[0][2], tris[1][0], tris[1][1], tris[1][2],
+    ];
+    let color = all[0].color;
+    if all.iter().any(|v| v.color != color) {
+        return None;
+    }
+    let mut x0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for v in &all {
+        if !v.x.is_finite() || !v.y.is_finite() || !v.u.is_finite() || !v.v.is_finite() {
+            return None;
+        }
+        x0 = x0.min(v.x);
+        x1 = x1.max(v.x);
+        y0 = y0.min(v.y);
+        y1 = y1.max(v.y);
+    }
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w < 1e-3 || h < 1e-3 {
+        return None;
+    }
+    let eps = 1e-3;
+    // Verify the two triangles partition the rectangle without overlap.
+    let area0 = edge(
+        tris[0][0].x,
+        tris[0][0].y,
+        tris[0][1].x,
+        tris[0][1].y,
+        tris[0][2].x,
+        tris[0][2].y,
+    )
+    .abs();
+    let area1 = edge(
+        tris[1][0].x,
+        tris[1][0].y,
+        tris[1][1].x,
+        tris[1][1].y,
+        tris[1][2].x,
+        tris[1][2].y,
+    )
+    .abs();
+    let rect_area = w * h;
+    if (area0 - rect_area).abs() > rect_area * 1e-3 || (area1 - rect_area).abs() > rect_area * 1e-3
+    {
+        return None;
+    }
+    // Check every vertex lies on a corner and u/v are axis-aligned.
+    let mut corners: [Option<(f32, f32)>; 4] = [None; 4];
+    for v in &all {
+        let right = if (v.x - x0).abs() <= eps {
+            0usize
+        } else if (v.x - x1).abs() <= eps {
+            1usize
+        } else {
+            return None;
+        };
+        let bottom = if (v.y - y0).abs() <= eps {
+            0usize
+        } else if (v.y - y1).abs() <= eps {
+            2usize
+        } else {
+            return None;
+        };
+        let slot = right | bottom;
+        if let Some((pu, pv)) = corners[slot] {
+            if (pu - v.u).abs() > 1e-4 || (pv - v.v).abs() > 1e-4 {
+                return None;
+            }
+        } else {
+            corners[slot] = Some((v.u, v.v));
+        }
+    }
+    let (u_tl, v_tl) = corners[0]?;
+    let (u_tr, v_tr) = corners[1]?;
+    let (u_bl, v_bl) = corners[2]?;
+    let (u_br, v_br) = corners[3]?;
+    if (u_tl - u_bl).abs() > 1e-4
+        || (u_tr - u_br).abs() > 1e-4
+        || (v_tl - v_tr).abs() > 1e-4
+        || (v_bl - v_br).abs() > 1e-4
+    {
+        return None;
+    }
+    Some(AxisAlignedQuad {
+        x0,
+        y0,
+        x1,
+        y1,
+        u0: u_tl,
+        u1: u_tr,
+        v0: v_tl,
+        v1: v_bl,
+        color,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_axis_aligned_quad(
+    m: &mut GuestAddressSpace,
+    rt_rows: &[u64],
+    q: AxisAlignedQuad,
+    x_min_clip: i32,
+    y_min_clip: i32,
+    x_max_clip: i32,
+    y_max_clip: i32,
+    tex_meta: Option<&(u32, u32, Vec<u64>)>,
+    alpha_blend: bool,
+    src_blend: u32,
+    dst_blend: u32,
+) {
+    let w = q.x1 - q.x0;
+    let h = q.y1 - q.y0;
+    let eps_x = 1e-4 * w;
+    let eps_y = 1e-4 * h;
+    let px_start = ((q.x0 - 0.5 - eps_x).ceil() as i32).max(x_min_clip);
+    let px_end = ((q.x1 - 0.5 + eps_x).floor() as i32).min(x_max_clip - 1);
+    let py_start = ((q.y0 - 0.5 - eps_y).ceil() as i32).max(y_min_clip);
+    let py_end = ((q.y1 - 0.5 + eps_y).floor() as i32).min(y_max_clip - 1);
+    if px_start > px_end || py_start > py_end {
+        return;
+    }
+    let row_w = (px_end - px_start + 1) as usize;
+    let white = q.color == [255, 255, 255, 255];
+    let inv_w = 1.0 / w;
+    let inv_h = 1.0 / h;
+    let du = q.u1 - q.u0;
+    let dv = q.v1 - q.v0;
+
+    let Some(&(tw, th, ref tex_rows)) = tex_meta else {
+        let mut row_buf = vec![0u8; row_w * 4];
+        if !alpha_blend {
+            for px in row_buf.as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&q.color);
+            }
+            for py in py_start..=py_end {
+                let row_addr = rt_rows[py as usize] + (px_start as u64) * 4;
+                let _ = m.write(row_addr, &row_buf);
+            }
+        } else {
+            for py in py_start..=py_end {
+                let row_addr = rt_rows[py as usize] + (px_start as u64) * 4;
+                if m.read(row_addr, &mut row_buf).is_err() {
+                    continue;
+                }
+                for px in row_buf.as_chunks_mut::<4>().0 {
+                    *px = blend_pixel(q.color, *px, src_blend, dst_blend);
+                }
+                let _ = m.write(row_addr, &row_buf);
+            }
+        }
+        return;
+    };
+
+    let tw_max = tw - 1;
+    let th_max = th - 1;
+    let tw_f = tw_max as f32;
+    let th_f = th_max as f32;
+    let mut tx_lut = Vec::with_capacity(row_w);
+    for px in px_start..=px_end {
+        let t = (px as f32 + 0.5 - q.x0) * inv_w;
+        let u = (q.u0 + du * t).clamp(0.0, 1.0);
+        let tx = ((u * tw_f).round() as u32).min(tw_max) as usize;
+        tx_lut.push(tx * 4);
+    }
+
+    let first_tx = tx_lut[0] / 4;
+    let direct_1to1_x = tx_lut
+        .iter()
+        .enumerate()
+        .all(|(i, &off)| off == (first_tx + i) * 4);
+
+    let mut row_buf = vec![0u8; row_w * 4];
+    if !alpha_blend && white && direct_1to1_x {
+        // Zero-copy-overhead direct row blit from texture to render target.
+        let mut last_ty = u32::MAX;
+        for py in py_start..=py_end {
+            let t = (py as f32 + 0.5 - q.y0) * inv_h;
+            let v = (q.v0 + dv * t).clamp(0.0, 1.0);
+            let ty = ((v * th_f).round() as u32).min(th_max);
+            if ty != last_ty {
+                let src_addr = tex_rows[ty as usize] + (first_tx as u64) * 4;
+                if m.read(src_addr, &mut row_buf).is_err() {
+                    continue;
+                }
+                last_ty = ty;
+            }
+            let dst_addr = rt_rows[py as usize] + (px_start as u64) * 4;
+            let _ = m.write(dst_addr, &row_buf);
+        }
+        return;
+    }
+
+    let mut tex_row = vec![0u8; (tw as usize) * 4];
+    let mut last_ty = u32::MAX;
+    let std_alpha = alpha_blend && src_blend == 5 && dst_blend == 6;
+
+    for py in py_start..=py_end {
+        let t = (py as f32 + 0.5 - q.y0) * inv_h;
+        let v = (q.v0 + dv * t).clamp(0.0, 1.0);
+        let ty = ((v * th_f).round() as u32).min(th_max);
+        if ty != last_ty {
+            if m.read(tex_rows[ty as usize], &mut tex_row).is_err() {
+                continue;
+            }
+            last_ty = ty;
+        }
+        let dst_addr = rt_rows[py as usize] + (px_start as u64) * 4;
+        if alpha_blend && m.read(dst_addr, &mut row_buf).is_err() {
+            continue;
+        }
+        if !alpha_blend {
+            if white {
+                for (dst_px, &tx_off) in row_buf.as_chunks_mut::<4>().0.iter_mut().zip(&tx_lut) {
+                    dst_px.copy_from_slice(&tex_row[tx_off..tx_off + 4]);
+                }
+            } else {
+                let c = q.color;
+                for (dst_px, &tx_off) in row_buf.as_chunks_mut::<4>().0.iter_mut().zip(&tx_lut) {
+                    dst_px[0] = div255(u16::from(c[0]) * u16::from(tex_row[tx_off]));
+                    dst_px[1] = div255(u16::from(c[1]) * u16::from(tex_row[tx_off + 1]));
+                    dst_px[2] = div255(u16::from(c[2]) * u16::from(tex_row[tx_off + 2]));
+                    dst_px[3] = div255(u16::from(c[3]) * u16::from(tex_row[tx_off + 3]));
+                }
+            }
+        } else if std_alpha {
+            let c = q.color;
+            for (dst_px, &tx_off) in row_buf.as_chunks_mut::<4>().0.iter_mut().zip(&tx_lut) {
+                let src = if white {
+                    [
+                        tex_row[tx_off],
+                        tex_row[tx_off + 1],
+                        tex_row[tx_off + 2],
+                        tex_row[tx_off + 3],
+                    ]
+                } else {
+                    [
+                        div255(u16::from(c[0]) * u16::from(tex_row[tx_off])),
+                        div255(u16::from(c[1]) * u16::from(tex_row[tx_off + 1])),
+                        div255(u16::from(c[2]) * u16::from(tex_row[tx_off + 2])),
+                        div255(u16::from(c[3]) * u16::from(tex_row[tx_off + 3])),
+                    ]
+                };
+                let sa = u16::from(src[3]);
+                if sa == 255 {
+                    *dst_px = src;
+                } else if sa != 0 {
+                    let da = 255 - sa;
+                    for ch in 0..4 {
+                        let s = u16::from(div255(u16::from(src[ch]) * sa));
+                        let d = u16::from(div255(u16::from(dst_px[ch]) * da));
+                        dst_px[ch] = (s + d).min(255) as u8;
+                    }
+                }
+            }
+        } else {
+            let c = q.color;
+            for (dst_px, &tx_off) in row_buf.as_chunks_mut::<4>().0.iter_mut().zip(&tx_lut) {
+                let src = if white {
+                    [
+                        tex_row[tx_off],
+                        tex_row[tx_off + 1],
+                        tex_row[tx_off + 2],
+                        tex_row[tx_off + 3],
+                    ]
+                } else {
+                    [
+                        div255(u16::from(c[0]) * u16::from(tex_row[tx_off])),
+                        div255(u16::from(c[1]) * u16::from(tex_row[tx_off + 1])),
+                        div255(u16::from(c[2]) * u16::from(tex_row[tx_off + 2])),
+                        div255(u16::from(c[3]) * u16::from(tex_row[tx_off + 3])),
+                    ]
+                };
+                *dst_px = blend_pixel(src, *dst_px, src_blend, dst_blend);
+            }
+        }
+        let _ = m.write(dst_addr, &row_buf);
     }
 }
 
@@ -1464,5 +1799,116 @@ mod tests {
         let (w, h, px) = f.read_primary_bgra(&m).unwrap();
         assert_eq!((w, h), (4, 4));
         assert_eq!(&px[0..4], &pixel);
+    }
+
+    #[test]
+    fn div255_is_exact_and_quad_fast_path_handles_1to1_and_alpha_blend() {
+        for x in 0..=65_025u16 {
+            assert_eq!(div255(x), (x / 255) as u8, "x={x}");
+        }
+        let (mut m, mut f, dev) = small_device();
+        let (out, locked, verts) = (0x2200, 0x2300, 0x2400);
+        // 4x4 A8R8G8B8 texture with distinct pixels and half alpha (0x80)
+        assert_eq!(
+            f.dispatch(DEV_VTBL[23], &mut m, &args(&[dev, 4, 4, 1, 0, 21, 1, out]))
+                .unwrap(),
+            0
+        );
+        let tex = read_u64(&m, out).unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::TexLockRect,
+                &mut m,
+                &args(&[tex, 0, locked, 0, 0])
+            )
+            .unwrap(),
+            0
+        );
+        let bits = read_u64(&m, locked + 8).unwrap();
+        for i in 0..16u64 {
+            let px = [(i * 10) as u8, (i * 12) as u8, (i * 14) as u8, 0xff];
+            m.write(bits + i * 4, &px).unwrap();
+        }
+        assert_eq!(
+            f.dispatch(FrontCall::TexUnlockRect, &mut m, &args(&[tex, 0]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::DevSetTexture, &mut m, &args(&[dev, 0, tex]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::DevSetFvf, &mut m, &args(&[dev, 0x144]))
+                .unwrap(),
+            0
+        );
+        let write_vert =
+            |m: &mut GuestAddressSpace, idx: u64, x: f32, y: f32, color: u32, u: f32, v: f32| {
+                let base = verts + idx * 28;
+                m.write(base, &x.to_le_bytes()).unwrap();
+                m.write(base + 4, &y.to_le_bytes()).unwrap();
+                m.write(base + 8, &0.0f32.to_le_bytes()).unwrap();
+                m.write(base + 12, &1.0f32.to_le_bytes()).unwrap();
+                m.write(base + 16, &color.to_le_bytes()).unwrap();
+                m.write(base + 20, &u.to_le_bytes()).unwrap();
+                m.write(base + 24, &v.to_le_bytes()).unwrap();
+            };
+        // First draw: 1:1 opaque copy
+        write_vert(&mut m, 0, 0.0, 0.0, 0xffff_ffff, 0.0, 0.0);
+        write_vert(&mut m, 1, 4.0, 0.0, 0xffff_ffff, 1.0, 0.0);
+        write_vert(&mut m, 2, 0.0, 4.0, 0xffff_ffff, 0.0, 1.0);
+        write_vert(&mut m, 3, 4.0, 4.0, 0xffff_ffff, 1.0, 1.0);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DevDrawPrimitiveUp,
+                &mut m,
+                &args(&[dev, 5, 2, verts, 28])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[17], &mut m, &args(&[dev, 0, 0, 0, 0]))
+                .unwrap(),
+            0
+        );
+        let (_, _, px) = f.read_primary_bgra(&m).unwrap();
+        assert_eq!(&px[0..4], &[0, 0, 0, 0xff]);
+        assert_eq!(&px[15 * 4..16 * 4], &[150, 180, 210, 0xff]);
+
+        // Second draw: alpha-blended solid quad (50% white) over the previous result
+        assert_eq!(
+            f.dispatch(FrontCall::DevSetTexture, &mut m, &args(&[dev, 0, 0]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::DevSetRenderState, &mut m, &args(&[dev, 27, 1]))
+                .unwrap(),
+            0
+        );
+        write_vert(&mut m, 0, 0.0, 0.0, 0x80ff_ffff, 0.0, 0.0);
+        write_vert(&mut m, 1, 4.0, 0.0, 0x80ff_ffff, 1.0, 0.0);
+        write_vert(&mut m, 2, 0.0, 4.0, 0x80ff_ffff, 0.0, 1.0);
+        write_vert(&mut m, 3, 4.0, 4.0, 0x80ff_ffff, 1.0, 1.0);
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DevDrawPrimitiveUp,
+                &mut m,
+                &args(&[dev, 5, 2, verts, 28])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[17], &mut m, &args(&[dev, 0, 0, 0, 0]))
+                .unwrap(),
+            0
+        );
+        let (_, _, px2) = f.read_primary_bgra(&m).unwrap();
+        assert_eq!(px2[0], 128);
+        assert_eq!(px2[15 * 4], (128 + (150u16 * 127) / 255) as u8);
     }
 }
