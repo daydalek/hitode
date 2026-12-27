@@ -257,6 +257,7 @@ pub(crate) enum Amd64SseLogicKind {
 pub(crate) enum Amd64SseIntKind {
     Same(Same, u8),
     Unpack(Permute, u8),
+    Movhlps,
     Pack(Narrowing, u8),
     MulHigh(bool),
     MulAdd,
@@ -345,6 +346,14 @@ pub(crate) enum Amd64Op {
         src: Amd64Reg,
     },
     XchgMR {
+        addr: Amd64Addr,
+        reg: Amd64Reg,
+    },
+    XaddRR {
+        dst: Amd64Reg,
+        src: Amd64Reg,
+    },
+    XaddMR {
         addr: Amd64Addr,
         reg: Amd64Reg,
     },
@@ -767,40 +776,58 @@ impl Amd64BlockBuilder {
         Some(Self::join(head, tail, true))
     }
 
-    /// Keep vector intermediates live across a forward conditional exit.
-    /// Both components end in a conditional branch and have independent
-    /// decode limits. Leave inner loops to the loop compiler.
+    /// Follow at most two forward guards. A backedge may close the
+    /// region only when all earlier taken edges leave the loop entirely.
     pub(crate) fn vector_region(
         &self,
         memory: &GuestAddressSpace,
         head: &Amd64Block,
         stop_at: impl Fn(u64) -> bool,
     ) -> Option<Amd64Block> {
-        let Amd64Terminator::Branch {
-            taken, fallthrough, ..
-        } = head.terminator
-        else {
-            return None;
-        };
-        if !head.uses_xmm || taken <= fallthrough || stop_at(fallthrough) {
+        if !head.uses_xmm {
             return None;
         }
-        let tail = self.build(memory, fallthrough, stop_at).ok()?;
-        if !tail.uses_xmm
-            || tail.is_self_loop
-            || !matches!(tail.terminator, Amd64Terminator::Branch { taken, .. } if taken != head.entry_rip)
-            || head.insts.len() + tail.insts.len() > 96
-            || head
-                .insts
-                .iter()
-                .chain(&tail.insts)
-                .filter(|i| i.can_fault)
-                .count()
-                > 16
-        {
-            return None;
+        let mut region = None;
+        let mut first_exit = u64::MAX;
+        for _ in 0..2 {
+            let prefix = region.as_ref().unwrap_or(head);
+            let Amd64Terminator::Branch {
+                taken, fallthrough, ..
+            } = prefix.terminator
+            else {
+                break;
+            };
+            if taken <= fallthrough || stop_at(fallthrough) {
+                break;
+            }
+            first_exit = first_exit.min(taken);
+            let Ok(tail) = self.build(memory, fallthrough, &stop_at) else {
+                break;
+            };
+            let Amd64Terminator::Branch { taken: next, .. } = tail.terminator else {
+                break;
+            };
+            let closes = next == head.entry_rip;
+            if !tail.uses_xmm
+                || tail.is_self_loop
+                || prefix.insts.len() + tail.insts.len() > 96
+                || prefix
+                    .insts
+                    .iter()
+                    .chain(&tail.insts)
+                    .filter(|i| i.can_fault)
+                    .count()
+                    > 16
+                || (closes && (first_exit < tail.end_rip || !(prefix.uses_mem || tail.uses_mem)))
+            {
+                break;
+            }
+            region = Some(Self::join(prefix, tail, closes));
+            if closes {
+                break;
+            }
         }
-        Some(Self::join(head, tail, false))
+        region
     }
 
     fn join(head: &Amd64Block, tail: Amd64Block, is_loop: bool) -> Amd64Block {
@@ -1036,6 +1063,7 @@ fn op_uses_gs(op: &Amd64Op) -> bool {
         | Amd64Op::MovMR { addr, .. }
         | Amd64Op::MovMImm { addr, .. }
         | Amd64Op::XchgMR { addr, .. }
+        | Amd64Op::XaddMR { addr, .. }
         | Amd64Op::CmpxchgMR { addr, .. }
         | Amd64Op::CmovRM { addr, .. }
         | Amd64Op::SetccM { addr, .. }
@@ -1100,6 +1128,14 @@ fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
         Amd64Op::Lea { dst, .. } => (PureNative, 0, 0, rsp_eq(dst), false),
         Amd64Op::XchgRR { dst, src } => (PureNative, 0, 0, rsp_eq(dst) || rsp_eq(src), false),
         Amd64Op::XchgMR { reg, .. } => (CheckedReadWrite, 0, 0, rsp_eq(reg), true),
+        Amd64Op::XaddRR { dst, src } => (
+            PureNative,
+            0,
+            ARITH_FLAGS,
+            rsp_eq(dst) || rsp_eq(src),
+            false,
+        ),
+        Amd64Op::XaddMR { reg, .. } => (CheckedReadWrite, 0, ARITH_FLAGS, rsp_eq(reg), true),
         Amd64Op::CmpxchgRR { dst, .. } => (PureNative, 0, ARITH_FLAGS, rsp_eq(dst), false),
         Amd64Op::CmpxchgMR { .. } => (CheckedReadWrite, 0, ARITH_FLAGS, false, true),
         Amd64Op::CmovRR { cc, dst, .. } => (PureNative, cc.flags_read(), 0, rsp_eq(dst), false),
@@ -1557,6 +1593,8 @@ fn packed_int_kind(insn: &Instruction) -> Option<Amd64SseIntKind> {
         M::Punpcklwd => K::Unpack(Permute::Zip1, 1),
         M::Punpckldq | M::Unpcklps => K::Unpack(Permute::Zip1, 2),
         M::Punpcklqdq | M::Unpcklpd => K::Unpack(Permute::Zip1, 3),
+        M::Movlhps if insn.code() == Code::Movlhps_xmm_xmm => K::Unpack(Permute::Zip1, 3),
+        M::Movhlps if insn.code() == Code::Movhlps_xmm_xmm => K::Movhlps,
         M::Punpckhbw => K::Unpack(Permute::Zip2, 0),
         M::Punpckhwd => K::Unpack(Permute::Zip2, 1),
         M::Punpckhdq | M::Unpckhps => K::Unpack(Permute::Zip2, 2),
@@ -1665,6 +1703,7 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
             | Mnemonic::Dec
             | Mnemonic::Neg
             | Mnemonic::Not
+            | Mnemonic::Xadd
             | Mnemonic::Cmpxchg => insn.op0_kind() == OpKind::Memory,
             Mnemonic::Xchg => {
                 insn.op0_kind() == OpKind::Memory || insn.op1_kind() == OpKind::Memory
@@ -1684,6 +1723,7 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
         // Cache hints do not access guest memory. Non-temporal writes below
         // retain the same permission and alignment checks as ordinary stores.
         Mnemonic::Nop
+        | Mnemonic::Prefetchw
         | Mnemonic::Prefetchnta
         | Mnemonic::Prefetcht0
         | Mnemonic::Prefetcht1
@@ -1796,6 +1836,17 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
             (OpKind::Register, OpKind::Memory) => Some(Amd64Op::XchgMR {
                 addr: mem_addr(insn, false)?,
                 reg: gpr_info(insn.op0_register())?,
+            }),
+            _ => None,
+        },
+        Mnemonic::Xadd => match (insn.op0_kind(), insn.op1_kind()) {
+            (OpKind::Register, OpKind::Register) => Some(Amd64Op::XaddRR {
+                dst: gpr_info(insn.op0_register())?,
+                src: gpr_info(insn.op1_register())?,
+            }),
+            (OpKind::Memory, OpKind::Register) => Some(Amd64Op::XaddMR {
+                addr: mem_addr(insn, false)?,
+                reg: gpr_info(insn.op1_register())?,
             }),
             _ => None,
         },

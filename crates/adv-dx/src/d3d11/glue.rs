@@ -827,3 +827,14 @@ pub fn configure_surface_dc<B: Backend>(
 ) {
     machine.ext.insert(provider);
 }
+
+/// Inspect the validated D3D11 resource description for a live object pointer.
+pub fn inspect_resource(env: &Env<'_>, pointer: u32) -> Option<Resource> {
+    table(env).get(&env.sys.objects, pointer)?.resource()
+}
+
+/// Read back the most recent D3D11 swap-chain presentation target as BGRA8 pixels.
+#[cfg(feature = "gpu")]
+pub fn readback_present(ext: &mut adv_machine::Ext) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    gpu::readback_present(ext)
+}

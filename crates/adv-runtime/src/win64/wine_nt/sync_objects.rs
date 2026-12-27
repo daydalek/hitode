@@ -20,6 +20,7 @@ const SELECT_INTERRUPTIBLE: i32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Directory,
+    Pipe,
     Event,
     Mutex,
     Semaphore,
@@ -128,7 +129,7 @@ impl Objects {
             }
         }
     }
-    fn alloc_local_event(&mut self, manual_reset: bool, signaled: bool) -> Option<u64> {
+    pub(super) fn alloc_local_event(&mut self, manual_reset: bool, signaled: bool) -> Option<u64> {
         if self.next >= 0x8000_0000 {
             return None;
         }
@@ -359,6 +360,68 @@ impl Nt {
             self.sync_objects.remove(local);
             client.close_handle(raw).map_err(io_error)?;
             return Err(error);
+        }
+        Ok(code)
+    }
+
+    pub(super) fn create_named_pipe(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+        rsp: u64,
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        let Some(client) = client else {
+            return Ok(STATUS_NOT_IMPLEMENTED);
+        };
+        if !output(m, a[0], 8, true) || !output(m, a[3], 16, true) {
+            return Ok(status::ACCESS_VIOLATION);
+        }
+        write_u64(m, a[0], 0)?;
+        let attributes = match self.sync_objects.attributes(m, a[2], false) {
+            Ok(v) => v,
+            Err(code) => return Ok(code),
+        };
+        let mut extra = [0; 6];
+        for (i, value) in extra.iter_mut().enumerate() {
+            let Some(slot) = rsp.checked_add(0x48 + 8 * i as u64) else {
+                return Ok(status::ACCESS_VIOLATION);
+            };
+            *value = read_u64(m, slot)?;
+        }
+        let [read_mode, completion, max, insize, outsize, timeout] = extra;
+        let mut req = CreateNamedPipeRequest {
+            access: a[1] as u32,
+            sharing: a[4] as u32,
+            disposition: a[5] as u32,
+            options: a[6] as u32,
+            flags: u32::from(a[7] as u32 != 0)
+                | (u32::from(read_mode as u32 != 0) << 1)
+                | (u32::from(completion as u32 != 0) << 2),
+            maxinstances: max as u32,
+            insize: insize as u32,
+            outsize: outsize as u32,
+            timeout: if timeout == 0 {
+                0
+            } else {
+                read_u64(m, timeout)? as i64
+            },
+            ..Default::default()
+        };
+        let reply = client
+            .call(&mut req, &[&attributes.wire()], &mut [])
+            .map_err(io_error)?;
+        let code = self.publish_sync(
+            m,
+            client,
+            a[0],
+            reply.header.error,
+            reply.handle,
+            Kind::Pipe,
+        )?;
+        write_u32(m, a[3], code)?;
+        if success(code) {
+            write_u64(m, a[3] + 8, if reply.created != 0 { 2 } else { 1 })?;
         }
         Ok(code)
     }

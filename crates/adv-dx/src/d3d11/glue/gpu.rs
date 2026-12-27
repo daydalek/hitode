@@ -2058,6 +2058,27 @@ pub(super) fn present(
     Ok((publish, completed))
 }
 
+pub(super) fn readback_present(ext: &mut Ext) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    let Some(execution) = ext.get_mut::<State>().execution.as_mut() else {
+        return Ok(None);
+    };
+    let Some(target) = execution.present_target.clone() else {
+        return Ok(None);
+    };
+    let mut rb = execution
+        .gpu
+        .readback(&target.image, None)
+        .map_err(|e| format!("{e:?}"))?;
+    if let Some(job) = rb.take_completion_job() {
+        job();
+    }
+    let bytes = rb
+        .poll()
+        .ok_or_else(|| "D3D11 present readback incomplete".to_string())?
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(Some((rb.width, rb.height, bytes)))
+}
+
 pub(super) fn capture(ext: &mut Ext) -> Result<adv_device::frame::Waker, Error> {
     Ok(execution(ext)?.gpu.waker())
 }

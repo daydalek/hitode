@@ -329,8 +329,14 @@ impl Amd64BlockCache {
 
     /// Unpatch and drop every compiled block overlapping `[base, base + len)`.
     pub fn invalidate_range(&mut self, base: u64, len: u64, rt: &mut Amd64Runtime) -> u64 {
+        self.invalidate_range_ids(base, len, rt).len() as u64
+    }
+
+    /// Unpatch and drop every compiled block overlapping `[base, base + len)`,
+    /// returning the removed block IDs.
+    pub fn invalidate_range_ids(&mut self, base: u64, len: u64, rt: &mut Amd64Runtime) -> Vec<u32> {
         if len == 0 {
-            return 0;
+            return Vec::new();
         }
         let start_page = base & !0xfffu64;
         let end = base.saturating_add(len - 1);
@@ -347,7 +353,7 @@ impl Amd64BlockCache {
                 None => break,
             }
         }
-        self.invalidate_pages(&pages, rt)
+        self.invalidate_pages_ids(&pages, rt)
     }
 
     /// Patch a direct branch/jump/call site in `from_id` to target `to_id`.
@@ -395,6 +401,12 @@ impl Amd64BlockCache {
 
     /// Unpatch and drop every compiled block dependent on any page in `pages`.
     pub fn invalidate_pages(&mut self, pages: &[u64], rt: &mut Amd64Runtime) -> u64 {
+        self.invalidate_pages_ids(pages, rt).len() as u64
+    }
+
+    /// Unpatch and drop every compiled block dependent on any page in `pages`,
+    /// returning the removed block IDs so callers can prune side tables in O(k).
+    pub fn invalidate_pages_ids(&mut self, pages: &[u64], rt: &mut Amd64Runtime) -> Vec<u32> {
         let mut doomed = HashSet::new();
         for &page in pages {
             if let Some(ids) = self.page_to_blocks.remove(&page) {
@@ -402,7 +414,7 @@ impl Amd64BlockCache {
             }
         }
         if doomed.is_empty() {
-            return 0;
+            return Vec::new();
         }
         let mut patched = false;
         for &id in &doomed {
@@ -448,7 +460,7 @@ impl Amd64BlockCache {
         }
         rt.flush_indirect();
         rt.flush_tlbs();
-        doomed.len() as u64
+        doomed.into_iter().collect()
     }
 
     pub fn invalidate_all(&mut self, rt: &mut Amd64Runtime) {

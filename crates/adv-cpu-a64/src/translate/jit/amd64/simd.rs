@@ -363,6 +363,9 @@ pub fn emit_sse_int_arith(
             vd,
             vs,
         )),
+        Amd64SseIntKind::Movhlps => {
+            a.emit(encode::vpermute(encode::Permute::Zip2, Arr::D2, vd, vs, vd))
+        }
         Amd64SseIntKind::Pack(op, size) => {
             crate::translate::lower::amd64::emit_pack(a, op, size, vd, vd, vs)
         }

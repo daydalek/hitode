@@ -185,7 +185,11 @@ pub(crate) fn tier2_decline_reason(block: &Amd64Block) -> Option<&'static str> {
                 return Some("bit_op");
             }
             Amd64Op::StringOp { .. } => return Some("string_op"),
-            Amd64Op::XchgMR { .. } | Amd64Op::CmpxchgRR { .. } | Amd64Op::CmpxchgMR { .. } => {
+            Amd64Op::XchgMR { .. }
+            | Amd64Op::XaddRR { .. }
+            | Amd64Op::XaddMR { .. }
+            | Amd64Op::CmpxchgRR { .. }
+            | Amd64Op::CmpxchgMR { .. } => {
                 return Some("atomic");
             }
             Amd64Op::Rdtsc | Amd64Op::Cpuid => return Some("rdtsc_cpuid"),
@@ -982,6 +986,32 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn side_exit(
+        &mut self,
+        idx: usize,
+        cc: Amd64Cond,
+        target: u64,
+        exits: &mut BTreeMap<RecordId, Amd64SsaExit>,
+    ) {
+        let n = self.block.insts.len() as u32;
+        let pc = idx as u32;
+        let record = self.snapshot_record(target, pc + 1, n - pc - 1);
+        self.func.amd64_fault_records.insert(pc, record);
+        exits.insert(
+            record,
+            Amd64SsaExit::Direct {
+                record,
+                target_rip: target,
+                link_kind: Amd64LinkKind::BranchTaken,
+            },
+        );
+        self.emit_effect(Op::Amd64ExitIf {
+            flags: self.cur_flags,
+            cond: cond_to_cc(cc),
+            pc,
+        });
+    }
+
     fn lower_inst(&mut self, idx: usize) {
         let inst_idx = idx as u32;
         let (rip, next_rip, can_fault, op) = {
@@ -1618,6 +1648,15 @@ impl<'a> Lowerer<'a> {
                         let vd = self.xmm[dst as usize].expect("XMM dst");
                         self.push(Op::Vec(VecOp::Unpack(op, size, true), vd, vs))
                     }
+                    Amd64SseIntKind::Movhlps => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::Vec(
+                            VecOp::Unpack(crate::encode::Permute::Zip2, 3, true),
+                            vs,
+                            vd,
+                        ))
+                    }
                     Amd64SseIntKind::Pack(op, size) => {
                         let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
                         let vd = self.xmm[dst as usize].expect("XMM dst");
@@ -1951,6 +1990,11 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
         let mut idx = 0;
         while idx < last_idx {
             if let Amd64Op::Jcc { cc, target } = block.insts[idx].op {
+                if target >= block.end_rip {
+                    low.side_exit(idx, cc, target, &mut exits);
+                    idx += 1;
+                    continue;
+                }
                 // The decoder proved that the skipped arm has no memory,
                 // flag or control effects. Merge whole 64-bit registers so
                 // a skipped 32-bit write preserves the original high half.
@@ -2116,22 +2160,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
         };
         for (idx, inst) in block.insts.iter().take(body_len).enumerate() {
             if let Amd64Op::Jcc { cc, target } = inst.op {
-                let pc = idx as u32;
-                let record = low.snapshot_record(target, pc + 1, n - pc - 1);
-                low.func.amd64_fault_records.insert(pc, record);
-                exits.insert(
-                    record,
-                    Amd64SsaExit::Direct {
-                        record,
-                        target_rip: target,
-                        link_kind: Amd64LinkKind::BranchTaken,
-                    },
-                );
-                low.emit_effect(Op::Amd64ExitIf {
-                    flags: low.cur_flags,
-                    cond: cond_to_cc(cc),
-                    pc,
-                });
+                low.side_exit(idx, cc, target, &mut exits);
             } else {
                 low.lower_inst(idx);
             }

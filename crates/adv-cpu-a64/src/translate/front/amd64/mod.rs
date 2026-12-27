@@ -616,6 +616,7 @@ pub(crate) fn decode_step(rip: u64, bytes: &[u8]) -> Option<DecodedStep> {
             | Code::Prefetcht0_m8
             | Code::Prefetcht1_m8
             | Code::Prefetcht2_m8
+            | Code::Prefetchw_m8
             | Code::Prefetchnta_m8
     ) {
         return Some(DecodedStep::Nop {

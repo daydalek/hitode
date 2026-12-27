@@ -38,6 +38,7 @@ const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
 const STATUS_PREDEFINED_HANDLE: u32 = 0x4000_0016;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
 const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+const STATUS_NO_MORE_ENTRIES: u32 = 0x8000_001a;
 const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
 const STATUS_DLL_NOT_FOUND: u32 = 0xc000_0135;
 const STATUS_INVALID_INFO_CLASS: u32 = 0xc000_0003;
@@ -168,6 +169,28 @@ impl Nt {
             }
         }
         best.map(|(base, name)| (name, address - base))
+    }
+
+    pub(super) fn open_media(&self, path: &str) -> Option<std::fs::File> {
+        let path = path.strip_prefix(r".\").unwrap_or(path);
+        let file = scoped_paths::open_with_game(
+            &self.prefix,
+            &self.dist_windows,
+            self.game_root.as_deref(),
+            path,
+            scoped_paths::OpenSpec::read_only(),
+        )
+        .ok()?
+        .file;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
+
+    pub(super) fn media_event(&mut self, ready: bool) -> Option<u64> {
+        self.sync_objects.alloc_local_event(true, ready)
+    }
+
+    pub(super) fn release_media_event(&mut self, handle: u64) {
+        self.sync_objects.remove(handle);
     }
 
     pub(super) fn has_sync_object(&self, handle: u64) -> bool {
@@ -387,6 +410,12 @@ impl Nt {
                 })
             }
             "NtClose" => SyscallEffect::Status(self.close_nt_handle(args[0], client)?),
+            "NtCreateNamedPipeFile" => SyscallEffect::Status(self.create_named_pipe(
+                memory,
+                &args,
+                state.regs[RSP],
+                client,
+            )?),
             "NtCreateFile" => {
                 // CreateOptions is the ninth parameter, past the common
                 // eight-slot decoder. Record it for the buffered-seek gate,
@@ -445,6 +474,24 @@ impl Nt {
                 info_ptr: args[2],
                 len: args[3] as u32,
             }),
+            "NtQuerySystemInformationEx" if args[0] as u32 == 107 => {
+                let status = if args[1] == 0 || (args[2] as u32) < 4 {
+                    adv_nt::status::INVALID_PARAMETER
+                } else {
+                    let bytes = adv_nt::system::logical_processors64(read_u32(memory, args[1])?);
+                    if args[5] != 0 {
+                        write_u32(memory, args[5], bytes.len() as u32)?;
+                    }
+                    if (args[4] as u32 as usize) < bytes.len() {
+                        adv_nt::status::INFO_LENGTH_MISMATCH
+                    } else if !bytes.is_empty() && memory.write(args[3], &bytes).is_err() {
+                        adv_nt::status::ACCESS_VIOLATION
+                    } else {
+                        STATUS_SUCCESS
+                    }
+                };
+                SyscallEffect::Status(status)
+            }
             "NtQuerySystemInformation" => SyscallEffect::Status(self.query_system(memory, &args)?),
             "NtAddAtom" | "NtFindAtom" => {
                 let add = name == "NtAddAtom";
@@ -528,14 +575,16 @@ impl Nt {
             "NtQueryDefaultLocale" | "NtQueryDefaultUILanguage" | "NtQueryInstallUILanguage" => {
                 SyscallEffect::Status(self.query_locale(memory, &args, name)?)
             }
-            "NtSetValueKey" => SyscallEffect::Status(STATUS_SUCCESS),
+            "NtSetValueKey" => SyscallEffect::Status(self.set_value(memory, &args, client)?),
             "NtOpenKey" | "NtOpenKeyEx" => {
                 SyscallEffect::Status(self.open_key(memory, &args, client)?)
             }
             "NtCreateKey" => SyscallEffect::Status(self.create_key(memory, &args, client)?),
             "NtQueryValueKey" => SyscallEffect::Status(self.query_value(memory, &args, client)?),
-            "NtEnumerateKey" | "NtEnumerateValueKey" | "NtQueryKey" => {
-                SyscallEffect::Status(STATUS_OBJECT_NAME_NOT_FOUND)
+            "NtEnumerateKey" => SyscallEffect::Status(self.enumerate_key(memory, &args, client)?),
+            "NtQueryKey" => SyscallEffect::Status(self.query_key(memory, &args, client)?),
+            "NtEnumerateValueKey" => {
+                SyscallEffect::Status(self.enumerate_value_key(memory, &args, client)?)
             }
             "NtCreateSection" => SyscallEffect::Status(self.create_section(memory, &args)?),
             "NtMapViewOfSection" | "NtMapViewOfSectionEx" => SyscallEffect::Status(self.map_view(
@@ -572,13 +621,12 @@ impl Nt {
                 ctx_ptr: args[1],
                 first_chance: args[2] as u8 != 0,
             }),
-            "NtQueryInformationToken"
-            | "NtOpenProcessToken"
-            | "NtOpenThreadToken"
-            | "NtOpenProcessTokenEx"
-            | "NtOpenThreadTokenEx" => {
-                SyscallEffect::Status(self.dummy_handle(memory, args[0].max(args[1]))?)
+            "NtQueryInformationToken" => SyscallEffect::Status(self.query_token(memory, &args)?),
+            "NtOpenProcessToken" => SyscallEffect::Status(self.dummy_handle(memory, args[2])?),
+            "NtOpenProcessTokenEx" | "NtOpenThreadToken" => {
+                SyscallEffect::Status(self.dummy_handle(memory, args[3])?)
             }
+            "NtOpenThreadTokenEx" => SyscallEffect::Status(self.dummy_handle(memory, args[4])?),
             "NtSetInformationProcess" | "NtFlushInstructionCache" => {
                 SyscallEffect::Status(STATUS_SUCCESS)
             }
@@ -1166,6 +1214,36 @@ impl Nt {
         Ok(error)
     }
 
+    fn set_value(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        let Some(client) = client else {
+            return Ok(STATUS_SUCCESS);
+        };
+        let name = unicode_string_bytes(memory, args[1])?;
+        let kind = args[3] as i32;
+        let data_ptr = args[4];
+        let size = args[5] as u32 as usize;
+        if size > 1024 * 1024 {
+            return Ok(STATUS_INVALID_PARAMETER);
+        }
+        let mut data = vec![0u8; size];
+        if size != 0 {
+            if data_ptr == 0 {
+                return Ok(STATUS_ACCESS_VIOLATION);
+            }
+            memory
+                .read(data_ptr, &mut data)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        client
+            .set_key_value(args[0] as u32, kind, &name, &data)
+            .map_err(|error| error.to_string())
+    }
+
     fn query_value(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -1177,12 +1255,21 @@ impl Nt {
         };
         let name = unicode_string_bytes(memory, args[1])?;
         let class = args[2] as u32;
+        let info = args[3];
         let length = args[4] as u32;
-        let (minimum, data_at) = match class {
-            2 => (12u32, 12u64),
-            3 => (8, 8),
+        let (minimum, name_at, data_at) = match class {
+            0 => (12u32, Some(12u64), None),
+            1 => (20u32, Some(20u64), Some(20u64 + name.len() as u64)),
+            2 => (12u32, None, Some(12u64)),
+            3 => (8u32, None, Some(8u64)),
             _ => return Ok(STATUS_INVALID_PARAMETER),
         };
+        let fixed = minimum
+            + if name_at.is_some() {
+                name.len() as u32
+            } else {
+                0
+            };
         let mut data = vec![0; 65536];
         let (error, kind, total, size) = client
             .key_value(args[0] as u32, &name, &mut data)
@@ -1190,28 +1277,243 @@ impl Nt {
         if error != 0 {
             return Ok(error);
         }
-        let needed = minimum + total;
+        let needed = fixed + if class == 0 { 0 } else { total };
         if args[5] != 0 {
             write_u32(memory, args[5], needed)?;
         }
-        if args[3] != 0 && length >= minimum {
-            if class == 2 {
-                write_u32(memory, args[3], 0)?;
-                write_u32(memory, args[3] + 4, kind as u32)?;
-                write_u32(memory, args[3] + 8, total)?;
-            } else {
-                write_u32(memory, args[3], kind as u32)?;
-                write_u32(memory, args[3] + 4, total)?;
+        if info != 0 && length != 0 {
+            let header: Vec<u32> = match class {
+                0 => vec![0, kind as u32, name.len() as u32],
+                1 => vec![
+                    0,
+                    kind as u32,
+                    20 + name.len() as u32,
+                    total,
+                    name.len() as u32,
+                ],
+                2 => vec![0, kind as u32, total],
+                _ => vec![kind as u32, total],
+            };
+            let header_bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let header_copy = header_bytes.len().min(length as usize);
+            memory
+                .write(info, &header_bytes[..header_copy])
+                .map_err(|error| format!("{error:?}"))?;
+            if let Some(at) = name_at
+                && length > minimum
+            {
+                let count = name.len().min((length - minimum) as usize);
+                if count != 0 {
+                    memory
+                        .write(info + at, &name[..count])
+                        .map_err(|error| format!("{error:?}"))?;
+                }
             }
-            let room = length.saturating_sub(minimum) as usize;
-            let copy = size.min(room);
-            if copy != 0 {
-                memory
-                    .write(args[3] + data_at, &data[..copy])
-                    .map_err(|error| format!("{error:?}"))?;
+            if let Some(at) = data_at
+                && length > fixed
+            {
+                let copy = size.min((length - fixed) as usize);
+                if copy != 0 {
+                    memory
+                        .write(info + at, &data[..copy])
+                        .map_err(|error| format!("{error:?}"))?;
+                }
             }
         }
         if length < minimum {
+            Ok(STATUS_BUFFER_TOO_SMALL)
+        } else if length < needed {
+            Ok(STATUS_BUFFER_OVERFLOW)
+        } else {
+            Ok(STATUS_SUCCESS)
+        }
+    }
+
+    fn enumerate_key(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        let index = args[1] as u32;
+        if index == u32::MAX {
+            return Ok(STATUS_NO_MORE_ENTRIES);
+        }
+        self.key_information(
+            memory,
+            args[0] as u32,
+            index as i32,
+            args[2] as i32,
+            args[3],
+            args[4] as u32,
+            args[5],
+            client,
+        )
+    }
+
+    fn query_key(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        self.key_information(
+            memory,
+            args[0] as u32,
+            -1,
+            args[1] as i32,
+            args[2],
+            args[3] as u32,
+            args[4],
+            client,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn key_information(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        key: u32,
+        index: i32,
+        class: i32,
+        info: u64,
+        length: u32,
+        result_length: u64,
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        let Some(client) = client else {
+            return Ok(STATUS_NOT_IMPLEMENTED);
+        };
+        let fixed: u32 = match class {
+            0 => 16, // KeyBasicInformation
+            1 => 24, // KeyNodeInformation
+            2 => 44, // KeyFullInformation
+            3 => 4,  // KeyNameInformation
+            4 => 40, // KeyCachedInformation
+            _ => return Ok(STATUS_INVALID_PARAMETER),
+        };
+        let mut data = vec![0u8; length.saturating_sub(fixed) as usize];
+        let (reply, size) = client
+            .enum_key(key, index, class, &mut data)
+            .map_err(|error| error.to_string())?;
+        if reply.header.error != STATUS_SUCCESS {
+            return Ok(reply.header.error);
+        }
+        if info != 0 && size != 0 && length > fixed {
+            memory
+                .write(info + u64::from(fixed), &data[..size])
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        let (low, high) = (reply.modif as u32, (reply.modif >> 32) as u32);
+        let size_u32 = size as u32;
+        let header: Vec<u32> = match class {
+            0 => vec![low, high, 0, reply.namelen],
+            2 => vec![
+                low,
+                high,
+                0,
+                if size_u32 != 0 { fixed } else { u32::MAX },
+                size_u32,
+                reply.subkeys as u32,
+                reply.max_subkey as u32,
+                reply.max_class as u32,
+                reply.values as u32,
+                reply.max_value as u32,
+                reply.max_data as u32,
+            ],
+            1 => {
+                let (class_offset, class_length) = if reply.namelen < size_u32 {
+                    (fixed + reply.namelen, size_u32 - reply.namelen)
+                } else {
+                    (u32::MAX, 0)
+                };
+                vec![low, high, 0, class_offset, class_length, reply.namelen]
+            }
+            3 => vec![reply.namelen],
+            _ => vec![
+                low,
+                high,
+                0,
+                reply.subkeys as u32,
+                reply.max_subkey as u32,
+                reply.values as u32,
+                reply.max_value as u32,
+                reply.max_data as u32,
+                reply.namelen,
+            ],
+        };
+        let header_bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if info != 0 && length != 0 {
+            let copy = header_bytes.len().min(length as usize);
+            memory
+                .write(info, &header_bytes[..copy])
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        let needed = fixed + reply.total;
+        if result_length != 0 {
+            write_u32(memory, result_length, needed)?;
+        }
+        if length < fixed {
+            Ok(STATUS_BUFFER_TOO_SMALL)
+        } else if length < needed {
+            Ok(STATUS_BUFFER_OVERFLOW)
+        } else {
+            Ok(STATUS_SUCCESS)
+        }
+    }
+
+    fn enumerate_value_key(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        client: Option<&mut Client>,
+    ) -> Result<u32, String> {
+        let Some(client) = client else {
+            return Ok(STATUS_NOT_IMPLEMENTED);
+        };
+        let key = args[0] as u32;
+        let index = args[1] as i32;
+        let class = args[2] as u32;
+        let info = args[3];
+        let length = args[4] as u32;
+        let result_length = args[5];
+        let fixed: u32 = match class {
+            0 => 12, // KeyValueBasicInformation
+            1 => 20, // KeyValueFullInformation
+            2 => 12, // KeyValuePartialInformation
+            _ => return Ok(STATUS_INVALID_PARAMETER),
+        };
+        let mut data = vec![0u8; length.saturating_sub(fixed) as usize];
+        let (reply, size) = client
+            .enum_key_value(key, index, class as i32, &mut data)
+            .map_err(|error| error.to_string())?;
+        if reply.header.error != STATUS_SUCCESS {
+            return Ok(reply.header.error);
+        }
+        if info != 0 && size != 0 && length > fixed {
+            memory
+                .write(info + u64::from(fixed), &data[..size])
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        let kind = reply.r#type as u32;
+        let data_length = (size as u32).saturating_sub(reply.namelen.min(size as u32));
+        let header: Vec<u32> = match class {
+            0 => vec![0, kind, reply.namelen],
+            1 => vec![0, kind, fixed + reply.namelen, data_length, reply.namelen],
+            _ => vec![0, kind, data_length],
+        };
+        let header_bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if info != 0 && length != 0 {
+            let copy = header_bytes.len().min(length as usize);
+            memory
+                .write(info, &header_bytes[..copy])
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        let needed = fixed + reply.total;
+        if result_length != 0 {
+            write_u32(memory, result_length, needed)?;
+        }
+        if length < fixed {
             Ok(STATUS_BUFFER_TOO_SMALL)
         } else if length < needed {
             Ok(STATUS_BUFFER_OVERFLOW)
@@ -1441,6 +1743,41 @@ impl Nt {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u32, String> {
+        if matches!(args[0] as u32, 44 | 102) {
+            let zone = adv_nt::timezone::regional_default(0x411).unwrap().encode();
+            let size = if args[0] as u32 == 44 {
+                adv_nt::timezone::STATIC_SIZE
+            } else {
+                zone.len()
+            };
+            if args[3] != 0 {
+                write_u32(memory, args[3], size as u32)?;
+            }
+            if (args[2] as u32) < size as u32 {
+                return Ok(adv_nt::status::INFO_LENGTH_MISMATCH);
+            }
+            return Ok(if memory.write(args[1], &zone[..size]).is_ok() {
+                STATUS_SUCCESS
+            } else {
+                adv_nt::status::ACCESS_VIOLATION
+            });
+        }
+        if args[0] as u32 == 23 {
+            // One SYSTEM_INTERRUPT_INFORMATION per advertised processor.
+            let mut bytes = [0; adv_nt::system::INTERRUPT_SIZE];
+            if args[3] != 0 {
+                write_u32(memory, args[3], bytes.len() as u32)?;
+            }
+            if (args[2] as u32) < bytes.len() as u32 {
+                return Ok(adv_nt::status::INFO_LENGTH_MISMATCH);
+            }
+            adv_nt::system::interrupt_information(&mut bytes).map_err(|e| format!("{e:?}"))?;
+            return Ok(if memory.write(args[1], &bytes).is_ok() {
+                STATUS_SUCCESS
+            } else {
+                adv_nt::status::ACCESS_VIOLATION
+            });
+        }
         if args[0] == 0 {
             if args[3] != 0 {
                 write_u32(memory, args[3], 64)?;
@@ -1533,6 +1870,118 @@ impl Nt {
             write_u64(memory, args[1], 10_000_000)?;
         }
         Ok(STATUS_SUCCESS)
+    }
+
+    fn query_token(&self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u32, String> {
+        // S-1-5-21-0-0-0-1000 matching Wine's default HKCU user hive.
+        const USER_SID: [u8; 28] = [
+            1, 5, 0, 0, 0, 0, 0, 5, // Revision=1, SubAuthCount=5, SECURITY_NT_AUTHORITY
+            21, 0, 0, 0, // 21
+            0, 0, 0, 0, // 0
+            0, 0, 0, 0, // 0
+            0, 0, 0, 0, // 0
+            0xe8, 0x03, 0, 0, // 1000
+        ];
+        // S-1-16-12288 (SECURITY_MANDATORY_HIGH_RID).
+        const HIGH_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x30, 0, 0];
+        let class = args[1] as u32;
+        let info = args[2];
+        let length = args[3] as u32;
+        let ret_len = args[4];
+        match class {
+            // TokenUser (1): TOKEN_USER { SID_AND_ATTRIBUTES { PSID (8), DWORD (4), pad (4) } }
+            1 => {
+                let needed = 16 + USER_SID.len() as u32;
+                if ret_len != 0 {
+                    write_u32(memory, ret_len, needed)?;
+                }
+                if length < needed {
+                    return Ok(adv_nt::status::BUFFER_TOO_SMALL);
+                }
+                if info == 0 {
+                    return Ok(adv_nt::status::ACCESS_VIOLATION);
+                }
+                write_u64(memory, info, info + 16)?;
+                write_u64(memory, info + 8, 0)?;
+                memory
+                    .write(info + 16, &USER_SID)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(STATUS_SUCCESS)
+            }
+            // TokenGroups (2) | TokenPrivileges (3): empty list (DWORD count = 0).
+            2 | 3 => {
+                let needed = 4u32;
+                if ret_len != 0 {
+                    write_u32(memory, ret_len, needed)?;
+                }
+                if length < needed {
+                    return Ok(adv_nt::status::BUFFER_TOO_SMALL);
+                }
+                if info == 0 {
+                    return Ok(adv_nt::status::ACCESS_VIOLATION);
+                }
+                write_u32(memory, info, 0)?;
+                Ok(STATUS_SUCCESS)
+            }
+            // TokenOwner (4) | TokenPrimaryGroup (5): PSID (8) + SID bytes.
+            4 | 5 => {
+                let needed = 8 + USER_SID.len() as u32;
+                if ret_len != 0 {
+                    write_u32(memory, ret_len, needed)?;
+                }
+                if length < needed {
+                    return Ok(adv_nt::status::BUFFER_TOO_SMALL);
+                }
+                if info == 0 {
+                    return Ok(adv_nt::status::ACCESS_VIOLATION);
+                }
+                write_u64(memory, info, info + 8)?;
+                memory
+                    .write(info + 8, &USER_SID)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(STATUS_SUCCESS)
+            }
+            // TokenType (8), TokenImpersonationLevel (9), TokenSessionId (12),
+            // TokenElevationType (18), TokenElevation (20).
+            8 | 9 | 12 | 18 | 20 => {
+                let needed = 4u32;
+                if ret_len != 0 {
+                    write_u32(memory, ret_len, needed)?;
+                }
+                if length < needed {
+                    return Ok(adv_nt::status::BUFFER_TOO_SMALL);
+                }
+                if info == 0 {
+                    return Ok(adv_nt::status::ACCESS_VIOLATION);
+                }
+                let value = match class {
+                    9 => 2, // SecurityImpersonation
+                    _ => 1,
+                };
+                write_u32(memory, info, value)?;
+                Ok(STATUS_SUCCESS)
+            }
+            // TokenIntegrityLevel (25): SID_AND_ATTRIBUTES (16) + HIGH_SID (12).
+            25 => {
+                let needed = 16 + HIGH_SID.len() as u32;
+                if ret_len != 0 {
+                    write_u32(memory, ret_len, needed)?;
+                }
+                if length < needed {
+                    return Ok(adv_nt::status::BUFFER_TOO_SMALL);
+                }
+                if info == 0 {
+                    return Ok(adv_nt::status::ACCESS_VIOLATION);
+                }
+                write_u64(memory, info, info + 16)?;
+                write_u64(memory, info + 8, 0x60)?;
+                memory
+                    .write(info + 16, &HIGH_SID)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(STATUS_SUCCESS)
+            }
+            _ => Ok(adv_nt::status::INVALID_INFO_CLASS),
+        }
     }
 
     fn query_locale(
@@ -1666,13 +2115,24 @@ impl Nt {
             // A second view of an already mapped image must keep snapped imports.
             let fresh = memory.page_permissions(base).is_none();
             if fresh {
+                if base != pe.headers().image_base && (pe.headers().characteristics & 0x0001) != 0 {
+                    return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
+                }
                 map_pe_bytes(memory, &pe, base, &bytes)?;
                 if base != pe.headers().image_base {
-                    for fixup in pe
-                        .relocations_for(base)
-                        .map_err(|error| error.to_string())?
-                    {
-                        write_u64(memory, base + u64::from(fixup.rva), fixup.value)?;
+                    if pe.headers().dirs[5].is_present() {
+                        for fixup in pe
+                            .relocations_for(base)
+                            .map_err(|error| error.to_string())?
+                        {
+                            write_u64(memory, base + u64::from(fixup.rva), fixup.value)?;
+                        }
+                    } else {
+                        // Pure RIP-relative / resource-only PE32+ image with no .reloc
+                        // directory and without IMAGE_FILE_RELOCS_STRIPPED: advertise the
+                        // actual mapped base in OptionalHeader.ImageBase.
+                        let rva = u64::from(pe.headers().nt_headers) + 48;
+                        write_u64(memory, base + rva, base)?;
                     }
                 }
                 if !self.mapped_images.contains(&base) {
@@ -1958,24 +2418,48 @@ fn restore_context(
     state: &mut ScalarState,
     context: u64,
 ) -> Result<(), String> {
-    state.regs[0] = read_u64(memory, context + 0x78)?;
-    state.regs[RCX] = read_u64(memory, context + 0x80)?;
-    state.regs[RDX] = read_u64(memory, context + 0x88)?;
-    state.regs[3] = read_u64(memory, context + 0x90)?;
-    state.regs[RSP] = read_u64(memory, context + 0x98)?;
-    state.regs[5] = read_u64(memory, context + 0xa0)?;
-    state.regs[6] = read_u64(memory, context + 0xa8)?;
-    state.regs[7] = read_u64(memory, context + 0xb0)?;
-    for index in 0..8 {
-        state.regs[8 + index] = read_u64(memory, context + 0xb8 + index as u64 * 8)?;
+    let flags = read_u32(memory, context + 0x30)?;
+    if flags == 0 || flags & 0x2 != 0 {
+        state.regs[0] = read_u64(memory, context + 0x78)?;
+        state.regs[RCX] = read_u64(memory, context + 0x80)?;
+        state.regs[RDX] = read_u64(memory, context + 0x88)?;
+        state.regs[3] = read_u64(memory, context + 0x90)?;
+        state.regs[5] = read_u64(memory, context + 0xa0)?;
+        state.regs[6] = read_u64(memory, context + 0xa8)?;
+        state.regs[7] = read_u64(memory, context + 0xb0)?;
+        for index in 0..8 {
+            state.regs[8 + index] = read_u64(memory, context + 0xb8 + index as u64 * 8)?;
+        }
     }
-    state.rip = read_u64(memory, context + 0xf8)?;
-    state.cs = read_u16(memory, context + 0x38)?;
-    state.ds = read_u16(memory, context + 0x3a)?;
-    state.es = read_u16(memory, context + 0x3c)?;
-    state.fs = read_u16(memory, context + 0x3e)?;
-    state.gs = read_u16(memory, context + 0x40)?;
-    state.ss = read_u16(memory, context + 0x42)?;
+    if flags == 0 || flags & 0x1 != 0 {
+        state.regs[RSP] = read_u64(memory, context + 0x98)?;
+        state.rip = read_u64(memory, context + 0xf8)?;
+        state.cs = read_u16(memory, context + 0x38)?;
+        state.ss = read_u16(memory, context + 0x42)?;
+        let eflags = read_u32(memory, context + 0x44)?;
+        if eflags != 0 {
+            state.rflags = u64::from(eflags) | 0x2;
+        }
+    }
+    if flags == 0 || flags & 0x4 != 0 {
+        state.ds = read_u16(memory, context + 0x3a)?;
+        state.es = read_u16(memory, context + 0x3c)?;
+        state.fs = read_u16(memory, context + 0x3e)?;
+        state.gs = read_u16(memory, context + 0x40)?;
+    }
+    if flags & 0x8 != 0 {
+        let mxcsr = read_u32(memory, context + 0x34)?;
+        let flt_mxcsr = read_u32(memory, context + 0x118)?;
+        let resolved = if mxcsr != 0 { mxcsr } else { flt_mxcsr };
+        if resolved != 0 {
+            state.mxcsr = resolved;
+        }
+        for (index, slot) in state.xmm.iter_mut().enumerate() {
+            memory
+                .read(context + 0x1a0 + index as u64 * 16, slot)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+    }
     Ok(())
 }
 
@@ -2317,6 +2801,48 @@ mod tests {
         memory.read(buf, &mut cpu).unwrap();
         assert_eq!(u16::from_le_bytes([cpu[0], cpu[1]]), 9);
         assert_eq!(u16::from_le_bytes([cpu[6], cpu[7]]), 1);
+    }
+
+    #[test]
+    fn query_token_reports_win64_user_sid_and_buffer_sizes() {
+        let nt = Nt::new(PathBuf::from("."), PathBuf::from("."));
+        let mut memory = GuestAddressSpace::new(4 * 1024 * 1024);
+        let buf = 0x1000_0000u64;
+        let ret_len = 0x1000_0100u64;
+        memory
+            .map_zeroed(
+                buf,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+
+        // Buffer too small reports 44 bytes (16-byte SID_AND_ATTRIBUTES + 28-byte SID).
+        let status = nt
+            .query_token(&mut memory, &[u64::MAX - 5, 1, buf, 16, ret_len, 0, 0, 0])
+            .unwrap();
+        assert_eq!(status, adv_nt::status::BUFFER_TOO_SMALL);
+        assert_eq!(read_u32(&memory, ret_len).unwrap(), 44);
+
+        // Full buffer writes PSID pointing to buf + 16 and SID S-1-5-21-0-0-0-1000.
+        let status = nt
+            .query_token(&mut memory, &[u64::MAX - 5, 1, buf, 64, ret_len, 0, 0, 0])
+            .unwrap();
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(read_u32(&memory, ret_len).unwrap(), 44);
+        assert_eq!(read_u64(&memory, buf).unwrap(), buf + 16);
+        assert_eq!(read_u64(&memory, buf + 8).unwrap(), 0);
+        let mut sid = [0u8; 28];
+        memory.read(buf + 16, &mut sid).unwrap();
+        assert_eq!(sid[0], 1); // revision
+        assert_eq!(sid[1], 5); // sub-authority count
+        assert_eq!(sid[7], 5); // SECURITY_NT_AUTHORITY
+        assert_eq!(u32::from_le_bytes(sid[8..12].try_into().unwrap()), 21);
+        assert_eq!(u32::from_le_bytes(sid[24..28].try_into().unwrap()), 1000);
     }
 
     #[test]

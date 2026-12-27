@@ -7,9 +7,10 @@
 //! on any host.
 
 use adv_nt::protocol::{
-    CloseHandleReply, CloseHandleRequest, CreateKeyReply, CreateKeyRequest, FIXED_SIZE,
-    GetKeyValueReply, GetKeyValueRequest, InitProcessDoneReply, InitProcessDoneRequest,
-    OpenKeyReply, OpenKeyRequest, Request, SetKeyValueReply, SetKeyValueRequest,
+    CloseHandleReply, CloseHandleRequest, CreateKeyReply, CreateKeyRequest, EnumKeyReply,
+    EnumKeyRequest, EnumKeyValueReply, EnumKeyValueRequest, FIXED_SIZE, GetKeyValueReply,
+    GetKeyValueRequest, InitProcessDoneReply, InitProcessDoneRequest, OpenKeyReply, OpenKeyRequest,
+    Request, SetKeyValueReply, SetKeyValueRequest,
 };
 use adv_nt::server::{Connection, Progress, Time};
 use std::{
@@ -253,6 +254,60 @@ impl Client {
         };
         let reply: SetKeyValueReply = self.request(&mut request, &[name, data], &mut [])?;
         Ok(reply.header.error)
+    }
+
+    pub fn enum_key(
+        &mut self,
+        hkey: u32,
+        index: i32,
+        info_class: i32,
+        data: &mut [u8],
+    ) -> io::Result<(EnumKeyReply, usize)> {
+        let mut request = EnumKeyRequest {
+            hkey,
+            index,
+            info_class,
+            ..Default::default()
+        };
+        request.header().req = EnumKeyRequest::NUMBER;
+        let mut fixed = [0u8; FIXED_SIZE];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&request as *const EnumKeyRequest).cast(),
+                fixed.as_mut_ptr(),
+                size_of::<EnumKeyRequest>(),
+            )
+        };
+        let size = self.call_raw(&mut fixed, &[], data)?;
+        let reply = unsafe { std::ptr::read_unaligned(fixed.as_ptr().cast::<EnumKeyReply>()) };
+        Ok((reply, size))
+    }
+
+    pub fn enum_key_value(
+        &mut self,
+        hkey: u32,
+        index: i32,
+        info_class: i32,
+        data: &mut [u8],
+    ) -> io::Result<(EnumKeyValueReply, usize)> {
+        let mut request = EnumKeyValueRequest {
+            hkey,
+            index,
+            info_class,
+            ..Default::default()
+        };
+        request.header().req = EnumKeyValueRequest::NUMBER;
+        let mut fixed = [0u8; FIXED_SIZE];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&request as *const EnumKeyValueRequest).cast(),
+                fixed.as_mut_ptr(),
+                size_of::<EnumKeyValueRequest>(),
+            )
+        };
+        let size = self.call_raw(&mut fixed, &[], data)?;
+        let reply = unsafe { std::ptr::read_unaligned(fixed.as_ptr().cast::<EnumKeyValueReply>()) };
+        Ok((reply, size))
     }
 
     pub fn seed_japanese_locale(&mut self) -> io::Result<()> {

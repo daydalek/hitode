@@ -95,6 +95,15 @@ pub(super) enum ThreadStatus {
         address: u64,
         deadline: Option<Instant>,
     },
+    WaitingMedia {
+        method: &'static str,
+        args: [u64; 8],
+        deadline: Option<Instant>,
+    },
+    WaitingUnixMedia {
+        code: u32,
+        args: u64,
+    },
     WaitingMessage {
         msg_ptr: u64,
         hwnd: u64,
@@ -386,7 +395,8 @@ impl ThreadTable {
                 ThreadStatus::Sleeping { until, .. } => Some(*until),
                 ThreadStatus::Waiting(w) => w.deadline,
                 ThreadStatus::WaitingMsgWait { wait, .. } => wait.deadline,
-                ThreadStatus::WaitingKeyed { deadline, .. } => *deadline,
+                ThreadStatus::WaitingKeyed { deadline, .. }
+                | ThreadStatus::WaitingMedia { deadline, .. } => *deadline,
                 ThreadStatus::WaitingAlertById { deadline, .. } => *deadline,
                 _ => None,
             };

@@ -134,7 +134,7 @@ impl ScalarState {
                 | Code::Prefetcht0_m8
                 | Code::Prefetcht1_m8
                 | Code::Prefetcht2_m8
-                | Code::Prefetchnta_m8
+                | Code::Prefetchw_m8 | Code::Prefetchnta_m8
         ) {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);

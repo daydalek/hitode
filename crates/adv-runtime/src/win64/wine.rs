@@ -98,7 +98,7 @@ pub struct WineMessageBox {
     pub flags: u32,
 }
 
-fn message_string(memory: &GuestAddressSpace, ptr: u64, wide: bool) -> Option<String> {
+pub(super) fn message_string(memory: &GuestAddressSpace, ptr: u64, wide: bool) -> Option<String> {
     if ptr == 0 {
         return Some(String::new());
     }
@@ -227,6 +227,12 @@ fn run_wine_inner(
     }
     fs::create_dir_all(prefix.join("drive_c/windows/system32"))?;
     let windows = dist.join("lib/wine/x86_64-windows");
+    fs::create_dir_all(prefix.join("drive_c/users/Player/AppData/LocalLow"))?;
+    fs::create_dir_all(prefix.join("drive_c/users/Player/AppData/Local"))?;
+    fs::create_dir_all(prefix.join("drive_c/users/Player/AppData/Roaming"))?;
+    fs::create_dir_all(prefix.join("drive_c/users/Player/Documents"))?;
+    fs::create_dir_all(prefix.join("drive_c/windows/temp"))?;
+    seed_prefix_registry(prefix)?;
     populate_system32(prefix, &windows)?;
     copy_exe(prefix, exe)?;
     let server = ServerProcess::start(dist, prefix)?;
@@ -289,8 +295,10 @@ fn run_wine_inner(
         windows,
         unix: dist.join("lib/wine/x86_64-unix"),
         nt,
+        media: super::wine_media::WineMedia::new(),
         fronts: None,
         front_thunks: HashMap::new(),
+        co_create_trampoline: None,
         syscall_thunk: 0,
         unix_thunk: 0,
         callback_return_thunk: 0,
@@ -359,6 +367,9 @@ fn run_wine_inner(
         fronts.configure_fonts(exe, dist, prefix);
     }
     session.load_unix_libraries()?;
+    session
+        .nt
+        .note_unix("winegstreamer", super::wine_media::WINEGSTREAMER_UNIXLIB);
     let _ = client.seed_japanese_locale();
     client.init_process_done(session.teb, session.peb)?;
 
@@ -392,8 +403,10 @@ struct Session {
     windows: PathBuf,
     unix: PathBuf,
     nt: Nt,
+    media: super::wine_media::WineMedia,
     fronts: Option<Fronts>,
     front_thunks: HashMap<FrontCall, u64>,
+    co_create_trampoline: Option<u64>,
     syscall_thunk: u64,
     unix_thunk: u64,
     callback_return_thunk: u64,
@@ -568,6 +581,7 @@ struct ProfileCounters {
     front_other_ns: u64,
     syscall_ns: u64,
     syscalls: u64,
+    services: HashMap<(&'static str, Option<u32>), u64>,
     interp_ns: u64,
     interp_steps: u64,
     sleep_ns: u64,
@@ -585,6 +599,7 @@ impl ProfileCounters {
         self.front_other_ns = 0;
         self.syscall_ns = 0;
         self.syscalls = 0;
+        self.services.clear();
         self.interp_ns = 0;
         self.interp_steps = 0;
         self.sleep_ns = 0;
@@ -737,6 +752,15 @@ impl WallProfile {
         let d_ret = retired.saturating_sub(self.last_retired);
         let d_pres = presented.saturating_sub(self.last_presented);
         eprintln!("{}", self.win.format_line("1s", wall_ns, d_ret, d_pres));
+        let mut services: Vec<_> = self
+            .win
+            .services
+            .iter()
+            .map(|(&name, &count)| (count, name))
+            .collect();
+        services.sort_unstable_by(|a, b| b.cmp(a));
+        services.truncate(6);
+        eprintln!("[win64-services] {services:?}");
         self.last_report = Instant::now();
         self.last_retired = retired;
         self.last_presented = presented;
@@ -852,9 +876,16 @@ impl Session {
     }
 
     fn register_front_thunks(&mut self) -> io::Result<()> {
-        for call in FRONT_CALLS {
-            let va = self.thunks.alloc(Thunk::Front(*call))?;
-            self.front_thunks.insert(*call, va);
+        let calls = FRONT_CALLS
+            .iter()
+            .copied()
+            .chain(super::wine_fronts::graph_calls())
+            .chain(super::wine_fronts::dxgi_calls());
+        #[cfg(feature = "gpu")]
+        let calls = calls.chain(super::wine_fronts::modern_calls());
+        for call in calls {
+            let va = self.thunks.alloc(Thunk::Front(call))?;
+            self.front_thunks.insert(call, va);
         }
         Ok(())
     }
@@ -910,6 +941,7 @@ impl Session {
         write_u64(&mut self.memory, self.teb + 0x1260, self.teb + 0x1268)?;
         write_u64(&mut self.memory, self.teb + 0x1478, stack_limit)?;
         write_u64(&mut self.memory, self.peb + 0x10, exe_base)?;
+        write_u32(&mut self.memory, self.peb + 0xb8, 1)?;
         write_u32(&mut self.memory, self.peb + 0x118, 10)?;
         write_u32(&mut self.memory, self.peb + 0x11c, 0)?;
         write_u32(&mut self.memory, self.peb + 0x120, 19045)?;
@@ -928,11 +960,27 @@ impl Session {
         data = write_unicode_at(&mut self.memory, params + 0x60, data, &path, 260 * 2)?;
         data = write_unicode_at(&mut self.memory, params + 0x70, data, &path, 260 * 2)?;
         data = write_unicode_at(&mut self.memory, params + 0xb0, data, &path, 260 * 2)?;
-        let env = [0u8; 4];
+        let env: Vec<u8> = concat!(
+            "SystemRoot=C:\\windows\0",
+            "TEMP=C:\\windows\\temp\0",
+            "TMP=C:\\windows\\temp\0",
+            "USERNAME=Player\0",
+            "WINEUSERNAME=Player\0",
+            "USERPROFILE=C:\\Users\\Player\0",
+            "APPDATA=C:\\Users\\Player\\AppData\\Roaming\0",
+            "LOCALAPPDATA=C:\\Users\\Player\\AppData\\Local\0\0",
+        )
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
         self.memory.write(data, &env).map_err(map_error)?;
         write_u64(&mut self.memory, params + 0x80, data)?;
-        write_u64(&mut self.memory, params + 0x3f0, 4)?;
-        write_u32(&mut self.memory, params, (data + 4 - params) as u32)?;
+        write_u64(&mut self.memory, params + 0x3f0, env.len() as u64)?;
+        write_u32(
+            &mut self.memory,
+            params,
+            (data + env.len() as u64 - params) as u32,
+        )?;
         self.nt.peb = self.peb;
         self.nt.teb = self.teb;
         // Wine's gdi32 indexes PEB.GdiSharedHandleTable (PEB + 0xf8) by the low 16 bits
@@ -1167,8 +1215,10 @@ impl Session {
             windows: PathBuf::new(),
             unix: PathBuf::new(),
             nt,
+            media: super::wine_media::WineMedia::new(),
             fronts: None,
             front_thunks: HashMap::new(),
+            co_create_trampoline: None,
             syscall_thunk: 0,
             unix_thunk: 0,
             callback_return_thunk: 0,
@@ -1281,11 +1331,6 @@ impl Session {
         stop: Option<(usize, u64)>,
     ) -> io::Result<RunStop> {
         let mut shared_clock = clock::SharedClock::default();
-        let mut last_heartbeat = std::time::Instant::now();
-        let mut jit_slices = 0u64;
-        let mut jit_fallbacks = 0u64;
-        let mut fb_mnemonics: std::collections::HashMap<iced_x86::Mnemonic, u64> =
-            std::collections::HashMap::new();
         loop {
             let elapsed = self.nt.started.elapsed();
             if let Some(limit) = self.limit
@@ -1303,6 +1348,7 @@ impl Session {
             self.pump_host_bridge();
             if let Some(fronts) = &mut self.fronts {
                 fronts.sync_audio(elapsed);
+                fronts.pump_media(&mut self.memory, &mut self.nt, elapsed);
             }
             let signals = self
                 .fronts
@@ -1326,80 +1372,7 @@ impl Session {
                 let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
                 prof.maybe_report(self.retired, presented);
             }
-            if stop.is_none()
-                && super::wine_fronts::input_trace_enabled()
-                && last_heartbeat.elapsed() >= std::time::Duration::from_secs(1)
-            {
-                last_heartbeat = std::time::Instant::now();
-                let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
-                let mut parts = Vec::new();
-                for slot in &threads.slots {
-                    if !slot.is_alive() {
-                        continue;
-                    }
-                    let loc = match self.nt.module_for_address(slot.state.rip) {
-                        Some((name, rva)) => format!("{name}+{rva:#x}"),
-                        None => format!("{:#x}", slot.state.rip),
-                    };
-                    let status = match &slot.status {
-                        threads::ThreadStatus::Ready => "ready".to_string(),
-                        threads::ThreadStatus::Sleeping { .. } => "sleep".to_string(),
-                        threads::ThreadStatus::Waiting(w) => format!("wait({:?})", w.handles),
-                        threads::ThreadStatus::WaitingKeyed { key, .. } => {
-                            format!("keyed({key:#x})")
-                        }
-                        threads::ThreadStatus::WaitingAlertById { address, .. } => {
-                            format!("alert_id({address:#x})")
-                        }
-                        threads::ThreadStatus::WaitingMessage { hwnd, .. } => {
-                            format!("wait_msg(hwnd={hwnd:#x})")
-                        }
-                        threads::ThreadStatus::WaitingMsgWait {
-                            wait, wake_mask, ..
-                        } => format!("msg_wait({:?},mask={wake_mask:#x})", wait.handles),
-                        threads::ThreadStatus::Exited(code) => format!("exited({code})"),
-                    };
-                    parts.push(format!(
-                        "tid={} susp={} {} @{}",
-                        slot.tid, slot.suspend_count, status, loc
-                    ));
-                }
-                let jit_info = self.jit.as_ref().map_or_else(String::new, |jit| {
-                    let s = jit_console::sync_stats(jit);
-                    let mut top_fb: Vec<_> = fb_mnemonics.iter().map(|(&m, &c)| (m, c)).collect();
-                    top_fb.sort_by_key(|a| std::cmp::Reverse(a.1));
-                    top_fb.truncate(6);
-                    let top_fb_str = top_fb
-                        .into_iter()
-                        .map(|(m, c)| format!("{m:?}:{c}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!(
-                        " compiled={} live={} opt={} inv={} link_miss={} slow_mem={} fb={:?} top_fb=[{top_fb_str}]",
-                        s.compiled_blocks,
-                        jit.live_blocks(),
-                        s.optimized_blocks,
-                        s.code_invalidations,
-                        s.block_link_misses,
-                        s.memory_slow_paths,
-                        s.fallback_reasons,
-                    )
-                });
-                eprintln!(
-                    "[win64-input] heartbeat retired={} presented={} threads=[{}] slices={jit_slices} fallbacks={jit_fallbacks}{jit_info}",
-                    self.retired,
-                    presented,
-                    parts.join("; ")
-                );
-            }
             if self.host_closed {
-                if super::wine_fronts::input_trace_enabled() {
-                    let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
-                    eprintln!(
-                        "[win64-input] exit retired={} presented={} missing={:?}",
-                        self.retired, presented, self.nt.missing
-                    );
-                }
                 return Ok(RunStop::Exited(0));
             }
             shared_clock.refresh(&mut self.memory, elapsed)?;
@@ -1436,7 +1409,11 @@ impl Session {
                     .min(remaining_limit);
                 if !sleep_for.is_zero() {
                     let t0 = self.profile.as_ref().map(|_| Instant::now());
-                    std::thread::sleep(sleep_for);
+                    if self.media.has_active() {
+                        self.media.wait(sleep_for);
+                    } else {
+                        std::thread::sleep(sleep_for);
+                    }
                     if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
                         prof.record_sleep(t0.elapsed());
                     }
@@ -1554,9 +1531,6 @@ impl Session {
                             | Amd64SliceOutcome::Fallback { retired, .. }
                             | Amd64SliceOutcome::Fault { retired, .. } => retired,
                         };
-                        jit_slices += 1;
-                        jit_fallbacks +=
-                            u64::from(matches!(outcome, Amd64SliceOutcome::Fallback { .. }));
                         self.retired += slice_retired;
                         quantum += slice_retired;
                         match outcome {
@@ -1776,43 +1750,6 @@ impl Session {
                                     return Ok(RunStop::HitStop(threads.current().state.regs[0]));
                                 }
                                 let is_sys = is_syscall(&self.memory, cur_rip);
-                                if matches!(outcome, Amd64SliceOutcome::Fallback { .. })
-                                    && super::wine_fronts::input_trace_enabled()
-                                {
-                                    if is_sys {
-                                        *fb_mnemonics
-                                            .entry(iced_x86::Mnemonic::Syscall)
-                                            .or_default() += 1;
-                                    } else {
-                                        let mut buf = [0u8; 15];
-                                        let mut len = 0usize;
-                                        if self.memory.read(cur_rip, &mut buf).is_ok() {
-                                            len = buf.len();
-                                        } else {
-                                            while len < buf.len()
-                                                && self
-                                                    .memory
-                                                    .read(
-                                                        cur_rip.wrapping_add(len as u64),
-                                                        &mut buf[len..len + 1],
-                                                    )
-                                                    .is_ok()
-                                            {
-                                                len += 1;
-                                            }
-                                        }
-                                        if len > 0 {
-                                            let mut decoder = iced_x86::Decoder::with_ip(
-                                                64,
-                                                &buf[..len],
-                                                cur_rip,
-                                                iced_x86::DecoderOptions::NONE,
-                                            );
-                                            let inst = decoder.decode();
-                                            *fb_mnemonics.entry(inst.mnemonic()).or_default() += 1;
-                                        }
-                                    }
-                                }
                                 if is_sys {
                                     match self.dispatch_syscall(threads).map_err(|error| {
                                         let cur = threads.current();
@@ -1988,6 +1925,48 @@ impl Session {
         params: &[u64],
     ) -> io::Result<bool> {
         let orig_state = threads.current().state.clone();
+        // In a Wine64 session with ntdll.dll loaded, hand hardware faults and
+        // first-chance exceptions to ntdll!KiUserExceptionDispatcher so guest
+        // Vectored Exception Handlers (e.g. Mono's managed fault handler) and
+        // dynamic unwind tables run with standard Windows x64 semantics.
+        if let Some(dispatcher) = self
+            .modules
+            .get("ntdll.dll")
+            .and_then(|m| m.exports.get("KiUserExceptionDispatcher").copied())
+        {
+            let frame_rsp = orig_state.regs[RSP].wrapping_sub(0x640) & !0xf;
+            let zeros = [0u8; 0x5c0];
+            if self.memory.write(frame_rsp, &zeros).is_ok() {
+                super::seh::write_context(&mut self.memory, frame_rsp, &orig_state)?;
+                super::seh::write_exception_record(
+                    &mut self.memory,
+                    frame_rsp + 0x4f0,
+                    code,
+                    flags,
+                    fault_rip,
+                    params,
+                )?;
+                // MACHINE_FRAME at RSP + 0x590 matching Wine's KiUserExceptionDispatcher.
+                write_u64(&mut self.memory, frame_rsp + 0x590, fault_rip)?;
+                write_u64(
+                    &mut self.memory,
+                    frame_rsp + 0x598,
+                    u64::from(orig_state.cs),
+                )?;
+                write_u64(&mut self.memory, frame_rsp + 0x5a0, orig_state.rflags)?;
+                write_u64(&mut self.memory, frame_rsp + 0x5a8, orig_state.regs[RSP])?;
+                write_u64(
+                    &mut self.memory,
+                    frame_rsp + 0x5b0,
+                    u64::from(orig_state.ss),
+                )?;
+                let st = &mut threads.current_mut().state;
+                st.regs[RSP] = frame_rsp;
+                st.rip = dispatcher;
+                st.rflags &= !0x400;
+                return Ok(true);
+            }
+        }
         // Keep all exception marshaling records above the handler stack so
         // invoke_guest_callback cannot overwrite CONTEXT/EXCEPTION_RECORD.
         let frame_base = orig_state.regs[RSP].wrapping_sub(0x1000) & !0xf;
@@ -2110,11 +2089,39 @@ impl Session {
     }
 
     fn poll_waiting_threads(&mut self, threads: &mut threads::ThreadTable) -> io::Result<()> {
+        self.media.pump();
         for idx in 0..threads.slots.len() {
             if threads.slots[idx].suspend_count != 0 {
                 continue;
             }
             match threads.slots[idx].status.clone() {
+                threads::ThreadStatus::WaitingUnixMedia { code, args } => {
+                    if let super::wine_media::MediaCall::Ready(status) = self
+                        .media
+                        .dispatch(&mut self.memory, code, args)
+                        .map_err(io::Error::other)?
+                    {
+                        threads.slots[idx].state.regs[0] = u64::from(status);
+                        threads.slots[idx].status = threads::ThreadStatus::Ready;
+                    }
+                }
+                threads::ThreadStatus::WaitingMedia {
+                    method,
+                    args,
+                    deadline,
+                } => {
+                    let expired = deadline.is_some_and(|d| Instant::now() >= d);
+                    if let Some(hr) = self.fronts.as_mut().unwrap().poll_media_event(
+                        &mut self.memory,
+                        &mut self.nt,
+                        method,
+                        &args,
+                        expired,
+                    ) {
+                        threads.slots[idx].state.regs[0] = hr;
+                        threads.slots[idx].status = threads::ThreadStatus::Ready;
+                    }
+                }
                 threads::ThreadStatus::Waiting(w) => {
                     if let Some(status) = self.evaluate_wait(threads, idx, &w)? {
                         threads.slots[idx].state.regs[0] = u64::from(status);
@@ -2241,26 +2248,65 @@ impl Session {
         thunk: Thunk,
         threads: &mut threads::ThreadTable,
     ) -> io::Result<DispatchStep> {
+        if let (Thunk::UnixCall, Some(prof)) = (thunk, self.profile.as_mut()) {
+            *prof.win.services.entry(("UnixCall", None)).or_default() += 1;
+        }
         match thunk {
             Thunk::Syscall => {
                 return self.dispatch_syscall(threads);
             }
             Thunk::UnixCall => {
                 let t0 = self.profile.as_ref().map(|_| Instant::now());
-                let mut client = threads.current_mut().client.take();
-                let state = &threads.current().state;
-                let status = self
-                    .nt
-                    .unix_call(&mut self.memory, state, client.as_mut())
-                    .map_err(io::Error::other)?;
-                threads.current_mut().client = client;
-                threads.current_mut().state.regs[0] = u64::from(status);
-                if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
-                    prof.record_syscall(t0.elapsed());
+                let handle = threads.current().state.regs[RCX];
+                if handle == super::wine_media::WINEGSTREAMER_UNIXLIB {
+                    let code = threads.current().state.regs[RDX] as u32;
+                    let args = threads.current().state.regs[R8];
+                    let res = self
+                        .media
+                        .dispatch(&mut self.memory, code, args)
+                        .map_err(io::Error::other)?;
+                    if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                        prof.record_syscall(t0.elapsed());
+                    }
+                    match res {
+                        super::wine_media::MediaCall::Ready(status) => {
+                            threads.current_mut().state.regs[0] = u64::from(status);
+                        }
+                        super::wine_media::MediaCall::Pending => {
+                            ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                            threads.current_mut().status =
+                                threads::ThreadStatus::WaitingUnixMedia { code, args };
+                            return Ok(DispatchStep::Yield);
+                        }
+                    }
+                } else {
+                    let mut client = threads.current_mut().client.take();
+                    let state = &threads.current().state;
+                    let status = self
+                        .nt
+                        .unix_call(&mut self.memory, state, client.as_mut())
+                        .map_err(io::Error::other)?;
+                    threads.current_mut().client = client;
+                    threads.current_mut().state.regs[0] = u64::from(status);
+                    if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                        prof.record_syscall(t0.elapsed());
+                    }
                 }
             }
             Thunk::Front(call) => {
                 let args = win64_args(&self.memory, &threads.current().state);
+                if call == FrontCall::CoCreateInstance
+                    && let Some(trampoline) = self.co_create_trampoline
+                {
+                    let mut cls = [0u8; 16];
+                    let is_graph = args[0] != 0
+                        && self.memory.read(args[0], &mut cls).is_ok()
+                        && adv_dx::dshow::is_filter_graph(&cls);
+                    if !is_graph {
+                        threads.current_mut().state.rip = trampoline;
+                        return Ok(DispatchStep::Continue);
+                    }
+                }
                 if call == FrontCall::UserGetMessage {
                     return self.dispatch_get_message(threads, &args, false);
                 }
@@ -2285,10 +2331,14 @@ impl Session {
                     ret_from_thunk(&self.memory, &mut threads.current_mut().state);
                     return Ok(DispatchStep::Continue);
                 }
-                if call == FrontCall::UserCreateWindow {
+                if matches!(
+                    call,
+                    FrontCall::UserCreateWindow | FrontCall::UserCreateWindowA
+                ) {
                     let rsp = threads.current().state.regs[RSP];
                     let value = self.dispatch_create_window(
                         threads,
+                        call,
                         &args,
                         [
                             read_u64(&self.memory, rsp + 0x60).unwrap_or(0),
@@ -2318,7 +2368,72 @@ impl Session {
                     .as_mut()
                     .ok_or_else(|| unsupported("Win64 fronts are not installed"))?;
                 fronts.set_current_tid(tid);
-                let dispatch_res = fronts.dispatch(call, &mut self.memory, &args);
+                let dispatch_res = match call {
+                    FrontCall::Graph(method @ ("GetEvent" | "WaitForCompletion")) => {
+                        let timeout = args[if method == "GetEvent" { 4 } else { 1 }] as u32;
+                        let Some(result) = fronts.poll_media_event(
+                            &mut self.memory,
+                            &mut self.nt,
+                            method,
+                            &args,
+                            timeout == 0,
+                        ) else {
+                            let deadline = (timeout != u32::MAX)
+                                .then(|| Instant::now() + Duration::from_millis(timeout.into()));
+                            ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                            threads.current_mut().status = threads::ThreadStatus::WaitingMedia {
+                                method,
+                                args,
+                                deadline,
+                            };
+                            return Ok(DispatchStep::Yield);
+                        };
+                        Ok(result)
+                    }
+                    #[cfg(feature = "gpu")]
+                    FrontCall::Modern(face, method) => {
+                        let mut full = [0u64; 12];
+                        full[..8].copy_from_slice(&args);
+                        let sp = threads.current().state.regs[RSP];
+                        for i in 0..4 {
+                            full[8 + i] =
+                                read_u64(&self.memory, sp + 0x48 + i as u64 * 8).unwrap_or(0);
+                        }
+                        let ret = read_u64(&self.memory, sp).unwrap_or(0);
+                        let caller = matches!(method, "CreateTexture2D" | "CreateTexture3D")
+                            .then(|| {
+                                self.nt
+                                    .module_for_address(ret)
+                                    .map(|(name, _)| name.to_string())
+                            })
+                            .flatten();
+                        let xmm = std::array::from_fn(|i| {
+                            u32::from_le_bytes(
+                                threads.current().state.xmm[i][..4].try_into().unwrap(),
+                            )
+                        });
+                        let res = fronts.modern_call(
+                            &mut self.memory,
+                            face,
+                            method,
+                            &full,
+                            &xmm,
+                            caller.as_deref(),
+                        );
+                        if method == "GetResourceMinLOD"
+                            && let Ok(bits) = res
+                        {
+                            let mut reg = [0u8; 16];
+                            reg[..4].copy_from_slice(&(bits as u32).to_le_bytes());
+                            threads.current_mut().state.xmm[0] = reg;
+                        }
+                        res
+                    }
+                    FrontCall::Graph(method) => {
+                        fronts.graph_call(&mut self.memory, &mut self.nt, method, &args)
+                    }
+                    _ => fronts.dispatch(call, &mut self.memory, &args),
+                };
                 if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
                     prof.record_front(call, t0.elapsed());
                 }
@@ -2637,6 +2752,29 @@ impl Session {
             .ok_or_else(|| "Win64 fronts are not installed".to_string())?;
         fronts.set_current_tid(tid);
         let call = match name {
+            "NtUserGetDpiForMonitor" => {
+                if args[1] as u32 > 2
+                    || args[2..4].iter().any(|&p| {
+                        p == 0
+                            || self
+                                .memory
+                                .check(p, 4, adv_cpu::amd64::Access::Write)
+                                .is_err()
+                    })
+                {
+                    return Ok(0);
+                }
+                for &p in &args[2..4] {
+                    self.memory
+                        .write(p, &96u32.to_le_bytes())
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                return Ok(1);
+            }
+            "NtGdiDdDDIOpenAdapterFromLuid"
+            | "NtGdiDdDDICloseAdapter"
+            | "NtGdiDdDDICreateDevice"
+            | "NtGdiDdDDIDestroyDevice" => return fronts.kmt(&mut self.memory, name, args[0]),
             "NtUserGetSystemDpiForProcess" => return Ok(96),
             "NtUserSetProcessDpiAwarenessContext" => {
                 return Ok(u64::from(fronts.set_process_dpi(args[0] as u32)));
@@ -2756,6 +2894,7 @@ impl Session {
             "NtUserSetCursorPos" => {
                 return Ok(fronts.set_cursor_pos(args[0] as i32, args[1] as i32));
             }
+            "NtUserShowCursor" => return Ok(fronts.show_cursor(args[0] as u32 != 0)),
             "NtUserGetCursorInfo" => {
                 return fronts.get_cursor_info(&mut self.memory, args[0]);
             }
@@ -3184,6 +3323,7 @@ impl Session {
     fn dispatch_create_window(
         &mut self,
         threads: &mut threads::ThreadTable,
+        call: FrontCall,
         translated: &[u64; 8],
         extra: [u64; 4], // [lpCreateParams, hInstance, hMenu, hwndParent]
     ) -> io::Result<u64> {
@@ -3194,7 +3334,7 @@ impl Session {
                 .as_mut()
                 .ok_or_else(|| unsupported("Win64 fronts are not installed"))?;
             fronts.set_current_tid(tid);
-            match fronts.dispatch(FrontCall::UserCreateWindow, &mut self.memory, translated) {
+            match fronts.dispatch(call, &mut self.memory, translated) {
                 Ok(value) => value,
                 Err(error) if guest_memory_fault(&error) => 0,
                 Err(error) => return Err(io::Error::other(error)),
@@ -3373,6 +3513,17 @@ impl Session {
 
     fn dispatch_syscall(&mut self, threads: &mut threads::ThreadTable) -> io::Result<DispatchStep> {
         let rax = threads.current().state.regs[0];
+        if let Some(prof) = self.profile.as_mut() {
+            let service = if rax >= 0x1000 {
+                WIN32K.get(rax as usize - 0x1000)
+            } else {
+                super::syscalls64::SYSCALLS.get(rax as usize)
+            };
+            let name = service.map_or("unknown", |v| v.0);
+            let class = (name == "NtQuerySystemInformation")
+                .then(|| threads.current().state.regs[RCX] as u32);
+            *prof.win.services.entry((name, class)).or_default() += 1;
+        }
         if rax >= 0x1000 {
             if let Some(&(name, _)) = WIN32K.get(rax as usize - 0x1000) {
                 if name == "NtUserEnumDisplayMonitors" {
@@ -3425,6 +3576,7 @@ impl Session {
                     ];
                     let value = self.dispatch_create_window(
                         threads,
+                        FrontCall::UserCreateWindow,
                         &translated,
                         [params, instance, menu, parent],
                     )?;
@@ -3664,6 +3816,9 @@ impl Session {
             "user32.dll",
             "ddraw.dll",
             "d3d9.dll",
+            "dxgi.dll",
+            #[cfg(feature = "gpu")]
+            "d3d11.dll",
             "wined3d.dll",
             "opengl32.dll",
             "dsound.dll",
@@ -3749,6 +3904,31 @@ impl Session {
                 .front_thunks
                 .get(&call)
                 .ok_or_else(|| unsupported("front thunk missing"))?;
+            if call == FrontCall::CoCreateInstance && self.co_create_trampoline.is_none() {
+                let mut orig = [0u8; 14];
+                if self.memory.read(target, &mut orig).is_ok() && orig[0..2] != [0xff, 0x25] {
+                    let slot = self.nt.next_alloc;
+                    self.nt.next_alloc = slot.saturating_add(PAGE);
+                    self.memory
+                        .map_zeroed(
+                            slot,
+                            PAGE,
+                            Permissions {
+                                read: true,
+                                write: true,
+                                execute: true,
+                            },
+                        )
+                        .map_err(map_error)?;
+                    let mut trampoline = [0u8; 28];
+                    trampoline[..14].copy_from_slice(&orig);
+                    trampoline[14] = 0xff;
+                    trampoline[15] = 0x25;
+                    trampoline[20..28].copy_from_slice(&(target + 14).to_le_bytes());
+                    self.memory.write(slot, &trampoline).map_err(map_error)?;
+                    self.co_create_trampoline = Some(slot);
+                }
+            }
             hook_export(&mut self.memory, target, thunk)?;
         }
         Ok(())
@@ -3777,13 +3957,10 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("gdi32.dll", "DeleteObject") | ("gdi32.dll", "DeleteDC") => FrontCall::GdiDeleteObject,
         ("gdi32.dll", "CreatePatternBrush") => FrontCall::GdiCreatePatternBrush,
         ("user32.dll", "FillRect") => FrontCall::GdiFillRect,
-        ("user32.dll", "RegisterClassA")
-        | ("user32.dll", "RegisterClassW")
-        | ("user32.dll", "RegisterClassExA")
-        | ("user32.dll", "RegisterClassExW") => FrontCall::UserRegisterClass,
-        ("user32.dll", "CreateWindowExA") | ("user32.dll", "CreateWindowExW") => {
-            FrontCall::UserCreateWindow
-        }
+        ("user32.dll", "RegisterClassA" | "RegisterClassExA") => FrontCall::UserRegisterClassA,
+        ("user32.dll", "RegisterClassW" | "RegisterClassExW") => FrontCall::UserRegisterClass,
+        ("user32.dll", "CreateWindowExA") => FrontCall::UserCreateWindowA,
+        ("user32.dll", "CreateWindowExW") => FrontCall::UserCreateWindow,
         ("user32.dll", "ShowWindow") => FrontCall::UserShowWindow,
         ("user32.dll", "GetDesktopWindow") => FrontCall::UserGetDesktopWindow,
         ("user32.dll", "GetDC") => FrontCall::UserGetDc,
@@ -3837,6 +4014,16 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("ddraw.dll", "DirectDrawCreate") | ("ddraw.dll", "DirectDrawCreateEx") => {
             FrontCall::DdCreate
         }
+        #[cfg(feature = "gpu")]
+        ("d3d11.dll", "D3D11CreateDevice") => FrontCall::Modern("", "D3D11CreateDevice"),
+        #[cfg(feature = "gpu")]
+        ("d3d11.dll", "D3D11CreateDeviceAndSwapChain") => {
+            FrontCall::Modern("", "D3D11CreateDeviceAndSwapChain")
+        }
+        ("dxgi.dll", "CreateDXGIFactory") => FrontCall::Dxgi("CreateDXGIFactory"),
+        ("dxgi.dll", "CreateDXGIFactory1") => FrontCall::Dxgi("CreateDXGIFactory1"),
+        ("dxgi.dll", "CreateDXGIFactory2") => FrontCall::Dxgi("CreateDXGIFactory2"),
+        ("dxgi.dll", "DXGID3D10CreateDevice") => FrontCall::Dxgi("DXGID3D10CreateDevice"),
         ("d3d9.dll", "Direct3DCreate9") => FrontCall::D3dCreate9,
         ("d3d9.dll", "Direct3DCreate9Ex") => FrontCall::D3dCreate9Ex,
         ("dsound.dll", "DirectSoundCreate") | ("dsound.dll", "DirectSoundCreate8") => {
@@ -3845,15 +4032,7 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("dsound.dll", "DirectSoundEnumerateA") => FrontCall::DsEnumerateA,
         ("dsound.dll", "DirectSoundEnumerateW") => FrontCall::DsEnumerateW,
         ("dsound.dll", "GetDeviceID") => FrontCall::DsGetDeviceId,
-        ("ole32.dll", "CoInitialize")
-        | ("ole32.dll", "CoInitializeEx")
-        | ("combase.dll", "CoInitializeEx") => FrontCall::CoInitialize,
-        ("ole32.dll", "CoUninitialize") | ("combase.dll", "CoUninitialize") => {
-            FrontCall::CoUninitialize
-        }
-        ("ole32.dll", "CoCreateInstance") | ("combase.dll", "CoCreateInstance") => {
-            FrontCall::CoCreateInstance
-        }
+        ("combase.dll", "CoCreateInstance") => FrontCall::CoCreateInstance,
         _ => return None,
     })
 }
@@ -3913,6 +4092,399 @@ fn map_elf(memory: &mut GuestAddressSpace, image: &ElfImage, base: u64) -> io::R
         }
     }
     Ok(())
+}
+
+/// Seed minimal Wine64 registry keys needed by standard Windows DLLs (such as
+/// `advapi32`/`rsaenh` cryptographic providers and `shell32` known folders) when
+/// booting a fresh prefix without `wineboot`.
+fn seed_prefix_registry(prefix: &Path) -> io::Result<()> {
+    const CRYPTO_KEYS: &str = "\n\
+[Software\\\\Microsoft\\\\Cryptography\\\\Defaults\\\\Provider\\\\Microsoft Base Cryptographic Provider v1.0] 1700000000\n\
+\"Image Path\"=\"rsaenh.dll\"\n\
+\"Signature\"=hex:de,ad,be,ef\n\
+\"Type\"=dword:00000001\n\
+\n\
+[Software\\\\Microsoft\\\\Cryptography\\\\Defaults\\\\Provider\\\\Microsoft Enhanced Cryptographic Provider v1.0] 1700000000\n\
+\"Image Path\"=\"rsaenh.dll\"\n\
+\"Signature\"=hex:de,ad,be,ef\n\
+\"Type\"=dword:00000001\n\
+\n\
+[Software\\\\Microsoft\\\\Cryptography\\\\Defaults\\\\Provider\\\\Microsoft Strong Cryptographic Provider] 1700000000\n\
+\"Image Path\"=\"rsaenh.dll\"\n\
+\"Signature\"=hex:de,ad,be,ef\n\
+\"Type\"=dword:00000001\n\
+\n\
+[Software\\\\Microsoft\\\\Cryptography\\\\Defaults\\\\Provider\\\\Microsoft RSA SChannel Cryptographic Provider] 1700000000\n\
+\"Image Path\"=\"rsaenh.dll\"\n\
+\"Signature\"=hex:de,ad,be,ef\n\
+\"Type\"=dword:0000000c\n\
+\n\
+[Software\\\\Microsoft\\\\Cryptography\\\\Defaults\\\\Provider\\\\Microsoft Enhanced RSA and AES Cryptographic Provider] 1700000000\n\
+\"Image Path\"=\"rsaenh.dll\"\n\
+\"Signature\"=hex:de,ad,be,ef\n\
+\"Type\"=dword:00000018\n\
+\n\
+[Software\\\\Microsoft\\\\Cryptography\\\\Defaults\\\\Provider Types\\\\Type 001] 1700000000\n\
+\"Name\"=\"Microsoft Enhanced Cryptographic Provider v1.0\"\n\
+\"TypeName\"=\"RSA Full (Signature and Key Exchange)\"\n\
+\n\
+[Software\\\\Microsoft\\\\Cryptography\\\\Defaults\\\\Provider Types\\\\Type 012] 1700000000\n\
+\"Name\"=\"Microsoft RSA SChannel Cryptographic Provider\"\n\
+\"TypeName\"=\"RSA SChannel\"\n\
+\n\
+[Software\\\\Microsoft\\\\Cryptography\\\\Defaults\\\\Provider Types\\\\Type 024] 1700000000\n\
+\"Name\"=\"Microsoft Enhanced RSA and AES Cryptographic Provider\"\n\
+\"TypeName\"=\"RSA Full and AES\"\n";
+
+    const USER_SHELL_KEYS: &str = "\n\
+[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Explorer\\\\User Shell Folders] 1700000000\n\
+\"AppData\"=\"C:\\\\users\\\\Player\\\\AppData\\\\Roaming\"\n\
+\"Local AppData\"=\"C:\\\\users\\\\Player\\\\AppData\\\\Local\"\n\
+\"Personal\"=\"C:\\\\users\\\\Player\\\\Documents\"\n\
+\"{A520A1A4-1780-4FF6-BD18-167343C5AF16}\"=\"C:\\\\users\\\\Player\\\\AppData\\\\LocalLow\"\n\
+\n\
+[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Explorer\\\\Shell Folders] 1700000000\n\
+\"AppData\"=\"C:\\\\users\\\\Player\\\\AppData\\\\Roaming\"\n\
+\"Local AppData\"=\"C:\\\\users\\\\Player\\\\AppData\\\\Local\"\n\
+\"Personal\"=\"C:\\\\users\\\\Player\\\\Documents\"\n\
+\"{A520A1A4-1780-4FF6-BD18-167343C5AF16}\"=\"C:\\\\users\\\\Player\\\\AppData\\\\LocalLow\"\n";
+
+    let sys_path = prefix.join("system.reg");
+    let sys_text = fs::read_to_string(&sys_path).unwrap_or_default();
+    let mut sys_out = if sys_text.is_empty() {
+        "WINE REGISTRY Version 2\n;; All keys relative to REGISTRY\\\\Machine\n\n#arch=win64\n"
+            .to_string()
+    } else {
+        sys_text
+    };
+    let mut sys_changed = false;
+    if !sys_out.contains("Cryptography\\\\Defaults\\\\Provider") {
+        sys_out.push_str(CRYPTO_KEYS);
+        sys_changed = true;
+    }
+    if !sys_out.contains("Windows Media Foundation\\\\ByteStreamHandlers") {
+        sys_out.push_str(&media_foundation_registry_keys());
+        sys_changed = true;
+    }
+    if sys_changed {
+        fs::write(&sys_path, sys_out)?;
+    }
+
+    let user_path = prefix.join("user.reg");
+    let user_text = fs::read_to_string(&user_path).unwrap_or_default();
+    if !user_text.contains("User Shell Folders") {
+        let mut out = if user_text.is_empty() {
+            "WINE REGISTRY Version 2\n;; All keys relative to REGISTRY\\\\User\\\\S-1-5-21-0-0-0-1000\n\n#arch=win64\n"
+                .to_string()
+        } else {
+            user_text
+        };
+        out.push_str(USER_SHELL_KEYS);
+        fs::write(&user_path, out)?;
+    }
+    Ok(())
+}
+
+fn media_foundation_registry_keys() -> String {
+    use std::fmt::Write as _;
+
+    const VIDEO: [u8; 16] = [
+        0x76, 0x69, 0x64, 0x73, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ];
+    const AUDIO: [u8; 16] = [
+        0x61, 0x75, 0x64, 0x73, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ];
+    const fn mf_subtype(fourcc_or_tag: u32) -> [u8; 16] {
+        let b = fourcc_or_tag.to_le_bytes();
+        [
+            b[0], b[1], b[2], b[3], 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38,
+            0x9b, 0x71,
+        ]
+    }
+    const H264: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"H264"));
+    const H264_ES: [u8; 16] = [
+        0xf0, 0xf4, 0x40, 0x3f, 0x22, 0x56, 0xf8, 0x4f, 0xb6, 0xd8, 0xa1, 0x7a, 0x58, 0x4b, 0xee,
+        0x5e,
+    ];
+    const NV12: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"NV12"));
+    const YV12: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"YV12"));
+    const IYUV: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"IYUV"));
+    const I420: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"I420"));
+    const YUY2: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"YUY2"));
+    const RGB32: [u8; 16] = mf_subtype(0x16);
+    const ARGB32: [u8; 16] = mf_subtype(0x15);
+    const RGB24: [u8; 16] = mf_subtype(0x14);
+    const WMV1: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"WMV1"));
+    const WMV2: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"WMV2"));
+    const WMV3: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"WMV3"));
+    const WVC1: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"WVC1"));
+    const WMVA: [u8; 16] = mf_subtype(u32::from_le_bytes(*b"WMVA"));
+    const AAC: [u8; 16] = mf_subtype(0x1610);
+    const ADTS: [u8; 16] = mf_subtype(0x1600);
+    const RAW_AAC: [u8; 16] = mf_subtype(0x00ff);
+    const PCM: [u8; 16] = mf_subtype(0x0001);
+    const FLOAT: [u8; 16] = mf_subtype(0x0003);
+    const MP3: [u8; 16] = mf_subtype(0x0055);
+    const WMA8: [u8; 16] = mf_subtype(0x0161);
+    const WMA9: [u8; 16] = mf_subtype(0x0162);
+    const WMA_LOSSLESS: [u8; 16] = mf_subtype(0x0163);
+
+    let mut out = String::with_capacity(8192);
+    let clsids: &[(&str, &str)] = &[
+        (
+            "{317DF618-5E5A-468A-9F15-D827A9A08162}",
+            "winegstreamer.dll",
+        ),
+        (
+            "{D527607F-89CB-4E94-9571-BCFE62175613}",
+            "winegstreamer.dll",
+        ),
+        (
+            "{1F1E273D-12C0-4B3A-8E9B-1933C2498AEA}",
+            "winegstreamer.dll",
+        ),
+        (
+            "{E7889A8A-2083-4844-8370-5EE349B14503}",
+            "winegstreamer.dll",
+        ),
+        (
+            "{5B4D4E54-0620-4CF9-94AE-7823965C28B6}",
+            "winegstreamer.dll",
+        ),
+        (
+            "{62EE5DDB-4F52-48E2-8928-787B0253A0BC}",
+            "winegstreamer.dll",
+        ),
+        (
+            "{92F35E78-15A5-486B-888E-575F99651CE2}",
+            "winegstreamer.dll",
+        ),
+        (
+            "{F47E2DA5-E370-47B7-903A-078DDD45A5CC}",
+            "winegstreamer.dll",
+        ),
+        (
+            "{C9F285F8-4380-4121-971F-49A95316C27B}",
+            "winegstreamer.dll",
+        ),
+        (
+            "{5ED2E5F6-BF3E-4180-83A4-4847CC5B4EA3}",
+            "winegstreamer.dll",
+        ),
+        (
+            "{84CD8E3E-B221-434A-8882-9D6C8DF490E1}",
+            "winegstreamer.dll",
+        ),
+        ("{48E2ED0F-98C2-4A37-BED5-166312DDD83F}", "mfreadwrite.dll"),
+        ("{477EC299-1421-4BDD-971F-7CCB933F21AD}", "mf.dll"),
+        ("{271C3902-6095-4C45-A22F-20091816EE9E}", "mfmp4srcsnk.dll"),
+        ("{7AFA253E-F823-42F6-A5D9-714BDE467412}", "mfsrcsnk.dll"),
+        ("{42C9B9F5-16FC-47EF-AF22-DA05F7C842E3}", "mfsrcsnk.dll"),
+        ("{A82E50BA-8E92-41EB-9DF2-433F50EC2993}", "mfsrcsnk.dll"),
+        ("{41457294-644C-4298-A28A-BD69F2C0CF3B}", "mfasfsrcsnk.dll"),
+        ("{98230571-0087-4204-B020-3282538E57D3}", "colorcnv.dll"),
+        ("{32D186A7-218F-4C75-8876-DD77273A8999}", "msauddecmft.dll"),
+        ("{62CE7E72-4C71-4D20-B15D-452831A87D9D}", "msmpeg2vdec.dll"),
+        ("{82D353DF-90BD-4382-8BC2-3F6192B76E34}", "wmvdecod.dll"),
+    ];
+    for &(clsid, dll) in clsids {
+        let _ = writeln!(
+            out,
+            "\n[Software\\\\Classes\\\\CLSID\\\\{clsid}\\\\InprocServer32] 1700000000\n\
+             @=\"C:\\\\windows\\\\system32\\\\{dll}\"\n\
+             \"ThreadingModel\"=\"Both\""
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "\n[Software\\\\Microsoft\\\\Windows Media Foundation\\\\SchemeHandlers\\\\file:] 1700000000\n\
+         \"{{477ec299-1421-4bdd-971f-7ccb933f21ad}}\"=\"File Scheme Handler\""
+    );
+
+    const MP4_HANDLER: &str = "{271c3902-6095-4c45-a22f-20091816ee9e}";
+    const ASF_HANDLER: &str = "{41457294-644c-4298-a28a-bd69f2c0cf3b}";
+    const AVI_HANDLER: &str = "{7afa253e-f823-42f6-a5d9-714bde467412}";
+    const WAV_HANDLER: &str = "{42c9b9f5-16fc-47ef-af22-da05f7c842e3}";
+    const MP3_HANDLER: &str = "{a82e50ba-8e92-41eb-9df2-433f50ec2993}";
+    let byte_stream_handlers: &[(&str, &str, &str)] = &[
+        (".3g2", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (".3gp", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (".3gp2", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (".3gpp", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (".m4a", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (".m4v", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (".mov", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (".mp4", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (".mp4v", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (".uvu", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        ("audio/3gpp", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        ("audio/3gpp2", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        ("audio/mp4", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        ("audio/MP4A-LATM", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        ("audio/x-m4a", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        ("video/3gpp", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        ("video/3gpp2", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        ("video/mp4", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (
+            "video/vnd.dece.mp4",
+            MP4_HANDLER,
+            "MPEG4 Byte Stream Handler",
+        ),
+        ("video/x-m4v", MP4_HANDLER, "MPEG4 Byte Stream Handler"),
+        (".asf", ASF_HANDLER, "ASF Byte Stream Handler"),
+        (".wm", ASF_HANDLER, "ASF Byte Stream Handler"),
+        (".wma", ASF_HANDLER, "ASF Byte Stream Handler"),
+        (".wmv", ASF_HANDLER, "ASF Byte Stream Handler"),
+        ("audio/x-ms-wma", ASF_HANDLER, "ASF Byte Stream Handler"),
+        ("video/x-ms-asf", ASF_HANDLER, "ASF Byte Stream Handler"),
+        ("video/x-ms-wm", ASF_HANDLER, "ASF Byte Stream Handler"),
+        ("video/x-ms-wmv", ASF_HANDLER, "ASF Byte Stream Handler"),
+        (".avi", AVI_HANDLER, "AVI Byte Stream Handler"),
+        ("video/avi", AVI_HANDLER, "AVI Byte Stream Handler"),
+        ("video/msvideo", AVI_HANDLER, "AVI Byte Stream Handler"),
+        ("video/x-msvideo", AVI_HANDLER, "AVI Byte Stream Handler"),
+        (".wav", WAV_HANDLER, "WAV Byte Stream Handler"),
+        ("audio/wav", WAV_HANDLER, "WAV Byte Stream Handler"),
+        ("audio/x-wav", WAV_HANDLER, "WAV Byte Stream Handler"),
+        (".mp3", MP3_HANDLER, "MP3 Byte Stream Handler"),
+        ("audio/mp3", MP3_HANDLER, "MP3 Byte Stream Handler"),
+        ("audio/x-mp3", MP3_HANDLER, "MP3 Byte Stream Handler"),
+        ("audio/mpeg", MP3_HANDLER, "MP3 Byte Stream Handler"),
+    ];
+    for &(key, clsid, desc) in byte_stream_handlers {
+        let _ = writeln!(
+            out,
+            "\n[Software\\\\Microsoft\\\\Windows Media Foundation\\\\ByteStreamHandlers\\\\{key}] 1700000000\n\
+             \"{clsid}\"=\"{desc}\""
+        );
+    }
+
+    let push_hex = |buf: &mut String, pairs: &[([u8; 16], [u8; 16])]| {
+        let mut first = true;
+        for (major, subtype) in pairs {
+            for &b in major.iter().chain(subtype.iter()) {
+                if !first {
+                    buf.push(',');
+                }
+                first = false;
+                let _ = write!(buf, "{b:02x}");
+            }
+        }
+    };
+    let mut register_mft = |cat: &str,
+                            clsid: &str,
+                            name: &str,
+                            inputs: &[([u8; 16], [u8; 16])],
+                            outputs: &[([u8; 16], [u8; 16])]| {
+        let _ = writeln!(
+            out,
+            "\n[Software\\\\Classes\\\\MediaFoundation\\\\Transforms\\\\Categories\\\\{cat}\\\\{clsid}] 1700000000"
+        );
+        let _ = writeln!(
+            out,
+            "\n[Software\\\\Classes\\\\MediaFoundation\\\\Transforms\\\\{clsid}] 1700000000\n\
+             @=\"{name}\"\n\
+             \"MFTFlags\"=dword:00000001"
+        );
+        out.push_str("\"InputTypes\"=hex:");
+        push_hex(&mut out, inputs);
+        out.push('\n');
+        out.push_str("\"OutputTypes\"=hex:");
+        push_hex(&mut out, outputs);
+        out.push('\n');
+    };
+
+    const CAT_VIDEO_DECODER: &str = "d6c02d4b-6833-45b4-971a-05a4b04bab91";
+    const CAT_AUDIO_DECODER: &str = "9ea73fb4-ef7a-4559-8d5d-719d8f0426c7";
+    const CAT_VIDEO_EFFECT: &str = "12e17c21-532c-4a6e-8a1c-40825a736397";
+    const CAT_VIDEO_PROCESSOR: &str = "302ea3fc-aa5f-47f9-9f7a-c2188bb16302";
+    const CAT_AUDIO_EFFECT: &str = "11064c48-3648-4ed0-932e-05ce8ac811b7";
+
+    register_mft(
+        CAT_VIDEO_DECODER,
+        "62ce7e72-4c71-4d20-b15d-452831a87d9d",
+        "Microsoft H264 Video Decoder MFT",
+        &[(VIDEO, H264), (VIDEO, H264_ES)],
+        &[(VIDEO, NV12), (VIDEO, YV12), (VIDEO, IYUV), (VIDEO, I420)],
+    );
+    register_mft(
+        CAT_AUDIO_DECODER,
+        "32d186a7-218f-4c75-8876-dd77273a8999",
+        "Microsoft AAC Audio Decoder MFT",
+        &[(AUDIO, AAC), (AUDIO, ADTS), (AUDIO, RAW_AAC)],
+        &[(AUDIO, FLOAT), (AUDIO, PCM)],
+    );
+    register_mft(
+        CAT_VIDEO_DECODER,
+        "82d353df-90bd-4382-8bc2-3f6192b76e34",
+        "WMVideo Decoder MFT",
+        &[
+            (VIDEO, WMV1),
+            (VIDEO, WMV2),
+            (VIDEO, WMV3),
+            (VIDEO, WVC1),
+            (VIDEO, WMVA),
+        ],
+        &[
+            (VIDEO, NV12),
+            (VIDEO, YV12),
+            (VIDEO, IYUV),
+            (VIDEO, I420),
+            (VIDEO, YUY2),
+            (VIDEO, RGB32),
+            (VIDEO, RGB24),
+        ],
+    );
+    let raw_video = [
+        (VIDEO, YV12),
+        (VIDEO, I420),
+        (VIDEO, IYUV),
+        (VIDEO, NV12),
+        (VIDEO, YUY2),
+        (VIDEO, RGB32),
+        (VIDEO, ARGB32),
+        (VIDEO, RGB24),
+    ];
+    register_mft(
+        CAT_VIDEO_EFFECT,
+        "98230571-0087-4204-b020-3282538e57d3",
+        "Color Converter MFT",
+        &raw_video,
+        &raw_video,
+    );
+    register_mft(
+        CAT_VIDEO_PROCESSOR,
+        "d527607f-89cb-4e94-9571-bcfe62175613",
+        "Video Processor MFT",
+        &raw_video,
+        &raw_video,
+    );
+    register_mft(
+        CAT_AUDIO_DECODER,
+        "84cd8e3e-b221-434a-8882-9d6c8df490e1",
+        "MP3 Decoder MFT",
+        &[(AUDIO, MP3)],
+        &[(AUDIO, FLOAT), (AUDIO, PCM)],
+    );
+    register_mft(
+        CAT_AUDIO_DECODER,
+        "5b4d4e54-0620-4cf9-94ae-7823965c28b6",
+        "WMA Decoder MFT",
+        &[(AUDIO, WMA8), (AUDIO, WMA9), (AUDIO, WMA_LOSSLESS)],
+        &[(AUDIO, FLOAT), (AUDIO, PCM)],
+    );
+    register_mft(
+        CAT_AUDIO_EFFECT,
+        "92f35e78-15a5-486b-888e-575f99651ce2",
+        "Audio Resampler MFT",
+        &[(AUDIO, PCM), (AUDIO, FLOAT)],
+        &[(AUDIO, PCM), (AUDIO, FLOAT)],
+    );
+
+    out
 }
 
 fn populate_system32(prefix: &Path, windows: &Path) -> io::Result<()> {
@@ -4054,7 +4626,7 @@ fn win32k_call_one_param(
         6 => Ok(0x00c0_c0c0),
         7 | 8 => Ok(0x200),
         9 => Ok(fronts.system_metric(arg as u32)),
-        13 => write_d3dkmt_adapter(memory, arg),
+        13 => fronts.kmt(memory, "OpenDisplay", arg),
         14 => {
             if arg != 0 {
                 memory
@@ -4650,25 +5222,6 @@ fn write_icon_size(
     Ok(1)
 }
 
-fn write_d3dkmt_adapter(
-    memory: &mut adv_cpu::amd64::GuestAddressSpace,
-    desc: u64,
-) -> Result<u64, String> {
-    if desc == 0 {
-        return Ok(0xc000_000d);
-    }
-    memory
-        .write(desc + 64, &1u32.to_le_bytes())
-        .map_err(|error| format!("{error:?}"))?;
-    memory
-        .write(desc + 72, &1u32.to_le_bytes())
-        .map_err(|error| format!("{error:?}"))?;
-    memory
-        .write(desc + 80, &1u32.to_le_bytes())
-        .map_err(|error| format!("{error:?}"))?;
-    Ok(0)
-}
-
 fn device_cap(index: i32) -> u64 {
     match index {
         8 => 640,
@@ -4822,6 +5375,14 @@ mod tests {
         let exe = dir.join(exe_name);
         let mut command = Command::new("x86_64-w64-mingw32-gcc");
         command.args(["-O2", "-s", "-o"]).arg(&exe).arg(&source);
+        if cfg!(feature = "media") && source_name == "win64_dshow.c" {
+            command.arg("-DTEST_PLAYBACK");
+            fs::write(
+                dir.join("sample.mpg"),
+                include_bytes!("../../../adv-dx/src/dshow/graph/render/fixtures/guest_movie.mpg"),
+            )
+            .unwrap();
+        }
         command.args(libs);
         let status = command.status().expect("x86_64-w64-mingw32-gcc");
         assert!(status.success(), "{exe_name} compile failed");

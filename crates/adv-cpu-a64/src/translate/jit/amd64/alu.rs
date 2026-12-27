@@ -1591,6 +1591,96 @@ impl BlockCompiler<'_> {
                 self.a.b(smc_cold);
                 self.a.bind(done);
             }
+            Amd64Op::XaddRR { dst, src } => {
+                self.read_reg(dst, Reg::new(0));
+                self.read_reg(src, Reg::new(1));
+                self.emit_alu(
+                    Amd64Alu::Add,
+                    dst.width,
+                    Reg::new(0),
+                    Reg::new(1),
+                    Reg::new(2),
+                    live_after,
+                );
+                self.write_reg(src, Reg::new(0));
+                self.write_reg(dst, Reg::new(2));
+            }
+            Amd64Op::XaddMR { addr, reg } => {
+                self.flush_pending_flags();
+                let gs = self.new_cold(ColdKind::ZeroGs {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let fault = self.new_cold(ColdKind::Fault {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let smc_cold = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
+                emit_addr(&mut self.a, addr, false, Some(gs));
+                emit_tlb_read(
+                    &mut self.a,
+                    reg.width.bytes() as usize,
+                    Some(Reg::new(0)),
+                    None,
+                    true,
+                    fault,
+                );
+                // Preserve old RFLAGS and old memory value on stack until the write succeeds.
+                self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                self.a.emit(encode::stp(
+                    Size::X,
+                    encode::Index::Offset,
+                    RFLAGS_REG,
+                    Reg::new(0),
+                    SP,
+                    0,
+                ));
+                self.read_reg(reg, Reg::new(1));
+                self.emit_alu(
+                    Amd64Alu::Add,
+                    reg.width,
+                    Reg::new(0),
+                    Reg::new(1),
+                    Reg::new(5),
+                    live_after,
+                );
+                self.flush_pending_flags();
+                let wfault = self.a.label();
+                let wsmc = self.a.label();
+                let wdone = self.a.label();
+                emit_tlb_write_smc(
+                    &mut self.a,
+                    reg.width.bytes() as usize,
+                    Some(Reg::new(5)),
+                    None,
+                    true,
+                    wfault,
+                    Some(wsmc),
+                );
+                self.a.emit(encode::ldr(Size::X, Reg::new(0), SP, 8));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.write_reg(reg, Reg::new(0));
+                self.a.b(wdone);
+
+                self.a.bind(wfault);
+                self.a.emit(encode::ldr(Size::X, RFLAGS_REG, SP, 0));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(fault);
+
+                self.a.bind(wsmc);
+                self.a.emit(encode::ldr(Size::X, Reg::new(0), SP, 8));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.write_reg(reg, Reg::new(0));
+                self.a.b(smc_cold);
+
+                self.a.bind(wdone);
+            }
             Amd64Op::CmpxchgRR { dst, src } => {
                 let acc = Amd64Reg {
                     index: 0,

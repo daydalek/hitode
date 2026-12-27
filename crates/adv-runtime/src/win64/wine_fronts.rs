@@ -7,7 +7,15 @@ mod d3d9_pipeline;
 pub(crate) use d3d9_pipeline::{d3d_draw_profile_summary, set_d3d_draw_profile_enabled};
 mod d3d9_surface;
 mod d3d9_swapchain;
+mod dshow;
+mod dxgi;
+#[cfg(feature = "gpu")]
+mod modern;
+pub(super) use dxgi::dxgi_calls;
+#[cfg(feature = "gpu")]
+pub(super) use modern::modern_calls;
 mod dsound_buffer;
+pub(super) use dshow::graph_calls;
 mod gdi_text;
 
 use super::surface::guest_memory;
@@ -97,7 +105,9 @@ pub enum FrontCall {
     GdiDeleteObject,
     GdiCreatePatternBrush,
     UserRegisterClass,
+    UserRegisterClassA,
     UserCreateWindow,
+    UserCreateWindowA,
     UserShowWindow,
     UserGetDc,
     UserGetDesktopWindow,
@@ -311,10 +321,10 @@ pub enum FrontCall {
     CoInitialize,
     CoUninitialize,
     CoCreateInstance,
-    GraphQuery,
-    GraphAddRef,
-    GraphRelease,
-    GraphRenderFile,
+    Graph(&'static str),
+    Dxgi(&'static str),
+    #[cfg(feature = "gpu")]
+    Modern(&'static str, &'static str),
     ReturnZero,
 }
 
@@ -340,7 +350,9 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::GdiDeleteObject,
     FrontCall::GdiCreatePatternBrush,
     FrontCall::UserRegisterClass,
+    FrontCall::UserRegisterClassA,
     FrontCall::UserCreateWindow,
+    FrontCall::UserCreateWindowA,
     FrontCall::UserShowWindow,
     FrontCall::UserGetDc,
     FrontCall::UserGetDesktopWindow,
@@ -554,10 +566,6 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::CoInitialize,
     FrontCall::CoUninitialize,
     FrontCall::CoCreateInstance,
-    FrontCall::GraphQuery,
-    FrontCall::GraphAddRef,
-    FrontCall::GraphRelease,
-    FrontCall::GraphRenderFile,
     FrontCall::ReturnZero,
 ];
 
@@ -566,11 +574,14 @@ pub struct Fronts {
     audio_out: AudioControl,
     audio_tick_ms: Option<u64>,
     next_handle: u64,
+    kmt_adapters: HashSet<u32>,
+    kmt_devices: HashSet<u32>,
     dcs: HashMap<u64, Dc>,
     fonts: gdi_text::Fonts,
     windows: HashMap<u64, Window>,
     classes: HashMap<u16, u64>,
     class_names: HashMap<String, u16>,
+    cursor_counts: HashMap<u32, i32>,
     next_class_atom: u16,
     d3d_factories: HashMap<u64, u32>,
     d3d_devices: HashMap<u64, D3dDevice>,
@@ -599,7 +610,10 @@ pub struct Fronts {
     next_notify_event: u32,
     pending_audio_notices: Vec<(u64, u64, u64, u64, bool)>,
     pending_event_signals: Vec<u64>,
-    last_graph: u64,
+    graphs: HashMap<u64, dshow::Graph>,
+    dxgi: HashMap<u64, dxgi::Object>,
+    #[cfg(feature = "gpu")]
+    modern: Option<Box<modern::Runtime>>,
     presented: u64,
     thunks: HashMap<FrontCall, u64>,
 }
@@ -834,11 +848,14 @@ impl Fronts {
             audio_out: AudioControl::new(false),
             audio_tick_ms: None,
             next_handle: 0x1000,
+            kmt_adapters: HashSet::new(),
+            kmt_devices: HashSet::new(),
             dcs: HashMap::new(),
             fonts: gdi_text::Fonts::default(),
             windows: HashMap::new(),
             classes: HashMap::new(),
             class_names: HashMap::new(),
+            cursor_counts: HashMap::new(),
             next_class_atom: 0xc1a5,
             d3d_factories: HashMap::new(),
             d3d_devices: HashMap::new(),
@@ -867,7 +884,10 @@ impl Fronts {
             next_notify_event: 1,
             pending_audio_notices: Vec::new(),
             pending_event_signals: Vec::new(),
-            last_graph: 0,
+            graphs: HashMap::new(),
+            dxgi: HashMap::new(),
+            #[cfg(feature = "gpu")]
+            modern: None,
             presented: 0,
             thunks,
         })
@@ -1147,6 +1167,15 @@ impl Fronts {
         1
     }
 
+    pub fn show_cursor(&mut self, show: bool) -> u64 {
+        let count = self
+            .cursor_counts
+            .entry(self.user.current_tid())
+            .or_default();
+        *count = count.saturating_add(if show { 1 } else { -1 });
+        u64::from(*count as u32)
+    }
+
     pub fn get_cursor_info(
         &self,
         memory: &mut GuestAddressSpace,
@@ -1166,7 +1195,11 @@ impl Fronts {
         let cursor = self.user.cursor();
         let mut out = [0u8; 24];
         out[0..4].copy_from_slice(&cb.to_le_bytes());
-        out[4..8].copy_from_slice(&1u32.to_le_bytes()); // CURSOR_SHOWING
+        let visible = self
+            .cursor_counts
+            .get(&self.user.current_tid())
+            .is_none_or(|&n| n >= 0);
+        out[4..8].copy_from_slice(&u32::from(visible).to_le_bytes());
         out[8..16].copy_from_slice(&0x10001u64.to_le_bytes());
         out[16..20].copy_from_slice(&cursor[0].to_le_bytes());
         out[20..24].copy_from_slice(&cursor[1].to_le_bytes());
@@ -1537,6 +1570,63 @@ impl Fronts {
         Ok(1)
     }
 
+    pub(super) fn kmt(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        name: &str,
+        desc: u64,
+    ) -> Result<u64, String> {
+        const INVALID: u64 = 0xc000_000d;
+        if desc == 0 {
+            return Ok(INVALID);
+        }
+        let (offset, size) = match name {
+            "OpenDisplay" => (64, 16),
+            "NtGdiDdDDIOpenAdapterFromLuid" => {
+                if Self::raw_read_u32(m, desc)? != 1 || Self::raw_read_u32(m, desc + 4)? != 0 {
+                    return Ok(INVALID);
+                }
+                (8, 4)
+            }
+            "NtGdiDdDDICreateDevice" => {
+                if !self.kmt_adapters.contains(&Self::raw_read_u32(m, desc)?) {
+                    return Ok(INVALID);
+                }
+                (12, 4)
+            }
+            "NtGdiDdDDICloseAdapter" | "NtGdiDdDDIDestroyDevice" => {
+                let handles = if name == "NtGdiDdDDICloseAdapter" {
+                    &mut self.kmt_adapters
+                } else {
+                    &mut self.kmt_devices
+                };
+                return Ok(if handles.remove(&Self::raw_read_u32(m, desc)?) {
+                    0
+                } else {
+                    INVALID
+                });
+            }
+            _ => return Ok(INVALID),
+        };
+        let mut out = [0; 16];
+        let handle = self.handle() as u32;
+        out[..4].copy_from_slice(&handle.to_le_bytes());
+        // D3DKMT_HANDLE, LUID and source ID are all ULONG-aligned on Win64.
+        out[4..8].copy_from_slice(&1u32.to_le_bytes());
+        if desc
+            .checked_add(offset)
+            .is_none_or(|addr| m.write(addr, &out[..size]).is_err())
+        {
+            return Ok(0xc000_0005);
+        }
+        if name == "NtGdiDdDDICreateDevice" {
+            self.kmt_devices.insert(handle);
+        } else {
+            self.kmt_adapters.insert(handle);
+        }
+        Ok(0)
+    }
+
     fn handle(&mut self) -> u64 {
         let handle = self.next_handle;
         self.next_handle += 4;
@@ -1604,7 +1694,9 @@ impl Fronts {
             }
             FrontCall::GdiDeleteObject => Ok(self.delete_gdi_object(args[0])),
             FrontCall::GdiCreatePatternBrush => self.create_pattern_brush(memory, args[0]),
-            FrontCall::UserRegisterClass => self.register_class(memory, args[0]),
+            FrontCall::UserRegisterClass => self.register_class(memory, args[0], true),
+            FrontCall::UserRegisterClassA => self.register_class(memory, args[0], false),
+            FrontCall::UserCreateWindowA => self.create_window_encoded(memory, args, false),
             FrontCall::UserCreateWindow => self.create_window(memory, args),
             FrontCall::UserShowWindow => {
                 let Some(window) = self.windows.get_mut(&args[0]) else {
@@ -1903,11 +1995,9 @@ impl Fronts {
             FrontCall::DsDuplicateBuffer => self.duplicate_sound_buffer(memory, args),
             FrontCall::CoInitialize | FrontCall::CoUninitialize => Ok(0),
             FrontCall::CoCreateInstance => self.create_graph(memory, args),
-            FrontCall::DdQuery | FrontCall::DdSurfaceQuery | FrontCall::GraphQuery => {
-                self.query(memory, args)
-            }
-            FrontCall::DdAddRef | FrontCall::DdSurfaceAddRef | FrontCall::GraphAddRef => Ok(2),
-            FrontCall::DdRelease | FrontCall::DdSurfaceRelease | FrontCall::GraphRelease => Ok(1),
+            FrontCall::DdQuery | FrontCall::DdSurfaceQuery => self.query(memory, args),
+            FrontCall::DdAddRef | FrontCall::DdSurfaceAddRef => Ok(2),
+            FrontCall::DdRelease | FrontCall::DdSurfaceRelease => Ok(1),
             FrontCall::DdSetCooperative => Ok(0),
             FrontCall::DdCreateSurface => self.dd_create_surface(memory, args),
             FrontCall::DdLock => self.dd_lock(memory, args),
@@ -2095,7 +2185,10 @@ impl Fronts {
             | FrontCall::DsNotifyAddRef
             | FrontCall::DsNotifyRelease
             | FrontCall::DsNotifySetPositions => self.notify_call(call, memory, args),
-            FrontCall::GraphRenderFile => Ok(0),
+            #[cfg(feature = "gpu")]
+            FrontCall::Modern(_, _) => unreachable!("D3D11 entries require stack arguments"),
+            FrontCall::Dxgi(method) => self.dxgi_call(memory, method, args),
+            FrontCall::Graph(_) => unreachable!("graph methods require the NT session"),
             FrontCall::ReturnZero => Ok(0),
         }
     }
@@ -2654,11 +2747,11 @@ impl Fronts {
         wc_ptr: u64,
         name_us: u64,
     ) -> Result<u64, String> {
-        let atom = self.register_class(memory, wc_ptr)? as u16;
+        let atom = self.register_class(memory, wc_ptr, true)? as u16;
         if name_us >= 0x10000 {
             let buf = read_u64(memory, name_us + 8).unwrap_or(0);
             if buf >= 0x10000
-                && let Some(name) = read_class_name(memory, buf)
+                && let Some(name) = read_class_name(memory, buf, true)
             {
                 self.class_names.insert(name, atom);
             }
@@ -2666,20 +2759,24 @@ impl Fronts {
         Ok(u64::from(atom))
     }
 
-    fn register_class(&mut self, memory: &GuestAddressSpace, wc_ptr: u64) -> Result<u64, String> {
+    fn register_class(
+        &mut self,
+        memory: &GuestAddressSpace,
+        wc_ptr: u64,
+        wide: bool,
+    ) -> Result<u64, String> {
         if wc_ptr == 0 {
             return Ok(0xc1a5);
         }
         let wndproc = read_u64(memory, wc_ptr + 8).unwrap_or(0);
-        let mut cb_buf = [0u8; 4];
-        let is_ex = memory.read(wc_ptr, &mut cb_buf).is_ok() && u32::from_le_bytes(cb_buf) == 80;
-        let name_off = if is_ex { 64 } else { 56 };
-        let name_ptr = read_u64(memory, wc_ptr + name_off).unwrap_or(0);
+        // On x64 WNDCLASS has four padding bytes after style. Both it
+        // and WNDCLASSEX place lpszMenuName at 56 and lpszClassName at 64.
+        let name_ptr = read_u64(memory, wc_ptr + 64).unwrap_or(0);
         let atom = self.next_class_atom;
         self.next_class_atom = self.next_class_atom.wrapping_add(1).max(0xc000);
         self.classes.insert(atom, wndproc);
         if name_ptr >= 0x10000
-            && let Some(name) = read_class_name(memory, name_ptr)
+            && let Some(name) = read_class_name(memory, name_ptr, wide)
         {
             self.class_names.insert(name, atom);
         }
@@ -3301,6 +3398,15 @@ impl Fronts {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u64, String> {
+        self.create_window_encoded(memory, args, true)
+    }
+
+    fn create_window_encoded(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+        wide: bool,
+    ) -> Result<u64, String> {
         let dimension = |raw: u64, default: u32| match raw as i32 {
             i32::MIN => default, // CW_USEDEFAULT
             n => n.max(1) as u32,
@@ -3318,7 +3424,7 @@ impl Fronts {
         let wndproc = if args[1] != 0 && args[1] < 0x10000 {
             self.classes.get(&(args[1] as u16)).copied().unwrap_or(0)
         } else if args[1] >= 0x10000 {
-            read_class_name(memory, args[1])
+            read_class_name(memory, args[1], wide)
                 .and_then(|name| self.class_names.get(&name).copied())
                 .and_then(|atom| self.classes.get(&atom).copied())
                 .unwrap_or(0)
@@ -3352,8 +3458,9 @@ impl Fronts {
         let visible = (style & 0x1000_0000) != 0;
         if input_trace_enabled() {
             eprintln!(
-                "[win64-input] create_window hwnd={handle:#x} tid={} style={style:#x} ex={ex_style:#x} outer=({x},{y},{width}x{height}) client=({client_w}x{client_h}) visible={visible}",
-                self.user.current_tid()
+                "[win64-input] create_window hwnd={handle:#x} tid={} style={style:#x} ex={ex_style:#x} outer=({x},{y},{width}x{height}) client=({client_w}x{client_h}) visible={visible} has_proc={}",
+                self.user.current_tid(),
+                wndproc != 0
             );
         }
         self.windows.insert(
@@ -4509,19 +4616,6 @@ impl Fronts {
         }
         Ok(0)
     }
-
-    fn create_graph(
-        &mut self,
-        memory: &mut GuestAddressSpace,
-        args: &[u64; 8],
-    ) -> Result<u64, String> {
-        let object = self.create_object(memory, 0xd510, GRAPH_VTBL)?;
-        self.last_graph = object;
-        if args[4] != 0 {
-            write_u64(memory, args[4], object)?;
-        }
-        Ok(0)
-    }
 }
 
 const DD_VTBL: &[FrontCall] = &[
@@ -4724,23 +4818,6 @@ const NOTIFY_VTBL: &[FrontCall] = &[
     FrontCall::DsNotifyRelease,
     FrontCall::DsNotifySetPositions,
 ];
-const GRAPH_VTBL: &[FrontCall] = &[
-    FrontCall::GraphQuery,
-    FrontCall::GraphAddRef,
-    FrontCall::GraphRelease,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::ReturnZero,
-    FrontCall::GraphRenderFile,
-];
-
 /// Clip signed GDI rectangle edges before converting to a surface region.
 fn clip_gdi_rect(bounds: Rect, edges: [i64; 4]) -> Option<Rect> {
     let [l, t, r, b] = edges;
@@ -4776,36 +4853,10 @@ fn map_write(memory: &mut GuestAddressSpace, address: u64, len: u64) -> Result<(
     Ok(())
 }
 
-fn read_class_name(memory: &GuestAddressSpace, address: u64) -> Option<String> {
-    let mut head = [0u8; 2];
-    memory.read(address, &mut head).ok()?;
-    if head[0] == 0 && head[1] == 0 {
-        return None;
-    }
-    if head[1] == 0 {
-        let mut units = Vec::new();
-        for i in 0..128u64 {
-            let mut pair = [0u8; 2];
-            if memory.read(address + i * 2, &mut pair).is_err() {
-                break;
-            }
-            let unit = u16::from_le_bytes(pair);
-            if unit == 0 {
-                break;
-            }
-            units.push(unit);
-        }
-        return Some(String::from_utf16_lossy(&units).to_ascii_lowercase());
-    }
-    let mut bytes = Vec::new();
-    for i in 0..128u64 {
-        let mut b = [0u8; 1];
-        if memory.read(address + i, &mut b).is_err() || b[0] == 0 {
-            break;
-        }
-        bytes.push(b[0].to_ascii_lowercase());
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+fn read_class_name(memory: &GuestAddressSpace, address: u64, wide: bool) -> Option<String> {
+    super::wine::message_string(memory, address, wide)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.to_lowercase())
 }
 
 fn read_u64(memory: &GuestAddressSpace, address: u64) -> Result<u64, String> {
@@ -4857,8 +4908,15 @@ mod tests {
     pub(super) fn fronts() -> (GuestAddressSpace, Fronts) {
         let mut memory = GuestAddressSpace::new(8192);
         let mut thunks = HashMap::new();
-        for (index, call) in FRONT_CALLS.iter().enumerate() {
-            thunks.insert(*call, 0x1000 + index as u64 * 8);
+        let calls = FRONT_CALLS
+            .iter()
+            .copied()
+            .chain(graph_calls())
+            .chain(dxgi_calls());
+        #[cfg(feature = "gpu")]
+        let calls = calls.chain(modern_calls());
+        for (index, call) in calls.enumerate() {
+            thunks.insert(call, 0x1000 + index as u64 * 8);
         }
         let fronts = Fronts::new(&mut memory, 0x1_0000_0000, 1 << 20, thunks).unwrap();
         (memory, fronts)
@@ -5470,6 +5528,50 @@ mod tests {
     }
 
     // spec: EXEC-AMD64-65
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn plain_window_class_uses_class_field_and_matches_ansi_to_unicode() {
+        let (mut mem, mut f) = fronts();
+        let wc = 0x2_0000;
+        mem.map_zeroed(
+            wc,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        write_u64(&mut mem, wc + 8, 1234).unwrap();
+        write_u64(&mut mem, wc + 56, wc + 128).unwrap();
+        write_u64(&mut mem, wc + 64, wc + 160).unwrap();
+        mem.write(wc + 128, b"Menu\0").unwrap();
+        mem.write(wc + 160, b"Panel\0").unwrap();
+        mem.write(wc + 192, b"p\0a\0n\0e\0l\0\0\0").unwrap();
+        let atom = f
+            .dispatch(FrontCall::UserRegisterClassA, &mut mem, &args(&[wc]))
+            .unwrap();
+        for (call, class) in [
+            (FrontCall::UserCreateWindow, wc + 192),
+            (FrontCall::UserCreateWindowA, wc + 160),
+            (FrontCall::UserCreateWindow, atom),
+        ] {
+            let hwnd = f
+                .dispatch(call, &mut mem, &args(&[0, class, 0, 0, 0, 0, 20, 10]))
+                .unwrap();
+            assert_eq!(f.window_proc(hwnd), Some(1234));
+        }
+        let menu = f
+            .dispatch(
+                FrontCall::UserCreateWindowA,
+                &mut mem,
+                &args(&[0, wc + 128, 0, 0, 0, 0, 20, 10]),
+            )
+            .unwrap();
+        assert_eq!(f.window_proc(menu), None);
+    }
+
     #[test]
     fn host_mouse_targets_presented_window_and_preserves_click_coordinates() {
         let (mut mem, mut f) = fronts();
@@ -6743,7 +6845,9 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert_eq!((f.store.presenter.width, f.store.presenter.height), (9, 7));
+        assert_eq!(f.store.base_source(), Some(window));
+        let (width, height, _) = f.read_primary_bgra(&m).unwrap();
+        assert_eq!((width, height), (9, 7));
         assert_eq!(pixel(&m, &f, 2, 1), 0xff112233);
         assert_eq!(pixel(&m, &f, 4, 2), 0xff112233);
         assert_eq!(pixel(&m, &f, 5, 2), 0);
@@ -7843,11 +7947,13 @@ mod tests {
             0
         );
 
+        memory.write(0x2440, &dshow::tests::FILTER_GRAPH).unwrap();
+        memory.write(0x2460, &adv_os::com::IUNKNOWN).unwrap();
         fronts
             .dispatch(
                 FrontCall::CoCreateInstance,
                 &mut memory,
-                &args(&[0, 0, 0, 0, 0x2400]),
+                &args(&[0x2440, 0, 1, 0x2460, 0x2400]),
             )
             .unwrap();
         memory.read(0x2400, &mut ptr).unwrap();

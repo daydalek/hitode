@@ -356,10 +356,15 @@ impl Amd64BlockEngine {
         let end = base.saturating_add(len);
         self.known_fallbacks
             .retain(|&rip, _| rip < base || rip >= end);
-        let count = self.cache.invalidate_range(base, len, &mut self.runtime);
+        let removed = self
+            .cache
+            .invalidate_range_ids(base, len, &mut self.runtime);
+        let count = removed.len() as u64;
         if count > 0 {
-            self.decoded.retain(|id, _| self.cache.get(*id).is_some());
-            self.visits.retain(|id, _| self.decoded.contains_key(id));
+            for id in removed {
+                self.decoded.remove(&id);
+                self.visits.remove(&id);
+            }
             self.stats.code_invalidations += count;
         }
         count
@@ -382,9 +387,12 @@ impl Amd64BlockEngine {
         if !dirty.is_empty() {
             self.known_fallbacks
                 .retain(|&rip, _| !dirty.contains(&(rip & !0xfff)));
-            invalidated = self.cache.invalidate_pages(&dirty, &mut self.runtime);
-            self.decoded.retain(|id, _| self.cache.get(*id).is_some());
-            self.visits.retain(|id, _| self.decoded.contains_key(id));
+            let removed = self.cache.invalidate_pages_ids(&dirty, &mut self.runtime);
+            invalidated = removed.len() as u64;
+            for id in removed {
+                self.decoded.remove(&id);
+                self.visits.remove(&id);
+            }
             self.stats.code_invalidations += invalidated;
         }
         self.runtime.sync_memory_generations(memory);
@@ -588,9 +596,12 @@ impl Amd64BlockEngine {
                     let dirty = memory.take_dirty_code_pages();
                     self.known_fallbacks
                         .retain(|&rip, _| !dirty.contains(&(rip & !0xfff)));
-                    let count = self.cache.invalidate_pages(&dirty, &mut self.runtime);
-                    self.decoded.retain(|id, _| self.cache.get(*id).is_some());
-                    self.visits.retain(|id, _| self.decoded.contains_key(id));
+                    let removed = self.cache.invalidate_pages_ids(&dirty, &mut self.runtime);
+                    let count = removed.len() as u64;
+                    for id in removed {
+                        self.decoded.remove(&id);
+                        self.visits.remove(&id);
+                    }
                     self.stats.code_invalidations += count;
                     self.stats
                         .record_fallback(FallbackReason::SelfModifyingCode);
@@ -1709,6 +1720,69 @@ mod tests {
             engine.stats.code_invalidations > 0,
             "expected cache evictions on the one-page pool"
         );
+    }
+
+    #[test]
+    fn guarded_vector_loop_publishes_each_exit_after_a_backedge() {
+        const BASE: u64 = 0x1_4002_0000;
+        let mut mem = GuestAddressSpace::new(4);
+        mem.map_zeroed(BASE, 8192, RWX).unwrap();
+        let code = BASE + 4096 - 8;
+        // paddb xmm0,xmm1; cmp ecx,edx; je done
+        // pxor xmm2,xmm1; cmp ecx,ebx; je done
+        // paddb xmm2,xmm0; mov eax,[rsi]; dec ecx; jnz head; done: ret
+        mem.write(
+            code,
+            &[
+                0x66, 0x0f, 0xfc, 0xc1, 0x39, 0xd1, 0x74, 18, 0x66, 0x0f, 0xef, 0xd1, 0x39, 0xd9,
+                0x74, 10, 0x66, 0x0f, 0xfc, 0xd0, 0x8b, 0x06, 0xff, 0xc9, 0x75, 0xe6, 0xc3,
+            ],
+        )
+        .unwrap();
+        let mut engine = Amd64BlockEngine::new().unwrap();
+        for (first, second, valid, steps) in [
+            (2, 0, true, 13),
+            (0, 2, true, 16),
+            (0, 0, true, 30),
+            (3, 0, false, 3),
+            (0, 0, false, 7),
+        ] {
+            let mut state = ScalarState::new(code);
+            state.regs[1] = 3;
+            state.regs[2] = first;
+            state.regs[3] = second;
+            state.regs[6] = if valid { BASE } else { 0 };
+            state.xmm[1] = [5; 16];
+            let mut reference = state.clone();
+            for _ in 0..steps {
+                reference.step(&mut mem).unwrap();
+            }
+            let out = engine
+                .run_slice(&mut state, &mut mem, 100, 0, 0, 0, None)
+                .unwrap();
+            if !valid && first == 0 {
+                assert!(
+                    matches!(out, Amd64SliceOutcome::Fault { retired: 7, .. }),
+                    "{out:?}"
+                );
+                assert_eq!(state.rip, reference.rip);
+            } else {
+                assert!(
+                    matches!(out,Amd64SliceOutcome::RootReturn{retired} if retired==steps),
+                    "{out:?}"
+                );
+            }
+            assert_eq!(state.regs, reference.regs);
+            assert_eq!(state.xmm, reference.xmm);
+            assert_eq!(state.rflags, reference.rflags);
+            let block = engine
+                .cache
+                .lookup(code, mem.id(), engine.config_flags, |p| mem.page_version(p))
+                .unwrap();
+            assert!(block.optimized && block.is_self_loop);
+            assert_eq!(block.inst_count, 10);
+            assert_eq!(block.key.page_versions.len(), 2);
+        }
     }
 
     #[test]

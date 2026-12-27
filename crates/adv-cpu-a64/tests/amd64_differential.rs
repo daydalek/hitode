@@ -715,6 +715,7 @@ fn streaming_stores_prefetch_and_unsigned_averages_stay_in_the_block() {
         a.movnti(qword_ptr(r8), rcx).unwrap();
         a.movnti(dword_ptr(r8 + 8), ecx).unwrap();
         a.prefetchnta(byte_ptr(rax)).unwrap(); // unmapped
+        a.prefetchw(byte_ptr(rax)).unwrap();
         a.prefetcht0(byte_ptr(rax)).unwrap();
         a.prefetcht1(byte_ptr(rax)).unwrap();
         a.prefetcht2(byte_ptr(rax)).unwrap();
@@ -747,7 +748,7 @@ fn streaming_stores_prefetch_and_unsigned_averages_stay_in_the_block() {
         )
         .unwrap();
     assert!(
-        matches!(outcome, Amd64SliceOutcome::RootReturn { retired: 11 }),
+        matches!(outcome, Amd64SliceOutcome::RootReturn { retired: 12 }),
         "{outcome:?}"
     );
     assert_eq!(state.xmm[0], [0xff; 16]);
@@ -1248,6 +1249,106 @@ fn lock_atomics_xchg_cmpxchg_tzcnt_and_rep_ret_match_across_tiers() {
     assert_4way(
         &Scenario::simple("ro_cmpxchg_mismatch_fault", ro_cmpxchg, 100).with_init(|s| {
             s.regs[7] = RO_BASE;
+        }),
+    );
+}
+
+#[test]
+fn xadd_cmpxchg16b_movlhps_movhlps_match_across_tiers() {
+    let code = assemble(CODE_BASE, |a| {
+        // XADD reg-reg across widths (including aliased dst == src).
+        a.mov(rax, 0x1122_3344_5566_7788u64).unwrap();
+        a.mov(rbx, 0x0102_0304_0506_0708u64).unwrap();
+        a.xadd(rax, rbx).unwrap();
+        a.xadd(eax, ebx).unwrap();
+        a.xadd(ax, bx).unwrap();
+        a.xadd(al, bl).unwrap();
+        a.xadd(ecx, ecx).unwrap();
+
+        // LOCK XADD mem-reg across widths.
+        a.mov(r8, 0x1000_2000_3000_4000u64).unwrap();
+        a.mov(qword_ptr(rdi), r8).unwrap();
+        a.mov(r8, 0x0000_0000_ffff_ffffu64).unwrap();
+        a.lock().xadd(qword_ptr(rdi), r8).unwrap();
+        a.mov(r9d, 0x1234_5678u32).unwrap();
+        a.lock().xadd(dword_ptr(rdi + 8), r9d).unwrap();
+        a.mov(r10w, 0x7fffu32).unwrap();
+        a.lock().xadd(word_ptr(rdi + 12), r10w).unwrap();
+        a.mov(r11b, 0xffu32).unwrap();
+        a.lock().xadd(byte_ptr(rdi + 14), r11b).unwrap();
+
+        // LOCK CMPXCHG16B match (sets ZF=1, preserves CF=1).
+        a.mov(rax, 0x1111_2222_3333_4444u64).unwrap();
+        a.mov(rdx, 0x5555_6666_7777_8888u64).unwrap();
+        a.mov(qword_ptr(rdi + 32), rax).unwrap();
+        a.mov(qword_ptr(rdi + 40), rdx).unwrap();
+        a.mov(rbx, 0xaaaa_bbbb_cccc_ddddu64).unwrap();
+        a.mov(rcx, 0xeeee_ffff_0123_4567u64).unwrap();
+        a.stc().unwrap();
+        a.lock().cmpxchg16b(xmmword_ptr(rdi + 32)).unwrap();
+        a.setz(r12b).unwrap();
+        a.setc(r13b).unwrap();
+
+        // LOCK CMPXCHG16B mismatch (clears ZF=0, loads mem into RAX:RDX, preserves CF=1).
+        a.mov(rax, 0xdead_beef_0000_0001u64).unwrap();
+        a.mov(rdx, 0xdead_beef_0000_0002u64).unwrap();
+        a.stc().unwrap();
+        a.lock().cmpxchg16b(xmmword_ptr(rdi + 32)).unwrap();
+        a.setz(r14b).unwrap();
+        a.setc(r15b).unwrap();
+
+        // MOVLHPS and MOVHLPS (distinct and aliased operands).
+        a.movdqu(xmm0, xmmword_ptr(rdi)).unwrap();
+        a.movdqu(xmm1, xmmword_ptr(rdi + 32)).unwrap();
+        a.movlhps(xmm0, xmm1).unwrap();
+        a.movhlps(xmm1, xmm0).unwrap();
+        a.movdqa(xmm2, xmm1).unwrap();
+        a.movlhps(xmm2, xmm2).unwrap();
+        a.movhlps(xmm2, xmm2).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("xadd_cmpxchg16b_movlhps_movhlps", code, 1000)
+            .with_init(|s| {
+                s.regs[1] = 0x1234_5678;
+                s.regs[7] = DATA_BASE;
+            })
+            .with_data(DATA_BASE, RW, vec![0x5au8; PAGE_SIZE]),
+    );
+
+    // Fault cases: RO write fault on XADD / CMPXCHG16B and misaligned CMPXCHG16B.
+    let ro_xadd = assemble(CODE_BASE, |a| {
+        a.mov(eax, 7u32).unwrap();
+        a.lock().xadd(dword_ptr(rdi), eax).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("ro_xadd_fault", ro_xadd, 100).with_init(|s| {
+            s.regs[7] = RO_BASE;
+        }),
+    );
+
+    let ro_cx16 = assemble(CODE_BASE, |a| {
+        a.mov(rax, 1u64).unwrap();
+        a.mov(rdx, 2u64).unwrap();
+        a.lock().cmpxchg16b(xmmword_ptr(rdi)).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("ro_cmpxchg16b_fault", ro_cx16, 100).with_init(|s| {
+            s.regs[7] = RO_BASE;
+        }),
+    );
+
+    let unaligned_cx16 = assemble(CODE_BASE, |a| {
+        a.mov(rax, 1u64).unwrap();
+        a.mov(rdx, 2u64).unwrap();
+        a.lock().cmpxchg16b(xmmword_ptr(rdi + 8)).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("unaligned_cmpxchg16b_fault", unaligned_cx16, 100).with_init(|s| {
+            s.regs[7] = DATA_BASE;
         }),
     );
 }

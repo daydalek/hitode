@@ -32,6 +32,12 @@ FFMPEG_DIR=<ffmpeg> LIBCLANG_PATH=<libclang dir> \
   cargo build --release -p adv-run --features adv-shell/gpu,adv-shell/media
 ```
 
+For Wine64 file playback through DirectShow, build the CLI with
+`cargo build --release -p adv-run --features adv-shell/media` using the
+FFmpeg environment above. This enables file decoding, PCM mixing and
+video presentation. Custom filter graphs and other playback APIs have
+separate support requirements.
+
 A dynamic media build needs the FFmpeg libraries next to the runner or on the library search path. Without `media`, video sources fail with `VFW_E_UNSUPPORTED_STREAM` and the report records the gap. `adv-run --help` lists the options.
 
 ## Checking Windows guest architecture parity

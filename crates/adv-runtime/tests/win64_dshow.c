@@ -21,7 +21,38 @@ int main(void) {
         !graph) {
         return 3;
     }
-    IGraphBuilder_RenderFile(graph, L"wine64-dshow.avi", 0);
+    IMediaControl *control = NULL;
+    IMediaEventEx *events = NULL;
+    if (FAILED(IGraphBuilder_QueryInterface(graph, &IID_IMediaControl, (void **)&control)) ||
+        FAILED(IGraphBuilder_QueryInterface(graph, &IID_IMediaEventEx, (void **)&events))) {
+        return 4;
+    }
+    if (SUCCEEDED(IGraphBuilder_RenderFile(graph, L"missing.avi", NULL))) {
+        return 5;
+    }
+#ifdef TEST_PLAYBACK
+    long code = 0;
+    LONG_PTR p1 = 0, p2 = 0;
+    OAEVENT handle = 0;
+    if (FAILED(IGraphBuilder_RenderFile(graph, L"sample.mpg", NULL)) ||
+        FAILED(IMediaEventEx_GetEventHandle(events, &handle)) ||
+        FAILED(IMediaControl_Run(control))) {
+        return 6;
+    }
+    if (FAILED(IMediaEventEx_WaitForCompletion(events, 5000, &code)) ||
+        code != EC_COMPLETE || WaitForSingleObject((HANDLE)handle, 0) != WAIT_OBJECT_0) {
+        return 7;
+    }
+    if (FAILED(IMediaEventEx_GetEvent(events, &code, &p1, &p2, 0)) ||
+        code != EC_COMPLETE || WaitForSingleObject((HANDLE)handle, 0) != WAIT_TIMEOUT) {
+        return 8;
+    }
+    IMediaEventEx_FreeEventParams(events, code, p1, p2);
+    IMediaControl_Stop(control);
+#endif
+    IMediaEventEx_Release(events);
+    IMediaControl_Release(control);
+    IGraphBuilder_Release(graph);
     file = CreateFileA("wine64-dshow.txt", GENERIC_WRITE, 0, 0, CREATE_ALWAYS,
                        FILE_ATTRIBUTE_NORMAL, 0);
     if (file != INVALID_HANDLE_VALUE) {

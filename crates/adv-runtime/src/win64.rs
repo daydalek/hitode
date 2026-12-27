@@ -31,6 +31,8 @@ mod wine;
 #[cfg(unix)]
 mod wine_fronts;
 #[cfg(unix)]
+mod wine_media;
+#[cfg(unix)]
 mod wine_nt;
 #[cfg(unix)]
 mod wine_server;

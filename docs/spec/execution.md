@@ -389,6 +389,9 @@ A product that rounds up to the smallest normal number therefore raises underflo
 ### EXEC-AMD64-61 Win64 device fronts on the shared store
 
 **Rule**: Win64 GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input fronts MUST draw, mix and read input through the shared surface store and mixer. They MUST NOT add a second device stack. A bitmap selected into a memory DC MUST receive its drawing operations, and ordinary pixel copies MUST preserve the source-to-destination offset when clipped.
+On x64, both WNDCLASS and WNDCLASSEX MUST associate their window procedure with the class name at offset 64. Registration and creation MUST use the character encoding of the called API and support class atoms.
+
+The Win64 file playback front MUST use the shared DirectShow interface slots and scoped guest file lookup. A failed open MUST return an error. With media enabled, completion MUST wake guest waits without blocking the scheduler. Reading the queued event MUST leave the completion result available to WaitForCompletion.
 **Verification**: Test
 
 ### EXEC-AMD64-62 AMD64 x87 stack, control word and FXSAVE

@@ -128,6 +128,19 @@ pub(super) fn write_context(
 ) -> io::Result<()> {
     write_u32(memory, context_va + CTX_FLAGS, CONTEXT_FULL)?;
     write_u32(memory, context_va + CTX_MXCSR, state.mxcsr)?;
+    write_u32(memory, context_va + 0x118, state.mxcsr)?;
+    for (off, seg) in [
+        (0x38u64, state.cs),
+        (0x3a, state.ds),
+        (0x3c, state.es),
+        (0x3e, state.fs),
+        (0x40, state.gs),
+        (0x42, state.ss),
+    ] {
+        memory
+            .write(context_va + off, &seg.to_le_bytes())
+            .map_err(runtime_error)?;
+    }
     write_u32(memory, context_va + CTX_EFLAGS, state.rflags as u32)?;
     for (i, &val) in state.regs.iter().enumerate() {
         write_u64(memory, context_va + CTX_RAX + (i as u64) * 8, val)?;
