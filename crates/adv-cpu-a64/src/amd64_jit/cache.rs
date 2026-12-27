@@ -9,6 +9,7 @@ use crate::cache::CodeCache;
 use crate::encode;
 use crate::translate::jit::amd64::{
     Amd64LinkSite, Amd64Runtime, CompiledAmd64Block, emit_entry_trampoline, emit_exit_trampoline,
+    emit_mem_read_trampoline, emit_mem_write_trampoline,
 };
 use adv_cpu_core::GuestMode;
 use std::collections::{HashMap, HashSet};
@@ -57,6 +58,8 @@ pub struct Amd64BlockCache {
     trampoline_end: usize,
     entry_addr: usize,
     exit_addr: usize,
+    mem_read_addr: usize,
+    mem_write_addr: usize,
     next_id: u32,
     blocks: HashMap<u32, CachedBlock>,
     by_rip: HashMap<(u64, u64, u32), Vec<u32>>,
@@ -67,8 +70,8 @@ pub struct Amd64BlockCache {
 impl Amd64BlockCache {
     /// Allocate a block cache sized cleanly for both 4 KiB and 16 KiB host pages.
     pub fn new() -> Result<Self, String> {
-        // 4 MiB initial / 16 MiB max / 4 MiB fallback — aligned to 4 KiB and 16 KiB.
-        Self::with_limits(4 << 20, 16 << 20, 4 << 20)
+        // 4 MiB initial / 128 MiB max (ARM64 B ±128 MiB range) / 16 MiB fallback.
+        Self::with_limits(4 << 20, 128 << 20, 16 << 20)
     }
 
     pub fn with_limits(
@@ -85,6 +88,14 @@ impl Amd64BlockCache {
         let exit_addr = code
             .append(&exit_words)
             .ok_or_else(|| "AMD64 code cache too small for exit trampoline".to_string())?;
+        let mem_read_words = emit_mem_read_trampoline();
+        let mem_read_addr = code
+            .append(&mem_read_words)
+            .ok_or_else(|| "AMD64 code cache too small for mem_read trampoline".to_string())?;
+        let mem_write_words = emit_mem_write_trampoline();
+        let mem_write_addr = code
+            .append(&mem_write_words)
+            .ok_or_else(|| "AMD64 code cache too small for mem_write trampoline".to_string())?;
         code.sync();
         let trampoline_end = code.used();
         Ok(Self {
@@ -92,6 +103,8 @@ impl Amd64BlockCache {
             trampoline_end,
             entry_addr,
             exit_addr,
+            mem_read_addr,
+            mem_write_addr,
             next_id: 1,
             blocks: HashMap::new(),
             by_rip: HashMap::new(),
@@ -106,6 +119,14 @@ impl Amd64BlockCache {
 
     pub fn exit_addr(&self) -> usize {
         self.exit_addr
+    }
+
+    pub fn mem_read_addr(&self) -> usize {
+        self.mem_read_addr
+    }
+
+    pub fn mem_write_addr(&self) -> usize {
+        self.mem_write_addr
     }
 
     pub fn live_blocks(&self) -> usize {
@@ -141,6 +162,15 @@ impl Amd64BlockCache {
 
     pub fn get(&self, id: u32) -> Option<&CachedBlock> {
         self.blocks.get(&id)
+    }
+
+    /// Linked predecessors are a sampling hint, never a control-flow proof.
+    pub(super) fn incoming_predecessors(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
+        self.incoming_links
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|link| link.from_block)
     }
 
     pub fn find_unlinked_site(&self, block_id: u32, target_rip: u64) -> Option<usize> {
@@ -250,7 +280,17 @@ impl Amd64BlockCache {
             self.code.sync();
         }
         rt.record_indirect(old.key.rip, new_exec);
+        // SSA may fold a conditional edge. Match surviving links by guest
+        // target instead of assuming the same site order or machine offsets.
         self.remove_block(old_id);
+        for (site, target) in old.links.iter().zip(old.linked_targets) {
+            if let Some(target) = target
+                && target != old_id
+                && let Some(index) = self.find_unlinked_site(new_id, site.target_rip)
+            {
+                self.link_site(new_id, index, target);
+            }
+        }
         Ok((new_id, false))
     }
 

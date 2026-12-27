@@ -25,6 +25,53 @@ const VTABLE: &[FrontCall] = &[
 ];
 
 pub(super) const LOCKABLE_BACKBUFFER: u32 = 1;
+pub(super) const D3DFMT_D16: u32 = 80;
+
+pub(super) struct Depth16 {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u16>,
+}
+
+impl Depth16 {
+    pub fn allocate(parameters: &[u8; 64], width: u32, height: u32) -> Result<Option<Self>, u64> {
+        let enabled = u32::from_le_bytes(parameters[44..48].try_into().unwrap()) != 0;
+        if !enabled {
+            return Ok(None);
+        }
+        if u32::from_le_bytes(parameters[48..52].try_into().unwrap()) != D3DFMT_D16 {
+            return Err(D3DERR_NOTAVAILABLE);
+        }
+        let count = (u64::from(width) * u64::from(height)) as usize;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(count)
+            .map_err(|_| 0x8876_017cu64)?;
+        pixels.resize(count, u16::MAX);
+        Ok(Some(Self {
+            width,
+            height,
+            pixels,
+        }))
+    }
+
+    pub fn clear(&mut self, rect: Rect, z: f32) {
+        let rect = rect.clipped(Rect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        });
+        for y in rect.y..rect.y + rect.h {
+            let start = (y * self.width + rect.x) as usize;
+            self.pixels[start..start + rect.w as usize].fill(depth_value(z));
+        }
+    }
+}
+
+pub(super) fn depth_value(z: f32) -> u16 {
+    (z.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16
+}
 pub(super) fn lockable(parameters: &[u8; 64]) -> bool {
     u32::from_le_bytes(parameters[52..56].try_into().unwrap()) & LOCKABLE_BACKBUFFER != 0
 }
@@ -42,7 +89,7 @@ pub(super) fn effective_parameters(
         || word(16) != 0
         || word(20) != 0
         || !matches!(word(24), 1 | 3)
-        || word(44) != 0
+        || (word(44) != 0 && word(48) != D3DFMT_D16)
         || word(52) & !LOCKABLE_BACKBUFFER != 0
         || word(56) != 0
         || !matches!(word(60), 0 | 0x8000_0000)
@@ -57,6 +104,8 @@ pub(super) fn effective_parameters(
         (12, 1),
         (24, word(24)),
         (40, 1),
+        (44, u32::from(word(44) != 0)),
+        (48, if word(44) != 0 { word(48) } else { 0 }),
         (52, word(52)),
         (60, word(60)),
     ] {

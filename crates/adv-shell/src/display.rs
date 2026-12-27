@@ -179,6 +179,14 @@ impl Ui {
         self.shared.refreshes.fetch_add(1, Ordering::Relaxed);
         self.shared.settings.lock().unwrap().poke();
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn refresher(&self) -> impl Fn() + 'static {
+        let shared = self.shared.clone();
+        move || {
+            shared.refreshes.fetch_add(1, Ordering::Relaxed);
+            shared.settings.lock().unwrap().poke();
+        }
+    }
     pub fn trim(&mut self) {
         let mut m = self.shared.settings.lock().unwrap();
         m.trim = true;
@@ -231,6 +239,7 @@ impl Startup {
     }
 
     #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
     pub(crate) fn present_bgra(
         &mut self,
         width: u32,

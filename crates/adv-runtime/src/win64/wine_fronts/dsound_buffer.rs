@@ -3,11 +3,12 @@
 //! retained by the audio callback.
 use super::*;
 use adv_device::{RingState, ring::RingConfig};
+use adv_dx::dsound::core as ds_core;
 use adv_dx::dsound::format::{Format, consistent_wave_header, mixable_sample};
 use adv_sync::shared::SharedReadView;
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
 const INVALID: u64 = 0x8007_0057;
@@ -16,8 +17,14 @@ const CONTROL_UNAVAILABLE: u64 = 0x8878_001e;
 const NOMEM: u64 = 0x8007_000e;
 const INVALID_CALL: u64 = 0x8878_0032;
 const PRIORITY_NEEDED: u64 = 0x8878_0046;
+const NO_DRIVER: u64 = 0x8878_0078;
 const ALLOCATED: u64 = 0x8878_000a;
 const NORMAL: u32 = 1;
+/// IID_IDirectSoundNotify {B0210783-89CD-11D0-AF08-00A0C925CD16}, in memory order.
+const IID_NOTIFY: [u8; 16] = [
+    0x83, 0x07, 0x21, 0xb0, 0xcd, 0x89, 0xd0, 0x11, 0xaf, 0x08, 0x00, 0xa0, 0xc9, 0x25, 0xcd, 0x16,
+];
+const IID_UNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const DEVICE_CAPS_SIZE: usize = 24 * size_of::<u32>();
 const DSCAPS_CONTINUOUSRATE: u32 = 0x10;
 const DSSPEAKER_STEREO: u32 = 4;
@@ -37,6 +44,10 @@ pub(super) struct Primary {
     owner: Option<u64>,
     level: u32,
     flags: u32,
+    playing: bool,
+    looping: bool,
+    volume: i32,
+    pan: i32,
     described: Vec<u8>,
 }
 
@@ -65,8 +76,7 @@ struct VoiceConfig {
 }
 impl VoiceConfig {
     fn gains(self) -> [f32; 2] {
-        let vol = gain(self.volume);
-        [vol * gain(-self.pan.max(0)), vol * gain(self.pan.min(0))]
+        ds_core::stereo_gain(self.volume, self.pan)
     }
 }
 
@@ -76,26 +86,32 @@ pub(super) struct Buffer {
     config: VoiceConfig,
     storage: Arc<SampleStorage>,
     voice: Arc<RingState>,
-    generation: u64,
+    pub(super) generation: u64,
     base: u32,
+    pub(super) last_play_us: AtomicU64,
     playing: bool,
     looping: bool,
     locks: Vec<(u32, u32)>,
+    pub(super) notifications: Vec<(u32, u64)>,
 }
 impl Buffer {
     fn align(&self) -> u32 {
         self.config.format.align()
     }
-    fn cursors(&self, now: u64) -> (u32, u32) {
-        if !self.playing {
-            (self.base, self.base)
-        } else if self.voice.ended(now, self.generation) == Some(true) {
-            (0, 0)
-        } else {
-            self.voice
-                .cursors(now, self.generation)
-                .unwrap_or((self.base, self.base))
-        }
+    fn cursors(&self, now: u64, device_connected: bool) -> (u32, u32) {
+        ds_core::buffer_cursors(
+            Some(&self.voice),
+            self.playing,
+            self.looping,
+            self.generation,
+            self.base,
+            self.len,
+            self.align(),
+            self.config.frequency,
+            now,
+            device_connected,
+            &self.last_play_us,
+        )
     }
 }
 
@@ -147,13 +163,6 @@ fn write_wave_format(m: &mut GuestAddressSpace, a: &[u64; 8], bytes: &[u8]) -> R
     }
     Ok(0)
 }
-fn gain(value: i32) -> f32 {
-    if value <= -10000 {
-        0.
-    } else {
-        10f32.powf(value as f32 / 2000.)
-    }
-}
 
 impl Fronts {
     pub(super) fn create_sound_device(
@@ -176,6 +185,25 @@ impl Fronts {
             },
         );
         Ok(0)
+    }
+
+    pub(super) fn get_device_id(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        if a[0] == 0 || a[1] == 0 {
+            return Ok(INVALID);
+        }
+        let mut guid = [0u8; 16];
+        m.read(a[0], &mut guid).map_err(|e| format!("{e:?}"))?;
+        if guid == PLAYBACK_DEVICE_GUID || DEFAULT_PLAYBACK_GUIDS.contains(&guid) {
+            m.write(a[1], &PLAYBACK_DEVICE_GUID)
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(0)
+        } else {
+            Ok(NO_DRIVER)
+        }
     }
 
     pub(super) fn sound_device_call(
@@ -286,8 +314,10 @@ impl Fronts {
         if len != 0 || fmt != 0 {
             return Ok(INVALID);
         }
-        if flags & !(1 | 4 | 8) != 0 {
-            return Ok(UNSUPPORTED);
+        match ds_core::validate_buffer_flags(flags) {
+            Ok(()) => {}
+            Err(ds_core::FlagError::Invalid) => return Ok(INVALID),
+            Err(ds_core::FlagError::Unsupported(_)) => return Ok(UNSUPPORTED),
         }
         let Some(device) = self.sound_devices.get(&owner) else {
             return Ok(INVALID);
@@ -307,7 +337,11 @@ impl Fronts {
                 refs: 1,
                 owner: Some(owner),
                 level,
-                flags: flags & !4,
+                flags: flags & !ds_core::LOC_HARDWARE,
+                playing: false,
+                looping: false,
+                volume: 0,
+                pan: 0,
                 described: Format::default().bytes(),
             },
         );
@@ -394,17 +428,75 @@ impl Fronts {
                 b.described = raw.to_vec();
                 Ok(0)
             }
-            DsBufGetVolume | DsBufGetPan | DsBufGetFrequency | DsBufVolume | DsBufPan
-            | DsBufFrequency => Ok(CONTROL_UNAVAILABLE),
+            DsBufPlay => {
+                if a[1] != 0 || a[2] != 0 || a[3] & !1 != 0 {
+                    return Ok(INVALID);
+                }
+                b.playing = true;
+                b.looping = a[3] & 1 != 0;
+                Ok(0)
+            }
+            DsBufStop => {
+                b.playing = false;
+                b.looping = false;
+                Ok(0)
+            }
+            DsBufGetVolume => {
+                if b.flags & ds_core::CTRL_VOLUME == 0 {
+                    return Ok(CONTROL_UNAVAILABLE);
+                }
+                if a[1] == 0 {
+                    return Ok(INVALID);
+                }
+                put32(m, a[1], b.volume as u32)?;
+                Ok(0)
+            }
+            DsBufVolume => {
+                if b.flags & ds_core::CTRL_VOLUME == 0 {
+                    return Ok(CONTROL_UNAVAILABLE);
+                }
+                let signed = a[1] as u32 as i32;
+                if !(-10000..=0).contains(&signed) {
+                    return Ok(INVALID);
+                }
+                b.volume = signed;
+                Ok(0)
+            }
+            DsBufGetPan => {
+                if b.flags & ds_core::CTRL_PAN == 0 {
+                    return Ok(CONTROL_UNAVAILABLE);
+                }
+                if a[1] == 0 {
+                    return Ok(INVALID);
+                }
+                put32(m, a[1], b.pan as u32)?;
+                Ok(0)
+            }
+            DsBufPan => {
+                if b.flags & ds_core::CTRL_PAN == 0 {
+                    return Ok(CONTROL_UNAVAILABLE);
+                }
+                let signed = a[1] as u32 as i32;
+                if !(-10000..=10000).contains(&signed) {
+                    return Ok(INVALID);
+                }
+                b.pan = signed;
+                Ok(0)
+            }
+            DsBufGetFrequency | DsBufFrequency => Ok(CONTROL_UNAVAILABLE),
             DsBufStatus => {
                 if a[1] == 0 {
                     return Ok(INVALID);
                 }
-                put32(m, a[1], 0)?;
+                put32(
+                    m,
+                    a[1],
+                    u32::from(b.playing) | (u32::from(b.playing && b.looping) * 4),
+                )?;
                 Ok(0)
             }
             DsBufLock | DsBufUnlock | DsBufSeek => Ok(INVALID_CALL),
-            _ => Ok(UNSUPPORTED), // direct primary playback and write access are not modeled
+            _ => Ok(UNSUPPORTED), // direct primary write access is not modeled
         }
     }
 
@@ -432,11 +524,13 @@ impl Fronts {
         if flags & 1 != 0 {
             return self.create_primary(m, a[0], a[2], flags, len, fmt);
         }
-        if !(1..=0x0fff_ffff).contains(&len) {
+        if !(1..=ds_core::DSBSIZE_MAX).contains(&len) {
             return Ok(INVALID);
         }
-        if flags & !(2 | 8 | 0xe0 | 0x4000 | 0x8000 | 0x10000 | 0x40000) != 0 {
-            return Ok(UNSUPPORTED);
+        match ds_core::validate_buffer_flags(flags) {
+            Ok(()) => {}
+            Err(ds_core::FlagError::Invalid) => return Ok(INVALID),
+            Err(ds_core::FlagError::Unsupported(_)) => return Ok(UNSUPPORTED),
         }
         if fmt == 0 {
             return Ok(INVALID);
@@ -550,9 +644,11 @@ impl Fronts {
                 voice,
                 generation: 0,
                 base: 0,
+                last_play_us: AtomicU64::new(0),
                 playing: false,
                 looping: false,
                 locks: vec![],
+                notifications: vec![],
             },
         );
         Ok(0)
@@ -647,6 +743,98 @@ impl Fronts {
         Ok(0)
     }
 
+    fn notify_host_event(&mut self, guest: u64) -> u32 {
+        if let Some(&id) = self.notify_events.get(&guest) {
+            return id;
+        }
+        let id = self.next_notify_event;
+        self.next_notify_event = self.next_notify_event.wrapping_add(1).max(1);
+        self.notify_events.insert(guest, id);
+        self.notify_guest.insert(id, guest);
+        id
+    }
+
+    pub(super) fn notify_call(
+        &mut self,
+        call: FrontCall,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        let id = a[0];
+        let Some(&(buffer_id, refs)) = self.notify_objects.get(&id) else {
+            return Ok(INVALID);
+        };
+        match call {
+            FrontCall::DsNotifyQuery => {
+                if a[1] == 0 || a[2] == 0 {
+                    return Ok(0x8000_4003);
+                }
+                let mut iid = [0u8; 16];
+                m.read(a[1], &mut iid).map_err(|e| format!("{e:?}"))?;
+                if iid != IID_NOTIFY && iid != IID_UNKNOWN {
+                    write_u64(m, a[2], 0)?;
+                    return Ok(0x8000_4002);
+                }
+                write_u64(m, a[2], id)?;
+                self.notify_objects.get_mut(&id).unwrap().1 = refs.saturating_add(1);
+                Ok(0)
+            }
+            FrontCall::DsNotifyAddRef => {
+                let entry = self.notify_objects.get_mut(&id).unwrap();
+                entry.1 = refs.saturating_add(1);
+                Ok(u64::from(entry.1))
+            }
+            FrontCall::DsNotifyRelease => {
+                if refs <= 1 {
+                    self.notify_objects.remove(&id);
+                    Ok(0)
+                } else {
+                    let entry = self.notify_objects.get_mut(&id).unwrap();
+                    entry.1 = refs - 1;
+                    Ok(u64::from(entry.1))
+                }
+            }
+            FrontCall::DsNotifySetPositions => {
+                let count = a[1] as u32;
+                if count > 1024 || (count != 0 && a[2] == 0) {
+                    return Ok(INVALID);
+                }
+                let Some(buffer) = self.sound_buffers.get(&buffer_id) else {
+                    return Ok(INVALID);
+                };
+                if buffer.playing {
+                    return Ok(INVALID_CALL);
+                }
+                let len = buffer.len;
+                let mut entries: Vec<(u32, u64)> = Vec::with_capacity(count as usize);
+                for i in 0..u64::from(count) {
+                    let at = a[2] + i * 16;
+                    let offset = read_i32(m, at)? as u32;
+                    let mut handle = [0u8; 8];
+                    m.read(at + 8, &mut handle).map_err(|e| format!("{e:?}"))?;
+                    let handle = u64::from_le_bytes(handle);
+                    if handle == 0 || (offset != u32::MAX && offset >= len) {
+                        return Ok(INVALID);
+                    }
+                    entries.push((offset, handle));
+                }
+                // Wine sorts DSBPN_OFFSETSTOP (u32::MAX) first.
+                entries.sort_by_key(|entry| (entry.0 != u32::MAX, entry.0));
+                let mixer_entries: Vec<(u32, u32)> = entries
+                    .iter()
+                    .map(|&(offset, guest)| (offset, self.notify_host_event(guest)))
+                    .collect();
+                self.sound_buffers
+                    .get_mut(&buffer_id)
+                    .unwrap()
+                    .notifications = entries;
+                self.audio_out.set_notifications(buffer_id, mixer_entries);
+                Ok(0)
+            }
+            _ => Ok(INVALID),
+        }
+    }
+
     pub(super) fn sound_buffer_call(
         &mut self,
         call: FrontCall,
@@ -658,6 +846,19 @@ impl Fronts {
         if self.sound_primaries.contains_key(&id) {
             return self.primary_call(call, m, a);
         }
+        // IDirectSoundNotify is a separate interface object over the same
+        // buffer, as in Wine: QI mints it, SetNotificationPositions feeds it.
+        if call == DsBufQuery && a[1] != 0 && a[2] != 0 && self.sound_buffers.contains_key(&id) {
+            let mut iid = [0u8; 16];
+            m.read(a[1], &mut iid).map_err(|e| format!("{e:?}"))?;
+            if iid == IID_NOTIFY {
+                let object = self.create_object(m, 0xd5b0, NOTIFY_VTBL)?;
+                self.notify_objects.insert(object, (id, 1));
+                write_u64(m, a[2], object)?;
+                return Ok(0);
+            }
+        }
+        let connected = self.audio_out.device_connected();
         let Some(b) = self.sound_buffers.get_mut(&id) else {
             return Ok(INVALID);
         };
@@ -732,7 +933,7 @@ impl Fronts {
                     return Ok(INVALID);
                 }
                 let offset = if flags & 1 != 0 {
-                    b.cursors(now).1
+                    b.cursors(now, connected).1
                 } else {
                     a[1] as u32
                 };
@@ -767,9 +968,14 @@ impl Fronts {
                 if a[1] != 0 || a[2] != 0 || a[3] & !1 != 0 {
                     return Ok(INVALID);
                 }
-                let start = !b.playing;
+                let ended = !b.looping && b.voice.ended(now, b.generation) == Some(true);
+                let start = !b.playing || ended;
                 if start {
-                    b.generation += 1;
+                    b.generation = b.generation.wrapping_add(1);
+                    b.last_play_us.store(0, Ordering::Relaxed);
+                    if ended {
+                        b.base = 0;
+                    }
                 }
                 b.looping = a[3] & 1 != 0;
                 b.playing = true;
@@ -778,10 +984,19 @@ impl Fronts {
                 Ok(0)
             }
             DsBufStop => {
-                b.base = b.cursors(now).0;
+                let align = b.align();
+                b.base = b.cursors(now, connected).0.min(b.len.saturating_sub(align));
                 b.playing = false;
                 b.looping = false;
+                b.generation = b.generation.wrapping_add(1);
+                b.last_play_us.store(0, Ordering::Relaxed);
+                let stop_events: Vec<u64> = b
+                    .notifications
+                    .iter()
+                    .filter_map(|&(offset, handle)| (offset == u32::MAX).then_some(handle))
+                    .collect();
                 self.audio_out.stop_ring_generation(id, b.generation);
+                self.pending_event_signals.extend(stop_events);
                 Ok(0)
             }
             DsBufStatus => {
@@ -799,7 +1014,7 @@ impl Fronts {
                 if a[1] == 0 && a[2] == 0 {
                     return Ok(INVALID);
                 }
-                let (p, w) = b.cursors(now);
+                let (p, w) = b.cursors(now, connected);
                 if a[1] != 0 {
                     put32(m, a[1], p)?;
                 }
@@ -814,7 +1029,8 @@ impl Fronts {
                     return Ok(INVALID);
                 }
                 b.base = n / b.align() * b.align();
-                b.generation += 1;
+                b.generation = b.generation.wrapping_add(1);
+                b.last_play_us.store(0, Ordering::Relaxed);
                 self.audio_out.seek_ring(id, b.base, b.generation);
                 Ok(0)
             }
@@ -1249,6 +1465,162 @@ mod tests {
         assert!(f.sound_buffers.is_empty());
     }
 
+    // spec: DEV-AUDIO-14
+    #[test]
+    fn position_notifications_signal_registered_guest_events() {
+        let mut m = GuestAddressSpace::new(8192);
+        let thunks: HashMap<_, _> = FRONT_CALLS
+            .iter()
+            .enumerate()
+            .map(|(i, call)| (*call, 0x1000 + 8 * i as u64))
+            .collect();
+        let notify_thunk = thunks[&FrontCall::DsNotifySetPositions];
+        let mut f = Fronts::new(&mut m, 0x1_0000_0000, 1 << 20, thunks).unwrap();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        f.audio_out = AudioControl::new(false);
+        let (desc, fmt, out, notify_out, iid, entries_at, bad_at) =
+            (0x2100, 0x2140, 0x2180, 0x21b8, 0x21c0, 0x2200, 0x2280);
+        let args = |values: &[u64]| {
+            let mut a = [0; 8];
+            a[..values.len()].copy_from_slice(values);
+            a
+        };
+        let call = |f: &mut Fronts, m: &mut GuestAddressSpace, method, a: &[u64]| {
+            f.dispatch(method, m, &args(a)).unwrap()
+        };
+        assert_eq!(call(&mut f, &mut m, FrontCall::DsCreate, &[0, out, 0]), 0);
+        let dev = read_u64(&m, out).unwrap();
+        let len = 1024 * 4u32;
+        for (i, v) in [40u32, 0xe0, len, 0].into_iter().enumerate() {
+            put32(&mut m, desc + 4 * i as u64, v).unwrap();
+        }
+        write_u64(&mut m, desc + 16, fmt).unwrap();
+        m.write(fmt, &Format::default().bytes()).unwrap();
+        assert_eq!(call(&mut f, &mut m, DS_VTBL[3], &[dev, desc, out, 0]), 0);
+        let buffer = read_u64(&m, out).unwrap();
+
+        m.write(iid, &IID_NOTIFY).unwrap();
+        assert_eq!(
+            call(&mut f, &mut m, DSBUF_VTBL[0], &[buffer, iid, notify_out]),
+            0
+        );
+        let notify = read_u64(&m, notify_out).unwrap();
+        assert_ne!(notify, buffer);
+        assert_eq!(
+            read_u64(&m, read_u64(&m, notify).unwrap() + 3 * 8).unwrap(),
+            notify_thunk
+        );
+
+        let write_entry = |m: &mut GuestAddressSpace, at: u64, offset: u32, handle: u64| {
+            put32(m, at, offset).unwrap();
+            put32(m, at + 4, 0).unwrap();
+            write_u64(m, at + 8, handle).unwrap();
+        };
+        write_entry(&mut m, entries_at, 1000, 0x7101);
+        write_entry(&mut m, entries_at + 16, u32::MAX, 0x7102);
+        assert_eq!(
+            call(
+                &mut f,
+                &mut m,
+                FrontCall::DsNotifySetPositions,
+                &[notify, 2, entries_at]
+            ),
+            0
+        );
+        write_entry(&mut m, bad_at, len, 0x7103);
+        assert_eq!(
+            call(
+                &mut f,
+                &mut m,
+                FrontCall::DsNotifySetPositions,
+                &[notify, 1, bad_at]
+            ),
+            INVALID
+        );
+        assert_eq!(
+            f.sound_buffers[&buffer].notifications,
+            vec![(u32::MAX, 0x7102), (1000, 0x7101)]
+        );
+
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[12], &[buffer, 0, 0, 1]), 0);
+        assert_eq!(
+            call(
+                &mut f,
+                &mut m,
+                FrontCall::DsNotifySetPositions,
+                &[notify, 2, entries_at]
+            ),
+            INVALID_CALL
+        );
+        let mut reader = f.audio_out.stream().device_reader(44_100, 2).unwrap();
+        let mut output = [0f32; 4096];
+        reader.read(&mut output, 0);
+        f.sync_audio(std::time::Duration::from_millis(50));
+        let signals = f.take_pending_event_signals();
+        assert!(
+            signals.contains(&0x7101),
+            "expected the offset notification to signal, got {signals:?}"
+        );
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[18], &[buffer]), 0);
+        assert_eq!(
+            call(&mut f, &mut m, FrontCall::DsNotifyRelease, &[notify]),
+            0
+        );
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[2], &[buffer]), 0);
+    }
+
+    // spec: DEV-AUDIO-9
+    #[test]
+    fn get_device_id_maps_default_aliases_to_the_playback_device() {
+        let mut m = GuestAddressSpace::new(8192);
+        let thunks: HashMap<_, _> = FRONT_CALLS
+            .iter()
+            .enumerate()
+            .map(|(i, call)| (*call, 0x1000 + 8 * i as u64))
+            .collect();
+        let mut f = Fronts::new(&mut m, 0x1_0000_0000, 1 << 20, thunks).unwrap();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let (src, dst) = (0x2100, 0x2110);
+        let call = |f: &mut Fronts, m: &mut GuestAddressSpace, a: &[u64]| {
+            let mut args = [0; 8];
+            args[..a.len()].copy_from_slice(a);
+            f.dispatch(FrontCall::DsGetDeviceId, m, &args).unwrap()
+        };
+        for alias in [
+            PLAYBACK_DEVICE_GUID,
+            DEFAULT_PLAYBACK_GUIDS[0],
+            DEFAULT_PLAYBACK_GUIDS[1],
+        ] {
+            m.write(src, &alias).unwrap();
+            assert_eq!(call(&mut f, &mut m, &[src, dst]), 0);
+            let mut guid = [0u8; 16];
+            m.read(dst, &mut guid).unwrap();
+            assert_eq!(guid, PLAYBACK_DEVICE_GUID);
+        }
+        m.write(src, &[9u8; 16]).unwrap();
+        assert_eq!(call(&mut f, &mut m, &[src, dst]), NO_DRIVER);
+        assert_eq!(call(&mut f, &mut m, &[0, dst]), INVALID);
+        assert_eq!(call(&mut f, &mut m, &[src, 0]), INVALID);
+    }
+
     // spec: DEV-AUDIO-10 DEV-AUDIO-9
     #[test]
     fn primary_format_requires_cooperative_priority_and_survives_zero_references() {
@@ -1472,6 +1844,140 @@ mod tests {
                         .any(|v| (v[0] - 0.5).abs() < 0.001 && (v[1] + 0.25).abs() < 0.001),
                     "format {tag}/{bits} must reach the shared ring as the requested encoding"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_core_quantizes_cursors_signals_stop_and_validates_primary_and_secondary_flags() {
+        let mut m = GuestAddressSpace::new(8192);
+        let thunks: HashMap<_, _> = FRONT_CALLS
+            .iter()
+            .enumerate()
+            .map(|(i, call)| (*call, 0x1000 + 8 * i as u64))
+            .collect();
+        let mut f = Fronts::new(&mut m, 0x1_0000_0000, 1 << 20, thunks).unwrap();
+        m.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        f.audio_out = AudioControl::new(false);
+        let (desc, fmt, out, p_out, w_out, notify_out, iid, entries_at) = (
+            0x2100, 0x2140, 0x2180, 0x2190, 0x2194, 0x21a0, 0x21b0, 0x2200,
+        );
+        let args = |values: &[u64]| {
+            let mut a = [0; 8];
+            a[..values.len()].copy_from_slice(values);
+            a
+        };
+        let call = |f: &mut Fronts, m: &mut GuestAddressSpace, method, a: &[u64]| {
+            f.dispatch(method, m, &args(a)).unwrap()
+        };
+        assert_eq!(call(&mut f, &mut m, FrontCall::DsCreate, &[0, out, 0]), 0);
+        let dev = read_u64(&m, out).unwrap();
+
+        // Primary buffer supports Play/Stop/GetStatus and Volume/Pan when requested.
+        for (i, v) in [
+            40u32,
+            ds_core::PRIMARY_BUFFER | ds_core::CTRL_VOLUME | ds_core::CTRL_PAN,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put32(&mut m, desc + 4 * i as u64, v).unwrap();
+        }
+        write_u64(&mut m, desc + 16, 0).unwrap();
+        assert_eq!(call(&mut f, &mut m, DS_VTBL[3], &[dev, desc, out, 0]), 0);
+        let primary = read_u64(&m, out).unwrap();
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[12], &[primary, 0, 0, 1]), 0);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[9], &[primary, p_out]), 0);
+        assert_eq!(read_i32(&m, p_out).unwrap(), 5); // PLAYING | LOOPING
+        assert_eq!(
+            call(
+                &mut f,
+                &mut m,
+                DSBUF_VTBL[15],
+                &[primary, (-500i32) as u32 as u64]
+            ),
+            0
+        );
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[6], &[primary, p_out]), 0);
+        assert_eq!(read_i32(&m, p_out).unwrap(), -500);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[16], &[primary, 2500]), 0);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[7], &[primary, p_out]), 0);
+        assert_eq!(read_i32(&m, p_out).unwrap(), 2500);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[18], &[primary]), 0);
+        assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[9], &[primary, p_out]), 0);
+        assert_eq!(read_i32(&m, p_out).unwrap(), 0);
+
+        // Secondary buffer flag validation: rejects LOC_DEFER | LOC_SOFTWARE, accepts CTRL_3D | TRUE_PLAY_POSITION.
+        let mut wave = Format::default();
+        wave.rate = 1000;
+        wave.channels = 1;
+        wave.bits = 8;
+        m.write(fmt, &wave.bytes()).unwrap();
+        write_u64(&mut m, desc + 16, fmt).unwrap();
+        for (flags, expected) in [
+            (ds_core::LOC_DEFER | ds_core::LOC_SOFTWARE, INVALID),
+            (ds_core::MUTE_3D_AT_MAX_DISTANCE, INVALID),
+            (
+                ds_core::CTRL_3D | ds_core::MUTE_3D_AT_MAX_DISTANCE | ds_core::TRUE_PLAY_POSITION,
+                0,
+            ),
+        ] {
+            for (i, v) in [40u32, flags, 400, 0].into_iter().enumerate() {
+                put32(&mut m, desc + 4 * i as u64, v).unwrap();
+            }
+            assert_eq!(
+                call(&mut f, &mut m, DS_VTBL[3], &[dev, desc, out, 0]),
+                expected
+            );
+            if expected == 0 {
+                let buf = read_u64(&m, out).unwrap();
+                // Offline Play exposes 30ms staged write lead (30 bytes at 1000 Hz 8-bit mono).
+                assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[12], &[buf, 0, 0, 1]), 0);
+                assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[4], &[buf, p_out, w_out]), 0);
+                assert_eq!(read_i32(&m, p_out).unwrap(), 0);
+                assert_eq!(read_i32(&m, w_out).unwrap(), 30);
+
+                // Stop advances generation and immediately signals DSBPN_OFFSETSTOP.
+                assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[18], &[buf]), 0);
+                m.write(iid, &IID_NOTIFY).unwrap();
+                assert_eq!(
+                    call(&mut f, &mut m, DSBUF_VTBL[0], &[buf, iid, notify_out]),
+                    0
+                );
+                let notify = read_u64(&m, notify_out).unwrap();
+                put32(&mut m, entries_at, u32::MAX).unwrap();
+                put32(&mut m, entries_at + 4, 0).unwrap();
+                write_u64(&mut m, entries_at + 8, 0x9999).unwrap();
+                assert_eq!(
+                    call(
+                        &mut f,
+                        &mut m,
+                        FrontCall::DsNotifySetPositions,
+                        &[notify, 1, entries_at]
+                    ),
+                    0
+                );
+                assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[12], &[buf, 0, 0, 1]), 0);
+                let gen_before = f.sound_buffers[&buf].generation;
+                assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[18], &[buf]), 0);
+                assert_eq!(f.sound_buffers[&buf].generation, gen_before + 1);
+                assert!(f.take_pending_event_signals().contains(&0x9999));
+                assert_eq!(
+                    call(&mut f, &mut m, FrontCall::DsNotifyRelease, &[notify]),
+                    0
+                );
+                assert_eq!(call(&mut f, &mut m, DSBUF_VTBL[2], &[buf]), 0);
             }
         }
     }

@@ -46,8 +46,8 @@ pub(super) fn allocate(
 }
 
 /// Register-allocate an AMD64 SSA `Func` over the 16 resident GPR slots
-/// (`x6..=x13`, `x19..=x26`) and vector registers `v0..=v15`, reserving
-/// `x0..=x5`, `x14..=x18`, `x27..=x30` and `v16..=v31`.
+/// (`x6..=x13`, `x19..=x26`) and vector registers `v0..=v15`, `v20..=v28`,
+/// reserving `x0..=x5`, `x14..=x18`, `x27..=x30`, `v16..=v19`, and `v29..=v31`.
 pub(crate) fn allocate_amd64(func: &Func) -> Allocation {
     let reserved = |r| matches!(r, 0..=5 | 14..=18 | 27..=30);
     let mut pre_hints: Vec<(usize, Host)> = Vec::new();
@@ -65,7 +65,33 @@ pub(crate) fn allocate_amd64(func: &Func) -> Allocation {
             _ => {}
         }
     }
-    allocate_with(func, &reserved, 16, false, false, &[], &pre_hints)
+    // Linked AMD64 blocks pass architectural values in fixed registers.
+    // Prefer producing exit values directly there when the register is
+    // free. Entry identities keep first choice and loops retain their
+    // backedge preferences. Fault snapshots do not constrain this hint.
+    if func.amd64_backedge_record.is_none() {
+        use crate::translate::lower::amd64::abi::{gpr_reg, xmm_reg};
+        use crate::translate::opt::recovery::Location;
+        for block in &func.blocks {
+            let End::Exit(id) = block.end else { continue };
+            let record = &func.amd64_records[id.0 as usize];
+            for (i, loc) in record.regs.iter().enumerate() {
+                if let Some(Location::At(v)) = loc
+                    && func.kept_gpr & (1 << i) == 0
+                {
+                    pre_hints.push((v.0 as usize, Host::Register(gpr_reg(i as u8))));
+                }
+            }
+            for (i, loc) in record.xmm.iter().enumerate() {
+                if let Some(Location::At(v)) = loc
+                    && func.kept_xmm & (1 << i) == 0
+                {
+                    pre_hints.push((v.0 as usize, Host::Vector(xmm_reg(i as u8))));
+                }
+            }
+        }
+    }
+    allocate_with(func, &reserved, 29, false, false, &[], &pre_hints)
 }
 
 fn allocate_with(
@@ -87,21 +113,23 @@ fn allocate_with(
     let mut hints = vec![Vec::new(); n];
     for data in &func.blocks {
         for &(result, op) in &data.insts {
-            match op {
-                Op::SseInput { packed: true, .. }
-                | Op::SsePackedFp { .. }
-                | Op::SseMinMax { .. }
-                | Op::SseSqrt { .. }
-                | Op::SseConvert { .. } => vectors = vectors.min(F.number() as u8),
-                Op::FpValidate { .. } | Op::X87Arith { .. } | Op::X87RoundC1 { .. } => {
-                    vectors = vectors.min(E.number() as u8);
+            if !is_amd64 {
+                match op {
+                    Op::SseInput { packed: true, .. }
+                    | Op::SsePackedFp { .. }
+                    | Op::SseMinMax { .. }
+                    | Op::SseSqrt { .. }
+                    | Op::SseConvert { .. } => vectors = vectors.min(F.number() as u8),
+                    Op::FpValidate { .. } | Op::X87Arith { .. } | Op::X87RoundC1 { .. } => {
+                        vectors = vectors.min(E.number() as u8);
+                    }
+                    Op::Vec(VecOp::LessF64, ..)
+                    | Op::SsePackedToInt { .. }
+                    | Op::VecDeintLoad { .. } => {
+                        vectors = vectors.min(D.number() as u8);
+                    }
+                    _ => {}
                 }
-                Op::Vec(VecOp::LessF64, ..)
-                | Op::SsePackedToInt { .. }
-                | Op::VecDeintLoad { .. } => {
-                    vectors = vectors.min(D.number() as u8);
-                }
-                _ => {}
             }
             if let Some(v) = result {
                 operations[v.0 as usize] = Some(op);
@@ -114,7 +142,13 @@ fn allocate_with(
                             IntUnary::Low32 | IntUnary::ZeroExtend32 | IntUnary::Widen,
                             a,
                         )
-                        | Op::Int(_, a, _) => {
+                        | Op::Int(_, a, _)
+                        | Op::Vec(_, a, _)
+                        | Op::VecUnary(_, a)
+                        | Op::VecFp { a, .. }
+                        | Op::SseConvert { a, .. }
+                        | Op::SseMinMax { a, .. }
+                        | Op::SseSqrt { a, .. } => {
                             hints[v.0 as usize].push(a);
                             hints[a.0 as usize].push(v);
                         }
@@ -383,7 +417,34 @@ fn allocate_with(
         cells.push((val_end, cell));
         Host::Spill(cell, func.types[i])
     };
+    // x14 already holds entry RFLAGS and is reserved until publication.
+    // Keeping the incoming flags there leaves a general register available
+    // for values needed by memory recovery records.
+    let entry_flags = if is_amd64 {
+        func.blocks[0]
+            .params
+            .iter()
+            .zip(&func.entry)
+            .find_map(|(v, src)| {
+                matches!(src, super::super::ir::Source::Eflags).then_some(v.0 as usize)
+            })
+    } else {
+        None
+    };
+    let mut writable_gprs = 0u32;
+    if is_amd64 {
+        for i in 0..16 {
+            if func.kept_gpr & (1 << i) == 0 {
+                let reg = crate::translate::lower::amd64::abi::gpr_reg(i);
+                writable_gprs |= 1 << reg.number();
+            }
+        }
+    }
     for i in order {
+        if entry_flags == Some(i) {
+            locations[i] = Host::Register(crate::translate::lower::amd64::abi::RFLAGS_REG);
+            continue;
+        }
         active.retain(|&(end, ..)| end >= starts[i]);
         if matches!(operations[i], Some(Op::Snapshot(_))) {
             locations[i] = spill(i, ends[i], &mut cells);
@@ -441,6 +502,7 @@ fn allocate_with(
                 _ => None,
             }
         });
+        let preferred_entry = pre_pref.clone().next();
         let preferences =
             pre_pref.chain(
                 hints[i]
@@ -451,19 +513,46 @@ fn allocate_with(
                         _ => None,
                     }),
             );
-        let free = preferences
-            .chain(0..if vector { vectors } else { 31 })
-            .find_map(|reg| {
-                if !vector && reserved(reg) {
+        let try_reg = |reg: u8| -> Option<Host> {
+            if vector {
+                if is_amd64 && matches!(reg, 16..=19 | 29..=31) {
                     return None;
                 }
-                let loc = if vector {
-                    Host::Vector(VReg::new(reg))
-                } else {
-                    Host::Register(Reg::new(reg))
-                };
-                (!active.iter().any(|&(_, held, _)| held == loc)).then_some(loc)
-            });
+                if reg >= vectors {
+                    return None;
+                }
+            } else if reserved(reg) {
+                return None;
+            }
+            let loc = if vector {
+                Host::Vector(VReg::new(reg))
+            } else {
+                Host::Register(Reg::new(reg))
+            };
+            (!active.iter().any(|&(_, held, _)| held == loc)).then_some(loc)
+        };
+        let free = if vector && is_amd64 {
+            // Prefer hinted architectural regs first; otherwise use scratch v20..=v28
+            // before touching non-kept or kept architectural XMMs (v0..=v15).
+            preferences
+                .filter(|&r| Some(r) == preferred_entry || r >= 16 || func.kept_xmm & (1 << r) == 0)
+                .chain(20..29u8)
+                .chain((0..16u8).filter(|&r| (func.kept_xmm >> r) & 1 == 0))
+                .chain((0..16u8).filter(|&r| (func.kept_xmm >> r) & 1 != 0))
+                .find_map(try_reg)
+        } else if is_amd64 {
+            // A register the block writes needs no callee save. Only an
+            // identity entry hint can use a kept register for free.
+            preferences
+                .filter(|&r| Some(r) == preferred_entry || writable_gprs & (1 << r) != 0)
+                .chain((0..31u8).filter(|&r| writable_gprs & (1 << r) != 0))
+                .chain(0..31u8)
+                .find_map(try_reg)
+        } else {
+            preferences
+                .chain(0..if vector { vectors } else { 31 })
+                .find_map(try_reg)
+        };
         if let Some(loc) = free {
             locations[i] = loc;
             active.push((ends[i], loc, i));

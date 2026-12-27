@@ -74,6 +74,7 @@ pub(crate) struct Amd64Addr {
     pub disp: i64,
     pub rip_relative: bool,
     pub gs_relative: bool,
+    pub addr32: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,7 +258,10 @@ pub(crate) enum Amd64SseIntKind {
     Same(Same, u8),
     Unpack(Permute, u8),
     Pack(Narrowing, u8),
+    MulHigh(bool),
+    MulAdd,
     Shift(ShiftImm, u8, u8),
+    ShiftBytes(bool, u8),
     Shufps(u8),
     Pshufd(u8),
     Pshuflw(u8),
@@ -1182,9 +1186,7 @@ fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
                 true,
             )
         }
-        Amd64Op::SseArith { src, .. }
-        | Amd64Op::SseLogic { src, .. }
-        | Amd64Op::SseIntArith { src, .. } => {
+        Amd64Op::SseArith { src, .. } => {
             let mem = matches!(src, Amd64SseOperand::Mem(_));
             (
                 if mem { CheckedRead } else { PureNative },
@@ -1193,6 +1195,10 @@ fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
                 false,
                 true,
             )
+        }
+        Amd64Op::SseLogic { src, .. } | Amd64Op::SseIntArith { src, .. } => {
+            let mem = matches!(src, Amd64SseOperand::Mem(_));
+            (if mem { CheckedRead } else { PureNative }, 0, 0, false, mem)
         }
         Amd64Op::SseExtractWord { dst, .. } | Amd64Op::SseByteMask { dst, .. } => {
             (PureNative, 0, 0, rsp_eq(dst), false)
@@ -1339,9 +1345,6 @@ fn mem_addr(insn: &Instruction, ignore_segment: bool) -> Option<Amd64Addr> {
         _ => return None,
     };
     if insn.is_ip_rel_memory_operand() {
-        if insn.memory_base() == Register::EIP {
-            return None;
-        }
         return Some(Amd64Addr {
             base: None,
             index: None,
@@ -1349,14 +1352,19 @@ fn mem_addr(insn: &Instruction, ignore_segment: bool) -> Option<Amd64Addr> {
             disp: insn.memory_displacement64() as i64,
             rip_relative: true,
             gs_relative,
+            addr32: insn.memory_base() == Register::EIP,
         });
     }
+    let mut addr32 = false;
+    let mut addr64 = false;
     let base = match insn.memory_base() {
         Register::None => None,
         r => {
             let info = gpr_info(r)?;
-            if info.width != OperandWidth::Bits64 {
-                return None;
+            match info.width {
+                OperandWidth::Bits64 => addr64 = true,
+                OperandWidth::Bits32 => addr32 = true,
+                _ => return None,
             }
             Some(info.index)
         }
@@ -1365,12 +1373,17 @@ fn mem_addr(insn: &Instruction, ignore_segment: bool) -> Option<Amd64Addr> {
         Register::None => None,
         r => {
             let info = gpr_info(r)?;
-            if info.width != OperandWidth::Bits64 {
-                return None;
+            match info.width {
+                OperandWidth::Bits64 => addr64 = true,
+                OperandWidth::Bits32 => addr32 = true,
+                _ => return None,
             }
             Some(info.index)
         }
     };
+    if addr32 && addr64 {
+        return None;
+    }
     Some(Amd64Addr {
         base,
         index,
@@ -1378,6 +1391,7 @@ fn mem_addr(insn: &Instruction, ignore_segment: bool) -> Option<Amd64Addr> {
         disp: insn.memory_displacement64() as i64,
         rip_relative: false,
         gs_relative,
+        addr32,
     })
 }
 
@@ -1429,6 +1443,9 @@ fn packed_int_kind(insn: &Instruction) -> Option<Amd64SseIntKind> {
         M::Pcmpgtd => K::Same(Same::Cmgt, 2),
         M::Pmullw => K::Same(Same::Mul, 1),
         M::Pmulld => K::Same(Same::Mul, 2),
+        M::Pmulhw => K::MulHigh(true),
+        M::Pmulhuw => K::MulHigh(false),
+        M::Pmaddwd => K::MulAdd,
         M::Pminub => K::Same(Same::Umin, 0),
         M::Pmaxub => K::Same(Same::Umax, 0),
         M::Pminsw => K::Same(Same::Smin, 1),
@@ -1472,18 +1489,49 @@ fn packed_int_kind(insn: &Instruction) -> Option<Amd64SseIntKind> {
         M::Psrlq if insn.op1_kind() == OpKind::Immediate8 => {
             K::Shift(ShiftImm::Ushr, 3, insn.immediate8())
         }
+        M::Pslldq if insn.op1_kind() == OpKind::Immediate8 => {
+            K::ShiftBytes(true, insn.immediate8())
+        }
+        M::Psrldq if insn.op1_kind() == OpKind::Immediate8 => {
+            K::ShiftBytes(false, insn.immediate8())
+        }
         _ => return None,
     })
 }
 
 fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
-    if insn.has_repne_prefix() || insn.has_xacquire_prefix() || insn.has_xrelease_prefix() {
+    if insn.has_xacquire_prefix() || insn.has_xrelease_prefix() {
         return None;
     }
     let has_lock = insn.has_lock_prefix();
     let has_rep = insn.has_rep_prefix();
-    if has_lock && has_rep {
+    let has_repne = insn.has_repne_prefix();
+    if (has_lock && (has_rep || has_repne)) || (has_rep && has_repne) {
         return None;
+    }
+    if has_repne {
+        match insn.mnemonic() {
+            Mnemonic::Ret
+            | Mnemonic::Jmp
+            | Mnemonic::Call
+            | Mnemonic::Jo
+            | Mnemonic::Jno
+            | Mnemonic::Jb
+            | Mnemonic::Jae
+            | Mnemonic::Je
+            | Mnemonic::Jne
+            | Mnemonic::Jbe
+            | Mnemonic::Ja
+            | Mnemonic::Js
+            | Mnemonic::Jns
+            | Mnemonic::Jp
+            | Mnemonic::Jnp
+            | Mnemonic::Jl
+            | Mnemonic::Jge
+            | Mnemonic::Jle
+            | Mnemonic::Jg => {}
+            _ => return None,
+        }
     }
     if has_rep
         && !matches!(
@@ -2251,7 +2299,8 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
         | Mnemonic::Movntps
         | Mnemonic::Movntpd
         | Mnemonic::Movntdq
-        | Mnemonic::Movdqu => {
+        | Mnemonic::Movdqu
+        | Mnemonic::Lddqu => {
             let (kind, aligned) = match insn.mnemonic() {
                 Mnemonic::Movss => (Amd64SseMoveKind::Movss, false),
                 Mnemonic::Movsd => (Amd64SseMoveKind::Movsd, false),
@@ -2260,7 +2309,7 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
                 Mnemonic::Movapd | Mnemonic::Movntpd => (Amd64SseMoveKind::Movapd, true),
                 Mnemonic::Movupd => (Amd64SseMoveKind::Movupd, false),
                 Mnemonic::Movdqa | Mnemonic::Movntdq => (Amd64SseMoveKind::Movdqa, true),
-                Mnemonic::Movdqu => (Amd64SseMoveKind::Movdqu, false),
+                Mnemonic::Movdqu | Mnemonic::Lddqu => (Amd64SseMoveKind::Movdqu, false),
                 _ => unreachable!(),
             };
             match (insn.op0_kind(), insn.op1_kind()) {
@@ -2621,6 +2670,7 @@ mod tests {
                     disp: (BASE + 7 + 16) as i64,
                     rip_relative: true,
                     gs_relative: false,
+                    addr32: false,
                 },
             }
         );
@@ -2649,7 +2699,7 @@ mod tests {
     }
 
     #[test]
-    fn stops_at_page_boundary_and_declines_movd() {
+    fn stops_at_page_boundary_and_declines_pabsd() {
         let mut mem = GuestAddressSpace::new(2);
         mem.map_zeroed(BASE, PAGE_SIZE as u64, RW).unwrap();
         // nop at last byte of page, next page unmapped
@@ -2666,8 +2716,8 @@ mod tests {
             }
         );
 
-        // PSLLDQ remains declined by the block builder and falls back to the interpreter.
-        let declined_mem = map_code(&[0x66, 0x0f, 0x73, 0xf8, 0x00]);
+        // PABSD remains declined by the block builder and falls back to the interpreter.
+        let declined_mem = map_code(&[0x66, 0x0f, 0x38, 0x1e, 0xc0]);
         let declined_block = Amd64BlockBuilder::new(Amd64BlockConfig::default())
             .build(&declined_mem, BASE, |_| false)
             .unwrap();

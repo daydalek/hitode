@@ -140,6 +140,17 @@ fn native<E: FlagAsm>(e: &mut E, r: FlagRecipe, cc: CC) -> Option<Cond> {
     let FlagRecipe {
         kind, width, a, b, ..
     } = r;
+    let cond = native_condition(r, cc)?;
+    if kind.floating() {
+        compare_floats(e, kind, width, a, b);
+    } else {
+        arithmetic(e, r, Reg::ZR);
+    }
+    Some(cond)
+}
+
+fn native_condition(r: FlagRecipe, cc: CC) -> Option<Cond> {
+    let FlagRecipe { kind, width, .. } = r;
     if cc == CC::None {
         return None;
     }
@@ -151,16 +162,24 @@ fn native<E: FlagAsm>(e: &mut E, r: FlagRecipe, cc: CC) -> Option<Cond> {
     if mask & (1 << column) == 0 {
         return None;
     }
-    if kind.floating() {
-        compare_floats(e, kind, width, a, b);
-    } else {
-        arithmetic(e, r, Reg::ZR);
-    }
     Some(if cc as u8 & 1 == 0 {
         row[column].invert()
     } else {
         row[column]
     })
+}
+
+/// The arithmetic evaluation sets NZCV. Subsequent bit insertion and
+/// register publication must preserve it until the conditional link.
+pub(super) fn published_condition(r: FlagRecipe, cc: CC) -> Option<Cond> {
+    single_pass(r.kind)
+        .then(|| native_condition(r, cc))
+        .flatten()
+}
+
+fn single_pass(kind: FlagKind) -> bool {
+    use FlagKind::*;
+    matches!(kind, Add | Sub | Increment | Decrement | Logic | Negate)
 }
 
 fn arithmetic<E: FlagAsm>(e: &mut E, r: FlagRecipe, d: Reg) {
@@ -247,6 +266,91 @@ pub(super) fn bit<E: FlagAsm>(e: &mut E, flags: Host, b: u32) {
     };
     let recipe = e.flag_recipes()[n as usize];
     recipe_bit(e, recipe, b);
+}
+
+/// Materialize all six arithmetic flags (`CF/PF/AF/ZF/SF/OF`) into `base_reg`
+/// using a single `arithmetic` evaluation instead of six separate `bit` calls.
+/// All six bits are replaced. Other bits in `base_reg` are preserved.
+/// `base_reg` must not alias `T`, `U`, or any operand register in `r`.
+/// Returns `false` if `r.kind` is not handled by the single-pass fast path.
+pub(super) fn materialize_arith<E: FlagAsm>(e: &mut E, r: FlagRecipe, base_reg: Reg) -> bool {
+    use crate::encode::bfi;
+    use FlagKind::*;
+    if !single_pass(r.kind) {
+        return false;
+    }
+    // Preserved bits must be computed before `arithmetic` because `prior_bit`
+    // clobbers `T`, `U`, and NZCV.
+    match r.kind {
+        Increment | Decrement => {
+            prior_bit(e, r.prior, 0);
+            e.asm_mut().emit(bfi(X, base_reg, T, 0, 1));
+        }
+        Logic => {
+            e.asm_mut().emit(bfi(X, base_reg, Reg::ZR, 0, 1));
+            e.asm_mut().emit(bfi(X, base_reg, Reg::ZR, 11, 1));
+            prior_bit(e, r.prior, 4);
+            e.asm_mut().emit(bfi(X, base_reg, T, 4, 1));
+        }
+        _ => {}
+    }
+
+    // Single evaluation: sets exact NZCV for `r.width` and leaves unshifted result in `T`.
+    arithmetic(e, r, T);
+
+    // Extract NZCV-derived bits using `U` (`cset`/`bfi` preserve NZCV and `T`).
+    match r.kind {
+        Add => {
+            e.asm_mut().emit(cset(W, U, Cond::Hs));
+            e.asm_mut().emit(bfi(X, base_reg, U, 0, 1));
+        }
+        Sub | Negate => {
+            e.asm_mut().emit(cset(W, U, Cond::Lo));
+            e.asm_mut().emit(bfi(X, base_reg, U, 0, 1));
+        }
+        Increment | Decrement | Logic => {}
+        _ => unreachable!(),
+    }
+    e.asm_mut().emit(cset(W, U, Cond::Eq));
+    e.asm_mut().emit(bfi(X, base_reg, U, 6, 1));
+    e.asm_mut().emit(cset(W, U, Cond::Mi));
+    e.asm_mut().emit(bfi(X, base_reg, U, 7, 1));
+    if r.kind != Logic {
+        e.asm_mut().emit(cset(W, U, Cond::Vs));
+        e.asm_mut().emit(bfi(X, base_reg, U, 11, 1));
+    }
+
+    // PF (bit 2) computed from `T` into `U` so `T` remains intact for AF.
+    e.asm_mut().emit_all(&[
+        eor(W, U, T, T, Lsr, 4),
+        eor(W, U, U, U, Lsr, 2),
+        crate::encode::eon(W, U, U, U, Lsr, 1),
+        bfi(X, base_reg, U, 2, 1),
+    ]);
+
+    // AF (bit 4) for non-Logic ops: `(result ^ a ^ b)[4]`.
+    if r.kind != Logic {
+        let ar = e.gp_at(r.a, U);
+        // Only bit 4 is observed. Fold an immediate into the first XOR,
+        // including the implicit one in INC/DEC.
+        let rhs = match r.kind {
+            Increment | Decrement | Negate => Some(0),
+            _ => r.immediate,
+        };
+        let xor = if rhs.is_some_and(|n| n & 16 != 0) {
+            crate::encode::eon
+        } else {
+            eor
+        };
+        e.asm_mut().emit(xor(W, T, T, ar, Lsl, 0));
+        if rhs.is_none() {
+            let br = e.gp_at(r.b, U);
+            e.asm_mut().emit(eor(W, T, T, br, Lsl, 0));
+        }
+        e.asm_mut().emit(ubfx(W, T, T, 4, 1));
+        e.asm_mut().emit(bfi(X, base_reg, T, 4, 1));
+    }
+    true
 }
 
 pub(super) fn recipe_bit<E: FlagAsm>(e: &mut E, r: FlagRecipe, b: u32) {

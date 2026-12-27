@@ -163,6 +163,11 @@ pub const fn eor(size: Size, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u3
     shifted(0x4A00_0000, size, rd, rn, rm, shift, amount)
 }
 
+/// Exclusive OR with the inverted shifted operand.
+pub const fn eon(size: Size, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u32) -> u32 {
+    shifted(0x4A20_0000, size, rd, rn, rm, shift, amount)
+}
+
 /// `mvn rd, rm`.
 pub const fn mvn(size: Size, rd: Reg, rm: Reg) -> u32 {
     shifted(0x2A20_0000, size, rd, Reg::ZR, rm, Shift::Lsl, 0)
@@ -516,6 +521,13 @@ pub const fn ldr_reg(size: Size, rt: Reg, rn: Reg, rm: Reg, scaled: bool) -> u32
 /// `str rt, [rn, wm, uxtw]`, or scaled by the access size with `scaled`.
 pub const fn str_reg(size: Size, rt: Reg, rn: Reg, rm: Reg, scaled: bool) -> u32 {
     register_offset(0xB820_4800, size, rt, rn, rm, scaled)
+}
+
+/// Select an unscaled 64-bit index (LSL #0) for a register-offset
+/// load/store encoded with the 32-bit UXTW window helpers.
+pub const fn with_x_index(word: u32) -> u32 {
+    assert!(word & 0x0000_fc00 == 0x4800);
+    word | (1 << 13)
 }
 
 /// Narrow window accesses: `[rn, wm, uxtw]` with a byte or halfword.
@@ -1469,6 +1481,11 @@ pub const fn vshift(op: ShiftImm, arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u
     0x0F00_0400 | arr.q() | u << 29 | immhb << 16 | opcode << 11 | rn.number() << 5 | rd.number()
 }
 
+/// Unsigned shift right and accumulate, with the same immediate as USHR.
+pub const fn vusra(arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u32 {
+    vshift(ShiftImm::Ushr, arr, rd, rn, shift) | (1 << 12)
+}
+
 /// `shrn vd.<arr>, vn.<2×arr>, #shift`, or `shrn2` when `arr` is 128 bits
 /// wide.
 pub const fn vshrn(arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u32 {
@@ -2239,6 +2256,7 @@ mod tests {
                 vshift(ShiftImm::Ushr, Arr::S4, v(0), v(1), 32),
                 "ushr v0.4s, v1.4s, #32",
             ),
+            (vusra(Arr::H8, v(17), v(17), 7), "usra v17.8h, v17.8h, #7"),
             (
                 vshift(ShiftImm::Sshr, Arr::H8, v(0), v(1), 1),
                 "sshr v0.8h, v1.8h, #1",

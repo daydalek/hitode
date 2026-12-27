@@ -16,6 +16,7 @@ use super::abi::{
     gpr_reg,
 };
 use super::mem::{emit_addr, emit_tlb_maskmovdqu, emit_tlb_read, emit_tlb_write_smc};
+use super::mem::{emit_slow_read, emit_slow_write_smc, emit_tlb_probe};
 use super::simd;
 use super::{Amd64LinkKind, Amd64LinkSite, CompiledAmd64Block};
 use crate::asm::{Asm, Label};
@@ -48,10 +49,20 @@ pub fn compile_block(block: &Amd64Block, block_id: u32) -> CompiledAmd64Block {
 
 /// Compile one validated `Amd64Block`, optionally omitting per-block telemetry
 /// counters (`EXEC-AMD64-26` console execution keeps them enabled).
+#[cfg(test)]
 pub fn compile_block_with_options(
     block: &Amd64Block,
     block_id: u32,
     detailed_counters: bool,
+) -> CompiledAmd64Block {
+    compile_block_with_options_profile(block, block_id, detailed_counters, false)
+}
+
+pub(crate) fn compile_block_with_options_profile(
+    block: &Amd64Block,
+    block_id: u32,
+    detailed_counters: bool,
+    profile: bool,
 ) -> CompiledAmd64Block {
     let mut c = BlockCompiler {
         a: Asm::new(),
@@ -61,6 +72,8 @@ pub fn compile_block_with_options(
         pending_flags_mask: 0,
         links: Vec::new(),
         cold: Vec::new(),
+        profile,
+        body_bytes: 0,
         detailed_counters,
         use_loop_counter: detailed_counters && block.is_self_loop && can_use_loop_counter(block),
         loop_counter_active: false,
@@ -75,6 +88,10 @@ pub fn compile_block_with_options(
         inst_count: block.insts.len() as u32,
         is_self_loop: block.is_self_loop,
         optimized: false,
+        body_bytes: c.body_bytes,
+        spill_cells: 0,
+        memory_ops: (block.total_counts().checked_read + block.total_counts().checked_write)
+            as usize,
     }
 }
 
@@ -156,6 +173,8 @@ struct BlockCompiler<'a> {
     pending_flags_mask: u8,
     links: Vec<Amd64LinkSite>,
     cold: Vec<(Label, ColdKind)>,
+    profile: bool,
+    body_bytes: usize,
     detailed_counters: bool,
     use_loop_counter: bool,
     loop_counter_active: bool,
@@ -209,8 +228,18 @@ impl BlockCompiler<'_> {
         emit_sub_countdown(&mut self.a, n);
         self.a.tbz(true, COUNTDOWN_REG, 63, budget_exit);
 
+        if self.profile {
+            super::abi::emit_profile_visit(&mut self.a, self.block_id);
+        }
         let last_idx = self.block.insts.len() - 1;
-        for idx in 0..self.block.insts.len() {
+        let mut cursor = 0;
+        while cursor <= last_idx {
+            let idx = cursor;
+            if idx < last_idx && self.emit_move_pair(idx) {
+                cursor += 2;
+                continue;
+            }
+            cursor += 1;
             let inst = self.block.insts[idx].clone();
             let is_term = idx == last_idx && self.is_control_terminator(&inst.op);
             if inst.modifies_rsp {
@@ -252,7 +281,86 @@ impl BlockCompiler<'_> {
             | Amd64Terminator::Return { .. } => {}
         }
 
+        self.body_bytes = self.a.offset();
         self.emit_cold_stubs();
+    }
+
+    // Both moves must be independently valid on a single ordinary page.
+    // On a miss, execute them in order with separate fault and SMC exits.
+    fn emit_move_pair(&mut self, idx: usize) -> bool {
+        let decode = |i: usize| {
+            let inst = &self.block.insts[i];
+            let (addr, reg, write) = match inst.op {
+                Amd64Op::MovRM { dst, addr } => (addr, dst, false),
+                Amd64Op::MovMR { src, addr } => (addr, src, true),
+                _ => return None,
+            };
+            if inst.modifies_rsp
+                || addr.gs_relative
+                || addr.rip_relative
+                || addr.addr32
+                || addr.index.is_some()
+                || addr.base.is_none()
+                || !matches!(reg.width, OperandWidth::Bits32 | OperandWidth::Bits64)
+            {
+                return None;
+            }
+            Some((addr, reg, write))
+        };
+        let (Some((a, r, write)), Some((b, t, other_write))) = (decode(idx), decode(idx + 1))
+        else {
+            return false;
+        };
+        let width = r.width.bytes() as usize;
+        if write != other_write
+            || a.base != b.base
+            || r.width != t.width
+            || a.disp.checked_add(width as i64) != Some(b.disp)
+            || (!write && (r.index == t.index || a.base == Some(r.index)))
+        {
+            return false;
+        }
+        self.flush_pending_flags();
+        let slow = self.a.label();
+        let done = self.a.label();
+        emit_addr(&mut self.a, a, false, None);
+        emit_tlb_probe(&mut self.a, width * 2, write, slow);
+        let pair = if write { encode::stp } else { encode::ldp };
+        self.a.emit(pair(
+            if width == 8 { Size::X } else { Size::W },
+            encode::Index::Offset,
+            gpr_reg(r.index),
+            gpr_reg(t.index),
+            Reg::new(0),
+            0,
+        ));
+        self.a.b(done);
+        self.a.bind(slow);
+        for (i, reg) in [(idx, r), (idx + 1, t)] {
+            if i != idx {
+                emit_addr(&mut self.a, b, false, None);
+            }
+            let inst = &self.block.insts[i];
+            let inst_idx = i as u32;
+            let fault = self.new_cold(ColdKind::Fault {
+                inst_idx,
+                rip: inst.rip,
+                refund: self.inst_count - inst_idx,
+            });
+            let host = Some(gpr_reg(reg.index));
+            if write {
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: inst_idx + 1,
+                    rip: inst.next_rip,
+                    refund: self.inst_count - inst_idx - 1,
+                });
+                emit_slow_write_smc(&mut self.a, width, host, None, true, fault, Some(smc));
+            } else {
+                emit_slow_read(&mut self.a, width, host, None, true, fault);
+            }
+        }
+        self.a.bind(done);
+        true
     }
 
     fn is_control_terminator(&self, op: &Amd64Op) -> bool {
@@ -304,7 +412,7 @@ impl BlockCompiler<'_> {
     }
 
     fn emit_indirect_branch(&mut self, rip_reg: Reg) {
-        // Probe indirect_table[(rip ^ (rip >> 13)) & INDIRECT_MASK].
+        // Probe indirect_table[(rip ^ (rip >> 16)) & INDIRECT_MASK].
         let miss = self.a.label();
         self.a.emit(encode::eor(
             Size::X,
@@ -312,7 +420,7 @@ impl BlockCompiler<'_> {
             rip_reg,
             rip_reg,
             Shift::Lsr,
-            13,
+            16,
         ));
         self.a.emit(encode::and_imm(
             Size::X,
@@ -320,7 +428,8 @@ impl BlockCompiler<'_> {
             Reg::new(0),
             u64::from(INDIRECT_MASK),
         ));
-        emit_add_u32(&mut self.a, Reg::new(1), RT_REG, RT_OFF_INDIRECT_TABLE);
+        emit_ldr_x(&mut self.a, Reg::new(1), RT_REG, RT_OFF_INDIRECT_TABLE);
+        self.a.cbz(Size::X, false, Reg::new(1), miss);
         self.a.emit(encode::add(
             Size::X,
             Reg::new(1),
@@ -3026,7 +3135,7 @@ impl BlockCompiler<'_> {
             }
             Amd64Op::SseByteMask { dst, src } => {
                 self.flush_pending_flags();
-                simd::emit_byte_mask(
+                crate::translate::lower::amd64::emit_byte_mask(
                     &mut self.a,
                     super::abi::gpr_reg(dst.index),
                     super::abi::xmm_reg(src),

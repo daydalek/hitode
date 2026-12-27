@@ -129,6 +129,17 @@ pub struct ValueInstruction {
 }
 
 impl ValueInstruction {
+    /// AMD64 supplies the complete checked operand, so its address registers
+    /// do not have to be representable in the i386 register file.
+    pub(crate) fn amd64_x87(i: &Instruction) -> Option<Self> {
+        x87::value_effects(i)?;
+        Some(Self {
+            instruction: *i,
+            operation: Operation::X87,
+            opcode: None,
+        })
+    }
+
     pub fn new(instruction: Instruction, opcode: Option<u16>) -> Option<Self> {
         Some(Self {
             operation: operation(&instruction)?,

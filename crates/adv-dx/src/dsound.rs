@@ -11,6 +11,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 mod capture;
+pub mod core;
 mod enumeration;
 pub mod format;
 #[cfg(test)]
@@ -345,15 +346,7 @@ impl Buffer {
         self.storage.as_ref().map_or(0, |s| s.addr)
     }
     fn stereo_gain(&self) -> [f32; 2] {
-        let db = |value: i32| {
-            if value <= -10000 {
-                0.0
-            } else {
-                10f32.powf(value as f32 / 2000.0)
-            }
-        };
-        let gain = db(self.volume);
-        [gain * db(-self.pan.max(0)), gain * db(self.pan.min(0))]
+        core::stereo_gain(self.volume, self.pan)
     }
     /// Whether a playing one-shot buffer has played out by `now`: once the
     /// mixer's end for this generation reached the consumer, so status and
@@ -367,67 +360,20 @@ impl Buffer {
             .and_then(|voice| voice.ended(now, self.generation))
             .unwrap_or(false)
     }
-    /// The device time the play cursor is read at. As on Windows, it moves in
-    /// 10 ms steps for every buffer, so full-ring writers such as Wine's
-    /// DSoundRender see no free space between steps and sleep instead of
-    /// spinning. The time is stepped before the position wraps, and a natural
-    /// end reads the unstepped time. Clamped against the last observed play
-    /// time so a cursor already reported never rewinds.
-    fn quantized_play_us(&self, now: u64) -> u64 {
-        (now - now % 10_000).max(self.last_play_us.load(std::sync::atomic::Ordering::Relaxed))
-    }
     fn cursors(&self, now: u64, device_connected: bool) -> (u32, u32) {
-        // A stopped buffer's cursors stay where it stopped, write on play, as
-        // on Windows, while the mixer plays out what it already mixed.
-        if !self.playing {
-            return (self.base, self.base);
-        }
-        // A natural end reads the unstepped time, so status and cursors agree.
-        if self.finished(now) {
-            return (0, 0);
-        }
-        let play_now = self.quantized_play_us(now);
-        self.last_play_us
-            .fetch_max(play_now, std::sync::atomic::Ordering::Relaxed);
-        if let Some((play, write)) = self
-            .voice
-            .as_ref()
-            .and_then(|voice| voice.cursors_at(play_now, now, self.generation))
-        {
-            return (
-                play,
-                if device_connected {
-                    write
-                } else {
-                    self.staged_lead(play)
-                },
-            );
-        }
-        if self.len == 0 {
-            return (0, 0);
-        }
-        // The mixer has not mixed this generation yet: hold play at its start
-        // and expose the staged lead, so neither cursor jumps or inverts once
-        // it does.
-        (self.base, self.staged_lead(self.base))
-    }
-    /// Without a live mixer frontier (or before the first callback), a playing
-    /// buffer's write cursor leads its play cursor by the staged source window
-    /// (up to 30 ms, capped at half the buffer).
-    fn staged_lead(&self, play: u32) -> u32 {
-        if self.len == 0 {
-            return play;
-        }
-        let align = u64::from(self.format.align().max(1));
-        let frames = u64::from(self.len) / align;
-        let lead = adv_device::ring::RingVoice::staged_lead_frames(frames, self.frequency) * align;
-        let lead = lead.min(u64::from(self.len.saturating_sub(align as u32)));
-        let write = if self.looping {
-            u64::from(play) + lead
-        } else {
-            (u64::from(play) + lead).min(u64::from(self.len))
-        };
-        (write % u64::from(self.len)) as u32
+        core::buffer_cursors(
+            self.voice.as_deref(),
+            self.playing,
+            self.looping,
+            self.generation,
+            self.base,
+            self.len,
+            self.format.align(),
+            self.frequency,
+            now,
+            device_connected,
+            &self.last_play_us,
+        )
     }
     fn cursor(&self, now: u64, device_connected: bool) -> u32 {
         self.cursors(now, device_connected).0
@@ -1321,43 +1267,24 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 // Software PCM supports 3D and an empty FX chain, without
                 // hardware voices or effect-DSP constructors. Like Windows,
                 // a primary buffer ignores DSBCAPS_LOCHARDWARE.
-                let ignored = if flags & 1 != 0 { 0x4 } else { 0 };
-                let unsupported = flags
-                    & !ignored
-                    & !(0x1
-                        | 0x2
-                        | 0x8
-                        | CTRL_3D
-                        | 0x20
-                        | 0x40
-                        | 0x80
-                        | 0x100
-                        | CTRL_FX
-                        | 0x4000
-                        | 0x8000
-                        | 0x10000
-                        | MUTE_3D_AT_MAX_DISTANCE
-                        | LOC_DEFER
-                        | 0x80000);
-                if flags & LOC_DEFER != 0 && flags & 0xc != 0 {
-                    count_create_failure(e, CreateFailure::Flags);
-                    return Ok(INVALID); // Deferred and fixed allocation are mutually exclusive.
-                }
-                if flags & (CTRL_3D | MUTE_3D_AT_MAX_DISTANCE) == MUTE_3D_AT_MAX_DISTANCE {
-                    count_create_failure(e, CreateFailure::Flags);
-                    return Ok(INVALID);
-                }
-                if unsupported != 0 {
-                    count_create_failure(e, CreateFailure::Flags);
-                    let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
-                    adv_abi::warn_unavailable(
-                        e,
-                        &api,
-                        &format!(
-                            "software PCM buffer flags are unsupported: flags=0x{flags:08x}, unsupported_mask=0x{unsupported:08x}; hardware voices are unavailable (HRESULT=0x80004001)"
-                        ),
-                    );
-                    return Ok(UNSUPPORTED);
+                match core::validate_buffer_flags(flags) {
+                    Ok(()) => {}
+                    Err(core::FlagError::Invalid) => {
+                        count_create_failure(e, CreateFailure::Flags);
+                        return Ok(INVALID);
+                    }
+                    Err(core::FlagError::Unsupported(unsupported)) => {
+                        count_create_failure(e, CreateFailure::Flags);
+                        let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
+                        adv_abi::warn_unavailable(
+                            e,
+                            &api,
+                            &format!(
+                                "software PCM buffer flags are unsupported: flags=0x{flags:08x}, unsupported_mask=0x{unsupported:08x}; hardware voices are unavailable (HRESULT=0x80004001)"
+                            ),
+                        );
+                        return Ok(UNSUPPORTED);
+                    }
                 }
                 let len = e.cpu.read_u32(b + 8)?;
                 let fp = e.cpu.read_u32(b + 16)?;
@@ -2705,28 +2632,23 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             // reached the notification and a refill keyed on
             // GetCurrentPosition never picks the segment playing. A natural
             // stop signals once the buffer ended, as GetStatus reports it.
-            let (visible, due) = if stop {
-                (now, crossed)
-            } else {
-                (
-                    buffer.quantized_play_us(now),
-                    crossed.div_ceil(10_000) * 10_000,
-                )
-            };
-            if due <= visible {
-                fired.push(event);
-                if let Some(trace) = s.trace.as_mut() {
-                    let _ = writeln!(
-                        trace,
-                        "dma-notice us={now} source={source} event={event:08x} due={due}"
-                    );
+            match core::evaluate_notice(now, crossed, stop, &buffer.last_play_us) {
+                Ok(due) => {
+                    fired.push(event);
+                    if let Some(trace) = s.trace.as_mut() {
+                        let _ = writeln!(
+                            trace,
+                            "dma-notice us={now} source={source} event={event:08x} due={due}"
+                        );
+                    }
+                    next = Some(guest_now);
+                    false
                 }
-                next = Some(guest_now);
-                false
-            } else {
-                let deadline = guest_now + due - now;
-                next = Some(next.map_or(deadline, |previous: u64| previous.min(deadline)));
-                true
+                Err(due) => {
+                    let deadline = guest_now + due - now;
+                    next = Some(next.map_or(deadline, |previous: u64| previous.min(deadline)));
+                    true
+                }
             }
         });
     for &identity in s.buffer_ids.values() {

@@ -10,16 +10,17 @@ use std::collections::BTreeMap;
 use adv_cpu_core::{GuestMode, OperandWidth};
 
 use crate::translate::front::amd64::block::{
-    ARITH_FLAGS, Amd64Addr, Amd64Alu, Amd64Block, Amd64Cond, Amd64FlagOp, Amd64Op, Amd64Reg,
-    Amd64Shift, Amd64SignExtend, Amd64SseArithKind, Amd64SseCmpKind, Amd64SseIntKind,
-    Amd64SseLogicKind, Amd64SseMoveKind, Amd64SseOperand, Amd64Terminator, BlockPrefixCounts,
+    ARITH_FLAGS, Amd64Addr, Amd64Alu, Amd64Block, Amd64Cond, Amd64FlagOp, Amd64Inst, Amd64Op,
+    Amd64Reg, Amd64Shift, Amd64SignExtend, Amd64SseArithKind, Amd64SseCmpKind, Amd64SseCvtKind,
+    Amd64SseIntKind, Amd64SseLogicKind, Amd64SseMoveKind, Amd64SseOperand, Amd64Terminator,
+    BlockPrefixCounts,
 };
 use crate::translate::front::tags::ConditionCode;
 use crate::translate::lower::amd64::Amd64LinkKind;
 use crate::translate::opt::front::passes;
 use crate::translate::opt::ir::{
-    Block, End, FlagKind, FpOp, Func, Head, IntOp, IntUnary, Op, RecordId, Source, Target, Type,
-    Value, VecOp,
+    Block, End, FlagKind, FpOp, Func, Head, IntOp, IntUnary, Op, RecordId, Source, SseConvertKind,
+    Target, Type, Value, VecOp, VecToInt, VecUnary,
 };
 use crate::translate::opt::recovery::{Amd64IrRecord, Location, Recipe};
 use crate::translate::opt::verify;
@@ -35,6 +36,23 @@ pub(crate) enum Amd64SsaExit {
     IndirectJump {
         record: RecordId,
         target_gpr: u8,
+    },
+    CallDirect {
+        record: RecordId,
+        target_rip: u64,
+        ret_rip: u64,
+        term_rip: u64,
+    },
+    CallIndirectReg {
+        record: RecordId,
+        target_gpr: u8,
+        ret_rip: u64,
+        term_rip: u64,
+    },
+    Return {
+        record: RecordId,
+        pop_imm: u16,
+        term_rip: u64,
     },
     Fallback {
         record: RecordId,
@@ -80,6 +98,10 @@ pub(crate) struct Amd64SsaUnit {
     pub backedge_record: Option<RecordId>,
     /// Cold flag reconstruction for `BackedgeBudget` when loop body avoids keeping `old` live.
     pub backedge_flag_fixup: Option<BackedgeFlagFixup>,
+    /// When `backedge_flag_fixup` is active on a loop with faulting ops before the first
+    /// flag-writing instruction, faults with `inst_idx < before` on iteration 2+ reconstruct
+    /// `RFLAGS` from `backedge_flag_fixup` instead of carrying `RFLAGS` in the loop body.
+    pub fixup_fault_before_idx: Option<u32>,
     /// True when a self-loop carries `RFLAGS` as an `I64` param in `Block(1)`
     /// for precise fault recovery on iteration 2+.
     pub loop_rflags_param: Option<usize>,
@@ -128,76 +150,71 @@ fn int_ty(w: OperandWidth) -> Type {
 /// Returns `false` for blocks kept on Tier-1 (stack/RSP modifications,
 /// calls/returns, division, helpers, or loops with loop-carried flags).
 fn can_lower(block: &Amd64Block) -> bool {
+    tier2_decline_reason(block).is_none()
+}
+
+pub(crate) fn tier2_decline_reason(block: &Amd64Block) -> Option<&'static str> {
     if block.insts.is_empty() {
-        return false;
+        return Some("empty");
     }
-    match block.terminator {
-        Amd64Terminator::CallDirect { .. }
-        | Amd64Terminator::IndirectCall { .. }
-        | Amd64Terminator::Return { .. } => return false,
-        _ => {}
-    }
-    for inst in &block.insts {
+    let last_idx = block.insts.len() - 1;
+    let admitted_call_ret_term = match block.terminator {
+        Amd64Terminator::CallDirect { .. } | Amd64Terminator::Return { .. } => true,
+        Amd64Terminator::IndirectCall { .. } => {
+            if matches!(block.insts[last_idx].op, Amd64Op::CallIndR(_)) {
+                true
+            } else {
+                return Some("call_ind_mem");
+            }
+        }
+        _ => false,
+    };
+    for (idx, inst) in block.insts.iter().enumerate() {
+        if admitted_call_ret_term && idx == last_idx {
+            continue;
+        }
         if inst.modifies_rsp {
-            return false;
+            return Some("modifies_rsp");
         }
         match inst.op {
             Amd64Op::Div1 { .. }
             | Amd64Op::Idiv1 { .. }
             | Amd64Op::Mul1 { .. }
-            | Amd64Op::Imul1 { .. }
-            | Amd64Op::BitTestR { .. }
-            | Amd64Op::BitTestMImm { .. }
-            | Amd64Op::BitScan { .. }
-            | Amd64Op::StringOp { .. }
-            | Amd64Op::XchgMR { .. }
-            | Amd64Op::CmpxchgRR { .. }
-            | Amd64Op::CmpxchgMR { .. }
-            | Amd64Op::Rdtsc
-            | Amd64Op::Cpuid
-            | Amd64Op::SseMove {
-                kind: Amd64SseMoveKind::MovqZeroHi,
-                ..
+            | Amd64Op::Imul1 { .. } => return Some("div_mul"),
+            Amd64Op::BitTestR { .. } | Amd64Op::BitTestMImm { .. } | Amd64Op::BitScan { .. } => {
+                return Some("bit_op");
             }
-            | Amd64Op::SseMovGpr { .. }
-            | Amd64Op::SseMaskMove { .. }
-            | Amd64Op::SsePackedCmp { .. }
-            | Amd64Op::SseArith {
+            Amd64Op::StringOp { .. } => return Some("string_op"),
+            Amd64Op::XchgMR { .. } | Amd64Op::CmpxchgRR { .. } | Amd64Op::CmpxchgMR { .. } => {
+                return Some("atomic");
+            }
+            Amd64Op::Rdtsc | Amd64Op::Cpuid => return Some("rdtsc_cpuid"),
+            Amd64Op::SseMaskMove { .. } | Amd64Op::SsePackedCmp { .. } => {
+                return Some("sse_mask_cmp");
+            }
+            Amd64Op::SseArith {
                 kind:
                     Amd64SseArithKind::Rcpps
                     | Amd64SseArithKind::Rcpss
                     | Amd64SseArithKind::Rsqrtps
-                    | Amd64SseArithKind::Rsqrtss
-                    | Amd64SseArithKind::Minss
-                    | Amd64SseArithKind::Maxss
-                    | Amd64SseArithKind::Minsd
-                    | Amd64SseArithKind::Maxsd
-                    | Amd64SseArithKind::Minps
-                    | Amd64SseArithKind::Maxps
-                    | Amd64SseArithKind::Minpd
-                    | Amd64SseArithKind::Maxpd,
+                    | Amd64SseArithKind::Rsqrtss,
                 ..
-            }
-            | Amd64Op::SseLogic {
+            } => return Some("sse_rcp_rsqrt"),
+            Amd64Op::SseInsertWord { .. } => return Some("sse_insert_word"),
+            Amd64Op::SseCvt {
                 kind:
-                    Amd64SseLogicKind::Andnps | Amd64SseLogicKind::Andnpd | Amd64SseLogicKind::Pandn,
+                    Amd64SseCvtKind::Cvtsi2ss
+                    | Amd64SseCvtKind::Cvtsi2sd
+                    | Amd64SseCvtKind::Cvttss2si
+                    | Amd64SseCvtKind::Cvttsd2si
+                    | Amd64SseCvtKind::Cvttps2dq
+                    | Amd64SseCvtKind::Cvtps2dq
+                    | Amd64SseCvtKind::Cvttpd2dq
+                    | Amd64SseCvtKind::Cvtpd2dq,
                 ..
-            }
-            | Amd64Op::SseIntArith {
-                kind:
-                    Amd64SseIntKind::Shift(..)
-                    | Amd64SseIntKind::Shufps(_)
-                    | Amd64SseIntKind::Pshufd(_)
-                    | Amd64SseIntKind::Pshuflw(_)
-                    | Amd64SseIntKind::Pshufhw(_),
-                ..
-            }
-            | Amd64Op::SseExtractWord { .. }
-            | Amd64Op::SseByteMask { .. }
-            | Amd64Op::SseInsertWord { .. }
-            | Amd64Op::SseCvt { .. }
-            | Amd64Op::JmpIndM(_)
-            | Amd64Op::CallRel { .. }
+            } => return Some("sse_cvt"),
+            Amd64Op::JmpIndM(_) => return Some("jmp_ind_mem"),
+            Amd64Op::CallRel { .. }
             | Amd64Op::CallIndR(_)
             | Amd64Op::CallIndM(_)
             | Amd64Op::Ret { .. }
@@ -205,20 +222,20 @@ fn can_lower(block: &Amd64Block) -> bool {
             | Amd64Op::PushImm(_)
             | Amd64Op::PushM { .. }
             | Amd64Op::PopR(_)
-            | Amd64Op::PopM { .. } => return false,
+            | Amd64Op::PopM { .. } => return Some("call_ret_push_pop"),
             Amd64Op::FlagOp(Amd64FlagOp::Cmc | Amd64FlagOp::Cld | Amd64FlagOp::Std) => {
-                return false;
+                return Some("flag_op");
             }
             Amd64Op::Bswap(r)
                 if !matches!(r.width, OperandWidth::Bits32 | OperandWidth::Bits64) =>
             {
-                return false;
+                return Some("bswap_narrow");
             }
             Amd64Op::ShiftImm { op, dst, count } => {
                 if matches!(op, Amd64Shift::Rol | Amd64Shift::Ror)
                     && !matches!(dst.width, OperandWidth::Bits32 | OperandWidth::Bits64)
                 {
-                    return false;
+                    return Some("shift_rot_narrow");
                 }
                 let bits = width_bytes(dst.width) * 8;
                 let mask = if dst.width == OperandWidth::Bits64 {
@@ -229,12 +246,12 @@ fn can_lower(block: &Amd64Block) -> bool {
                 if matches!(dst.width, OperandWidth::Bits8 | OperandWidth::Bits16)
                     && (count & mask) >= bits
                 {
-                    return false;
+                    return Some("shift_imm_narrow");
                 }
             }
             Amd64Op::ShiftCl { op, dst } => {
                 if !matches!(dst.width, OperandWidth::Bits32 | OperandWidth::Bits64) {
-                    return false;
+                    return Some("shift_cl_narrow");
                 }
                 let _ = op;
             }
@@ -263,7 +280,7 @@ fn can_lower(block: &Amd64Block) -> bool {
                     }
             };
             if (inherited & !written_so_far & total_writes) != 0 {
-                return false;
+                return Some("self_loop_flags");
             }
             if !is_var_shift {
                 written_so_far |= inst.writes_flags;
@@ -276,10 +293,10 @@ fn can_lower(block: &Amd64Block) -> bool {
             .any(|i| matches!(i.op, Amd64Op::ShiftCl { .. }))
             && total_writes != 0
         {
-            return false;
+            return Some("self_loop_shift_cl");
         }
     }
-    true
+    None
 }
 
 #[derive(Default)]
@@ -340,11 +357,20 @@ impl RegUsage {
     }
 }
 
+fn inst_can_fault_t2(inst: &Amd64Inst) -> bool {
+    match inst.op {
+        Amd64Op::SseArith { src, .. }
+        | Amd64Op::SseCmp { src, .. }
+        | Amd64Op::SseCvt { src, .. } => matches!(src, Amd64SseOperand::Mem(_)),
+        _ => inst.can_fault,
+    }
+}
+
 fn scan_usage(block: &Amd64Block) -> RegUsage {
     let mut u = RegUsage::default();
     for inst in &block.insts {
         u.total_writes_flags |= inst.writes_flags;
-        u.has_faulting_op |= inst.can_fault;
+        u.has_faulting_op |= inst_can_fault_t2(inst);
         match inst.op {
             Amd64Op::MovRR { dst, src } => {
                 u.r_gpr(src.index);
@@ -469,7 +495,7 @@ fn scan_usage(block: &Amd64Block) -> RegUsage {
                 u.rw_gpr(dst.index);
                 u.r_gpr(1); // CL
             }
-            Amd64Op::JmpIndR(r) => u.r_gpr(r),
+            Amd64Op::JmpIndR(r) | Amd64Op::CallIndR(r) => u.r_gpr(r),
             Amd64Op::SseMove {
                 kind,
                 dst_xmm,
@@ -505,6 +531,32 @@ fn scan_usage(block: &Amd64Block) -> RegUsage {
             Amd64Op::SseCmp { dst, src, .. } => {
                 u.needs_default_mxcsr = true;
                 u.r_xmm(dst);
+                u.sse_op(src);
+            }
+            Amd64Op::SseMovGpr {
+                to_xmm, xmm, gpr, ..
+            } => {
+                if to_xmm {
+                    u.w_xmm(xmm);
+                    u.r_gpr(gpr.index);
+                } else {
+                    u.reg_write(gpr);
+                    u.r_xmm(xmm);
+                }
+            }
+            Amd64Op::SseExtractWord { dst, src, .. } | Amd64Op::SseByteMask { dst, src } => {
+                u.reg_write(dst);
+                u.r_xmm(src);
+            }
+            Amd64Op::SseCvt { kind, dst, src } => {
+                u.needs_default_mxcsr = true;
+                if let Amd64SseOperand::Xmm(d) = dst {
+                    if matches!(kind, Amd64SseCvtKind::Cvtss2sd | Amd64SseCvtKind::Cvtsd2ss) {
+                        u.rw_xmm(d);
+                    } else {
+                        u.w_xmm(d);
+                    }
+                }
                 u.sse_op(src);
             }
             Amd64Op::Jcc { .. } | Amd64Op::JmpRel { .. } | Amd64Op::Nop | Amd64Op::Fence => {}
@@ -679,6 +731,10 @@ impl<'a> Lowerer<'a> {
             }
             cur
         };
+        if addr.addr32 {
+            let base = acc.expect("address value");
+            acc = Some(self.push(Op::IntUnary(IntUnary::ZeroExtend32, base)));
+        }
         if addr.gs_relative && !ignore_gs {
             let gs = self.gs_base.expect("GsBase param");
             acc = Some(match acc {
@@ -950,7 +1006,7 @@ impl<'a> Lowerer<'a> {
         let inst_idx = idx as u32;
         let (rip, next_rip, can_fault, op) = {
             let inst = &self.block.insts[idx];
-            (inst.rip, inst.next_rip, inst.can_fault, inst.op)
+            (inst.rip, inst.next_rip, inst_can_fault_t2(inst), inst.op)
         };
         if can_fault {
             let n = self.block.insts.len() as u32;
@@ -1377,7 +1433,7 @@ impl<'a> Lowerer<'a> {
             } => {
                 let width = match kind {
                     Amd64SseMoveKind::Movss => 4,
-                    Amd64SseMoveKind::Movsd => 8,
+                    Amd64SseMoveKind::Movsd | Amd64SseMoveKind::MovqZeroHi => 8,
                     _ => 16,
                 };
                 match (dst_xmm, src_xmm, addr) {
@@ -1393,6 +1449,9 @@ impl<'a> Lowerer<'a> {
                                 vd.expect("XMM dst"),
                                 vs,
                             )),
+                            Amd64SseMoveKind::MovqZeroHi => {
+                                self.push(Op::VecUnary(VecUnary::Low64, vs))
+                            }
                             _ => vs,
                         };
                         self.xmm[d as usize] = Some(res);
@@ -1437,6 +1496,30 @@ impl<'a> Lowerer<'a> {
                 aligned,
             } => {
                 use Amd64SseArithKind::*;
+                if let Some((width, max, scalar, double)) = match kind {
+                    Minss => Some((4, false, true, false)),
+                    Maxss => Some((4, true, true, false)),
+                    Minsd => Some((8, false, true, true)),
+                    Maxsd => Some((8, true, true, true)),
+                    Minps => Some((16, false, false, false)),
+                    Maxps => Some((16, true, false, false)),
+                    Minpd => Some((16, false, false, true)),
+                    Maxpd => Some((16, true, false, true)),
+                    _ => None,
+                } {
+                    let vs = self.lower_sse_src(src, width, aligned, inst_idx);
+                    let vd = self.xmm[dst as usize].expect("XMM dst");
+                    let res = self.push(Op::SseMinMax {
+                        max,
+                        scalar,
+                        double,
+                        a: vd,
+                        b: vs,
+                        proved: true,
+                    });
+                    self.xmm[dst as usize] = Some(res);
+                    return;
+                }
                 let (width, double, scalar, fp_op, is_sqrt) = match kind {
                     Addss => (4, false, true, FpOp::Add, false),
                     Subss => (4, false, true, FpOp::Sub, false),
@@ -1458,10 +1541,7 @@ impl<'a> Lowerer<'a> {
                     Mulpd => (16, true, false, FpOp::Mul, false),
                     Divpd => (16, true, false, FpOp::Div, false),
                     Sqrtpd => (16, true, false, FpOp::Add, true),
-                    Rcpss | Rsqrtss | Rcpps | Rsqrtps | Minss | Maxss | Minsd | Maxsd | Minps
-                    | Maxps | Minpd | Maxpd => {
-                        unreachable!("reciprocal op stays on Tier-1")
-                    }
+                    _ => unreachable!("reciprocal op stays on Tier-1"),
                 };
                 let vs = self.lower_sse_src(src, width, aligned, inst_idx);
                 let vd = self.xmm[dst as usize].expect("XMM dst");
@@ -1511,7 +1591,7 @@ impl<'a> Lowerer<'a> {
                     }
                     Amd64SseLogicKind::Andnps
                     | Amd64SseLogicKind::Andnpd
-                    | Amd64SseLogicKind::Pandn => unreachable!("and-not op stays on Tier-1"),
+                    | Amd64SseLogicKind::Pandn => VecOp::AndNot(true),
                 };
                 let res = self.push(Op::Vec(vop, vd, vs));
                 self.xmm[dst as usize] = Some(res);
@@ -1522,22 +1602,132 @@ impl<'a> Lowerer<'a> {
                 src,
                 aligned,
             } => {
-                let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
-                let vd = self.xmm[dst as usize].expect("XMM dst");
-                let vop = match kind {
-                    Amd64SseIntKind::Same(op, size) => VecOp::Same(op, size, true),
-                    Amd64SseIntKind::Unpack(op, size) => VecOp::Unpack(op, size, true),
-                    Amd64SseIntKind::Pack(op, size) => VecOp::Pack(op, size, true),
-                    Amd64SseIntKind::Shift(..)
-                    | Amd64SseIntKind::Shufps(_)
-                    | Amd64SseIntKind::Pshufd(_)
-                    | Amd64SseIntKind::Pshuflw(_)
-                    | Amd64SseIntKind::Pshufhw(_) => {
-                        unreachable!("immediate operation stays on Tier-1")
+                let res = match kind {
+                    Amd64SseIntKind::Shift(op, size, count) => {
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::VecUnary(VecUnary::ShiftImm(op, size, count, true), vd))
+                    }
+                    Amd64SseIntKind::ShiftBytes(left, count) => {
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::VecUnary(VecUnary::ShiftBytes(left, count), vd))
+                    }
+                    Amd64SseIntKind::Pshufd(imm) => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        self.push(Op::VecUnary(VecUnary::Shuffle(2, imm, true), vs))
+                    }
+                    Amd64SseIntKind::Pshuflw(imm) => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        self.push(Op::VecUnary(VecUnary::ShuffleWords(false, imm), vs))
+                    }
+                    Amd64SseIntKind::Pshufhw(imm) => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        self.push(Op::VecUnary(VecUnary::ShuffleWords(true, imm), vs))
+                    }
+                    Amd64SseIntKind::Shufps(imm) => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::Vec(VecOp::Shufps(imm), vd, vs))
+                    }
+                    Amd64SseIntKind::Same(op, size) => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::Vec(VecOp::Same(op, size, true), vd, vs))
+                    }
+                    Amd64SseIntKind::Unpack(op, size) => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::Vec(VecOp::Unpack(op, size, true), vd, vs))
+                    }
+                    Amd64SseIntKind::Pack(op, size) => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::Vec(VecOp::Pack(op, size, true), vd, vs))
+                    }
+                    Amd64SseIntKind::MulHigh(signed) => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::Vec(VecOp::MulHigh(signed, true), vd, vs))
+                    }
+                    Amd64SseIntKind::MulAdd => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::Vec(VecOp::MulAdd(true), vd, vs))
                     }
                 };
-                let res = self.push(Op::Vec(vop, vd, vs));
                 self.xmm[dst as usize] = Some(res);
+            }
+            Amd64Op::SseMovGpr {
+                to_xmm,
+                wide,
+                xmm,
+                gpr,
+            } => {
+                if to_xmm {
+                    let val = self.read_reg(gpr);
+                    let vec = self.push(Op::Bits {
+                        to: Type::V128,
+                        value: val,
+                    });
+                    self.xmm[xmm as usize] = Some(vec);
+                } else {
+                    let vs = self.xmm[xmm as usize].expect("XMM src");
+                    let to = if wide { Type::I64 } else { Type::I32 };
+                    let val = self.push(Op::Bits { to, value: vs });
+                    self.write_reg(gpr, val);
+                }
+            }
+            Amd64Op::SseExtractWord { dst, src, lane } => {
+                let vs = self.xmm[src as usize].expect("XMM src");
+                let extracted = self.push(Op::VecToInt(VecToInt::ExtractWord(lane), vs));
+                self.write_reg(dst, extracted);
+            }
+            Amd64Op::SseByteMask { dst, src } => {
+                let vs = self.xmm[src as usize].expect("XMM src");
+                let mask = self.push(Op::VecToInt(VecToInt::ByteMask(true), vs));
+                self.write_reg(dst, mask);
+            }
+            Amd64Op::SseCvt { kind, dst, src } => {
+                let Amd64SseOperand::Xmm(d) = dst else {
+                    unreachable!("unadmitted SseCvt dst");
+                };
+                let res = match kind {
+                    Amd64SseCvtKind::Cvtdq2ps => {
+                        let vs = self.lower_sse_src(src, 16, true, inst_idx);
+                        self.push(Op::VecUnary(VecUnary::FromInt4s, vs))
+                    }
+                    Amd64SseCvtKind::Cvtdq2pd => {
+                        let vs = self.lower_sse_src(src, 8, false, inst_idx);
+                        self.push(Op::VecUnary(VecUnary::FromInt2d, vs))
+                    }
+                    Amd64SseCvtKind::Cvtps2pd | Amd64SseCvtKind::Cvtpd2ps => {
+                        let widen = kind == Amd64SseCvtKind::Cvtps2pd;
+                        let a =
+                            self.lower_sse_src(src, if widen { 8 } else { 16 }, !widen, inst_idx);
+                        self.push(Op::SseConvert {
+                            kind: if widen {
+                                SseConvertKind::WidenPacked
+                            } else {
+                                SseConvertKind::NarrowPacked
+                            },
+                            a,
+                            proved: true,
+                        })
+                    }
+                    Amd64SseCvtKind::Cvtss2sd => {
+                        let vs = self.lower_sse_src(src, 4, false, inst_idx);
+                        let vd = self.xmm[d as usize].expect("XMM dst");
+                        let widened = self.push(Op::VecUnary(VecUnary::WidenScalar, vs));
+                        self.push(Op::Vec(VecOp::Insert64(false, false), vd, widened))
+                    }
+                    Amd64SseCvtKind::Cvtsd2ss => {
+                        let vs = self.lower_sse_src(src, 8, false, inst_idx);
+                        let vd = self.xmm[d as usize].expect("XMM dst");
+                        let narrowed = self.push(Op::VecUnary(VecUnary::NarrowScalar, vs));
+                        self.push(Op::Vec(VecOp::MoveLow32, vd, narrowed))
+                    }
+                    other => unreachable!("unadmitted SseCvt kind: {other:?}"),
+                };
+                self.xmm[d as usize] = Some(res);
             }
             Amd64Op::SseCmp { kind, dst, src } => {
                 let (width, fkind) = match kind {
@@ -1656,7 +1846,12 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
         let carried_xmms: Vec<u8> = (0..16u8)
             .filter(|&i| (usage.write_xmm >> i) & 1 != 0)
             .collect();
-        let need_loop_rflags = usage.has_faulting_op && usage.total_writes_flags != 0;
+        let (fixup, fixup_fault_before_idx) = match detect_backedge_flag_fixup(block, &usage) {
+            Some((fx, fb)) => (Some(fx), fb),
+            None => (None, None),
+        };
+        let need_loop_rflags =
+            fixup.is_none() && usage.has_faulting_op && usage.total_writes_flags != 0;
 
         let init_rflags = need_loop_rflags.then(|| {
             func.push(
@@ -1730,7 +1925,6 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             }),
         );
 
-        let fixup = detect_backedge_flag_fixup(block, &usage);
         let mut low = Lowerer {
             block,
             func,
@@ -1849,7 +2043,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             },
         );
         func = low.func;
-        (low.store_inst_indices, fixup)
+        (low.store_inst_indices, fixup, fixup_fault_before_idx)
     } else {
         let mut low = Lowerer {
             block,
@@ -1872,6 +2066,9 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             Amd64Terminator::Branch { .. }
                 | Amd64Terminator::Jump { .. }
                 | Amd64Terminator::IndirectJump
+                | Amd64Terminator::CallDirect { .. }
+                | Amd64Terminator::IndirectCall { .. }
+                | Amd64Terminator::Return { .. }
         );
         let body_len = if is_inst_term {
             block.insts.len() - 1
@@ -1973,12 +2170,56 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
                     },
                 );
             }
-            _ => return None,
+            Amd64Terminator::CallDirect { target, return_rip } => {
+                let term_rip = block.insts.last().unwrap().rip;
+                let rec = low.snapshot_record(term_rip, n - 1, 1);
+                low.func.end(b0, End::Exit(rec));
+                exits.insert(
+                    rec,
+                    Amd64SsaExit::CallDirect {
+                        record: rec,
+                        target_rip: target,
+                        ret_rip: return_rip,
+                        term_rip,
+                    },
+                );
+            }
+            Amd64Terminator::IndirectCall { return_rip } => {
+                let last = block.insts.last().unwrap();
+                let Amd64Op::CallIndR(target_gpr) = last.op else {
+                    return None;
+                };
+                let term_rip = last.rip;
+                let rec = low.snapshot_record(term_rip, n - 1, 1);
+                low.func.end(b0, End::Exit(rec));
+                exits.insert(
+                    rec,
+                    Amd64SsaExit::CallIndirectReg {
+                        record: rec,
+                        target_gpr,
+                        ret_rip: return_rip,
+                        term_rip,
+                    },
+                );
+            }
+            Amd64Terminator::Return { pop_imm } => {
+                let term_rip = block.insts.last().unwrap().rip;
+                let rec = low.snapshot_record(term_rip, n - 1, 1);
+                low.func.end(b0, End::Exit(rec));
+                exits.insert(
+                    rec,
+                    Amd64SsaExit::Return {
+                        record: rec,
+                        pop_imm,
+                        term_rip,
+                    },
+                );
+            }
         }
         func = low.func;
-        (low.store_inst_indices, None)
+        (low.store_inst_indices, None, None)
     };
-    let (store_inst_indices, backedge_flag_fixup) = store_inst_indices;
+    let (store_inst_indices, backedge_flag_fixup, fixup_fault_before_idx) = store_inst_indices;
 
     func.amd64_backedge_record = backedge_record;
     verify::verify(&func).expect("AMD64 SSA pre-opt verify");
@@ -2011,6 +2252,7 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
         exits,
         backedge_record,
         backedge_flag_fixup,
+        fixup_fault_before_idx,
         loop_rflags_param,
         store_inst_indices,
     })
@@ -2063,9 +2305,57 @@ fn reversible_flag_op(op: Amd64Op) -> Option<ReversibleFlagOp> {
     }
 }
 
-fn detect_backedge_flag_fixup(block: &Amd64Block, usage: &RegUsage) -> Option<BackedgeFlagFixup> {
+fn inst_write_gpr_mask(op: Amd64Op) -> u16 {
+    match op {
+        Amd64Op::MovRR { dst, .. }
+        | Amd64Op::MovRImm { dst, .. }
+        | Amd64Op::MovRM { dst, .. }
+        | Amd64Op::Movzx { dst, .. }
+        | Amd64Op::Movsx { dst, .. }
+        | Amd64Op::Lea { dst, .. }
+        | Amd64Op::CmovRR { dst, .. }
+        | Amd64Op::CmovRM { dst, .. }
+        | Amd64Op::SetccR { dst, .. }
+        | Amd64Op::IncR(dst)
+        | Amd64Op::DecR(dst)
+        | Amd64Op::NegR(dst)
+        | Amd64Op::NotR(dst)
+        | Amd64Op::Imul2 { dst, .. }
+        | Amd64Op::Imul2M { dst, .. }
+        | Amd64Op::Imul3 { dst, .. }
+        | Amd64Op::Imul3M { dst, .. }
+        | Amd64Op::ShiftImm { dst, .. }
+        | Amd64Op::ShiftCl { dst, .. }
+        | Amd64Op::Bswap(dst)
+        | Amd64Op::SseExtractWord { dst, .. }
+        | Amd64Op::SseByteMask { dst, .. } => 1u16 << dst.index,
+        Amd64Op::AluRR { op, dst, .. }
+        | Amd64Op::AluRImm { op, dst, .. }
+        | Amd64Op::AluRM { op, dst, .. } => {
+            if op == Amd64Alu::Cmp {
+                0
+            } else {
+                1u16 << dst.index
+            }
+        }
+        Amd64Op::SseMovGpr {
+            to_xmm: false, gpr, ..
+        } => 1u16 << gpr.index,
+        Amd64Op::XchgRR { dst, src } => (1u16 << dst.index) | (1u16 << src.index),
+        Amd64Op::SignExtendAcc(kind) => match kind {
+            Amd64SignExtend::Cbw | Amd64SignExtend::Cwde | Amd64SignExtend::Cdqe => 1u16 << 0,
+            Amd64SignExtend::Cwd | Amd64SignExtend::Cdq | Amd64SignExtend::Cqo => 1u16 << 2,
+        },
+        _ => 0,
+    }
+}
+
+fn detect_backedge_flag_fixup(
+    block: &Amd64Block,
+    _usage: &RegUsage,
+) -> Option<(BackedgeFlagFixup, Option<u32>)> {
     use crate::translate::front::amd64::block::{FLAG_CF, FLAG_ZF};
-    if !block.is_self_loop || usage.has_faulting_op || block.insts.len() < 2 {
+    if !block.is_self_loop || block.insts.len() < 2 {
         return None;
     }
     let Amd64Terminator::Branch {
@@ -2076,9 +2366,15 @@ fn detect_backedge_flag_fixup(block: &Amd64Block, usage: &RegUsage) -> Option<Ba
         return None;
     };
     let last_idx = block.insts.len() - 1;
-    if block.insts[..last_idx]
+    if block.insts[..last_idx].iter().any(|i| i.reads_flags != 0) {
+        return None;
+    }
+    let first_flag_write_idx = block.insts[..last_idx]
         .iter()
-        .any(|i| i.reads_flags != 0 || i.can_fault)
+        .position(|i| i.writes_flags != 0)?;
+    let last_fault_idx = block.insts[..last_idx].iter().rposition(inst_can_fault_t2);
+    if let Some(lf) = last_fault_idx
+        && lf >= first_flag_write_idx
     {
         return None;
     }
@@ -2096,10 +2392,7 @@ fn detect_backedge_flag_fixup(block: &Amd64Block, usage: &RegUsage) -> Option<Ba
             }
             last_writer = Some(rev);
             if inst.writes_flags & FLAG_CF != 0 {
-                return Some(BackedgeFlagFixup {
-                    cf_writer: None,
-                    last_writer: rev,
-                });
+                break;
             }
         } else if last_writer.is_some() && cf_writer.is_none() && inst.writes_flags & FLAG_CF != 0 {
             let rev = reversible_flag_op(inst.op)?;
@@ -2109,52 +2402,30 @@ fn detect_backedge_flag_fixup(block: &Amd64Block, usage: &RegUsage) -> Option<Ba
             cf_writer = Some(rev);
             break;
         }
-        // Track any GPR writes encountered after the candidate flag writers.
-        let mut step_usage = RegUsage::default();
-        match inst.op {
-            Amd64Op::MovRR { dst, .. }
-            | Amd64Op::MovRImm { dst, .. }
-            | Amd64Op::MovRM { dst, .. }
-            | Amd64Op::Movzx { dst, .. }
-            | Amd64Op::Movsx { dst, .. }
-            | Amd64Op::Lea { dst, .. }
-            | Amd64Op::CmovRR { dst, .. }
-            | Amd64Op::CmovRM { dst, .. }
-            | Amd64Op::SetccR { dst, .. }
-            | Amd64Op::AluRR { dst, .. }
-            | Amd64Op::AluRImm { dst, .. }
-            | Amd64Op::AluRM { dst, .. }
-            | Amd64Op::IncR(dst)
-            | Amd64Op::DecR(dst)
-            | Amd64Op::NegR(dst)
-            | Amd64Op::NotR(dst)
-            | Amd64Op::Imul2 { dst, .. }
-            | Amd64Op::Imul2M { dst, .. }
-            | Amd64Op::Imul3 { dst, .. }
-            | Amd64Op::Imul3M { dst, .. }
-            | Amd64Op::ShiftImm { dst, .. }
-            | Amd64Op::ShiftCl { dst, .. }
-            | Amd64Op::Bswap(dst) => step_usage.w_gpr(dst.index),
-            Amd64Op::XchgRR { dst, src } => {
-                step_usage.w_gpr(dst.index);
-                step_usage.w_gpr(src.index);
-            }
-            Amd64Op::SignExtendAcc(kind) => match kind {
-                Amd64SignExtend::Cbw | Amd64SignExtend::Cwde | Amd64SignExtend::Cdqe => {
-                    step_usage.w_gpr(0);
-                }
-                Amd64SignExtend::Cwd | Amd64SignExtend::Cdq | Amd64SignExtend::Cqo => {
-                    step_usage.w_gpr(2);
-                }
-            },
-            _ => {}
-        }
-        written_after |= step_usage.write_gpr;
+        written_after |= inst_write_gpr_mask(inst.op);
     }
-    Some(BackedgeFlagFixup {
-        cf_writer,
-        last_writer: last_writer?,
-    })
+    let last_writer = last_writer?;
+    if let Some(lf) = last_fault_idx {
+        let mut written_before_fault = 0u16;
+        for inst in &block.insts[..=lf] {
+            written_before_fault |= inst_write_gpr_mask(inst.op);
+        }
+        if (written_before_fault >> last_writer.dst_gpr) & 1 != 0 {
+            return None;
+        }
+        if let Some(cfw) = cf_writer
+            && (written_before_fault >> cfw.dst_gpr) & 1 != 0
+        {
+            return None;
+        }
+    }
+    Some((
+        BackedgeFlagFixup {
+            cf_writer,
+            last_writer,
+        },
+        last_fault_idx.map(|_| first_flag_write_idx as u32),
+    ))
 }
 
 fn emit_reconstructed_flags(low: &mut Lowerer<'_>, op: ReversibleFlagOp, prior: Value) -> Value {
@@ -2315,7 +2586,8 @@ mod tests {
 
     #[test]
     fn memory_self_loop_carries_loop_rflags_param() {
-        // loop: mov rax, [rsi]; add rsi, 8; dec rcx; jnz loop
+        // Reversible memory loop: mov rax, [rsi]; add rsi, 8; dec rcx; jnz loop
+        // Elides live loop_rflags_param via backedge_flag_fixup + fixup_fault_before_idx.
         let code = [
             0x48, 0x8b, 0x06, // mov rax, [rsi]
             0x48, 0x83, 0xc6, 0x08, // add rsi, 8
@@ -2325,7 +2597,24 @@ mod tests {
         let block = build_from_bytes(&code, 0x1_4000_6000);
         let unit = lower_amd64_block(&block).expect("mem loop admitted");
         assert!(unit.uses_mem);
-        assert!(unit.loop_rflags_param.is_some());
+        assert!(unit.backedge_flag_fixup.is_some());
+        assert_eq!(unit.fixup_fault_before_idx, Some(1));
+        assert!(unit.loop_rflags_param.is_none());
+
+        // Non-reversible memory loop: mov rax, [rsi]; add rsi, rdx; dec rcx; jnz loop
+        // Falls back to carrying loop_rflags_param.
+        let non_rev = [
+            0x48, 0x8b, 0x06, // mov rax, [rsi]
+            0x48, 0x01, 0xd6, // add rsi, rdx
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf5, // jnz loop
+        ];
+        let block2 = build_from_bytes(&non_rev, 0x1_4000_6000);
+        let unit2 = lower_amd64_block(&block2).expect("non-rev mem loop admitted");
+        assert!(unit2.uses_mem);
+        assert!(unit2.backedge_flag_fixup.is_none());
+        assert!(unit2.fixup_fault_before_idx.is_none());
+        assert!(unit2.loop_rflags_param.is_some());
     }
 
     #[test]

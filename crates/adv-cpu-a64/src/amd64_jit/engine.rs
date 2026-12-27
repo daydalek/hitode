@@ -4,17 +4,20 @@
 
 use super::cache::{Amd64BlockCache, Amd64BlockKey};
 use super::stats::Amd64Stats;
+use crate::translate::front::amd64::block::Amd64Op;
 use crate::translate::front::amd64::block::{
     Amd64Block, Amd64BlockBuilder, Amd64BlockConfig, Amd64Terminator, FallbackReason,
 };
 use crate::translate::jit::amd64::{
-    Amd64Exit, Amd64FaultKind, Amd64Runtime, compile_block_with_options,
+    Amd64Exit, Amd64FaultKind, Amd64Runtime, alu::compile_block_with_options_profile,
 };
+#[cfg(test)]
 use crate::translate::opt::back::amd64::compile_amd64_ssa_with_options;
-use crate::translate::opt::front::amd64::lower_amd64_block;
+use crate::translate::opt::back::amd64::compile_amd64_ssa_with_options_profile;
+use crate::translate::opt::front::amd64::{lower_amd64_block, tier2_decline_reason};
 use adv_cpu_core::GuestMode;
 use adv_cpu_core::amd64::{Access, GuestAddressSpace, MemoryError, ScalarState, ScalarStepError};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -69,15 +72,131 @@ pub struct Amd64BlockEngine {
     runtime: Box<Amd64Runtime>,
     builder: Amd64BlockBuilder,
     pub stats: Amd64Stats,
-    visits: HashMap<u64, u32>,
+    visits: HashMap<u32, u32>,
     config_flags: u32,
     entry_fn: extern "C" fn(*mut Amd64Runtime, *const u32, i64) -> i64,
     /// Decoded Tier-1 blocks kept for hot Tier-2 SSA promotion.
     decoded: HashMap<u32, Amd64Block>,
+    /// Cached fallback RIPs `(mem_id, page_version, reason)` to avoid
+    /// re-decoding known-unsupported instructions on every fallback.
+    known_fallbacks: HashMap<u64, (u64, u64, FallbackReason)>,
     tier2_enabled: bool,
     tier2_threshold: u32,
     detailed_counters: bool,
-    declined_tier2: HashSet<u32>,
+    profile: Option<JitProfile>,
+    profile_entries: Vec<u64>,
+}
+
+struct BlockProfileMeta {
+    inst_count: u32,
+    is_self_loop: bool,
+    optimized: bool,
+    code_bytes: u32,
+    body: usize,
+    spills: usize,
+    mem: usize,
+    decline_reason: Option<&'static str>,
+    op_sig: String,
+}
+
+#[derive(Default)]
+struct JitProfile {
+    exit_budget: u64,
+    exit_link_miss: u64,
+    exit_indirect_miss: u64,
+    exit_thunk: u64,
+    exit_fallback: u64,
+    exit_other: u64,
+    block_meta: HashMap<u32, BlockProfileMeta>,
+    decline_counts: HashMap<&'static str, u64>,
+}
+
+fn op_tag(op: &Amd64Op) -> &'static str {
+    match op {
+        Amd64Op::MovRR { .. } | Amd64Op::MovRImm { .. } => "MovR",
+        Amd64Op::MovRM { .. } | Amd64Op::Movzx { .. } | Amd64Op::Movsx { .. } => "Ld",
+        Amd64Op::MovMR { .. } | Amd64Op::MovMImm { .. } => "St",
+        Amd64Op::Lea { .. } => "Lea",
+        Amd64Op::AluRR { .. }
+        | Amd64Op::AluRImm { .. }
+        | Amd64Op::TestRR { .. }
+        | Amd64Op::TestRImm { .. }
+        | Amd64Op::IncR(_)
+        | Amd64Op::DecR(_)
+        | Amd64Op::NegR(_)
+        | Amd64Op::NotR(_) => "Alu",
+        Amd64Op::AluRM { .. }
+        | Amd64Op::AluMR { .. }
+        | Amd64Op::AluMImm { .. }
+        | Amd64Op::TestRM { .. }
+        | Amd64Op::TestMImm { .. }
+        | Amd64Op::IncM { .. }
+        | Amd64Op::DecM { .. }
+        | Amd64Op::NegM { .. }
+        | Amd64Op::NotM { .. } => "AluM",
+        Amd64Op::ShiftImm { .. } | Amd64Op::ShiftCl { .. } => "Shift",
+        Amd64Op::Mul1 { .. }
+        | Amd64Op::Imul1 { .. }
+        | Amd64Op::Imul2 { .. }
+        | Amd64Op::Imul2M { .. }
+        | Amd64Op::Imul3 { .. }
+        | Amd64Op::Imul3M { .. } => "Mul",
+        Amd64Op::Div1 { .. } | Amd64Op::Idiv1 { .. } => "Div",
+        Amd64Op::StringOp { .. } => "Str",
+        Amd64Op::SseMove { .. } | Amd64Op::SseMovGpr { .. } => "XmmMov",
+        Amd64Op::SseArith { .. } => "XmmFlt",
+        Amd64Op::SseIntArith { kind, .. } => {
+            use crate::translate::front::amd64::block::Amd64SseIntKind::*;
+            match kind {
+                Same(..) => "Lane",
+                Unpack(..) => "Unpack",
+                Pack(..) => "Pack",
+                MulHigh(..) => "MulHi",
+                MulAdd => "Madd",
+                Shift(..) => "LaneShift",
+                ShiftBytes(..) => "ByteShift",
+                _ => "Shuffle",
+            }
+        }
+        Amd64Op::SseLogic { .. } => "XmmLog",
+        Amd64Op::SseCmp { .. } | Amd64Op::SsePackedCmp { .. } => "XmmCmp",
+        Amd64Op::SseCvt { .. } => "XmmCvt",
+        Amd64Op::SseExtractWord { .. }
+        | Amd64Op::SseByteMask { .. }
+        | Amd64Op::SseInsertWord { .. }
+        | Amd64Op::SseMaskMove { .. } => "XmmShuf",
+        Amd64Op::PushR(_)
+        | Amd64Op::PushImm(_)
+        | Amd64Op::PushM { .. }
+        | Amd64Op::PopR(_)
+        | Amd64Op::PopM { .. } => "Stk",
+        Amd64Op::CallRel { .. } | Amd64Op::CallIndR(_) | Amd64Op::CallIndM(_) => "Call",
+        Amd64Op::Ret { .. } => "Ret",
+        Amd64Op::Jcc { .. }
+        | Amd64Op::JmpRel { .. }
+        | Amd64Op::JmpIndR(_)
+        | Amd64Op::JmpIndM(_) => "Br",
+        Amd64Op::CmovRR { .. }
+        | Amd64Op::CmovRM { .. }
+        | Amd64Op::SetccR { .. }
+        | Amd64Op::SetccM { .. } => "Cond",
+        _ => "Other",
+    }
+}
+
+fn summarize_block_ops(block: &Amd64Block) -> String {
+    let mut counts: HashMap<&'static str, u32> = HashMap::new();
+    for inst in &block.insts {
+        *counts.entry(op_tag(&inst.op)).or_default() += 1;
+    }
+    let mut pairs: Vec<(&'static str, u32)> = counts.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    pairs
+        .into_iter()
+        .take(10)
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 impl Amd64BlockEngine {
@@ -98,6 +217,8 @@ impl Amd64BlockEngine {
     fn from_cache(cache: Amd64BlockCache) -> Result<Self, String> {
         let mut runtime = Box::new(Amd64Runtime::new());
         runtime.exit_trampoline = cache.exit_addr();
+        runtime.mem_read_trampoline = cache.mem_read_addr();
+        runtime.mem_write_trampoline = cache.mem_write_addr();
         let entry_addr = cache.entry_addr();
         // SAFETY: `emit_entry_trampoline` implements this exact C ABI signature
         // and lives inside `cache` for the lifetime of `Amd64BlockEngine`.
@@ -115,11 +236,87 @@ impl Amd64BlockEngine {
             config_flags: 0,
             entry_fn,
             decoded: HashMap::new(),
+            known_fallbacks: HashMap::new(),
             tier2_enabled: true,
             tier2_threshold: DEFAULT_TIER2_THRESHOLD,
             detailed_counters: true,
-            declined_tier2: HashSet::new(),
+            profile: None,
+            profile_entries: Vec::new(),
         })
+    }
+
+    pub fn with_profile(mut self, enabled: bool) -> Self {
+        if enabled && self.profile_entries.is_empty() {
+            // Block IDs begin at one. A compiled probe remains live even if
+            // profiling is switched off before the first budgeted entry.
+            self.profile_entries.push(0);
+        }
+        self.profile = enabled.then(JitProfile::default);
+        self
+    }
+
+    pub fn format_profile_summary(&self) -> Option<String> {
+        let prof = self.profile.as_ref()?;
+        // Weight visits by static instruction count. A fault can truncate a
+        // visit, so this is a work estimate, separate from exact retirement.
+        let mut tiers = [0u64; 2];
+        let mut hot = Vec::new();
+        for (&id, meta) in &prof.block_meta {
+            let visits = self.profile_entries.get(id as usize).copied().unwrap_or(0);
+            let work = visits.saturating_mul(u64::from(meta.inst_count));
+            tiers[usize::from(meta.optimized)] += work;
+            if work > 0 {
+                hot.push((id, work));
+            }
+        }
+        let total_ret = tiers.iter().sum::<u64>().max(1);
+        let [t1_pct, t2_pct] = tiers.map(|n| n as f64 * 100.0 / total_ret as f64);
+        hot.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let hot_str: Vec<String> = hot
+            .into_iter()
+            .take(6)
+            .map(|(id, ret)| {
+                let pct = ret as f64 * 100.0 / total_ret as f64;
+                if let Some(m) = prof.block_meta.get(&id) {
+                    let tier = if m.optimized { "T2" } else { "T1" };
+                    let lp = if m.is_self_loop { "loop" } else { "blk" };
+                    let rej = m.decline_reason.unwrap_or("-");
+                    format!(
+                        "[{tier}/{lp} {:.1}% insts={} bytes={} body={} spill_slots={} mem={} rej={rej} ops={}]",
+                        pct, m.inst_count, m.code_bytes, m.body, m.spills, m.mem, m.op_sig
+                    )
+                } else {
+                    format!("[? {:.1}%]", pct)
+                }
+            })
+            .collect();
+        let mut rej: Vec<(&'static str, u64)> =
+            prof.decline_counts.iter().map(|(&k, &v)| (k, v)).collect();
+        rej.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let rej_str: Vec<String> = rej
+            .into_iter()
+            .take(6)
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect();
+        Some(format!(
+            "[win64-jit-profile] compile={:.1}ms blocks={} opt={} inv={} dispatches={} link_miss={} | weighted_visits T1={:.1}% T2={:.1}% | exits(budget={} link={} ind={} thunk={} fb={} other={}) | t2_rej=[{}] | top_hot={}",
+            self.stats.jit_compile_time.as_secs_f64() * 1000.0,
+            self.stats.compiled_blocks,
+            self.stats.optimized_blocks,
+            self.stats.code_invalidations,
+            self.stats.dispatches,
+            self.stats.block_link_misses,
+            t1_pct,
+            t2_pct,
+            prof.exit_budget,
+            prof.exit_link_miss,
+            prof.exit_indirect_miss,
+            prof.exit_thunk,
+            prof.exit_fallback,
+            prof.exit_other,
+            rej_str.join(", "),
+            hot_str.join(" "),
+        ))
     }
 
     pub fn with_tier2(mut self, enabled: bool) -> Self {
@@ -149,11 +346,13 @@ impl Amd64BlockEngine {
     }
 
     pub fn invalidate_range(&mut self, base: u64, len: u64) -> u64 {
+        let end = base.saturating_add(len);
+        self.known_fallbacks
+            .retain(|&rip, _| rip < base || rip >= end);
         let count = self.cache.invalidate_range(base, len, &mut self.runtime);
         if count > 0 {
             self.decoded.retain(|id, _| self.cache.get(*id).is_some());
-            self.declined_tier2
-                .retain(|id| self.cache.get(*id).is_some());
+            self.visits.retain(|id, _| self.decoded.contains_key(id));
             self.stats.code_invalidations += count;
         }
         count
@@ -162,8 +361,8 @@ impl Amd64BlockEngine {
     pub fn invalidate_all(&mut self, memory: &mut GuestAddressSpace) {
         self.cache.invalidate_all(&mut self.runtime);
         self.decoded.clear();
-        self.declined_tier2.clear();
         self.visits.clear();
+        self.known_fallbacks.clear();
         memory.clear_code_watches();
         self.stats.code_invalidations += 1;
     }
@@ -174,10 +373,11 @@ impl Amd64BlockEngine {
         let dirty = memory.take_dirty_code_pages();
         let mut invalidated = 0u64;
         if !dirty.is_empty() {
+            self.known_fallbacks
+                .retain(|&rip, _| !dirty.contains(&(rip & !0xfff)));
             invalidated = self.cache.invalidate_pages(&dirty, &mut self.runtime);
             self.decoded.retain(|id, _| self.cache.get(*id).is_some());
-            self.declined_tier2
-                .retain(|id| self.cache.get(*id).is_some());
+            self.visits.retain(|id, _| self.decoded.contains_key(id));
             self.stats.code_invalidations += invalidated;
         }
         self.runtime.sync_memory_generations(memory);
@@ -272,9 +472,6 @@ impl Amd64BlockEngine {
             if record_indirect_rip == Some(state.rip) {
                 self.runtime.record_indirect(state.rip, exec_addr);
                 record_indirect_rip = None;
-            } else {
-                // Keep indirect_table warmed for frequently targeted entry points.
-                self.runtime.record_indirect(state.rip, exec_addr);
             }
 
             if remaining < i64::from(inst_count) {
@@ -284,6 +481,15 @@ impl Amd64BlockEngine {
                 });
             }
 
+            // IDs increase across promotions and invalidations. Keep the backing
+            // storage alive even if profiling is disabled after compilation.
+            if !self.profile_entries.is_empty() {
+                let n = self.cache.next_id() as usize;
+                if self.profile_entries.len() < n {
+                    self.profile_entries.resize(n, 0);
+                }
+                self.runtime.profile_entries = self.profile_entries.as_mut_ptr();
+            }
             // Enter native ARM64 code.
             if self.detailed_counters {
                 self.runtime.reset_counters();
@@ -326,31 +532,58 @@ impl Amd64BlockEngine {
             let exit_block_id = self.runtime.exit_block_id;
             let exit_rip = self.runtime.exit_rip;
 
+            let into_thunk = (exit_reason == Amd64Exit::LinkMiss as u32
+                || exit_reason == Amd64Exit::IndirectMiss as u32)
+                && thunk_range
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&exit_rip));
+            if let Some(prof) = self.profile.as_mut() {
+                match exit_reason {
+                    _ if into_thunk => prof.exit_thunk += 1,
+                    r if r == Amd64Exit::Budget as u32 => prof.exit_budget += 1,
+                    r if r == Amd64Exit::LinkMiss as u32 => prof.exit_link_miss += 1,
+                    r if r == Amd64Exit::IndirectMiss as u32 => prof.exit_indirect_miss += 1,
+                    r if r == Amd64Exit::ThunkEntry as u32 => prof.exit_thunk += 1,
+                    r if r == Amd64Exit::Fallback as u32
+                        || r == Amd64Exit::MxcsrFallback as u32 =>
+                    {
+                        prof.exit_fallback += 1
+                    }
+                    _ => prof.exit_other += 1,
+                }
+            }
+
             match exit_reason {
                 r if r == Amd64Exit::LinkMiss as u32 => {
-                    self.stats.block_link_misses += 1;
+                    if !into_thunk {
+                        self.stats.block_link_misses += 1;
+                    }
+                    let from_id = self
+                        .maybe_sample_hot_exit(exit_block_id, retired)
+                        .unwrap_or(exit_block_id);
                     // Identify an unlinked outgoing site targeting `exit_rip` so we patch it on next hit.
-                    if let Some(site_idx) = self.cache.find_unlinked_site(exit_block_id, exit_rip) {
-                        pending_link = Some((exit_block_id, site_idx, exit_rip));
+                    if !into_thunk
+                        && let Some(site_idx) = self.cache.find_unlinked_site(from_id, exit_rip)
+                    {
+                        pending_link = Some((from_id, site_idx, exit_rip));
                     }
                     state.rip = exit_rip;
-                    let _ = self
-                        .visits
-                        .entry(exit_rip)
-                        .and_modify(|v| *v += 1)
-                        .or_insert(1);
                 }
                 r if r == Amd64Exit::IndirectMiss as u32 => {
-                    self.stats.block_link_misses += 1;
+                    if !into_thunk {
+                        self.stats.block_link_misses += 1;
+                    }
+                    let _ = self.maybe_sample_hot_exit(exit_block_id, retired);
                     record_indirect_rip = Some(exit_rip);
                     state.rip = exit_rip;
                 }
                 r if r == Amd64Exit::SelfModifyingCode as u32 => {
                     let dirty = memory.take_dirty_code_pages();
+                    self.known_fallbacks
+                        .retain(|&rip, _| !dirty.contains(&(rip & !0xfff)));
                     let count = self.cache.invalidate_pages(&dirty, &mut self.runtime);
                     self.decoded.retain(|id, _| self.cache.get(*id).is_some());
-                    self.declined_tier2
-                        .retain(|id| self.cache.get(*id).is_some());
+                    self.visits.retain(|id, _| self.decoded.contains_key(id));
                     self.stats.code_invalidations += count;
                     self.stats
                         .record_fallback(FallbackReason::SelfModifyingCode);
@@ -404,6 +637,7 @@ impl Amd64BlockEngine {
                     });
                 }
                 r if r == Amd64Exit::Budget as u32 => {
+                    let _ = self.maybe_sample_hot_exit(exit_block_id, retired);
                     if remaining <= 0 {
                         return Ok(Amd64SliceOutcome::BudgetExhausted {
                             retired: total_retired,
@@ -425,6 +659,130 @@ impl Amd64BlockEngine {
         })
     }
 
+    fn maybe_sample_hot_exit(&mut self, exit_block_id: u32, retired: u64) -> Option<u32> {
+        if !self.tier2_enabled || retired < 256 {
+            return None;
+        }
+        // Boost promotion for hot loops that ran a long native slice.
+        if retired >= 4096 && self.decoded.contains_key(&exit_block_id) {
+            let v = self.visits.entry(exit_block_id).or_default();
+            *v = v.saturating_add(8);
+        }
+        if let Some(new_id) = self.sample_for_promotion(exit_block_id) {
+            return Some(new_id);
+        }
+        self.sample_linked_chain(exit_block_id);
+        None
+    }
+
+    // Linked entries bypass lookup. Sample incoming predecessors via bounded BFS
+    // on long native runs, outside generated code, with at most one promotion per exit.
+    fn sample_linked_chain(&mut self, exit: u32) {
+        // The queue doubles as the visited set. Bound the scan before
+        // collecting predecessors so a high fan-in join never allocates.
+        const LIMIT: usize = 8;
+        let mut queue = [exit; LIMIT + 1];
+        let mut len = 1;
+        let mut cursor = 0;
+        while cursor < len && len < queue.len() {
+            let start = len;
+            for prev in self.cache.incoming_predecessors(queue[cursor]) {
+                if !queue[..len].contains(&prev) {
+                    queue[len] = prev;
+                    len += 1;
+                    if len == queue.len() {
+                        break;
+                    }
+                }
+            }
+            for &prev in &queue[start..len] {
+                if self.sample_for_promotion(prev).is_some() {
+                    return;
+                }
+            }
+            cursor += 1;
+        }
+    }
+
+    fn sample_for_promotion(&mut self, hit_id: u32) -> Option<u32> {
+        let decoded_block = self.decoded.get(&hit_id)?;
+        let visits = self.visits.entry(hit_id).or_default();
+        *visits = visits.saturating_add(1);
+        if *visits < self.tier2_threshold {
+            return None;
+        }
+        self.visits.remove(&hit_id);
+        let promote_start = Instant::now();
+        let next_id = self.cache.next_id();
+        let decline_reason = if self.profile.is_some() {
+            tier2_decline_reason(decoded_block)
+        } else {
+            None
+        };
+        let inst_count = decoded_block.insts.len() as u32;
+        let is_self_loop = decoded_block.is_self_loop;
+        let op_sig = self
+            .profile
+            .as_ref()
+            .map(|_| summarize_block_ops(decoded_block));
+        if let Some(compiled) = lower_amd64_block(decoded_block).and_then(|unit| {
+            compile_amd64_ssa_with_options_profile(
+                &unit,
+                next_id,
+                self.detailed_counters,
+                self.profile.is_some(),
+            )
+        }) {
+            let code_bytes = compiled.words.len() * 4;
+            let (body, spills, mem) = (
+                compiled.body_bytes,
+                compiled.spill_cells,
+                compiled.memory_ops,
+            );
+            let (new_id, evicted) = self
+                .cache
+                .promote_block(hit_id, compiled, &mut self.runtime)
+                .expect("AMD64 block promotion");
+            if evicted {
+                self.stats.code_invalidations += 1;
+                self.decoded.clear();
+                self.visits.clear();
+            } else {
+                self.decoded.remove(&hit_id);
+            }
+            if let (Some(prof), Some(op_sig)) = (self.profile.as_mut(), op_sig) {
+                prof.block_meta.insert(
+                    new_id,
+                    BlockProfileMeta {
+                        inst_count,
+                        is_self_loop,
+                        optimized: true,
+                        body,
+                        spills,
+                        mem,
+                        code_bytes: code_bytes as u32,
+                        decline_reason: None,
+                        op_sig,
+                    },
+                );
+            }
+            self.stats.optimized_blocks += 1;
+            self.stats.translated_code_bytes += code_bytes as u64;
+            self.stats.jit_compile_time += promote_start.elapsed();
+            Some(new_id)
+        } else {
+            if let Some(prof) = self.profile.as_mut() {
+                let reason = decline_reason.unwrap_or("ssa_verify_or_back");
+                *prof.decline_counts.entry(reason).or_default() += 1;
+                if let Some(meta) = prof.block_meta.get_mut(&hit_id) {
+                    meta.decline_reason = Some(reason);
+                }
+            }
+            self.decoded.remove(&hit_id);
+            None
+        }
+    }
+
     fn lookup_or_compile(
         &mut self,
         rip: u64,
@@ -440,46 +798,16 @@ impl Amd64BlockEngine {
             let hit_optimized = hit.optimized;
             self.stats.block_cache_hits += 1;
 
-            if self.tier2_enabled && !hit_optimized && !self.declined_tier2.contains(&hit_id) {
-                let visits = self
-                    .visits
-                    .entry(rip)
-                    .and_modify(|v| *v = v.saturating_add(1))
-                    .or_insert(1);
-                if *visits >= self.tier2_threshold
-                    && let Some(decoded_block) = self.decoded.get(&hit_id).cloned()
-                {
-                    let promote_start = Instant::now();
-                    let next_id = self.cache.next_id();
-                    if let Some(compiled) = lower_amd64_block(&decoded_block).and_then(|unit| {
-                        compile_amd64_ssa_with_options(&unit, next_id, self.detailed_counters)
-                    }) {
-                        let code_bytes = compiled.words.len() * 4;
-                        let (new_id, evicted) = self
-                            .cache
-                            .promote_block(hit_id, compiled, &mut self.runtime)
-                            .expect("AMD64 block promotion");
-                        if evicted {
-                            self.stats.code_invalidations += 1;
-                            self.decoded.clear();
-                            self.declined_tier2.clear();
-                        } else {
-                            self.decoded.remove(&hit_id);
-                        }
-                        self.stats.optimized_blocks += 1;
-                        self.stats.translated_code_bytes += code_bytes as u64;
-                        self.stats.jit_compile_time += promote_start.elapsed();
-                        let entry = self.cache.get(new_id).unwrap();
-                        return Ok(BlockLookup::Native {
-                            id: new_id,
-                            exec_addr: entry.exec_addr,
-                            inst_count: entry.inst_count,
-                        });
-                    } else {
-                        self.declined_tier2.insert(hit_id);
-                        self.decoded.remove(&hit_id);
-                    }
-                }
+            if self.tier2_enabled
+                && !hit_optimized
+                && let Some(id) = self.sample_for_promotion(hit_id)
+            {
+                let entry = self.cache.get(id).unwrap();
+                return Ok(BlockLookup::Native {
+                    id,
+                    exec_addr: entry.exec_addr,
+                    inst_count: entry.inst_count,
+                });
             }
 
             return Ok(BlockLookup::Native {
@@ -487,6 +815,13 @@ impl Amd64BlockEngine {
                 exec_addr: hit_exec,
                 inst_count: hit_inst_count,
             });
+        }
+
+        if let Some(&(mem_id, page_ver, reason)) = self.known_fallbacks.get(&rip)
+            && mem_id == memory.id()
+            && memory.page_version(rip & !0xfff) == Some(page_ver)
+        {
+            return Ok(BlockLookup::Fallback(reason));
         }
 
         self.stats.block_cache_misses += 1;
@@ -500,6 +835,12 @@ impl Amd64BlockEngine {
                 Amd64Terminator::Fallback { reason, .. } => reason,
                 _ => FallbackReason::UnsupportedInstruction,
             };
+            if reason != FallbackReason::SelfModifyingCode
+                && let Some(page_ver) = memory.page_version(rip & !0xfff)
+            {
+                self.known_fallbacks
+                    .insert(rip, (memory.id(), page_ver, reason));
+            }
             return Ok(BlockLookup::Fallback(reason));
         }
 
@@ -525,21 +866,52 @@ impl Amd64BlockEngine {
         };
         let next_id = self.cache.next_id();
         let try_ssa = self.tier2_enabled && (block.is_self_loop || self.tier2_threshold == 0);
-        let mut ssa_declined = false;
         let compiled = if try_ssa {
             if let Some(opt) = lower_amd64_block(&block).and_then(|unit| {
-                compile_amd64_ssa_with_options(&unit, next_id, self.detailed_counters)
+                compile_amd64_ssa_with_options_profile(
+                    &unit,
+                    next_id,
+                    self.detailed_counters,
+                    self.profile.is_some(),
+                )
             }) {
                 opt
             } else {
-                ssa_declined = true;
-                compile_block_with_options(&block, next_id, self.detailed_counters)
+                compile_block_with_options_profile(
+                    &block,
+                    next_id,
+                    self.detailed_counters,
+                    self.profile.is_some(),
+                )
             }
         } else {
-            compile_block_with_options(&block, next_id, self.detailed_counters)
+            compile_block_with_options_profile(
+                &block,
+                next_id,
+                self.detailed_counters,
+                self.profile.is_some(),
+            )
         };
         let is_optimized = compiled.optimized;
         let code_bytes = compiled.words.len() * 4;
+        let prof_meta = self.profile.as_ref().map(|_| {
+            let decline = if !is_optimized && try_ssa {
+                Some(tier2_decline_reason(&block).unwrap_or("ssa_verify_or_back"))
+            } else {
+                None
+            };
+            BlockProfileMeta {
+                inst_count: block.insts.len() as u32,
+                is_self_loop: block.is_self_loop,
+                optimized: is_optimized,
+                body: compiled.body_bytes,
+                spills: compiled.spill_cells,
+                mem: compiled.memory_ops,
+                code_bytes: code_bytes as u32,
+                decline_reason: decline,
+                op_sig: summarize_block_ops(&block),
+            }
+        });
         let (id, evicted) = self
             .cache
             .insert(key, compiled, &mut self.runtime)
@@ -547,13 +919,17 @@ impl Amd64BlockEngine {
         if evicted {
             self.stats.code_invalidations += 1;
             self.decoded.clear();
-            self.declined_tier2.clear();
+            self.visits.clear();
+        }
+        if let (Some(prof), Some(meta)) = (self.profile.as_mut(), prof_meta) {
+            if let Some(reason) = meta.decline_reason {
+                *prof.decline_counts.entry(reason).or_default() += 1;
+            }
+            prof.block_meta.insert(id, meta);
         }
         if is_optimized {
             self.stats.optimized_blocks += 1;
-        } else if ssa_declined {
-            self.declined_tier2.insert(id);
-        } else if self.tier2_enabled {
+        } else if self.tier2_enabled && !try_ssa {
             self.decoded.insert(id, block);
         }
         self.stats.compiled_blocks += 1;
@@ -610,6 +986,48 @@ fn decode_fault(kind: u32, addr: u64) -> ScalarStepError {
 mod tests {
     use super::*;
     use adv_cpu_core::amd64::{PAGE_SIZE, Permissions};
+
+    #[test]
+    fn profile_counts_linked_entries_and_budgeted_loop_iterations_in_both_tiers() {
+        const CODE: u64 = 0x1_4000_0000;
+        let mut mem = GuestAddressSpace::new(4);
+        // jmp next; add eax,1; dec ecx; jnz add; ret
+        map_rx(
+            &mut mem,
+            CODE,
+            &[0xeb, 0, 0x83, 0xc0, 1, 0xff, 0xc9, 0x75, 0xf9, 0xc3],
+        );
+        for tier2 in [false, true] {
+            let mut engine = Amd64BlockEngine::new()
+                .unwrap()
+                .with_tier2(tier2)
+                .with_tier2_threshold(0)
+                .with_detailed_counters(false)
+                .with_profile(true);
+            for _ in 0..3 {
+                let mut state = ScalarState::new(CODE);
+                state.regs[1] = 10;
+                let _ = engine
+                    .run_slice(&mut state, &mut mem, 13, 0, 0, 0, None)
+                    .unwrap();
+                assert_eq!(state.regs[0], 4);
+                let out = engine
+                    .run_slice(&mut state, &mut mem, 100, 0, 0, 0, None)
+                    .unwrap();
+                assert!(matches!(out, Amd64SliceOutcome::RootReturn { .. }));
+                assert_eq!(state.regs[0], 10);
+            }
+            let mut counts: Vec<_> = engine
+                .profile_entries
+                .iter()
+                .copied()
+                .filter(|&n| n > 0)
+                .collect();
+            counts.sort_unstable();
+            assert_eq!(counts, [3, 3, 30]);
+            assert!(engine.format_profile_summary().unwrap().contains("93.8%"));
+        }
+    }
 
     #[test]
     fn promotes_self_loop_and_hot_straight_line_blocks_to_tier2() {
@@ -697,6 +1115,65 @@ mod tests {
         mem.map_zeroed(addr, PAGE_SIZE as u64, RW).unwrap();
         mem.write(addr, code).unwrap();
         mem.protect(addr, PAGE_SIZE as u64, RX).unwrap();
+    }
+
+    #[test]
+    fn low_window_bypasses_cold_tlbs_but_checks_permissions_and_watches() {
+        const CODE: u64 = 0x1_4000_3000;
+        const DATA: u64 = 0x2_0000_0000;
+        let mut mem = GuestAddressSpace::new_windowed(8);
+        if mem.native_window().0 == 0 {
+            return;
+        }
+        // mov rax,[rsi]; mov [rdi],rax; jmp next; ret
+        map_rx(
+            &mut mem,
+            CODE,
+            &[0x48, 0x8b, 0x06, 0x48, 0x89, 0x07, 0xeb, 0, 0xc3],
+        );
+        mem.map_zeroed(DATA, 8192, RW).unwrap();
+        mem.write(DATA, &42u64.to_le_bytes()).unwrap();
+        let dst = DATA + 4096;
+        for tier2 in [false, true] {
+            let mut engine = Amd64BlockEngine::new()
+                .unwrap()
+                .with_tier2(tier2)
+                .with_tier2_threshold(0);
+            let run = |e: &mut Amd64BlockEngine, m: &mut GuestAddressSpace| {
+                let mut state = ScalarState::new(CODE);
+                state.regs[6] = DATA;
+                state.regs[7] = dst;
+                e.run_slice(&mut state, m, 100, 0, 0, 0, None).unwrap()
+            };
+            assert!(matches!(
+                run(&mut engine, &mut mem),
+                Amd64SliceOutcome::RootReturn { retired: 3 }
+            ));
+            assert_eq!(engine.stats.memory_slow_paths, 0);
+            let mut bytes = [0; 8];
+            mem.read(dst, &mut bytes).unwrap();
+            assert_eq!(u64::from_le_bytes(bytes), 42);
+            mem.protect(dst, 4096, RO).unwrap();
+            assert!(matches!(
+                run(&mut engine, &mut mem),
+                Amd64SliceOutcome::Fault { retired: 1, .. }
+            ));
+            mem.protect(dst, 4096, RW).unwrap();
+            mem.watch_code(dst, 8);
+            assert!(matches!(
+                run(&mut engine, &mut mem),
+                Amd64SliceOutcome::RootReturn { retired: 3 }
+            ));
+            // SMC exits the native block, then the dispatcher resumes at the next RIP.
+            assert_eq!(
+                engine
+                    .stats
+                    .fallback_reasons
+                    .get(&FallbackReason::SelfModifyingCode),
+                Some(&1)
+            );
+            mem.clear_code_watches();
+        }
     }
 
     #[test]
@@ -1193,6 +1670,39 @@ mod tests {
     }
 
     #[test]
+    fn linked_loop_promotes_its_non_dispatch_entry_without_block_counters() {
+        const A: u64 = 0x1_4002_1000;
+        const B: u64 = A + 0x1000;
+        let mut mem = GuestAddressSpace::new(4);
+        map_rx(&mut mem, A, &[0x83, 0xc0, 0x01, 0xe9, 0xf8, 0x0f, 0, 0]);
+        map_rx(
+            &mut mem,
+            B,
+            &[0xff, 0xc9, 0x0f, 0x85, 0xf8, 0xef, 0xff, 0xff, 0xc3],
+        );
+        let mut engine = Amd64BlockEngine::new()
+            .unwrap()
+            .with_tier2_threshold(3)
+            .with_detailed_counters(false);
+        let mut state = ScalarState::new(A);
+        state.regs[1] = 100_000;
+        for _ in 0..7 {
+            let out = engine
+                .run_slice(&mut state, &mut mem, 1024, 0, 0, 0, None)
+                .unwrap();
+            assert!(matches!(
+                out,
+                Amd64SliceOutcome::BudgetExhausted { retired: 1024 }
+            ));
+            assert_eq!(state.rip, A);
+        }
+        assert_eq!(state.regs[0], 7 * 256);
+        assert_eq!(engine.stats.optimized_blocks, 2);
+        assert_eq!(engine.live_blocks(), 2);
+        assert_eq!(engine.stats.block_link_misses, 2);
+    }
+
+    #[test]
     fn mid_loop_budget_interrupts_tier1_tier2_and_linked_two_block_loops() {
         const SELF_LOOP: u64 = 0x1_4002_0000;
         const BLK_A: u64 = 0x1_4002_1000;
@@ -1262,5 +1772,295 @@ mod tests {
             assert_eq!(s2.rip, interp.rip);
             assert_eq!(s2.rflags & 0x8d5, interp.rflags & 0x8d5);
         }
+    }
+
+    #[test]
+    fn bnd_prefixed_branches_and_addr32_lea_match_interpreter_tier1_and_tier2() {
+        const CODE: u64 = 0x1_4003_0000;
+        const HELPER: u64 = 0x1_4003_0100;
+        const STACK: u64 = 0x2_0000_8000;
+        let mut mem = GuestAddressSpace::new(6);
+        mem.map_zeroed(STACK, PAGE_SIZE as u64, RW).unwrap();
+
+        // Main:
+        //   0x00: 67 49 8d 44 48 10    lea rax, [r8d + r9d*2 + 0x10]   (32-bit wrap!)
+        //   0x06: 67 48 8d 1d 20 00 00 00  lea rbx, [eip + 0x20]       (32-bit RIP wrap!)
+        //   0x0e: f2 e8 ed 00 00 00    bnd call HELPER (next=0x14, disp=0x100-0x14=0xec? Wait: 0x0e+6=0x14, 0x100-0x14=0xec)
+        //   0x14: 83 f8 00             cmp eax, 0
+        //   0x17: f2 75 03             bnd jne +3 (-> 0x1d)
+        //   0x1a: b9 99 00 00 00       mov ecx, 0x99 (skipped)
+        //   0x1d: f2 73 02             bnd jae +2 (-> 0x22)
+        //   0x20: eb fe                jmp $-2 (skipped)
+        //   0x22: f2 eb 02             bnd jmp +2 (-> 0x27)
+        //   0x25: 90 90                nop; nop
+        //   0x27: f2 c3                bnd ret
+        let main_code = [
+            0x67, 0x4b, 0x8d, 0x44, 0x48, 0x10, // lea rax, [r8d + r9d*2 + 0x10]
+            0x67, 0x48, 0x8d, 0x1d, 0x20, 0x00, 0x00, 0x00, // lea rbx, [eip + 0x20]
+            0xf2, 0xe8, 0xec, 0x00, 0x00, 0x00, // bnd call HELPER (CODE+0x100)
+            0x83, 0xf8, 0x00, // cmp eax, 0
+            0xf2, 0x75, 0x05, // bnd jne +5 (-> 0x1f)
+            0xb9, 0x99, 0x00, 0x00, 0x00, // mov ecx, 0x99 (5 bytes, skipped)
+            0xf2, 0x73, 0x02, // bnd jae +2 (-> 0x24)
+            0xeb, 0xfe, // jmp $-2 (2 bytes, skipped)
+            0xf2, 0xeb, 0x02, // bnd jmp +2 (-> 0x29)
+            0x90, 0x90, // nop; nop
+            0xf2, 0xc3, // bnd ret
+        ];
+        // HELPER at CODE+0x100: add rax, 1; bnd ret
+        let helper_code = [0x48, 0x83, 0xc0, 0x01, 0xf2, 0xc3];
+
+        mem.map_zeroed(CODE, PAGE_SIZE as u64, RW).unwrap();
+        mem.write(CODE, &main_code).unwrap();
+        mem.write(HELPER, &helper_code).unwrap();
+        mem.protect(CODE, PAGE_SIZE as u64, RX).unwrap();
+
+        let root_rsp = STACK + 0x800;
+        let mut init = ScalarState::new(CODE);
+        init.regs[4] = root_rsp;
+        // High upper 32 bits + overflow past 2^32 to verify 32-bit wrap & zero-extend.
+        init.regs[8] = 0xaaaa_0000_ffff_fff0;
+        init.regs[9] = 0xbbbb_0000_0000_0008;
+
+        // Reference via interpreter until bnd ret at root_rsp.
+        let mut interp = init.clone();
+        for _ in 0..9 {
+            interp.step(&mut mem).unwrap();
+        }
+        assert_eq!(interp.rip, CODE + 0x29);
+
+        for tier2 in [false, true] {
+            let mut engine = Amd64BlockEngine::new()
+                .unwrap()
+                .with_tier2(tier2)
+                .with_tier2_threshold(0);
+            let mut jit = init.clone();
+            let out = engine
+                .run_slice(
+                    &mut jit,
+                    &mut mem,
+                    1000,
+                    root_rsp,
+                    STACK,
+                    STACK + PAGE_SIZE as u64,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                matches!(out, Amd64SliceOutcome::RootReturn { .. }),
+                "tier2={tier2}: {out:?}"
+            );
+            assert_eq!(jit.regs, interp.regs, "tier2={tier2} GPR mismatch");
+            assert_eq!(jit.rip, interp.rip, "tier2={tier2} RIP mismatch");
+            assert_eq!(
+                engine
+                    .stats
+                    .fallback_reasons
+                    .get(&FallbackReason::UnsupportedInstruction),
+                None,
+                "tier2={tier2}: expected zero UnsupportedInstruction fallbacks"
+            );
+        }
+    }
+
+    #[test]
+    fn thunk_range_exit_does_not_inflate_block_link_misses() {
+        const CODE: u64 = 0x1_4003_2000;
+        const THUNK: u64 = 0x1_4003_3000;
+        let mut mem = GuestAddressSpace::new(4);
+        mem.map_zeroed(CODE, PAGE_SIZE as u64, RW).unwrap();
+        // jmp THUNK (disp = 0x1000 - 5 = 0x0ffb)
+        mem.write(CODE, &[0xe9, 0xfb, 0x0f, 0x00, 0x00]).unwrap();
+        // jmp rax (indirect jump to THUNK)
+        mem.write(CODE + 0x100, &[0xff, 0xe0]).unwrap();
+        mem.protect(CODE, PAGE_SIZE as u64, RX).unwrap();
+
+        let mut engine = Amd64BlockEngine::new().unwrap().with_profile(true);
+        let thunk_range = Some(THUNK..(THUNK + 0x1000));
+
+        let mut s1 = ScalarState::new(CODE);
+        let out1 = engine
+            .run_slice(&mut s1, &mut mem, 100, 0, 0, 0, thunk_range.clone())
+            .unwrap();
+        assert!(matches!(out1, Amd64SliceOutcome::ThunkEntry { .. }));
+        assert_eq!(engine.stats.block_link_misses, 0);
+
+        let mut s2 = ScalarState::new(CODE + 0x100);
+        s2.regs[0] = THUNK;
+        let out2 = engine
+            .run_slice(&mut s2, &mut mem, 100, 0, 0, 0, thunk_range)
+            .unwrap();
+        assert!(matches!(out2, Amd64SliceOutcome::ThunkEntry { .. }));
+        assert_eq!(engine.stats.block_link_misses, 0);
+        let profile = engine.profile.as_ref().unwrap();
+        assert_eq!(profile.exit_thunk, 2);
+        assert_eq!(profile.exit_indirect_miss + profile.exit_link_miss, 0);
+    }
+
+    #[test]
+    fn multi_predecessor_join_block_promotes_via_bfs_sampling() {
+        const ENTRY1: u64 = 0x1_4004_0000;
+        const ENTRY2: u64 = 0x1_4004_1000;
+        const JOIN: u64 = 0x1_4004_2000;
+        const BODY: u64 = 0x1_4004_3000;
+        let mut mem = GuestAddressSpace::new(8);
+        // ENTRY1: add eax, 1; jmp JOIN
+        map_rx(
+            &mut mem,
+            ENTRY1,
+            &[0x83, 0xc0, 0x01, 0xe9, 0xf8, 0x1f, 0, 0],
+        );
+        // ENTRY2: add eax, 2; jmp JOIN
+        map_rx(
+            &mut mem,
+            ENTRY2,
+            &[0x83, 0xc0, 0x02, 0xe9, 0xf8, 0x0f, 0, 0],
+        );
+        // JOIN: add eax, 3; jmp BODY
+        map_rx(&mut mem, JOIN, &[0x83, 0xc0, 0x03, 0xe9, 0xf8, 0x0f, 0, 0]);
+        // BODY: dec ecx; jnz JOIN; ret
+        map_rx(
+            &mut mem,
+            BODY,
+            &[0xff, 0xc9, 0x0f, 0x85, 0xf8, 0xef, 0xff, 0xff, 0xc3],
+        );
+
+        let mut engine = Amd64BlockEngine::new()
+            .unwrap()
+            .with_tier2_threshold(3)
+            .with_detailed_counters(false);
+
+        // Warm up ENTRY1 -> JOIN, ENTRY2 -> JOIN, and BODY -> JOIN so JOIN
+        // has 3 incoming linked predecessors (sole_predecessor would return None).
+        for entry in [ENTRY1, ENTRY2] {
+            let mut s = ScalarState::new(entry);
+            s.regs[1] = 2;
+            let out = engine
+                .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+                .unwrap();
+            assert!(matches!(out, Amd64SliceOutcome::RootReturn { .. }));
+        }
+
+        let mut state = ScalarState::new(JOIN);
+        state.regs[1] = 100_000;
+        for _ in 0..8 {
+            let out = engine
+                .run_slice(&mut state, &mut mem, 1024, 0, 0, 0, None)
+                .unwrap();
+            assert!(matches!(
+                out,
+                Amd64SliceOutcome::BudgetExhausted { retired: 1024 }
+            ));
+        }
+        assert_eq!(state.regs[0], 8 * 256 * 3);
+        assert!(
+            engine.stats.optimized_blocks >= 2,
+            "expected both JOIN and BODY to promote to Tier-2, got {}",
+            engine.stats.optimized_blocks
+        );
+    }
+
+    #[test]
+    fn aligned_16b_movaps_and_shuffle_words_match_interpreter_and_shrink_code() {
+        const MOVAPS_CODE: u64 = 0x1_4004_4000;
+        const SHUF_ID_CODE: u64 = 0x1_4004_5000;
+        const SHUF_REV_CODE: u64 = 0x1_4004_5100;
+        const SHUF_CODE: u64 = 0x1_4004_6000;
+        const DATA: u64 = 0x2_0001_0000;
+        let mut mem = GuestAddressSpace::new(8);
+        // movaps xmm0, [rsi]; movaps [rdi], xmm0; ret
+        map_rx(
+            &mut mem,
+            MOVAPS_CODE,
+            &[0x0f, 0x28, 0x06, 0x0f, 0x29, 0x07, 0xc3],
+        );
+        // pshuflw xmm0, xmm0, 0xe4; ret (identity) vs pshuflw xmm0, xmm0, 0x1b; ret (reverse)
+        mem.map_zeroed(SHUF_ID_CODE, PAGE_SIZE as u64, RW).unwrap();
+        mem.write(SHUF_ID_CODE, &[0xf2, 0x0f, 0x70, 0xc0, 0xe4, 0xc3])
+            .unwrap();
+        mem.write(SHUF_REV_CODE, &[0xf2, 0x0f, 0x70, 0xc0, 0x1b, 0xc3])
+            .unwrap();
+        mem.protect(SHUF_ID_CODE, PAGE_SIZE as u64, RX).unwrap();
+        // pshuflw/pshufhw: identity (0xe4), partial identity (0xd8), reverse (0x1b),
+        // broadcast (0x00), both in-place and two-register forms.
+        let shuf_prog = [
+            0xf2, 0x0f, 0x70, 0xc0, 0xe4, // pshuflw xmm0, xmm0, 0xe4 (identity no-op)
+            0xf2, 0x0f, 0x70, 0xc8, 0xe4, // pshuflw xmm1, xmm0, 0xe4 (identity mov)
+            0xf2, 0x0f, 0x70, 0xd0, 0xd8, // pshuflw xmm2, xmm0, 0xd8 (partial identity)
+            0xf3, 0x0f, 0x70, 0xd8, 0xd8, // pshufhw xmm3, xmm0, 0xd8 (partial identity)
+            0xf2, 0x0f, 0x70, 0xe0, 0x1b, // pshuflw xmm4, xmm0, 0x1b (reverse)
+            0xf3, 0x0f, 0x70, 0xe8, 0x00, // pshufhw xmm5, xmm0, 0x00 (broadcast)
+            0xf2, 0x0f, 0x70, 0xc0, 0x1b, // pshuflw xmm0, xmm0, 0x1b (in-place reverse)
+            0xf3, 0x0f, 0x70, 0xc0, 0xd8, // pshufhw xmm0, xmm0, 0xd8 (in-place partial)
+            0xc3, // ret
+        ];
+        map_rx(&mut mem, SHUF_CODE, &shuf_prog);
+        mem.map_zeroed(DATA, PAGE_SIZE as u64, RW).unwrap();
+        let pattern: [u8; 16] = [
+            0x01, 0x10, 0x23, 0x32, 0x45, 0x54, 0x67, 0x76, 0x89, 0x98, 0xab, 0xba, 0xcd, 0xdc,
+            0xef, 0xfe,
+        ];
+        mem.write(DATA, &pattern).unwrap();
+
+        // Verify identity pshuflw emits fewer AArch64 words than non-identity in Tier-2 SSA.
+        let builder = Amd64BlockBuilder::new(Amd64BlockConfig::default());
+        let id_blk = builder.build(&mem, SHUF_ID_CODE, |_| false).unwrap();
+        let rev_blk = builder.build(&mem, SHUF_REV_CODE, |_| false).unwrap();
+        let id_compiled =
+            compile_amd64_ssa_with_options(&lower_amd64_block(&id_blk).unwrap(), 1, false).unwrap();
+        let rev_compiled =
+            compile_amd64_ssa_with_options(&lower_amd64_block(&rev_blk).unwrap(), 2, false)
+                .unwrap();
+        assert!(
+            id_compiled.words.len() < rev_compiled.words.len(),
+            "expected identity pshuflw ({} words) < reverse pshuflw ({} words)",
+            id_compiled.words.len(),
+            rev_compiled.words.len()
+        );
+
+        let mut engine = Amd64BlockEngine::new()
+            .unwrap()
+            .with_tier2(true)
+            .with_tier2_threshold(0);
+
+        // Aligned movaps succeeds and copies all 16 bytes.
+        let mut s = ScalarState::new(MOVAPS_CODE);
+        s.regs[6] = DATA;
+        s.regs[7] = DATA + 0x40;
+        let out = engine
+            .run_slice(&mut s, &mut mem, 100, 0, 0, 0, None)
+            .unwrap();
+        assert!(matches!(out, Amd64SliceOutcome::RootReturn { .. }));
+        let mut got = [0u8; 16];
+        mem.read(DATA + 0x40, &mut got).unwrap();
+        assert_eq!(got, pattern);
+
+        // Misaligned movaps still faults with MisalignedSimd.
+        let mut bad = ScalarState::new(MOVAPS_CODE);
+        bad.regs[6] = DATA + 4;
+        bad.regs[7] = DATA + 0x40;
+        let out = engine
+            .run_slice(&mut bad, &mut mem, 100, 0, 0, 0, None)
+            .unwrap();
+        assert!(matches!(
+            out,
+            Amd64SliceOutcome::Fault {
+                error: ScalarStepError::MisalignedSimd(addr),
+                ..
+            } if addr == DATA + 4
+        ));
+
+        // ShuffleWords Tier-2 execution matches interpreter byte-for-byte.
+        let mut interp = ScalarState::new(SHUF_CODE);
+        interp.xmm[0] = pattern;
+        let mut jit = interp.clone();
+        for _ in 0..8 {
+            interp.step(&mut mem).unwrap();
+        }
+        let out = engine
+            .run_slice(&mut jit, &mut mem, 100, 0, 0, 0, None)
+            .unwrap();
+        assert!(matches!(out, Amd64SliceOutcome::RootReturn { .. }));
+        assert_eq!(jit.xmm, interp.xmm);
     }
 }

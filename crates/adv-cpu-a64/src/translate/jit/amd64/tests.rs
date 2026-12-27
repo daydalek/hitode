@@ -74,11 +74,17 @@ impl Harness {
 
         let entry_tramp = emit_entry_trampoline();
         let exit_tramp = emit_exit_trampoline();
+        let mem_read_tramp = emit_mem_read_trampoline();
+        let mem_write_tramp = emit_mem_write_trampoline();
         let mut image = Vec::new();
         let entry_off = 0usize;
         image.extend_from_slice(&entry_tramp);
         let exit_off = image.len() * 4;
         image.extend_from_slice(&exit_tramp);
+        let mem_read_off = image.len() * 4;
+        image.extend_from_slice(&mem_read_tramp);
+        let mem_write_off = image.len() * 4;
+        image.extend_from_slice(&mem_write_tramp);
         let block_off = image.len() * 4;
         image.extend_from_slice(&compiled.words);
 
@@ -100,6 +106,14 @@ impl Harness {
         self.emu.write(
             HOST_RT + abi::RT_OFF_EXIT_TRAMPOLINE as u64,
             &(HOST_CODE + exit_off as u64).to_le_bytes(),
+        );
+        self.emu.write(
+            HOST_RT + abi::RT_OFF_MEM_READ_TRAMPOLINE as u64,
+            &(HOST_CODE + mem_read_off as u64).to_le_bytes(),
+        );
+        self.emu.write(
+            HOST_RT + abi::RT_OFF_MEM_WRITE_TRAMPOLINE as u64,
+            &(HOST_CODE + mem_write_off as u64).to_le_bytes(),
         );
 
         // Populate guest data and stack TLB slots directly (tests fast path!).
@@ -388,5 +402,43 @@ fn disabling_detailed_counters_emits_fewer_words() {
         "expected fewer words without detailed counters: {} vs {}",
         without_counters.words.len(),
         with_counters.words.len()
+    );
+}
+
+#[test]
+fn same_base_span_emits_fewer_words_than_independent_probes() {
+    // 4 aligned qword loads from [rdi + 0/8/16/24] vs 4 loads from distinct bases [rdi], [rsi], [rbx], [rcx].
+    let same_base = [
+        0x48, 0x8b, 0x07, // mov rax, [rdi]
+        0x48, 0x8b, 0x57, 0x08, // mov rdx, [rdi+8]
+        0x4c, 0x8b, 0x47, 0x10, // mov r8, [rdi+16]
+        0x4c, 0x8b, 0x4f, 0x18, // mov r9, [rdi+24]
+        0xc3, // ret
+    ];
+    let distinct_base = [
+        0x48, 0x8b, 0x07, // mov rax, [rdi]
+        0x48, 0x8b, 0x16, // mov rdx, [rsi]
+        0x4c, 0x8b, 0x03, // mov r8, [rbx]
+        0x4c, 0x8b, 0x09, // mov r9, [rcx]
+        0xc3, // ret
+    ];
+    let mut mem = GuestAddressSpace::new(4);
+    mem.map_zeroed(GUEST_CODE, PAGE_SIZE as u64, RW).unwrap();
+    mem.write(GUEST_CODE, &same_base).unwrap();
+    mem.write(GUEST_CODE + 0x100, &distinct_base).unwrap();
+    mem.protect(GUEST_CODE, PAGE_SIZE as u64, RX).unwrap();
+    let b_span = Amd64BlockBuilder::new(Amd64BlockConfig::default())
+        .build(&mem, GUEST_CODE, |_| false)
+        .unwrap();
+    let b_dist = Amd64BlockBuilder::new(Amd64BlockConfig::default())
+        .build(&mem, GUEST_CODE + 0x100, |_| false)
+        .unwrap();
+    let c_span = super::compile_block_with_options(&b_span, 1, false);
+    let c_dist = super::compile_block_with_options(&b_dist, 2, false);
+    assert!(
+        c_span.words.len() < c_dist.words.len(),
+        "expected hoisted span block to be smaller: {} vs {}",
+        c_span.words.len(),
+        c_dist.words.len()
     );
 }

@@ -364,25 +364,29 @@ pub fn emit_sse_int_arith(
             vs,
         )),
         Amd64SseIntKind::Pack(op, size) => {
-            // The two operands can be the same XMM register.
-            a.emit(encode::vnarrow(op, Arr::new(size.into(), false), VTMP1, vd));
-            a.emit(encode::vnarrow(op, Arr::new(size.into(), true), VTMP1, vs));
-            a.emit(encode::vmov(true, vd, VTMP1));
+            crate::translate::lower::amd64::emit_pack(a, op, size, vd, vd, vs)
+        }
+        Amd64SseIntKind::MulHigh(signed) => {
+            a.emit(encode::vmull(signed, Arr::H4, VTMP1, vd, vs));
+            a.emit(encode::vmull(signed, Arr::H8, VTMP2, vd, vs));
+            a.emit(encode::vpermute(
+                encode::Permute::Uzp2,
+                Arr::H8,
+                vd,
+                VTMP1,
+                VTMP2,
+            ));
+        }
+        Amd64SseIntKind::MulAdd => {
+            a.emit(encode::vmull(true, Arr::H4, VTMP1, vd, vs));
+            a.emit(encode::vmull(true, Arr::H8, VTMP2, vd, vs));
+            a.emit(encode::vsame(encode::Same::Addp, Arr::S4, vd, VTMP1, VTMP2));
         }
         Amd64SseIntKind::Shufps(imm) => {
-            for lane in 0..4 {
-                let src = if lane < 2 { vd } else { vs };
-                let from = u32::from(imm >> (2 * lane)) & 3;
-                a.emit(encode::vins(2, VTMP1, lane, src, from));
-            }
-            a.emit(encode::vmov(true, vd, VTMP1));
+            crate::translate::lower::amd64::emit_shuffle32(a, vd, vd, vs, imm)
         }
         Amd64SseIntKind::Pshufd(imm) => {
-            for lane in 0..4 {
-                let from = u32::from(imm >> (2 * lane)) & 3;
-                a.emit(encode::vins(2, VTMP1, lane, vs, from));
-            }
-            a.emit(encode::vmov(true, vd, VTMP1));
+            crate::translate::lower::amd64::emit_shuffle32(a, vd, vs, vs, imm)
         }
         Amd64SseIntKind::Pshuflw(imm) => {
             a.emit(encode::vmov(true, VTMP1, vs));
@@ -411,6 +415,19 @@ pub fn emit_sse_int_arith(
                 } else {
                     a.emit(encode::vshift(op, arr, vd, vd, u32::from(count).min(bits)));
                 }
+            }
+        }
+        Amd64SseIntKind::ShiftBytes(left, count) => {
+            let count = u32::from(count);
+            if count >= 16 {
+                a.emit(encode::vzero(true, vd));
+            } else if count != 0 {
+                a.emit(encode::vzero(true, VTMP1));
+                a.emit(if left {
+                    encode::vext(vd, VTMP1, vd, 16 - count)
+                } else {
+                    encode::vext(vd, vd, VTMP1, count)
+                });
             }
         }
     }
@@ -486,34 +503,6 @@ pub fn emit_sse_cmp(
     a.bind(is_lt);
     a.emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_CF));
     a.bind(cmp_done);
-}
-
-pub fn emit_byte_mask(a: &mut Asm, dst: Reg, src: VReg) {
-    // Gather eight byte sign bits into the top byte of each product.
-    emit_mov_imm64(a, SCRATCH, 0x0002_0408_1020_4081);
-    for half in 0..2 {
-        a.emit(encode::vumov(3, ADDR_REG, src, half));
-        a.emit(encode::and_imm(
-            Size::X,
-            ADDR_REG,
-            ADDR_REG,
-            0x8080_8080_8080_8080,
-        ));
-        a.emit(encode::mul(Size::X, ADDR_REG, ADDR_REG, SCRATCH));
-        if half == 0 {
-            a.emit(encode::lsr_imm(Size::X, dst, ADDR_REG, 56));
-        } else {
-            a.emit(encode::lsr_imm(Size::X, ADDR_REG, ADDR_REG, 56));
-            a.emit(encode::orr(
-                Size::W,
-                dst,
-                dst,
-                ADDR_REG,
-                encode::Shift::Lsl,
-                8,
-            ));
-        }
-    }
 }
 
 pub fn emit_insert_word(

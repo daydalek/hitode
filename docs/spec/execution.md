@@ -84,7 +84,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-3 Sparse guest pages
 
-**Rule**: AMD64 page operations MUST check the complete aligned canonical range before changing mappings or permissions. Mapping MUST refuse overlap and honor its page limit. A failed read or write MUST preserve the entire destination.
+**Rule**: AMD64 page operations MUST check the complete aligned canonical range before changing mappings or permissions. Mappings MUST respect page limits and reject overlap, and failed reads or writes MUST preserve the destination. In-place updates MUST require read and write permissions and exclude every watched page.
 **Verification**: Test
 
 ### EXEC-AMD64-4 Short executable fetch
@@ -391,9 +391,11 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: Win64 GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input fronts MUST draw, mix and read input through the shared surface store and mixer. They MUST NOT add a second device stack. A bitmap selected into a memory DC MUST receive its drawing operations, and ordinary pixel copies MUST preserve the source-to-destination offset when clipped.
 **Verification**: Test
 
-### EXEC-AMD64-62 AMD64 x87 control word and FXSAVE
+### EXEC-AMD64-62 AMD64 x87 stack, control word and FXSAVE
 
 **Rule**: AMD64 `FNSTCW`, `FSTCW`, `FLDCW`, `FNCLEX` and `FNINIT` MUST save, load or reset the x87 control and status words. `FXSAVE` and `FXRSTOR` MUST keep MXCSR and XMM registers in the 512-byte image. `FNINIT` MUST set the control word to `0x037F`.
+
+Supported x87 arithmetic and memory forms MUST use the full AMD64 effective address and preserve the stack on a failed store. The FXSAVE image MUST preserve register values and the abridged tag word.
 **Verification**: Test
 
 ### EXEC-AMD64-63 AMD64 segment selector moves
@@ -460,6 +462,8 @@ A worker MUST be able to wait on a timer opened by another thread in the same pr
 
 **Rule**: AMD64 JIT MUST run validated blocks natively and promote hot blocks via `translate::opt`. Writes, permission changes, and `FreeLibrary` MUST invalidate affected blocks. Instruction budgets and per-instruction fallback MUST preserve `EXEC-AMD64-26`, `ScalarState`, and `RegisterJit`.
 
+Budget and fault exits MUST expose the last retired flags, including carry preserved by INC and DEC. Conditional exits sharing a publication sequence MUST keep independently patchable targets. Branches reusing host flags MUST match interpreter decisions and guest flags, including parity and carry.
+
 Prefetch hints MUST NOT fault on the hinted address. Non-temporal stores MUST preserve write checks and the alignment requirements of their scalar or vector forms.
 **Verification**: Test — `adv-cpu-a64 --test amd64_differential`, `adv-runtime --lib -- win64::tests::jit_`
 
@@ -468,6 +472,8 @@ The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. De
 ### EXEC-AMD64-73 Wine64 cooperative guest threads and sleep
 
 **Rule**: Wine64 MUST create, suspend, resume, query, and exit guest threads independently. Threads MUST schedule cooperatively with true sleep, keyed events, and alert-by-id waits. Waiting on a thread handle MUST wake upon exit.
+
+Keyed and alert-by-ID waits MUST interpret positive deadlines against the system FILETIME clock and negative delays as relative intervals. An expired deadline MUST allow an immediate timeout.
 
 The process and thread IDs in each TEB MUST match the server IDs used for wakeups.
 **Verification**: Test — `adv-runtime --lib -- win64::wine::threads::tests`
@@ -486,6 +492,11 @@ The process and thread IDs in each TEB MUST match the server IDs used for wakeup
 
 **Rule**: Wine64 MUST unwind `.pdata` tables on hardware faults and `NtRaiseException`, invoking registered language handlers and honoring `ExceptionContinueExecution`. Window classes MUST retain `lpfnWndProc` so `DispatchMessage` and `SendMessage` invoke guest window procedures. `GetMessage` MUST park cooperatively in multi-thread sessions until a matching message or `WM_QUIT` arrives.
 **Verification**: Test — `adv-runtime --lib -- win64::wine::tests::seh_and_wndproc`
+
+### EXEC-AMD64-78 Wine64 Raw Input devices
+
+**Rule**: Registered Raw Input devices MUST receive host mouse and keyboard transitions as `WM_INPUT` messages at their target windows. `NtUserGetRawInputData` MUST return the queued record for the handled message. Devicelist and deviceinfo queries MUST report the virtual mouse and keyboard.
+**Verification**: Test
 
 ## Host calls
 

@@ -36,8 +36,8 @@ mod wine_nt;
 mod wine_server;
 #[cfg(unix)]
 pub use wine::{
-    WineHostBridge, WineHostEvent, WineOutcome, dist_ready, run_wine, run_wine_with_capture,
-    run_wine_with_host,
+    WineHostBridge, WineHostEvent, WineMessageBox, WineOutcome, dist_ready, run_wine,
+    run_wine_with_capture, run_wine_with_host,
 };
 
 use adv_cpu::amd64::{
@@ -4822,8 +4822,7 @@ mod tests {
             &[
                 0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax, 42
                 0x66, 0x0f, 0x6e, 0xc0, // movd xmm0, eax
-                0x66, 0x0f, 0x73, 0xf8,
-                0x00, // pslldq xmm0, 0 (declined -> interpreter fallback)
+                0x66, 0x0f, 0x38, 0x1e, 0xc0, // pabsd xmm0, xmm0 (interpreter fallback)
                 0x31, 0xc0, // xor eax, eax
                 0x66, 0x0f, 0x7e, 0xc0, // movd eax, xmm0
                 0xc3, // ret

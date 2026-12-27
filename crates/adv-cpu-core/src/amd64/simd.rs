@@ -33,7 +33,13 @@ pub(super) enum PackedIntOp {
     CmpGt,
     AverageUnsigned,
     MinSigned,
+    MaxSigned,
+    MinUnsigned,
+    MaxUnsigned,
     MulLow,
+    MulHighSigned,
+    MulHighUnsigned,
+    AbsSigned,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +115,12 @@ pub(super) enum Op {
     PackedInt {
         op: PackedIntOp,
         width: usize,
+    },
+    MulAddWords,
+    PackedExtend {
+        src_width: usize,
+        dst_width: usize,
+        signed: bool,
     },
     Pack {
         src_width: usize,
@@ -503,15 +515,104 @@ impl Op {
                 op: PackedIntOp::MinSigned,
                 width: 2,
             },
+            Code::Pminsd_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MinSigned,
+                width: 4,
+            },
+            Code::Pmaxsw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MaxSigned,
+                width: 2,
+            },
+            Code::Pmaxsd_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MaxSigned,
+                width: 4,
+            },
+            Code::Pminub_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MinUnsigned,
+                width: 1,
+            },
+            Code::Pminud_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MinUnsigned,
+                width: 4,
+            },
+            Code::Pmaxub_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MaxUnsigned,
+                width: 1,
+            },
+            Code::Pmaxud_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MaxUnsigned,
+                width: 4,
+            },
+            Code::Pabsb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::AbsSigned,
+                width: 1,
+            },
+            Code::Pabsw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::AbsSigned,
+                width: 2,
+            },
+            Code::Pabsd_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::AbsSigned,
+                width: 4,
+            },
             Code::Pextrw_r32_xmm_imm8 | Code::Pextrw_r64_xmm_imm8 => Self::ExtractWord,
             Code::Pinsrw_xmm_r32m16_imm8 | Code::Pinsrw_xmm_r64m16_imm8 => Self::InsertWord,
             Code::Pmullw_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::MulLow,
                 width: 2,
             },
+            Code::Pmulhw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MulHighSigned,
+                width: 2,
+            },
+            Code::Pmulhuw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MulHighUnsigned,
+                width: 2,
+            },
             Code::Pmulld_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::MulLow,
                 width: 4,
+            },
+            Code::Pmaddwd_xmm_xmmm128 => Self::MulAddWords,
+            Code::Pmovzxbw_xmm_xmmm64 => Self::PackedExtend {
+                src_width: 1,
+                dst_width: 2,
+                signed: false,
+            },
+            Code::Pmovzxbd_xmm_xmmm32 => Self::PackedExtend {
+                src_width: 1,
+                dst_width: 4,
+                signed: false,
+            },
+            Code::Pmovzxwd_xmm_xmmm64 => Self::PackedExtend {
+                src_width: 2,
+                dst_width: 4,
+                signed: false,
+            },
+            Code::Pmovzxdq_xmm_xmmm64 => Self::PackedExtend {
+                src_width: 4,
+                dst_width: 8,
+                signed: false,
+            },
+            Code::Pmovsxbw_xmm_xmmm64 => Self::PackedExtend {
+                src_width: 1,
+                dst_width: 2,
+                signed: true,
+            },
+            Code::Pmovsxbd_xmm_xmmm32 => Self::PackedExtend {
+                src_width: 1,
+                dst_width: 4,
+                signed: true,
+            },
+            Code::Pmovsxwd_xmm_xmmm64 => Self::PackedExtend {
+                src_width: 2,
+                dst_width: 4,
+                signed: true,
+            },
+            Code::Pmovsxdq_xmm_xmmm64 => Self::PackedExtend {
+                src_width: 4,
+                dst_width: 8,
+                signed: true,
             },
             Code::Packsswb_xmm_xmmm128 => Self::Pack {
                 src_width: 2,
@@ -898,6 +999,46 @@ impl Op {
                 state.xmm[index] = apply_packed_int(state.xmm[index], rhs, op, width);
                 Ok(())
             }
+            Self::MulAddWords => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let lhs = state.xmm[index];
+                let rhs = read(state, insn, 16, true, space.as_deref())?;
+                let mut out = [0u8; 16];
+                for i in 0..4 {
+                    let off = i * 4;
+                    let a0 = i32::from(i16::from_le_bytes([lhs[off], lhs[off + 1]]));
+                    let a1 = i32::from(i16::from_le_bytes([lhs[off + 2], lhs[off + 3]]));
+                    let b0 = i32::from(i16::from_le_bytes([rhs[off], rhs[off + 1]]));
+                    let b1 = i32::from(i16::from_le_bytes([rhs[off + 2], rhs[off + 3]]));
+                    let sum = a0.wrapping_mul(b0).wrapping_add(a1.wrapping_mul(b1));
+                    out[off..off + 4].copy_from_slice(&sum.to_le_bytes());
+                }
+                state.xmm[index] = out;
+                Ok(())
+            }
+            Self::PackedExtend {
+                src_width,
+                dst_width,
+                signed,
+            } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let lanes = 16 / dst_width;
+                let src_bytes = lanes * src_width;
+                let src = read(state, insn, src_bytes, false, space.as_deref())?;
+                let mut out = [0u8; 16];
+                for i in 0..lanes {
+                    let raw = lane_at(&src, i * src_width, src_width);
+                    let ext = if signed {
+                        sign_extend_bits(raw, src_width)
+                    } else {
+                        raw
+                    };
+                    out[i * dst_width..(i + 1) * dst_width]
+                        .copy_from_slice(&ext.to_le_bytes()[..dst_width]);
+                }
+                state.xmm[index] = out;
+                Ok(())
+            }
             Self::MoveMask { width } => {
                 let dst = Gpr::decode(insn.op0_register()).ok_or(unsupported)?;
                 let src = xmm(insn.op1_register()).ok_or(unsupported)?;
@@ -1075,8 +1216,24 @@ fn apply_packed_int(lhs: [u8; 16], rhs: [u8; 16], op: PackedIntOp, width: usize)
             }
             (PackedIntOp::AverageUnsigned, 1 | 2) => (a + b).div_ceil(2),
             (PackedIntOp::MinSigned, 2) => u64::from((a as i16).min(b as i16) as u16),
+            (PackedIntOp::MinSigned, 4) => u64::from((a as i32).min(b as i32) as u32),
+            (PackedIntOp::MaxSigned, 2) => u64::from((a as i16).max(b as i16) as u16),
+            (PackedIntOp::MaxSigned, 4) => u64::from((a as i32).max(b as i32) as u32),
+            (PackedIntOp::MinUnsigned, 1) => u64::from((a as u8).min(b as u8)),
+            (PackedIntOp::MinUnsigned, 4) => u64::from((a as u32).min(b as u32)),
+            (PackedIntOp::MaxUnsigned, 1) => u64::from((a as u8).max(b as u8)),
+            (PackedIntOp::MaxUnsigned, 4) => u64::from((a as u32).max(b as u32)),
             (PackedIntOp::MulLow, 2) => u64::from((a as u16).wrapping_mul(b as u16)),
             (PackedIntOp::MulLow, 4) => u64::from((a as u32).wrapping_mul(b as u32)),
+            (PackedIntOp::MulHighSigned, 2) => {
+                u64::from((((i32::from(a as i16) * i32::from(b as i16)) >> 16) as i16) as u16)
+            }
+            (PackedIntOp::MulHighUnsigned, 2) => {
+                u64::from(((u32::from(a as u16) * u32::from(b as u16)) >> 16) as u16)
+            }
+            (PackedIntOp::AbsSigned, 1) => u64::from((b as i8).unsigned_abs()),
+            (PackedIntOp::AbsSigned, 2) => u64::from((b as i16).unsigned_abs()),
+            (PackedIntOp::AbsSigned, 4) => u64::from((b as i32).unsigned_abs()),
             _ => unreachable!("classified packed integer op"),
         };
         out[off..off + width].copy_from_slice(&res.to_le_bytes()[..width]);

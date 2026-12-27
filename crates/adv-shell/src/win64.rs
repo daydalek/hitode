@@ -20,13 +20,22 @@ fn backend(jit: bool) -> &'static str {
 }
 
 fn report_without_exit(jit: bool, reason: &str) -> String {
+    report_without_exit_with_audio(jit, reason, None)
+}
+
+fn report_audio(audio: Option<&str>) -> String {
+    audio.map_or_else(String::new, |fields| format!(",\"audio\":{{{fields}}}"))
+}
+
+fn report_without_exit_with_audio(jit: bool, reason: &str, audio: Option<&str>) -> String {
     format!(
         concat!(
             "{{\"backend\":\"{}\",\"guest_arch\":\"amd64\",",
-            "\"stop_reason\":\"{}\",\"guest_exit_code\":null}}\n"
+            "\"stop_reason\":\"{}\",\"guest_exit_code\":null{}}}\n"
         ),
         backend(jit),
-        reason
+        reason,
+        report_audio(audio)
     )
 }
 
@@ -60,13 +69,15 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
             .map_err(|e| e.to_string())?;
     }
     if options.wine.is_some() {
-        let result = run_wine_session(options, path);
+        let mut audio = None;
+        let result = run_wine_session(options, path, &mut audio);
         if let Some(report) = &mut report {
             match &result {
-                Ok(outcome) => report.write(&wine_report(outcome)),
-                Err(error) => report.write(&report_without_exit(
+                Ok(outcome) => report.write(&wine_report(outcome, audio.as_deref())),
+                Err(error) => report.write(&report_without_exit_with_audio(
                     options.win64_jit_requested,
                     console_failure_reason(error),
+                    audio.as_deref(),
                 )),
             }
             .map_err(|e| e.to_string())?;
@@ -95,18 +106,23 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     }
 }
 
-fn wine_report(outcome: &adv_runtime::win64::WineOutcome) -> String {
+fn wine_report(outcome: &adv_runtime::win64::WineOutcome, audio: Option<&str>) -> String {
+    let audio = report_audio(audio);
     format!(
         concat!(
             "{{\"backend\":\"{}\",\"guest_arch\":\"amd64\",",
             "\"personality\":\"wine64\",\"stop_reason\":\"guest_exit\",",
-            "\"guest_exit_code\":{},\"instructions\":{},\"presented\":{}}}\n"
+            "\"guest_exit_code\":{},\"instructions\":{},\"presented\":{}{}}}\n"
         ),
-        outcome.backend, outcome.exit, outcome.instructions, outcome.presented
+        outcome.backend, outcome.exit, outcome.instructions, outcome.presented, audio
     )
 }
 
-fn run_wine_session(options: &Options, exe: &Path) -> io::Result<adv_runtime::win64::WineOutcome> {
+fn run_wine_session(
+    options: &Options,
+    exe: &Path,
+    _audio: &mut Option<String>,
+) -> io::Result<adv_runtime::win64::WineOutcome> {
     let dist = options
         .wine
         .as_ref()
@@ -128,7 +144,7 @@ fn run_wine_session(options: &Options, exe: &Path) -> io::Result<adv_runtime::wi
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     #[cfg(target_os = "macos")]
     if !options.headless {
-        return run_wine_windowed(options, exe, dist, &prefix, limit);
+        return run_wine_windowed(options, exe, dist, &prefix, limit, _audio);
     }
     let (res, frame) = run_wine_with_capture(
         exe,
@@ -173,14 +189,63 @@ fn save_bgra_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()
 }
 
 #[cfg(target_os = "macos")]
+fn show_message_box(
+    parent: &objc2_app_kit::NSWindow,
+    dialog: adv_runtime::win64::WineMessageBox,
+    events: std::sync::mpsc::Sender<adv_runtime::win64::WineHostEvent>,
+) {
+    use adv_runtime::win64::WineHostEvent;
+    use objc2_app_kit::{NSAlert, NSAlertStyle};
+    use objc2_foundation::NSString;
+    let alert = NSAlert::new(objc2::MainThreadMarker::new().expect("AppKit main thread"));
+    alert.setMessageText(&NSString::from_str(&dialog.caption));
+    alert.setInformativeText(&NSString::from_str(&dialog.text));
+    alert.setAlertStyle(match dialog.flags & 0xf0 {
+        0x10 => NSAlertStyle::Critical,
+        0x30 => NSAlertStyle::Warning,
+        _ => NSAlertStyle::Informational,
+    });
+    let buttons: &'static [(&str, u32)] = match dialog.flags & 15 {
+        1 => &[("OK", 1), ("Cancel", 2)],
+        2 => &[("Abort", 3), ("Retry", 4), ("Ignore", 5)],
+        3 => &[("Yes", 6), ("No", 7), ("Cancel", 2)],
+        4 => &[("Yes", 6), ("No", 7)],
+        5 => &[("Retry", 4), ("Cancel", 2)],
+        6 => &[("Cancel", 2), ("Try Again", 10), ("Continue", 11)],
+        _ => &[("OK", 1)],
+    };
+    let default = ((dialog.flags >> 8) & 3) as usize;
+    for (i, &(label, id)) in buttons.iter().enumerate() {
+        let button = alert.addButtonWithTitle(&NSString::from_str(label));
+        button.setKeyEquivalent(&NSString::from_str(if i == default {
+            "\r"
+        } else if id == 2 {
+            "\u{1b}"
+        } else {
+            ""
+        }));
+    }
+    let reply = block2::RcBlock::new(move |response: isize| {
+        let id = buttons
+            .get(response.saturating_sub(1000) as usize)
+            .map_or(0, |b| b.1);
+        let _ = events.send(WineHostEvent::MessageBoxResult(id));
+    });
+    alert.beginSheetModalForWindow_completionHandler(parent, Some(&reply));
+}
+
+#[cfg(target_os = "macos")]
 fn run_wine_windowed(
     options: &Options,
     exe: &Path,
     dist: &Path,
     prefix: &Path,
     limit: Option<Duration>,
+    audio_fields: &mut Option<String>,
 ) -> io::Result<adv_runtime::win64::WineOutcome> {
+    use crate::display::Feedback;
     use crate::window::{Event, WakeEvent, Window};
+    use std::rc::Rc;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -194,10 +259,17 @@ fn run_wine_windowed(
     let mut window = Window::new(&title, options.width, options.height, options.hidden)
         .map_err(io::Error::other)?;
     let wake = WakeEvent::new()?;
-    let (mut startup, mut ui) = window
+    let (startup, mut ui) = window
         .create_display(options.gpu_software, wake.clone())
         .map_err(io::Error::other)?;
+    let gpu = startup.start().map_err(io::Error::other)?;
+    window.view.start_frame_clock(Rc::new(ui.refresher()));
     let (frame_tx, frame_rx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
+    let (audio_tx, audio_rx) = mpsc::channel();
+    let audio_tx = options.audio.then_some(audio_tx);
+    let mut audio = None;
+    let (dialog_tx, dialog_rx) = mpsc::channel();
+    let dialogs = (!options.hidden).then_some(dialog_tx);
     let (event_tx, event_rx) = mpsc::channel::<WineHostEvent>();
     let done = Arc::new(AtomicBool::new(false));
     struct Completion(Arc<AtomicBool>, WakeEvent);
@@ -221,6 +293,8 @@ fn run_wine_windowed(
             let wake_cb = completion.1.clone();
             let _completion = completion;
             let bridge = WineHostBridge {
+                dialogs,
+                audio: audio_tx,
                 frames: frame_tx,
                 events: event_rx,
                 wake: Box::new(move || wake_cb.signal()),
@@ -236,10 +310,24 @@ fn run_wine_windowed(
         })?;
 
     let mut serial = 1u64;
+    let trace = std::env::var_os("HITODE_WIN64_INPUT_TRACE").is_some();
+    let mut last_size = None;
     let mut latest_frame: Option<(u32, u32, Vec<u8>)> = None;
+    let mut sequencer = super::wine::InputSequencer::default();
     let display = run_wine_appkit(&wake, || {
+        let now = std::time::Instant::now();
         let finished = done.load(Ordering::Acquire);
-        let mut repaint = false;
+        if let Ok(stream) = audio_rx.try_recv() {
+            audio = Some(super::audio::AudioOutput::from_stream(true, false, stream));
+        }
+        if let Ok(dialog) = dialog_rx.try_recv() {
+            sequencer.reset();
+            if let Some(parent) = window.view.window() {
+                show_message_box(&parent, dialog, event_tx.clone());
+            } else {
+                let _ = event_tx.send(WineHostEvent::MessageBoxResult(0));
+            }
+        }
         for ev in window.pump() {
             match ev {
                 Event::Close | Event::ForceClose => {
@@ -256,33 +344,111 @@ fn run_wine_windowed(
                     lparam,
                     ..
                 } => {
-                    let _ = event_tx.send(WineHostEvent::Input {
-                        message,
-                        wparam,
-                        lparam,
-                    });
+                    let _ = sequencer.push(
+                        super::wine::SequencedInput {
+                            target: super::wine::PointerTarget::Frame,
+                            message,
+                            wparam,
+                            lparam,
+                        },
+                        now,
+                        |input| {
+                            Ok::<_, std::convert::Infallible>(
+                                event_tx
+                                    .send(WineHostEvent::Input {
+                                        message: input.message,
+                                        wparam: input.wparam,
+                                        lparam: input.lparam,
+                                    })
+                                    .is_ok(),
+                            )
+                        },
+                    );
                 }
-                Event::Repaint => repaint = true,
+                Event::FocusLost => {
+                    sequencer.reset();
+                    let _ = event_tx.send(WineHostEvent::FocusLost);
+                }
+                Event::AudioSuspended(value) => {
+                    if let Some(output) = &mut audio {
+                        output.set_suspended(value);
+                    }
+                }
+                Event::Volume(value) => {
+                    if let Some(output) = &audio {
+                        output.set_volume(value);
+                    }
+                }
+                Event::AudioDuck(value) => {
+                    if let Some(output) = &audio {
+                        output.set_ducked(value);
+                    }
+                }
                 _ => {}
             }
         }
+        if let Some(output) = &mut audio {
+            output.update();
+        }
+        ui.update(window.native_client_size()?, window.view.native_scale());
         if let Some(frame) = frame_rx.try_iter().last() {
-            window.native_canvas((frame.0, frame.1))?;
-            latest_frame = Some(frame);
-            repaint = true;
-        }
-        if repaint && let Some((w, h, ref pixels)) = latest_frame {
-            ui.update(window.native_client_size()?, window.view.native_scale());
-            startup.present_bgra(w, h, pixels, serial)?;
+            if trace {
+                let size = (
+                    (frame.0, frame.1),
+                    window.native_client_size()?,
+                    window.view.native_scale(),
+                );
+                if last_size != Some(size) {
+                    eprintln!(
+                        "[win64-input] display frame={:?} client={:?} scale={}",
+                        size.0, size.1, size.2
+                    );
+                    last_size = Some(size);
+                }
+            }
+            gpu.present_bgra(frame.0, frame.1, &frame.2, serial)?;
             serial += 1;
+            latest_frame = Some(frame);
         }
-        while ui.poll()?.is_some() {}
+        let _ = sequencer.advance(
+            super::wine::GuestProgress {
+                now: std::time::Instant::now(),
+                move_pending: false,
+                button_pending: false,
+                presented_frames: serial,
+                idle_waits: 0,
+            },
+            |input| {
+                Ok::<_, std::convert::Infallible>(
+                    event_tx
+                        .send(WineHostEvent::Input {
+                            message: input.message,
+                            wparam: input.wparam,
+                            lparam: input.lparam,
+                        })
+                        .is_ok(),
+                )
+            },
+        );
+        while let Some(feedback) = ui.poll()? {
+            match feedback {
+                Feedback::Attached => window.view.frame_presented(),
+                Feedback::Presented(completed) => {
+                    window.native_canvas(completed.canvas)?;
+                    window.view.place(Some(completed.placement));
+                }
+                Feedback::Statistics(_) => {}
+            }
+        }
         Ok(finished)
     });
+    window.view.stop_frame_clock();
+    drop(gpu);
     if display.is_err() {
         let _ = event_tx.send(WineHostEvent::Close);
     }
     let outcome = worker.join();
+    *audio_fields = audio.as_ref().map(super::audio::AudioOutput::json_fields);
     window.finish_termination();
     display?;
     let (res, captured) =
@@ -296,84 +462,16 @@ fn run_wine_windowed(
 }
 
 /// Window::pump drains translated input. AppKit owns native dispatch, including
-/// during a live resize. The view, display and Wine worker share one wake pipe.
+/// during a live resize. The view, display and Wine worker share one wake pipe,
+/// backed by a 20 ms run-loop timer (matching Win32's SLICE cadence) so
+/// CoreAudio stays driven even when the guest screen is static.
 #[cfg(target_os = "macos")]
 fn run_wine_appkit(
     wake: &crate::window::WakeEvent,
-    mut tick: impl FnMut() -> Result<bool, String>,
+    tick: impl FnMut() -> Result<bool, String>,
 ) -> io::Result<()> {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSApplication;
-    use objc2_core_foundation::{
-        CFFileDescriptor, CFFileDescriptorContext, CFOptionFlags, CFRunLoop,
-        kCFFileDescriptorReadCallBack, kCFRunLoopCommonModes,
-    };
-    use std::ffi::c_void;
-
-    unsafe extern "C-unwind" fn dispatch(
-        fd: *mut CFFileDescriptor,
-        _: CFOptionFlags,
-        info: *mut c_void,
-    ) {
-        // SAFETY: the source is installed only on the main loop. Read callbacks
-        // are one-shot and remain disabled until the mutable borrow ends.
-        let again = unsafe { &mut *info.cast::<&mut dyn FnMut() -> bool>() }();
-        if again {
-            unsafe { &*fd }.enable_call_backs(kCFFileDescriptorReadCallBack);
-        }
-    }
-
-    let main =
-        MainThreadMarker::new().ok_or_else(|| io::Error::other("AppKit needs the main thread"))?;
-    let app = NSApplication::sharedApplication(main);
-    let run_loop = CFRunLoop::main().ok_or_else(|| io::Error::other("no main run loop"))?;
-    let mut result = None;
-    let mut callback: &mut dyn FnMut() -> bool = &mut || {
-        let state = wake
-            .wait(Some(Duration::ZERO))
-            .and_then(|_| tick().map_err(io::Error::other));
-        if matches!(state, Ok(false)) {
-            return true;
-        }
-        result = Some(state.map(|_| ()));
-        app.stop(None);
-        if let Some(event) = crate::window::macos::wake_event() {
-            app.postEvent_atStart(&event, false);
-        }
-        false
-    };
-    let context = CFFileDescriptorContext {
-        version: 0,
-        info: std::ptr::from_mut(&mut callback).cast(),
-        retain: None,
-        release: None,
-        copyDescription: None,
-    };
-    // SAFETY: the callback and pipe outlive the source, invalidated before
-    // returning to the caller. Core Foundation does not own the pipe.
-    let fd =
-        unsafe { CFFileDescriptor::new(None, wake.as_raw_fd(), false, Some(dispatch), &context) }
-            .ok_or_else(|| io::Error::other("CFFileDescriptorCreate failed"))?;
-    let source = CFFileDescriptor::new_run_loop_source(None, Some(&fd), 0)
-        .ok_or_else(|| io::Error::other("CFFileDescriptorCreateRunLoopSource failed"))?;
-    // The run loop retains its source even if app.run() unwinds.
-    struct Registration<'a>(
-        &'a CFFileDescriptor,
-        &'a objc2_core_foundation::CFRunLoopSource,
-    );
-    impl Drop for Registration<'_> {
-        fn drop(&mut self) {
-            self.0.invalidate();
-            self.1.invalidate();
-        }
-    }
-    let registration = Registration(&fd, &source);
-    run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
-    fd.enable_call_backs(kCFFileDescriptorReadCallBack);
-    wake.signal();
-    app.run();
-    drop(registration);
-    result.unwrap_or_else(|| Err(io::Error::other("AppKit stopped before Wine finished")))
+    const AUDIO_POLL_INTERVAL: Duration = Duration::from_millis(20);
+    crate::macos_host::run_modal_loop(wake, AUDIO_POLL_INTERVAL, tick)
 }
 
 /// Preformatted numeric telemetry from a completed console JIT call. Only
@@ -533,7 +631,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let error = run_wine_session(&options, Path::new("fixture.exe")).unwrap_err();
+        let error = run_wine_session(&options, Path::new("fixture.exe"), &mut None).unwrap_err();
         assert!(
             error.to_string().contains("Wine64 distribution"),
             "missing dist must fail the start: {error}"
@@ -672,23 +770,30 @@ mod tests {
     // spec: EXEC-AMD64-26 EXEC-AMD64-60
     #[test]
     fn zero_native_telemetry_is_not_invented_for_wine_or_an_unstarted_console() {
-        let wine = wine_report(&adv_runtime::win64::WineOutcome {
-            exit: 7,
-            instructions: 4,
-            dist: PathBuf::new(),
-            presented: 2,
-            missing: Vec::new(),
-            backend: "interpreter",
-        });
+        let wine = wine_report(
+            &adv_runtime::win64::WineOutcome {
+                exit: 7,
+                instructions: 4,
+                dist: PathBuf::new(),
+                presented: 2,
+                missing: Vec::new(),
+                backend: "interpreter",
+            },
+            None,
+        );
         assert!(wine.contains("\"backend\":\"interpreter\""));
-        let wine_jit = wine_report(&adv_runtime::win64::WineOutcome {
-            exit: 7,
-            instructions: 4,
-            dist: PathBuf::new(),
-            presented: 2,
-            missing: Vec::new(),
-            backend: "jit",
-        });
+        let wine_jit = wine_report(
+            &adv_runtime::win64::WineOutcome {
+                exit: 7,
+                instructions: 4,
+                dist: PathBuf::new(),
+                presented: 2,
+                missing: Vec::new(),
+                backend: "jit",
+            },
+            Some(r#""device_requested":true"#),
+        );
+        assert!(wine_jit.contains(r#""audio":{"device_requested":true}"#));
         assert!(wine_jit.contains("\"backend\":\"jit\""));
         assert!(wine.contains("\"personality\":\"wine64\""));
         for report in [wine, report_without_exit(true, "unsupported_host")] {

@@ -4,11 +4,17 @@
 //! the shared `adv-device` store. They do not add a second device stack.
 
 mod d3d9_pipeline;
+pub(crate) use d3d9_pipeline::{d3d_draw_profile_summary, set_d3d_draw_profile_enabled};
 mod d3d9_surface;
 mod d3d9_swapchain;
 mod dsound_buffer;
+mod gdi_text;
 
 use super::surface::guest_memory;
+use crate::user_core::{
+    DefWindowProcAction, InputTarget, PostedMessage, RAWINPUT_HEADER_SIZE, RawInputDevice,
+    UserCore, WM_QUIT, def_window_proc_action, pack_point,
+};
 use adv_abi::types::D3DCAPS9;
 use adv_cpu::amd64::GuestAddressSpace;
 use adv_device::AudioControl;
@@ -16,7 +22,7 @@ use adv_device::surface::{
     Access, Blt, BltError, BltFailure, BltSurface, MemoryClass, PixelFormat, Rect, Snapshot,
     SurfaceStore,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 const PAGE: u64 = 4096;
@@ -25,6 +31,22 @@ const D3DERR_DEVICELOST: u64 = 0x8876_0868;
 const D3DERR_DEVICENOTRESET: u64 = 0x8876_0869;
 const D3DERR_NOTAVAILABLE: u64 = 0x8876_086a;
 const D3DERR_INVALIDDEVICE: u64 = 0x8876_086b;
+/// {2270EAF5-ED98-4C2D-AE2B-97007FF345C1}, the emulated default playback
+/// device, matching the Win32 DirectSound front's fixed identity.
+pub const PLAYBACK_DEVICE_GUID: [u8; 16] = [
+    0xf5, 0xea, 0x70, 0x22, 0x98, 0xed, 0x2d, 0x4c, 0xae, 0x2b, 0x97, 0x00, 0x7f, 0xf3, 0x45, 0xc1,
+];
+/// `DSDEVID_DefaultPlayback` and `DSDEVID_DefaultVoicePlayback`.
+pub const DEFAULT_PLAYBACK_GUIDS: [[u8; 16]; 2] = [
+    [
+        0x00, 0x00, 0xf0, 0xde, 0x6d, 0x9c, 0xed, 0x47, 0xaa, 0xf1, 0x4d, 0xda, 0x8f, 0x2b, 0x5c,
+        0x03,
+    ],
+    [
+        0x02, 0x00, 0xf0, 0xde, 0x6d, 0x9c, 0xed, 0x47, 0xaa, 0xf1, 0x4d, 0xda, 0x8f, 0x2b, 0x5c,
+        0x03,
+    ],
+];
 const D3DFMT_UNKNOWN: u32 = 0;
 const D3DFMT_A8R8G8B8: u32 = 21;
 const D3DFMT_X8R8G8B8: u32 = 22;
@@ -61,6 +83,17 @@ pub enum FrontCall {
     GdiFillRect,
     GdiGetStockObject,
     GdiSelectObject,
+    GdiGetGlyphOutlineA,
+    GdiGetGlyphOutlineW,
+    GdiGetTextMetricsA,
+    GdiGetTextMetricsW,
+    GdiGetTextExtentPoint32W,
+    GdiTextOutW,
+    GdiSetTextColor,
+    GdiSetBkColor,
+    GdiSetBkMode,
+    GdiAddFontMemResourceEx,
+    GdiRemoveFontMemResourceEx,
     GdiDeleteObject,
     GdiCreatePatternBrush,
     UserRegisterClass,
@@ -84,7 +117,19 @@ pub enum FrontCall {
     UserSetWindowPos,
     UserMoveWindow,
     UserGetAsyncKeyState,
+    UserGetKeyState,
+    UserGetCursorPos,
+    UserGetMessagePos,
+    UserScreenToClient,
+    UserClientToScreen,
     UserGetKeyboardState,
+    UserRegisterRawInputDevices,
+    UserGetRawInputData,
+    UserGetRawInputBuffer,
+    UserGetRawInputDeviceInfo,
+    UserGetRawInputDeviceList,
+    UserGetRegisteredRawInputDevices,
+    UserMsgWaitForMultipleObjectsEx,
     UserMessageBoxA,
     UserMessageBoxW,
     DdCreate,
@@ -227,6 +272,9 @@ pub enum FrontCall {
     NotImplemented,
     DevPresent,
     DsCreate,
+    DsEnumerateA,
+    DsEnumerateW,
+    DsGetDeviceId,
     DsQuery,
     DsAddRef,
     DsRelease,
@@ -256,6 +304,10 @@ pub enum FrontCall {
     DsBufLock,
     DsBufUnlock,
     DsBufPlay,
+    DsNotifyQuery,
+    DsNotifyAddRef,
+    DsNotifyRelease,
+    DsNotifySetPositions,
     CoInitialize,
     CoUninitialize,
     CoCreateInstance,
@@ -274,6 +326,17 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::GdiFillRect,
     FrontCall::GdiGetStockObject,
     FrontCall::GdiSelectObject,
+    FrontCall::GdiGetGlyphOutlineA,
+    FrontCall::GdiGetGlyphOutlineW,
+    FrontCall::GdiGetTextMetricsA,
+    FrontCall::GdiGetTextMetricsW,
+    FrontCall::GdiGetTextExtentPoint32W,
+    FrontCall::GdiTextOutW,
+    FrontCall::GdiSetTextColor,
+    FrontCall::GdiSetBkColor,
+    FrontCall::GdiSetBkMode,
+    FrontCall::GdiAddFontMemResourceEx,
+    FrontCall::GdiRemoveFontMemResourceEx,
     FrontCall::GdiDeleteObject,
     FrontCall::GdiCreatePatternBrush,
     FrontCall::UserRegisterClass,
@@ -297,7 +360,19 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::UserSetWindowPos,
     FrontCall::UserMoveWindow,
     FrontCall::UserGetAsyncKeyState,
+    FrontCall::UserGetKeyState,
+    FrontCall::UserGetCursorPos,
+    FrontCall::UserGetMessagePos,
+    FrontCall::UserScreenToClient,
+    FrontCall::UserClientToScreen,
     FrontCall::UserGetKeyboardState,
+    FrontCall::UserRegisterRawInputDevices,
+    FrontCall::UserGetRawInputData,
+    FrontCall::UserGetRawInputBuffer,
+    FrontCall::UserGetRawInputDeviceInfo,
+    FrontCall::UserGetRawInputDeviceList,
+    FrontCall::UserGetRegisteredRawInputDevices,
+    FrontCall::UserMsgWaitForMultipleObjectsEx,
     FrontCall::UserMessageBoxA,
     FrontCall::UserMessageBoxW,
     FrontCall::DdCreate,
@@ -440,6 +515,9 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::NotImplemented,
     FrontCall::DevPresent,
     FrontCall::DsCreate,
+    FrontCall::DsEnumerateA,
+    FrontCall::DsEnumerateW,
+    FrontCall::DsGetDeviceId,
     FrontCall::DsQuery,
     FrontCall::DsAddRef,
     FrontCall::DsRelease,
@@ -469,6 +547,10 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::DsBufLock,
     FrontCall::DsBufUnlock,
     FrontCall::DsBufPlay,
+    FrontCall::DsNotifyQuery,
+    FrontCall::DsNotifyAddRef,
+    FrontCall::DsNotifyRelease,
+    FrontCall::DsNotifySetPositions,
     FrontCall::CoInitialize,
     FrontCall::CoUninitialize,
     FrontCall::CoCreateInstance,
@@ -482,8 +564,10 @@ pub const FRONT_CALLS: &[FrontCall] = &[
 pub struct Fronts {
     pub store: SurfaceStore,
     audio_out: AudioControl,
+    audio_tick_ms: Option<u64>,
     next_handle: u64,
     dcs: HashMap<u64, Dc>,
+    fonts: gdi_text::Fonts,
     windows: HashMap<u64, Window>,
     classes: HashMap<u16, u64>,
     class_names: HashMap<String, u16>,
@@ -501,59 +585,53 @@ pub struct Fronts {
     pattern_brushes: HashMap<u64, u32>,
     cursors: HashSet<u64>,
     cursor_cache: HashMap<u64, u64>,
-    keys: [u8; 256],
-    posted: VecDeque<PostedMessage>,
-    timers: Vec<WindowTimer>,
-    next_timer_id: u64,
-    message_clock: Instant,
+    menus: HashSet<u64>,
+    accelerators: HashSet<u64>,
+    presented_window: u64,
+    user: UserCore,
     process_dpi_context: Option<u32>,
     sound_devices: HashMap<u64, dsound_buffer::Device>,
     sound_primaries: HashMap<u64, dsound_buffer::Primary>,
     sound_buffers: HashMap<u64, dsound_buffer::Buffer>,
+    notify_objects: HashMap<u64, (u64, u32)>,
+    notify_events: HashMap<u64, u32>,
+    notify_guest: HashMap<u32, u64>,
+    next_notify_event: u32,
+    pending_audio_notices: Vec<(u64, u64, u64, u64, bool)>,
+    pending_event_signals: Vec<u64>,
     last_graph: u64,
     presented: u64,
     thunks: HashMap<FrontCall, u64>,
 }
 
-const WM_QUIT: u32 = 0x0012;
-const WM_TIMER: u32 = 0x0113;
-const USER_TIMER_MIN_MS: u32 = 10;
-const USER_TIMER_MAX_MS: u32 = 0x7fff_ffff;
-const POSTED_MESSAGE_LIMIT: usize = 10_000;
-
-struct WindowTimer {
-    hwnd: u64,
-    id: u64,
-    proc: u64,
-    interval: std::time::Duration,
-    next_fire: Instant,
-}
-
-#[derive(Clone, Copy)]
-struct PostedMessage {
-    hwnd: u64,
-    id: u32,
-    wparam: u64,
-    lparam: u64,
-    time: u32,
-}
-
-impl PostedMessage {
-    fn matches(self, hwnd: u64, min: u32, max: u32) -> bool {
-        (hwnd == 0 || hwnd == self.hwnd || (hwnd == u64::MAX && self.hwnd == 0))
-            && (self.id == WM_QUIT || (min == 0 && max == 0) || (min..=max).contains(&self.id))
+fn write_msg64(m: PostedMessage, memory: &mut GuestAddressSpace, out: u64) -> Result<(), String> {
+    if input_trace_enabled() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static MOVE_COUNT: AtomicU64 = AtomicU64::new(0);
+        let is_btn = matches!(m.id, 0x201..=0x209 | 0x0084 | 0x0021 | 0x00ff);
+        let is_sampled_move = m.id == 0x200
+            && MOVE_COUNT
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(60);
+        if is_btn || is_sampled_move {
+            let lx = m.lparam as i16 as i32;
+            let ly = (m.lparam >> 16) as i16 as i32;
+            eprintln!(
+                "[win64-input] dequeue hwnd={:#x} msg={:#x} wp={:#x} lp=({lx},{ly}) pt=({},{})",
+                m.hwnd, m.id, m.wparam, m.point[0], m.point[1]
+            );
+        }
     }
-
-    fn write(self, memory: &mut GuestAddressSpace, out: u64) -> Result<(), String> {
-        // MSG on Win64: HWND, message, padding, WPARAM, LPARAM, time, POINT, padding.
-        let mut msg = [0u8; 48];
-        msg[0..8].copy_from_slice(&self.hwnd.to_le_bytes());
-        msg[8..12].copy_from_slice(&self.id.to_le_bytes());
-        msg[16..24].copy_from_slice(&self.wparam.to_le_bytes());
-        msg[24..32].copy_from_slice(&self.lparam.to_le_bytes());
-        msg[32..36].copy_from_slice(&self.time.to_le_bytes());
-        memory.write(out, &msg).map_err(|e| format!("{e:?}"))
-    }
+    // MSG on Win64: HWND, message, padding, WPARAM, LPARAM, time, POINT, padding.
+    let mut msg = [0u8; 48];
+    msg[0..8].copy_from_slice(&m.hwnd.to_le_bytes());
+    msg[8..12].copy_from_slice(&m.id.to_le_bytes());
+    msg[16..24].copy_from_slice(&m.wparam.to_le_bytes());
+    msg[24..32].copy_from_slice(&m.lparam.to_le_bytes());
+    msg[32..36].copy_from_slice(&m.time.to_le_bytes());
+    msg[36..40].copy_from_slice(&m.point[0].to_le_bytes());
+    msg[40..44].copy_from_slice(&m.point[1].to_le_bytes());
+    memory.write(out, &msg).map_err(|e| format!("{e:?}"))
 }
 
 // Stock brush handles are stable, distinct from bitmap and DC identities.
@@ -585,10 +663,72 @@ struct Dc {
     default_bitmap: Option<u64>,
     selected_bitmap: Option<u64>,
     selected_brush: u64,
+    selected_font: u64,
+    text_color: u32,
+    background_color: u32,
+    background_mode: u32,
     window: Option<u64>,
 }
 
+/// Non-client frame insets `(left, top, right, bottom)` at 96 DPI matching
+/// Wine's `dlls/win32u/defwnd.c:adjust_window_rect` and `system_metric()`.
+pub(crate) fn window_frame_insets(
+    style: u32,
+    ex_style: u32,
+    has_menu: bool,
+) -> (i32, i32, i32, i32) {
+    const WS_CAPTION: u32 = 0x00c0_0000;
+    const WS_BORDER: u32 = 0x0080_0000;
+    const WS_DLGFRAME: u32 = 0x0040_0000;
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+    const WS_EX_STATICEDGE: u32 = 0x0002_0000;
+
+    let mut adjust = 0i32;
+    if (ex_style & (WS_EX_STATICEDGE | WS_EX_DLGMODALFRAME)) == WS_EX_STATICEDGE {
+        adjust = 1;
+    } else if (ex_style & WS_EX_DLGMODALFRAME) != 0 || (style & (WS_THICKFRAME | WS_DLGFRAME)) != 0
+    {
+        adjust = 2;
+    }
+    if (style & WS_THICKFRAME) != 0 {
+        adjust += 1; // iBorderWidth (1) + iPaddedBorderWidth (0)
+    }
+    if (style & (WS_BORDER | WS_DLGFRAME)) != 0 || (ex_style & WS_EX_DLGMODALFRAME) != 0 {
+        adjust += 1;
+    }
+    let mut left = adjust;
+    let mut top = adjust;
+    let mut right = adjust;
+    let mut bottom = adjust;
+    if (style & WS_CAPTION) == WS_CAPTION {
+        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+            top += 16; // SM_CYSMCAPTION
+        } else {
+            top += 19; // SM_CYCAPTION
+        }
+    }
+    if has_menu {
+        top += 19; // SM_CYMENU
+    }
+    if (ex_style & WS_EX_CLIENTEDGE) != 0 {
+        left += 2;
+        top += 2;
+        right += 2;
+        bottom += 2;
+    }
+    (left, top, right, bottom)
+}
+
+pub(crate) fn input_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HITODE_WIN64_INPUT_TRACE").is_some())
+}
+
 struct Window {
+    owner_tid: u32,
     surface: u32,
     visible: bool,
     paint_pending: bool,
@@ -599,6 +739,34 @@ struct Window {
     height: u32,
     wndproc: u64,
     longs: HashMap<i32, u64>,
+}
+
+impl Window {
+    fn style(&self) -> u32 {
+        self.longs.get(&-16).copied().unwrap_or(0) as u32
+    }
+
+    fn ex_style(&self) -> u32 {
+        self.longs.get(&-20).copied().unwrap_or(0) as u32
+    }
+
+    /// Client area in screen coordinates: `(client_x, client_y, client_w, client_h)`.
+    fn client_rect_screen(&self) -> (i32, i32, u32, u32) {
+        let (l, t, r, b) = window_frame_insets(self.style(), self.ex_style(), false);
+        let h_frame = (l + r).max(0) as u32;
+        let v_frame = (t + b).max(0) as u32;
+        let (cx, cw) = if self.width > h_frame {
+            (self.x.saturating_add(l), self.width - h_frame)
+        } else {
+            (self.x, self.width.max(1))
+        };
+        let (cy, ch) = if self.height > v_frame {
+            (self.y.saturating_add(t), self.height - v_frame)
+        } else {
+            (self.y, self.height.max(1))
+        };
+        (cx, cy, cw, ch)
+    }
 }
 
 /// One software color buffer per device, retained from Clear through Present.
@@ -619,6 +787,7 @@ struct D3dDevice {
     current_rt: Option<u32>,
     viewport: Rect,
     depth_range: [u32; 2],
+    depth: Option<d3d9_swapchain::Depth16>,
     hwnd: u64,
     refs: u32,
     render_states: HashMap<u32, u32>,
@@ -662,9 +831,11 @@ impl Fronts {
         let store = SurfaceStore::new(640, 480, arena, arena_len, snapshot)?;
         Ok(Self {
             store,
-            audio_out: AudioControl::new(true),
+            audio_out: AudioControl::new(false),
+            audio_tick_ms: None,
             next_handle: 0x1000,
             dcs: HashMap::new(),
+            fonts: gdi_text::Fonts::default(),
             windows: HashMap::new(),
             classes: HashMap::new(),
             class_names: HashMap::new(),
@@ -682,15 +853,20 @@ impl Fronts {
             pattern_brushes: HashMap::new(),
             cursors: HashSet::new(),
             cursor_cache: HashMap::new(),
-            keys: [0; 256],
-            posted: VecDeque::new(),
-            timers: Vec::new(),
-            next_timer_id: 1,
-            message_clock: Instant::now(),
+            menus: HashSet::new(),
+            accelerators: HashSet::new(),
+            presented_window: 0,
+            user: UserCore::new(),
             process_dpi_context: None,
             sound_devices: HashMap::new(),
             sound_primaries: HashMap::new(),
             sound_buffers: HashMap::new(),
+            notify_objects: HashMap::new(),
+            notify_events: HashMap::new(),
+            notify_guest: HashMap::new(),
+            next_notify_event: 1,
+            pending_audio_notices: Vec::new(),
+            pending_event_signals: Vec::new(),
             last_graph: 0,
             presented: 0,
             thunks,
@@ -762,6 +938,10 @@ impl Fronts {
         let row_bytes = (width as usize).checked_mul(4)?;
         let total = row_bytes.checked_mul(height as usize)?;
         let mut pixels = vec![0u8; total];
+        if !surface.bottom_up && surface.pitch as usize == row_bytes {
+            memory.read(surface.pixels, &mut pixels).ok()?;
+            return Some((width, height, pixels));
+        }
         for y in 0..height {
             let src = surface.row(0, y);
             let dst = (y as usize) * row_bytes;
@@ -772,36 +952,321 @@ impl Fronts {
         Some((width, height, pixels))
     }
 
-    pub fn inject_host_input(&mut self, message: u32, wparam: u32, lparam: u32) {
-        const WM_KEYDOWN: u32 = 0x0100;
-        const WM_KEYUP: u32 = 0x0101;
-        const WM_SYSKEYDOWN: u32 = 0x0104;
-        const WM_SYSKEYUP: u32 = 0x0105;
-        match message {
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let vk = (wparam & 0xff) as usize;
-                self.keys[vk] |= 0x80;
-            }
-            WM_KEYUP | WM_SYSKEYUP => {
-                let vk = (wparam & 0xff) as usize;
-                self.keys[vk] &= !0x80;
-            }
-            _ => {}
+    /// Mount the same stream that owns the DirectSound voices. With no
+    /// receiver the guest must keep advancing on virtual playback time.
+    pub fn attach_audio(&mut self, tx: &std::sync::mpsc::Sender<adv_device::AudioStream>) -> bool {
+        let control = AudioControl::new(true);
+        if tx.send(control.stream()).is_err() {
+            return false;
         }
-        let target = self
-            .windows
-            .iter()
-            .find_map(|(&hwnd, w)| w.visible.then_some(hwnd))
-            .or_else(|| self.windows.keys().next().copied())
-            .unwrap_or(0);
-        if self.posted.len() < POSTED_MESSAGE_LIMIT {
-            self.posted.push_back(PostedMessage {
-                hwnd: target,
-                id: message,
-                wparam: u64::from(wparam),
-                lparam: u64::from(lparam),
-                time: self.message_clock.elapsed().as_millis() as u32,
+        self.audio_out = control;
+        true
+    }
+
+    pub fn sync_audio(&mut self, elapsed: std::time::Duration) {
+        let ms = elapsed.as_millis() as u64;
+        let guest_us = elapsed.as_micros() as u64;
+        if !self.sound_buffers.is_empty() && self.audio_tick_ms != Some(ms) {
+            self.audio_tick_ms = Some(ms);
+            self.audio_out.sync_clock(guest_us);
+        }
+        // Drain mixer position notifications and queue the guest events to
+        // signal; the session owns the guest event objects, so it sets them.
+        let mut owners: Vec<u32> = Vec::new();
+        for source in self.sound_buffers.keys() {
+            let owner = (*source >> 32) as u32;
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+        for owner in owners {
+            for event in self.audio_out.take_events_for_owner(owner) {
+                if let adv_device::AudioEvent::Notification {
+                    source,
+                    generation,
+                    event: host_id,
+                    crossed_us,
+                    stop,
+                    ..
+                } = event
+                {
+                    let Some(&guest) = self.notify_guest.get(&host_id) else {
+                        continue;
+                    };
+                    self.pending_audio_notices
+                        .push((source, guest, crossed_us, generation, stop));
+                }
+            }
+        }
+        let now = self.audio_out.playback_clock().now_us(guest_us);
+        let sound_buffers = &self.sound_buffers;
+        let pending_event_signals = &mut self.pending_event_signals;
+        self.pending_audio_notices
+            .retain(|&(source, guest, crossed_us, generation, stop)| {
+                let Some(buffer) = sound_buffers
+                    .get(&source)
+                    .filter(|b| b.generation == generation)
+                else {
+                    return false;
+                };
+                if !buffer.notifications.iter().any(|&(_, h)| h == guest) {
+                    return false;
+                }
+                match adv_dx::dsound::core::evaluate_notice(
+                    now,
+                    crossed_us,
+                    stop,
+                    &buffer.last_play_us,
+                ) {
+                    Ok(_) => {
+                        pending_event_signals.push(guest);
+                        false
+                    }
+                    Err(_) => true,
+                }
             });
+    }
+
+    pub fn take_pending_event_signals(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.pending_event_signals)
+    }
+
+    pub fn create_menu(&mut self) -> u64 {
+        let handle = self.handle();
+        self.menus.insert(handle);
+        handle
+    }
+
+    pub fn destroy_menu(&mut self, handle: u64) -> u64 {
+        u64::from(self.menus.remove(&handle))
+    }
+
+    pub fn create_accelerator_table(&mut self) -> u64 {
+        let handle = self.handle();
+        self.accelerators.insert(handle);
+        handle
+    }
+
+    pub fn destroy_accelerator_table(&mut self, handle: u64) -> u64 {
+        u64::from(self.accelerators.remove(&handle))
+    }
+
+    pub fn set_current_tid(&mut self, tid: u32) {
+        self.user.set_current_tid(tid);
+    }
+
+    pub fn window_thread(&self, hwnd: u64) -> Option<u32> {
+        self.windows
+            .get(&hwnd)
+            .map(|w| w.owner_tid)
+            .filter(|&tid| tid != 0)
+    }
+
+    fn post_activation_messages(&mut self, hwnd: u64) {
+        if hwnd == 0 || hwnd == self.desktop {
+            return;
+        }
+        let Some(tid) = self.windows.get(&hwnd).map(|w| w.owner_tid) else {
+            return;
+        };
+        let tid = if tid != 0 {
+            tid
+        } else {
+            self.user.current_tid()
+        };
+        self.user.post_message(tid, hwnd, 0x001c, 1, 0);
+        self.user.post_message(tid, hwnd, 0x0006, 1, 0);
+        self.user.post_message(tid, hwnd, 0x0007, 0, 0);
+    }
+
+    pub fn set_foreground_window(&mut self, hwnd: u64) -> u64 {
+        if !self.has_window(hwnd) {
+            return 0;
+        }
+        if hwnd != self.desktop {
+            let prev = self.user.set_focus(hwnd);
+            if prev != hwnd {
+                self.post_activation_messages(hwnd);
+            }
+        }
+        1
+    }
+
+    pub fn is_window_visible(&self, hwnd: u64) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        if hwnd == self.desktop {
+            return true;
+        }
+        self.windows.get(&hwnd).is_some_and(|w| w.visible)
+    }
+
+    pub fn set_focus(&mut self, hwnd: u64) -> u64 {
+        if hwnd != 0 && !self.has_window(hwnd) {
+            return 0;
+        }
+        self.user.set_focus(hwnd)
+    }
+
+    pub fn focus_window(&self) -> u64 {
+        let focus = self.user.focus_window();
+        if focus != 0 && self.has_window(focus) {
+            focus
+        } else {
+            0
+        }
+    }
+
+    pub fn set_capture(&mut self, hwnd: u64) -> u64 {
+        if hwnd != 0 && !self.has_window(hwnd) {
+            return 0;
+        }
+        self.user.set_capture(hwnd)
+    }
+
+    pub fn capture_window(&self) -> u64 {
+        let capture = self.user.capture_window();
+        if capture != 0 && self.has_window(capture) {
+            capture
+        } else {
+            0
+        }
+    }
+
+    pub fn release_capture(&mut self) -> u64 {
+        u64::from(self.user.release_capture())
+    }
+
+    pub fn keyboard_state(&self) -> &[u8; 256] {
+        self.user.keyboard_state()
+    }
+
+    pub fn set_cursor_pos(&mut self, x: i32, y: i32) -> u64 {
+        self.user.set_cursor_pos(x, y);
+        1
+    }
+
+    pub fn get_cursor_info(
+        &self,
+        memory: &mut GuestAddressSpace,
+        info_ptr: u64,
+    ) -> Result<u64, String> {
+        if info_ptr == 0 {
+            return Ok(0);
+        }
+        let mut cb_buf = [0u8; 4];
+        memory
+            .read(info_ptr, &mut cb_buf)
+            .map_err(|error| format!("{error:?}"))?;
+        let cb = u32::from_le_bytes(cb_buf);
+        if cb < 24 {
+            return Ok(0);
+        }
+        let cursor = self.user.cursor();
+        let mut out = [0u8; 24];
+        out[0..4].copy_from_slice(&cb.to_le_bytes());
+        out[4..8].copy_from_slice(&1u32.to_le_bytes()); // CURSOR_SHOWING
+        out[8..16].copy_from_slice(&0x10001u64.to_le_bytes());
+        out[16..20].copy_from_slice(&cursor[0].to_le_bytes());
+        out[20..24].copy_from_slice(&cursor[1].to_le_bytes());
+        memory
+            .write(info_ptr, &out)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(1)
+    }
+
+    pub fn active_window(&self) -> u64 {
+        if self.presented_window != 0 && self.windows.contains_key(&self.presented_window) {
+            return self.presented_window;
+        }
+        self.input_window()
+    }
+
+    /// Frame dimensions actually delivered to the host canvas by `read_primary_bgra`.
+    /// With the `gpu` feature enabled, `SurfaceStore::publish_software` updates
+    /// `base_source()` without touching the CPU `presenter` (which remains at the
+    /// initial 640x480), so we must query the same source as `read_primary_bgra`.
+    fn presented_frame_size(&self) -> Option<[u32; 2]> {
+        let frame = &self.store.presenter;
+        if self.presented != 0
+            && frame.frames == self.presented
+            && frame.width != 0
+            && frame.height != 0
+        {
+            return Some([frame.width, frame.height]);
+        }
+        if let Some(surface) = self
+            .store
+            .base_source()
+            .or_else(|| self.store.primary_id())
+            .and_then(|id| self.store.get(id))
+            && surface.width != 0
+            && surface.height != 0
+        {
+            return Some([surface.width, surface.height]);
+        }
+        (frame.width != 0 && frame.height != 0).then_some([frame.width, frame.height])
+    }
+
+    fn input_target(&self) -> Option<InputTarget> {
+        let hwnd = self.input_window();
+        let w = self.windows.get(&hwnd)?;
+        let (cx, cy, cw, ch) = w.client_rect_screen();
+        let scale_from = (hwnd == self.presented_window)
+            .then(|| self.presented_frame_size())
+            .flatten();
+        Some(InputTarget {
+            hwnd,
+            tid: w.owner_tid,
+            origin: [cx, cy],
+            window_size: [cw, ch],
+            scale_from,
+        })
+    }
+
+    pub fn release_host_input(&mut self) {
+        let target = self.input_target();
+        let windows = &self.windows;
+        self.user
+            .release_host_input(target, |hwnd| windows.get(&hwnd).map_or(0, |w| w.owner_tid));
+    }
+
+    fn input_window(&self) -> u64 {
+        let capture = self.user.capture_window();
+        if capture != 0 && self.windows.contains_key(&capture) {
+            return capture;
+        }
+        if self.presented_window != 0 && self.windows.contains_key(&self.presented_window) {
+            return self.presented_window;
+        }
+        self.windows
+            .iter()
+            .filter(|(h, _)| **h != self.desktop)
+            .max_by_key(|(h, w)| (w.visible, w.wndproc != 0, **h))
+            .map_or(0, |(&h, _)| h)
+    }
+
+    pub fn inject_host_input(&mut self, message: u32, wparam: u32, lparam: u32) {
+        let target = self.input_target();
+        let windows = &self.windows;
+        self.user
+            .inject_host_input(target, message, wparam, lparam, |hwnd| {
+                windows.get(&hwnd).map_or(0, |w| w.owner_tid)
+            });
+        if input_trace_enabled() && matches!(message, 0x201..=0x209 | 0x100 | 0x101) {
+            let raw_x = lparam as i16 as i32;
+            let raw_y = (lparam >> 16) as i16 as i32;
+            let cursor = self.user.cursor();
+            let msg_pos = self.user.message_pos();
+            eprintln!(
+                "[win64-input] inject msg={message:#x} wp={wparam:#x} host=({raw_x},{raw_y}) cursor=({},{}) msg_pos=({},{}) target={target:?} raw_devs={}",
+                cursor[0],
+                cursor[1],
+                msg_pos[0],
+                msg_pos[1],
+                self.user.raw_devices().len()
+            );
         }
     }
 
@@ -929,6 +1394,149 @@ impl Fronts {
         Ok(1)
     }
 
+    pub fn system_metric(&self, index: u32) -> u64 {
+        let w = u64::from(self.store.width.max(640));
+        let h = u64::from(self.store.height.max(480));
+        match index {
+            // SM_CXSCREEN / SM_CXFULLSCREEN / SM_CXVIRTUALSCREEN
+            0 | 16 | 78 => w,
+            // SM_CYSCREEN / SM_CYFULLSCREEN / SM_CYVIRTUALSCREEN
+            1 | 17 | 79 => h,
+            // SM_CXVSCROLL / SM_CYHSCROLL / SM_CYVTHUMB / SM_CXHTHUMB / SM_CYVSCROLL / SM_CXHSCROLL
+            2 | 3 | 9 | 10 | 20 | 21 => 16,
+            // SM_CYCAPTION
+            4 => 19,
+            // SM_CXBORDER / SM_CYBORDER / SM_CXFOCUSBORDER / SM_CYFOCUSBORDER
+            5 | 6 | 83 | 84 => 1,
+            // SM_CXFIXEDFRAME / SM_CYFIXEDFRAME
+            7 | 8 => 3,
+            // SM_CXICON / SM_CYICON / SM_CXCURSOR / SM_CYCURSOR
+            11..=14 => 32,
+            // SM_CYMENU
+            15 => 19,
+            // SM_MOUSEPRESENT / SM_MOUSEWHEELPRESENT / SM_CMONITORS / SM_SAMEDISPLAYFORMAT
+            19 | 75 | 80 | 81 => 1,
+            // SM_SWAPBUTTON (must be 0; returning 1 swaps left/right buttons)
+            23 => 0,
+            // SM_CXMIN / SM_CXMINTRACK
+            28 | 34 => 112,
+            // SM_CYMIN / SM_CYMINTRACK
+            29 | 35 => 27,
+            // SM_CXSIZE / SM_CYSIZE / SM_CXMENUSIZE / SM_CYMENUSIZE
+            30 | 31 | 54 | 55 => 18,
+            // SM_CXFRAME / SM_CYFRAME / SM_CXDOUBLECLK / SM_CYDOUBLECLK / SM_CXDRAG / SM_CYDRAG
+            32 | 33 | 36 | 37 | 68 | 69 => 4,
+            // SM_CXICONSPACING / SM_CYICONSPACING
+            38 | 39 => 75,
+            // SM_CMOUSEBUTTONS
+            43 => 3,
+            // SM_CXEDGE / SM_CYEDGE
+            45 | 46 => 2,
+            // SM_CXMINSPACING / SM_CYMINSPACING
+            47 => 160,
+            48 => 24,
+            // SM_CXSMICON / SM_CYSMICON / SM_CYSMCAPTION
+            49..=51 => 16,
+            // SM_CXSMSIZE / SM_CYSMSIZE
+            52 | 53 => 15,
+            // SM_CXMAXTRACK / SM_CYMAXTRACK
+            59 => w + 12,
+            60 => h + 12,
+            // SM_CXMAXIMIZED / SM_CYMAXIMIZED
+            61 => w + 8,
+            62 => h + 8,
+            // SM_CXMENUCHECK / SM_CYMENUCHECK
+            71 | 72 => 13,
+            // SM_XVIRTUALSCREEN / SM_YVIRTUALSCREEN / SM_CXPADDEDBORDER
+            76 | 77 | 92 => 0,
+            _ => 0,
+        }
+    }
+
+    pub fn get_monitor_info(
+        &self,
+        memory: &mut GuestAddressSpace,
+        info_ptr: u64,
+    ) -> Result<u64, String> {
+        if info_ptr == 0 {
+            return Ok(0);
+        }
+        let mut cb_bytes = [0u8; 4];
+        memory
+            .read(info_ptr, &mut cb_bytes)
+            .map_err(|error| format!("{error:?}"))?;
+        let cb = u32::from_le_bytes(cb_bytes);
+        if cb < 40 {
+            return Ok(0);
+        }
+        let w = self.store.width.max(640) as i32;
+        let h = self.store.height.max(480) as i32;
+        let mut body = [0u8; 36];
+        // rcMonitor (offset 4) and rcWork (offset 20)
+        for off in [0usize, 16usize] {
+            body[off + 8..off + 12].copy_from_slice(&w.to_le_bytes());
+            body[off + 12..off + 16].copy_from_slice(&h.to_le_bytes());
+        }
+        // dwFlags = MONITORINFOF_PRIMARY (1)
+        body[32..36].copy_from_slice(&1u32.to_le_bytes());
+        memory
+            .write(info_ptr + 4, &body)
+            .map_err(|error| format!("{error:?}"))?;
+        if cb >= 104 {
+            let mut dev = [0u8; 64];
+            for (i, unit) in r"\\.\DISPLAY1".encode_utf16().enumerate() {
+                dev[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            memory
+                .write(info_ptr + 40, &dev)
+                .map_err(|error| format!("{error:?}"))?;
+        } else if cb >= 72 {
+            let mut dev = [0u8; 32];
+            let name = br"\\.\DISPLAY1";
+            dev[..name.len()].copy_from_slice(name);
+            memory
+                .write(info_ptr + 40, &dev)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        Ok(1)
+    }
+
+    pub fn adjust_window_rect(
+        &self,
+        memory: &mut GuestAddressSpace,
+        rect_ptr: u64,
+        params_ptr: u64,
+    ) -> Result<u64, String> {
+        if rect_ptr == 0 || params_ptr == 0 {
+            return Ok(0);
+        }
+        let mut pbuf = [0u8; 16];
+        memory
+            .read(params_ptr, &mut pbuf)
+            .map_err(|error| format!("{error:?}"))?;
+        let style = u32::from_le_bytes(pbuf[0..4].try_into().unwrap());
+        let ex_style = u32::from_le_bytes(pbuf[4..8].try_into().unwrap());
+        let has_menu = u32::from_le_bytes(pbuf[8..12].try_into().unwrap()) != 0;
+        let (l, t, r, b) = window_frame_insets(style, ex_style, has_menu);
+
+        let mut rbuf = [0u8; 16];
+        memory
+            .read(rect_ptr, &mut rbuf)
+            .map_err(|error| format!("{error:?}"))?;
+        let left = i32::from_le_bytes(rbuf[0..4].try_into().unwrap()).saturating_sub(l);
+        let top = i32::from_le_bytes(rbuf[4..8].try_into().unwrap()).saturating_sub(t);
+        let right = i32::from_le_bytes(rbuf[8..12].try_into().unwrap()).saturating_add(r);
+        let bottom = i32::from_le_bytes(rbuf[12..16].try_into().unwrap()).saturating_add(b);
+        rbuf[0..4].copy_from_slice(&left.to_le_bytes());
+        rbuf[4..8].copy_from_slice(&top.to_le_bytes());
+        rbuf[8..12].copy_from_slice(&right.to_le_bytes());
+        rbuf[12..16].copy_from_slice(&bottom.to_le_bytes());
+        memory
+            .write(rect_ptr, &rbuf)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(1)
+    }
+
     fn handle(&mut self) -> u64 {
         let handle = self.next_handle;
         self.next_handle += 4;
@@ -963,11 +1571,28 @@ impl Fronts {
             FrontCall::GdiFillRect => self.fill_rect(memory, args),
             FrontCall::GdiGetStockObject => {
                 let index = args[0] as u32;
+                if let Some(handle) = gdi_text::stock_handle(index) {
+                    return Ok(handle);
+                }
                 // The other stock object families still use their legacy
                 // placeholder; they are not recognized as solid brushes.
                 Ok(stock_brush(index).unwrap_or(if (6..=19).contains(&index) { 0x200 } else { 0 }))
             }
+            FrontCall::GdiGetGlyphOutlineA
+            | FrontCall::GdiGetGlyphOutlineW
+            | FrontCall::GdiGetTextMetricsA
+            | FrontCall::GdiGetTextMetricsW
+            | FrontCall::GdiGetTextExtentPoint32W
+            | FrontCall::GdiTextOutW
+            | FrontCall::GdiSetTextColor
+            | FrontCall::GdiSetBkColor
+            | FrontCall::GdiSetBkMode
+            | FrontCall::GdiAddFontMemResourceEx
+            | FrontCall::GdiRemoveFontMemResourceEx => Ok(self.font_call(call, memory, args)),
             FrontCall::GdiSelectObject => {
+                if self.fonts.handles.contains_key(&args[1]) {
+                    return Ok(self.select_font(args[0], args[1]));
+                }
                 if stock_color(args[1]).is_some() || self.pattern_brushes.contains_key(&args[1]) {
                     Ok(self
                         .dcs
@@ -986,9 +1611,24 @@ impl Fronts {
                     return Ok(0);
                 };
                 let was_visible = window.visible;
-                window.visible = args[1] as i32 != 0;
-                if window.visible && !was_visible {
+                let cmd = args[1] as i32;
+                let now_visible = cmd != 0;
+                let activate = now_visible && !matches!(cmd, 4 | 8);
+                window.visible = now_visible;
+                let style = window.longs.entry(-16).or_insert(0);
+                if now_visible {
+                    *style |= 0x1000_0000;
+                } else {
+                    *style &= !0x1000_0000;
+                }
+                if now_visible && !was_visible {
                     window.paint_pending = true;
+                }
+                if now_visible && args[0] != self.desktop {
+                    self.user.set_focus_if_unset(args[0]);
+                    if activate && !was_visible {
+                        self.post_activation_messages(args[0]);
+                    }
                 }
                 Ok(u64::from(was_visible))
             }
@@ -997,29 +1637,20 @@ impl Fronts {
             FrontCall::UserBeginPaint => self.begin_paint(memory, args[0], args[1]),
             FrontCall::UserReleaseDc => Ok(self.release_window_dc(args[0], args[1])),
             FrontCall::UserEndPaint => self.end_paint(memory, args[0], args[1]),
-            FrontCall::UserDefWindowProc | FrontCall::UserDispatchMessage => Ok(0),
+            FrontCall::UserDefWindowProc => Ok(self.def_window_proc(args[0], args[1] as u32)),
+            FrontCall::UserDispatchMessage => Ok(0),
             FrontCall::UserGetMessage | FrontCall::UserPeekMessage => {
                 let get = call == FrontCall::UserGetMessage;
                 let remove = get || args[4] & 1 != 0;
-                let message = if let Some(index) = self
-                    .posted
-                    .iter()
-                    .position(|m| m.matches(args[1], args[2] as u32, args[3] as u32))
-                {
-                    let m = self.posted[index];
-                    m.write(memory, args[0])?;
-                    if remove {
-                        self.posted.remove(index);
-                    }
-                    Some(m)
-                } else if let Some(m) =
-                    self.next_expired_timer(args[1], args[2] as u32, args[3] as u32, remove)
-                {
-                    m.write(memory, args[0])?;
-                    Some(m)
-                } else {
-                    None
-                };
+                let caller_tid = self.user.current_tid();
+                let message = self.user.dequeue_message_with(
+                    caller_tid,
+                    args[1],
+                    args[2] as u32,
+                    args[3] as u32,
+                    remove,
+                    |m| write_msg64(m, memory, args[0]),
+                )?;
                 let Some(message) = message else {
                     if get {
                         // No host wake source is attached to this front yet: don't invent WM_QUIT.
@@ -1033,19 +1664,21 @@ impl Fronts {
                 Ok(u64::from(!get || message.id != WM_QUIT))
             }
             FrontCall::UserPostMessage => {
-                if self.posted.len() >= POSTED_MESSAGE_LIMIT
-                    || (args[0] != 0 && !self.windows.contains_key(&args[0]))
-                {
+                if args[0] != 0 && !self.windows.contains_key(&args[0]) {
                     return Ok(0);
                 }
-                self.posted.push_back(PostedMessage {
-                    hwnd: args[0],
-                    id: args[1] as u32,
-                    wparam: args[2],
-                    lparam: args[3],
-                    time: self.message_clock.elapsed().as_millis() as u32,
-                });
-                Ok(1)
+                let tid = if args[0] != 0 {
+                    self.windows.get(&args[0]).map_or(0, |w| w.owner_tid)
+                } else {
+                    self.user.current_tid()
+                };
+                Ok(u64::from(self.user.post_message(
+                    tid,
+                    args[0],
+                    args[1] as u32,
+                    args[2],
+                    args[3],
+                )))
             }
             FrontCall::UserSendMessage => Ok(0),
             FrontCall::UserDestroyWindow => Ok(self.destroy_window(args[0])),
@@ -1073,18 +1706,116 @@ impl Fronts {
                 args[4] as i32,
                 0,
             ),
-            FrontCall::UserGetAsyncKeyState => {
-                Ok(u64::from(self.keys[(args[0] as usize) & 255] != 0) * 0x8000)
+            FrontCall::UserGetAsyncKeyState | FrontCall::UserGetKeyState => {
+                let is_async = call == FrontCall::UserGetAsyncKeyState;
+                let vk = args[0] as usize;
+                let val = self.user.key_state(vk, is_async);
+                if input_trace_enabled() && matches!(vk, 1 | 2) {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static LAST: [AtomicU64; 4] = [
+                        AtomicU64::new(u64::MAX),
+                        AtomicU64::new(u64::MAX),
+                        AtomicU64::new(u64::MAX),
+                        AtomicU64::new(u64::MAX),
+                    ];
+                    let idx = (usize::from(is_async) << 1) | (vk - 1);
+                    let prev = LAST[idx].swap(val, Ordering::Relaxed);
+                    if prev != val {
+                        eprintln!(
+                            "[win64-input] {} vk={vk} -> {val:#x}",
+                            if is_async {
+                                "get_async_key_state"
+                            } else {
+                                "get_key_state"
+                            }
+                        );
+                    }
+                }
+                Ok(val)
             }
-            FrontCall::UserMessageBoxA | FrontCall::UserMessageBoxW => Ok(1),
+            FrontCall::UserGetCursorPos => {
+                let cursor = self.user.cursor();
+                if input_trace_enabled() {
+                    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+                    static CALLS: AtomicU64 = AtomicU64::new(0);
+                    static LAST_XY: AtomicI64 = AtomicI64::new(i64::MIN);
+                    let n = CALLS.fetch_add(1, Ordering::Relaxed);
+                    let packed = (i64::from(cursor[0]) << 32) | (cursor[1] as u32 as i64);
+                    let prev = LAST_XY.load(Ordering::Relaxed);
+                    let dx = (cursor[0] - (prev >> 32) as i32).abs();
+                    let dy = (cursor[1] - (prev as i32)).abs();
+                    if n < 5 || prev == i64::MIN || dx > 24 || dy > 24 {
+                        LAST_XY.store(packed, Ordering::Relaxed);
+                        eprintln!(
+                            "[win64-input] get_cursor_pos #{n} -> ({},{})",
+                            cursor[0], cursor[1]
+                        );
+                    }
+                }
+                let mut point = [0u8; 8];
+                point[..4].copy_from_slice(&cursor[0].to_le_bytes());
+                point[4..].copy_from_slice(&cursor[1].to_le_bytes());
+                Ok(u64::from(
+                    args[0] != 0 && memory.write(args[0], &point).is_ok(),
+                ))
+            }
+            FrontCall::UserGetMessagePos => Ok(u64::from(pack_point(self.user.message_pos()))),
+            FrontCall::UserClientToScreen | FrontCall::UserScreenToClient => self.client_to_screen(
+                memory,
+                args[0],
+                args[1],
+                call == FrontCall::UserClientToScreen,
+            ),
+            FrontCall::UserMessageBoxA | FrontCall::UserMessageBoxW => {
+                if input_trace_enabled() {
+                    eprintln!(
+                        "[win64-input] {} hwnd={:#x} flags={:#x}",
+                        if call == FrontCall::UserMessageBoxW {
+                            "message_box_w"
+                        } else {
+                            "message_box_a"
+                        },
+                        args[0],
+                        args[3]
+                    );
+                }
+                Ok(1)
+            }
             FrontCall::UserGetKeyboardState => {
                 if args[0] != 0 {
                     memory
-                        .write(args[0], &self.keys)
+                        .write(args[0], self.user.keyboard_state())
                         .map_err(|error| format!("{error:?}"))?;
                 }
                 Ok(1)
             }
+            FrontCall::UserRegisterRawInputDevices => {
+                self.register_raw_input_devices(memory, args[0], args[1] as u32, args[2] as u32)
+            }
+            FrontCall::UserGetRawInputData => self.get_raw_input_data(
+                memory,
+                args[0],
+                args[1] as u32,
+                args[2],
+                args[3],
+                args[4] as u32,
+            ),
+            FrontCall::UserGetRawInputBuffer => {
+                self.get_raw_input_buffer(memory, args[0], args[1], args[2] as u32)
+            }
+            FrontCall::UserGetRawInputDeviceInfo => {
+                self.get_raw_input_device_info(memory, args[0], args[1] as u32, args[2], args[3])
+            }
+            FrontCall::UserGetRawInputDeviceList => {
+                self.get_raw_input_device_list(memory, args[0], args[1], args[2] as u32)
+            }
+            FrontCall::UserGetRegisteredRawInputDevices => {
+                self.get_registered_raw_input_devices(memory, args[0], args[1], args[2] as u32)
+            }
+            // The cooperative scheduler has no host wake source for a pure
+            // handle wait yet; reporting the queue signaled lets the caller's
+            // PeekMessage loop drain posted input, as with a zero-handle wait.
+            FrontCall::UserMsgWaitForMultipleObjectsEx => Ok(args[0]),
             FrontCall::DdCreate => self.factory(memory, args[1], DD_VTBL),
             FrontCall::D3dCreate9 => {
                 if !matches!(args[0] as u32 & !0x8000_0000, 31 | 32) {
@@ -1337,6 +2068,10 @@ impl Fronts {
             FrontCall::NotImplemented => Ok(0x8000_4001),
             FrontCall::DevPresent => self.dev_present(memory, args),
             FrontCall::DsCreateBuffer => self.create_sound_buffer(memory, args),
+            FrontCall::DsGetDeviceId => self.get_device_id(memory, args),
+            // Enumeration needs guest callbacks, so the session intercepts
+            // these thunks before dispatch; this only guards direct calls.
+            FrontCall::DsEnumerateA | FrontCall::DsEnumerateW => Ok(0),
             FrontCall::DsBufQuery
             | FrontCall::DsBufAddRef
             | FrontCall::DsBufRelease
@@ -1356,6 +2091,10 @@ impl Fronts {
             | FrontCall::DsBufVolume
             | FrontCall::DsBufPan
             | FrontCall::DsBufFrequency => self.sound_buffer_call(call, memory, args),
+            FrontCall::DsNotifyQuery
+            | FrontCall::DsNotifyAddRef
+            | FrontCall::DsNotifyRelease
+            | FrontCall::DsNotifySetPositions => self.notify_call(call, memory, args),
             FrontCall::GraphRenderFile => Ok(0),
             FrontCall::ReturnZero => Ok(0),
         }
@@ -1397,6 +2136,10 @@ impl Fronts {
                 default_bitmap,
                 selected_bitmap: default_bitmap,
                 selected_brush: STOCK_BRUSH_BASE,
+                selected_font: gdi_text::SYSTEM_FONT,
+                text_color: 0,
+                background_color: 0xffffff,
+                background_mode: 2,
                 window,
             },
         );
@@ -1429,6 +2172,15 @@ impl Fronts {
     }
 
     fn delete_gdi_object(&mut self, handle: u64) -> u64 {
+        if self.fonts.handles.contains_key(&handle) {
+            if !gdi_text::is_stock(handle) {
+                if self.dcs.values().any(|dc| dc.selected_font == handle) {
+                    return 0;
+                }
+                self.fonts.handles.remove(&handle);
+            }
+            return 1;
+        }
         if stock_color(handle).is_some() {
             return 1;
         } // stock lifetime is session-wide
@@ -1775,8 +2527,7 @@ impl Fronts {
             return 0;
         };
         self.dcs.retain(|_, dc| dc.window != Some(hwnd));
-        self.posted.retain(|m| m.hwnd != hwnd);
-        self.timers.retain(|t| t.hwnd != hwnd);
+        self.user.on_window_destroyed(hwnd);
         self.store.delete(window.surface);
         1
     }
@@ -1801,12 +2552,13 @@ impl Fronts {
             return Ok(0);
         };
         let old_surface = window.surface;
-        let old_w = window.width;
-        let old_h = window.height;
+        let (_, _, old_cw, old_ch) = window.client_rect_screen();
+        let style = window.style();
+        let ex_style = window.ex_style();
         let mut new_x = window.x;
         let mut new_y = window.y;
-        let mut new_w = old_w;
-        let mut new_h = old_h;
+        let mut new_w = window.width;
+        let mut new_h = window.height;
         let mut visible = window.visible;
         let mut paint_pending = window.paint_pending;
         if flags & SWP_NOMOVE == 0 {
@@ -1824,17 +2576,35 @@ impl Fronts {
         if flags & SWP_HIDEWINDOW != 0 {
             visible = false;
         }
+        let (fl, ft, fr, fb) = window_frame_insets(style, ex_style, false);
+        let h_frame = (fl + fr).max(0) as u32;
+        let v_frame = (ft + fb).max(0) as u32;
+        let new_cw = if new_w > h_frame {
+            new_w - h_frame
+        } else {
+            new_w.max(1)
+        };
+        let new_ch = if new_h > v_frame {
+            new_h - v_frame
+        } else {
+            new_h.max(1)
+        };
+        if input_trace_enabled() {
+            eprintln!(
+                "[win64-input] set_window_pos hwnd={hwnd:#x} outer=({new_x},{new_y},{new_w}x{new_h}) client=({new_cw}x{new_ch}) flags={flags:#x}"
+            );
+        }
         let mut new_surface = old_surface;
-        if new_w != old_w || new_h != old_h {
+        if new_cw != old_cw || new_ch != old_ch {
             new_surface = self.store.create(
-                new_w,
-                new_h,
+                new_cw,
+                new_ch,
                 false,
                 PixelFormat::Bgra32,
                 &mut guest_memory(memory),
             )?;
-            let copy_w = old_w.min(new_w);
-            let copy_h = old_h.min(new_h);
+            let copy_w = old_cw.min(new_cw);
+            let copy_h = old_ch.min(new_ch);
             let rect = Rect {
                 x: 0,
                 y: 0,
@@ -1865,8 +2635,35 @@ impl Fronts {
         window.width = new_w;
         window.height = new_h;
         window.visible = visible;
+        let style = window.longs.entry(-16).or_insert(0);
+        if visible {
+            *style |= 0x1000_0000;
+        } else {
+            *style &= !0x1000_0000;
+        }
         window.paint_pending = paint_pending;
+        if visible && hwnd != self.desktop {
+            self.user.set_focus_if_unset(hwnd);
+        }
         Ok(1)
+    }
+
+    pub fn register_class_ex(
+        &mut self,
+        memory: &GuestAddressSpace,
+        wc_ptr: u64,
+        name_us: u64,
+    ) -> Result<u64, String> {
+        let atom = self.register_class(memory, wc_ptr)? as u16;
+        if name_us >= 0x10000 {
+            let buf = read_u64(memory, name_us + 8).unwrap_or(0);
+            if buf >= 0x10000
+                && let Some(name) = read_class_name(memory, buf)
+            {
+                self.class_names.insert(name, atom);
+            }
+        }
+        Ok(u64::from(atom))
     }
 
     fn register_class(&mut self, memory: &GuestAddressSpace, wc_ptr: u64) -> Result<u64, String> {
@@ -1889,6 +2686,7 @@ impl Fronts {
         Ok(u64::from(atom))
     }
 
+    #[cfg(test)]
     pub fn try_get_message(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -1897,127 +2695,292 @@ impl Fronts {
         min: u32,
         max: u32,
     ) -> Result<Option<u64>, String> {
-        if let Some(index) = self.posted.iter().position(|m| m.matches(hwnd, min, max)) {
-            let message = self.posted[index];
-            message.write(memory, msg_ptr)?;
-            self.posted.remove(index);
-            return Ok(Some(u64::from(message.id != WM_QUIT)));
+        self.try_get_message_for_tid(self.user.current_tid(), memory, msg_ptr, hwnd, min, max)
+    }
+
+    pub fn try_get_message_for_tid(
+        &mut self,
+        caller_tid: u32,
+        memory: &mut GuestAddressSpace,
+        msg_ptr: u64,
+        hwnd: u64,
+        min: u32,
+        max: u32,
+    ) -> Result<Option<u64>, String> {
+        let message = self
+            .user
+            .dequeue_message_with(caller_tid, hwnd, min, max, true, |m| {
+                write_msg64(m, memory, msg_ptr)
+            })?;
+        Ok(message.map(|m| u64::from(m.id != WM_QUIT)))
+    }
+
+    pub fn has_pending_message_for_tid(&self, caller_tid: u32, wake_mask: u32) -> bool {
+        self.user.has_pending_message(caller_tid, wake_mask, || {
+            self.windows.values().any(|w| {
+                w.visible
+                    && w.paint_pending
+                    && (caller_tid == 0 || w.owner_tid == 0 || w.owner_tid == caller_tid)
+            })
+        })
+    }
+
+    pub fn queue_status_for_tid(&self, caller_tid: u32, flags: u32) -> u32 {
+        self.user.queue_status(caller_tid, flags, || {
+            self.windows.values().any(|w| {
+                w.visible
+                    && w.paint_pending
+                    && (caller_tid == 0 || w.owner_tid == 0 || w.owner_tid == caller_tid)
+            })
+        })
+    }
+
+    fn raw_read_u32(memory: &GuestAddressSpace, address: u64) -> Result<u32, String> {
+        let mut bytes = [0u8; 4];
+        memory
+            .read(address, &mut bytes)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn raw_write_u32(
+        memory: &mut GuestAddressSpace,
+        address: u64,
+        value: u32,
+    ) -> Result<(), String> {
+        memory
+            .write(address, &value.to_le_bytes())
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    pub fn register_raw_input_devices(
+        &mut self,
+        memory: &GuestAddressSpace,
+        devices: u64,
+        count: u32,
+        size: u32,
+    ) -> Result<u64, String> {
+        if size != 16 || (count != 0 && devices == 0) {
+            return Ok(0);
         }
-        if let Some(message) = self.next_expired_timer(hwnd, min, max, true) {
-            message.write(memory, msg_ptr)?;
-            return Ok(Some(1));
+        let mut parsed = Vec::with_capacity(count as usize);
+        for i in 0..u64::from(count) {
+            let at = devices + i * 16;
+            let mut raw = [0u8; 16];
+            memory
+                .read(at, &mut raw)
+                .map_err(|error| format!("{error:?}"))?;
+            parsed.push(RawInputDevice {
+                usage_page: u16::from_le_bytes(raw[0..2].try_into().unwrap()),
+                usage: u16::from_le_bytes(raw[2..4].try_into().unwrap()),
+                flags: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                target: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            });
         }
-        Ok(None)
+        Ok(u64::from(self.user.register_raw_input_devices(&parsed)))
+    }
+
+    pub fn get_raw_input_data(
+        &self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        command: u32,
+        data: u64,
+        size_ptr: u64,
+        header_size: u32,
+    ) -> Result<u64, String> {
+        const INVALID: u64 = u32::MAX as u64;
+        if header_size as usize != RAWINPUT_HEADER_SIZE || size_ptr == 0 {
+            return Ok(INVALID);
+        }
+        let Some(bytes) = self.user.raw_input_bytes(handle, command) else {
+            return Ok(INVALID);
+        };
+        let needed = bytes.len();
+        if data == 0 {
+            Self::raw_write_u32(memory, size_ptr, needed as u32)?;
+            return Ok(0);
+        }
+        let capacity = Self::raw_read_u32(memory, size_ptr).unwrap_or(0) as usize;
+        if capacity < needed {
+            Self::raw_write_u32(memory, size_ptr, needed as u32)?;
+            return Ok(INVALID);
+        }
+        memory
+            .write(data, bytes)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(needed as u64)
+    }
+
+    pub fn get_raw_input_buffer(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        data: u64,
+        size_ptr: u64,
+        header_size: u32,
+    ) -> Result<u64, String> {
+        const INVALID: u64 = u32::MAX as u64;
+        if header_size as usize != RAWINPUT_HEADER_SIZE || size_ptr == 0 {
+            return Ok(INVALID);
+        }
+        let total = self.user.raw_input_buffer_total_bytes();
+        if data == 0 {
+            Self::raw_write_u32(memory, size_ptr, total as u32)?;
+            return Ok(0);
+        }
+        let capacity = Self::raw_read_u32(memory, size_ptr).unwrap_or(0) as usize;
+        let (count, written) = self.user.drain_raw_input_buffer(capacity, |out| {
+            memory
+                .write(data, out)
+                .map_err(|error| format!("{error:?}"))
+        })?;
+        if count == 0 {
+            Self::raw_write_u32(memory, size_ptr, total as u32)?;
+            return Ok(0);
+        }
+        Self::raw_write_u32(memory, size_ptr, written as u32)?;
+        Ok(count)
+    }
+
+    pub fn get_raw_input_device_info(
+        &self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        command: u32,
+        data: u64,
+        size_ptr: u64,
+    ) -> Result<u64, String> {
+        const INVALID: u64 = u32::MAX as u64;
+        if size_ptr == 0 {
+            return Ok(INVALID);
+        }
+        let Some(required) = UserCore::raw_input_device_info(handle, command) else {
+            return Ok(INVALID);
+        };
+        if data == 0 {
+            Self::raw_write_u32(memory, size_ptr, required.len() as u32)?;
+            return Ok(0);
+        }
+        let capacity = Self::raw_read_u32(memory, size_ptr).unwrap_or(0) as usize;
+        if capacity < required.len() {
+            Self::raw_write_u32(memory, size_ptr, required.len() as u32)?;
+            return Ok(INVALID);
+        }
+        if !required.is_empty() {
+            memory
+                .write(data, &required)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        Self::raw_write_u32(memory, size_ptr, required.len() as u32)?;
+        Ok(required.len() as u64)
+    }
+
+    pub fn get_raw_input_device_list(
+        &self,
+        memory: &mut GuestAddressSpace,
+        list: u64,
+        count_ptr: u64,
+        entry_size: u32,
+    ) -> Result<u64, String> {
+        const INVALID: u64 = u32::MAX as u64;
+        if entry_size != 16 || count_ptr == 0 {
+            return Ok(INVALID);
+        }
+        let devices = UserCore::raw_input_device_list();
+        if list == 0 {
+            Self::raw_write_u32(memory, count_ptr, devices.len() as u32)?;
+            return Ok(0);
+        }
+        let capacity = Self::raw_read_u32(memory, count_ptr).unwrap_or(0) as usize;
+        if capacity < devices.len() {
+            Self::raw_write_u32(memory, count_ptr, devices.len() as u32)?;
+            return Ok(INVALID);
+        }
+        let mut raw = Vec::with_capacity(devices.len() * 16);
+        for (handle, dw_type) in devices {
+            raw.extend_from_slice(&handle.to_le_bytes());
+            raw.extend_from_slice(&dw_type.to_le_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes());
+        }
+        memory
+            .write(list, &raw)
+            .map_err(|error| format!("{error:?}"))?;
+        Self::raw_write_u32(memory, count_ptr, devices.len() as u32)?;
+        Ok(devices.len() as u64)
+    }
+
+    pub fn get_registered_raw_input_devices(
+        &self,
+        memory: &mut GuestAddressSpace,
+        devices: u64,
+        count_ptr: u64,
+        size: u32,
+    ) -> Result<u64, String> {
+        const INVALID: u64 = u32::MAX as u64;
+        if size != 16 || count_ptr == 0 {
+            return Ok(INVALID);
+        }
+        let raw_devices = self.user.raw_devices();
+        let required = raw_devices.len();
+        if devices == 0 {
+            Self::raw_write_u32(memory, count_ptr, required as u32)?;
+            return Ok(0);
+        }
+        let capacity = Self::raw_read_u32(memory, count_ptr).unwrap_or(0) as usize;
+        if capacity == 0 || capacity < required {
+            Self::raw_write_u32(memory, count_ptr, required as u32)?;
+            return Ok(INVALID);
+        }
+        let mut raw = Vec::with_capacity(required * 16);
+        for device in raw_devices {
+            raw.extend_from_slice(&device.usage_page.to_le_bytes());
+            raw.extend_from_slice(&device.usage.to_le_bytes());
+            raw.extend_from_slice(&device.flags.to_le_bytes());
+            raw.extend_from_slice(&device.target.to_le_bytes());
+        }
+        if !raw.is_empty() {
+            memory
+                .write(devices, &raw)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        Self::raw_write_u32(memory, count_ptr, required as u32)?;
+        Ok(required as u64)
     }
 
     pub fn set_timer(&mut self, hwnd: u64, id: u64, timeout_ms: u32, proc: u64) -> u64 {
         if hwnd != 0 && !self.windows.contains_key(&hwnd) {
             return 0;
         }
-        let clamped = timeout_ms.clamp(USER_TIMER_MIN_MS, USER_TIMER_MAX_MS);
-        let interval = std::time::Duration::from_millis(u64::from(clamped));
-        let next_fire = Instant::now() + interval;
-        if hwnd == 0 {
-            if id != 0
-                && let Some(existing) = self.timers.iter_mut().find(|t| t.hwnd == 0 && t.id == id)
-            {
-                existing.proc = proc;
-                existing.interval = interval;
-                existing.next_fire = next_fire;
-                return id;
-            }
-            let allocated = self.next_timer_id.max(1);
-            self.next_timer_id = allocated.wrapping_add(1).max(1);
-            self.timers.push(WindowTimer {
-                hwnd: 0,
-                id: allocated,
-                proc,
-                interval,
-                next_fire,
-            });
-            return allocated;
-        }
-        if let Some(existing) = self
-            .timers
-            .iter_mut()
-            .find(|t| t.hwnd == hwnd && t.id == id)
-        {
-            existing.proc = proc;
-            existing.interval = interval;
-            existing.next_fire = next_fire;
+        let tid = if hwnd != 0 {
+            self.windows
+                .get(&hwnd)
+                .map_or(self.user.current_tid(), |w| w.owner_tid)
         } else {
-            self.timers.push(WindowTimer {
-                hwnd,
-                id,
-                proc,
-                interval,
-                next_fire,
-            });
-        }
-        if id != 0 { id } else { 1 }
+            self.user.current_tid()
+        };
+        self.user.set_timer(tid, hwnd, id, timeout_ms, proc)
     }
 
     pub fn kill_timer(&mut self, hwnd: u64, id: u64) -> u64 {
-        let Some(pos) = self
-            .timers
-            .iter()
-            .position(|t| t.hwnd == hwnd && t.id == id)
-        else {
-            return 0;
-        };
-        self.timers.remove(pos);
-        1
+        self.user.kill_timer(hwnd, id)
     }
 
     pub fn nearest_timer_deadline(&self) -> Option<Instant> {
-        self.timers.iter().map(|t| t.next_fire).min()
+        self.user.nearest_timer_deadline()
     }
 
     pub fn message_tick_ms(&self) -> u32 {
-        self.message_clock.elapsed().as_millis() as u32
+        self.user.message_tick_ms()
     }
 
     pub fn def_window_proc(&mut self, hwnd: u64, msg: u32) -> u64 {
-        match msg {
-            // WM_NCCREATE / WM_ERASEBKGND
-            0x0081 | 0x0014 => 1,
-            // WM_CLOSE destroys the window by default.
-            0x0010 => {
+        match def_window_proc_action(msg) {
+            DefWindowProcAction::Return(value) => value,
+            DefWindowProcAction::DestroyWindow => {
                 self.destroy_window(hwnd);
                 0
             }
-            _ => 0,
         }
-    }
-
-    fn next_expired_timer(
-        &mut self,
-        hwnd: u64,
-        min: u32,
-        max: u32,
-        consume: bool,
-    ) -> Option<PostedMessage> {
-        let now = Instant::now();
-        let time = self.message_clock.elapsed().as_millis() as u32;
-        for timer in &mut self.timers {
-            if now < timer.next_fire {
-                continue;
-            }
-            let msg = PostedMessage {
-                hwnd: timer.hwnd,
-                id: WM_TIMER,
-                wparam: timer.id,
-                lparam: timer.proc,
-                time,
-            };
-            if msg.matches(hwnd, min, max) {
-                if consume {
-                    timer.next_fire = now + timer.interval;
-                }
-                return Some(msg);
-            }
-        }
-        None
     }
 
     pub fn has_window(&self, hwnd: u64) -> bool {
@@ -2039,6 +3002,9 @@ impl Fronts {
             let prev = w.wndproc;
             w.wndproc = value;
             return prev;
+        }
+        if offset == -16 {
+            w.visible = (value & 0x1000_0000) != 0;
         }
         w.longs.insert(offset, value).unwrap_or(0)
     }
@@ -2066,6 +3032,7 @@ impl Fronts {
         if pt_ptr == 0 {
             return Ok(0);
         }
+        let (cx, cy, _, _) = w.client_rect_screen();
         let mut buf = [0u8; 8];
         memory
             .read(pt_ptr, &mut buf)
@@ -2073,10 +3040,31 @@ impl Fronts {
         let x = i32::from_le_bytes(buf[0..4].try_into().unwrap());
         let y = i32::from_le_bytes(buf[4..8].try_into().unwrap());
         let (nx, ny) = if to_screen {
-            (x.saturating_add(w.x), y.saturating_add(w.y))
+            (x.saturating_add(cx), y.saturating_add(cy))
         } else {
-            (x.saturating_sub(w.x), y.saturating_sub(w.y))
+            (x.saturating_sub(cx), y.saturating_sub(cy))
         };
+        if input_trace_enabled() {
+            use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            static LAST_XY: AtomicI64 = AtomicI64::new(i64::MIN);
+            let n = CALLS.fetch_add(1, Ordering::Relaxed);
+            let packed = (i64::from(nx) << 32) | (ny as u32 as i64);
+            let prev = LAST_XY.load(Ordering::Relaxed);
+            let dx = (nx - (prev >> 32) as i32).abs();
+            let dy = (ny - (prev as i32)).abs();
+            if n < 5 || prev == i64::MIN || dx > 24 || dy > 24 {
+                LAST_XY.store(packed, Ordering::Relaxed);
+                eprintln!(
+                    "[win64-input] {} #{n} hwnd={hwnd:#x} ({x},{y}) -> ({nx},{ny}) origin=({cx},{cy})",
+                    if to_screen {
+                        "client_to_screen"
+                    } else {
+                        "screen_to_client"
+                    }
+                );
+            }
+        }
         buf[0..4].copy_from_slice(&nx.to_le_bytes());
         buf[4..8].copy_from_slice(&ny.to_le_bytes());
         memory.write(pt_ptr, &buf).map_err(|e| format!("{e:?}"))?;
@@ -2084,15 +3072,11 @@ impl Fronts {
     }
 
     pub fn post_quit_message(&mut self, exit_code: u64) {
-        if self.posted.len() < POSTED_MESSAGE_LIMIT {
-            self.posted.push_back(PostedMessage {
-                hwnd: 0,
-                id: WM_QUIT,
-                wparam: exit_code,
-                lparam: 0,
-                time: self.message_clock.elapsed().as_millis() as u32,
-            });
-        }
+        self.user.post_quit_message(exit_code);
+    }
+
+    pub fn post_quit_message_for_tid(&mut self, tid: u32, exit_code: u64) {
+        self.user.post_quit_message_for_tid(tid, exit_code);
     }
 
     pub fn get_window_rect(
@@ -2130,12 +3114,185 @@ impl Fronts {
         if rect_ptr == 0 {
             return Ok(0);
         }
+        let (_, _, cw, ch) = w.client_rect_screen();
         let mut rect = [0u8; 16];
-        rect[8..12].copy_from_slice(&(w.width as i32).to_le_bytes());
-        rect[12..16].copy_from_slice(&(w.height as i32).to_le_bytes());
+        rect[8..12].copy_from_slice(&(cw as i32).to_le_bytes());
+        rect[12..16].copy_from_slice(&(ch as i32).to_le_bytes());
         memory
             .write(rect_ptr, &rect)
             .map_err(|e| format!("{e:?}"))?;
+        Ok(1)
+    }
+
+    pub fn window_from_point(&self, x: i32, y: i32) -> u64 {
+        let contains = |w: &Window| {
+            x >= w.x
+                && y >= w.y
+                && x < w.x.saturating_add(w.width as i32)
+                && y < w.y.saturating_add(w.height as i32)
+        };
+        if self.presented_window != 0
+            && let Some(w) = self.windows.get(&self.presented_window)
+            && w.visible
+            && contains(w)
+        {
+            return self.presented_window;
+        }
+        if let Some((&hwnd, _)) = self
+            .windows
+            .iter()
+            .filter(|(h, w)| **h != self.desktop && w.visible && contains(w))
+            .max_by_key(|(h, w)| (w.wndproc != 0, **h))
+        {
+            return hwnd;
+        }
+        self.desktop
+    }
+
+    pub fn child_window_from_point(&self, parent: u64, x: i32, y: i32) -> u64 {
+        if !self.has_window(parent) {
+            return 0;
+        }
+        if parent == self.desktop {
+            return self.window_from_point(x, y);
+        }
+        let Some(w) = self.windows.get(&parent) else {
+            return 0;
+        };
+        let (_, _, cw, ch) = w.client_rect_screen();
+        if x >= 0 && y >= 0 && x < cw as i32 && y < ch as i32 {
+            parent
+        } else {
+            0
+        }
+    }
+
+    pub fn map_window_points(
+        &self,
+        memory: &mut GuestAddressSpace,
+        hwnd_from: u64,
+        hwnd_to: u64,
+        points_ptr: u64,
+        count: u32,
+    ) -> Result<u64, String> {
+        let origin = |hwnd: u64| {
+            if hwnd == 0 || hwnd == self.desktop {
+                (0i32, 0i32)
+            } else {
+                self.windows.get(&hwnd).map_or((0, 0), |w| {
+                    let (cx, cy, _, _) = w.client_rect_screen();
+                    (cx, cy)
+                })
+            }
+        };
+        let (fx, fy) = origin(hwnd_from);
+        let (tx, ty) = origin(hwnd_to);
+        let dx = fx.saturating_sub(tx);
+        let dy = fy.saturating_sub(ty);
+        if points_ptr != 0 {
+            for i in 0..count {
+                let addr = points_ptr.saturating_add(u64::from(i) * 8);
+                let mut buf = [0u8; 8];
+                memory.read(addr, &mut buf).map_err(|e| format!("{e:?}"))?;
+                let px = i32::from_le_bytes(buf[0..4].try_into().unwrap()).saturating_add(dx);
+                let py = i32::from_le_bytes(buf[4..8].try_into().unwrap()).saturating_add(dy);
+                buf[0..4].copy_from_slice(&px.to_le_bytes());
+                buf[4..8].copy_from_slice(&py.to_le_bytes());
+                memory.write(addr, &buf).map_err(|e| format!("{e:?}"))?;
+            }
+        }
+        let lo = u64::from((dx as i16) as u16);
+        let hi = u64::from((dy as i16) as u16);
+        Ok((hi << 16) | lo)
+    }
+
+    pub fn get_window_info(
+        &self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        info_ptr: u64,
+    ) -> Result<u64, String> {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        if info_ptr == 0 {
+            return Ok(0);
+        }
+        let mut buf = [0u8; 60];
+        let right = w.x.saturating_add(w.width as i32);
+        let bottom = w.y.saturating_add(w.height as i32);
+        let (cx, cy, cw, ch) = w.client_rect_screen();
+        let cright = cx.saturating_add(cw as i32);
+        let cbottom = cy.saturating_add(ch as i32);
+        let style = w.style();
+        let ex_style = w.ex_style();
+        let (fl, _, _, fb) = window_frame_insets(style, ex_style, false);
+        let status = u32::from(hwnd == self.active_window());
+        buf[0..4].copy_from_slice(&60u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&w.x.to_le_bytes());
+        buf[8..12].copy_from_slice(&w.y.to_le_bytes());
+        buf[12..16].copy_from_slice(&right.to_le_bytes());
+        buf[16..20].copy_from_slice(&bottom.to_le_bytes());
+        buf[20..24].copy_from_slice(&cx.to_le_bytes());
+        buf[24..28].copy_from_slice(&cy.to_le_bytes());
+        buf[28..32].copy_from_slice(&cright.to_le_bytes());
+        buf[32..36].copy_from_slice(&cbottom.to_le_bytes());
+        buf[36..40].copy_from_slice(&style.to_le_bytes());
+        buf[40..44].copy_from_slice(&ex_style.to_le_bytes());
+        buf[44..48].copy_from_slice(&status.to_le_bytes());
+        buf[48..52].copy_from_slice(&(fl.max(0) as u32).to_le_bytes());
+        buf[52..56].copy_from_slice(&(fb.max(0) as u32).to_le_bytes());
+        buf[58..60].copy_from_slice(&0x0500u16.to_le_bytes());
+        memory.write(info_ptr, &buf).map_err(|e| format!("{e:?}"))?;
+        Ok(1)
+    }
+
+    pub fn get_window_placement(
+        &self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        pl_ptr: u64,
+    ) -> Result<u64, String> {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        if pl_ptr == 0 {
+            return Ok(0);
+        }
+        let mut buf = [0u8; 44];
+        let show_cmd: u32 = if w.visible { 1 } else { 0 };
+        let neg1 = (-1i32).to_le_bytes();
+        let right = w.x.saturating_add(w.width as i32);
+        let bottom = w.y.saturating_add(w.height as i32);
+        buf[0..4].copy_from_slice(&44u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&show_cmd.to_le_bytes());
+        buf[12..16].copy_from_slice(&neg1);
+        buf[16..20].copy_from_slice(&neg1);
+        buf[20..24].copy_from_slice(&neg1);
+        buf[24..28].copy_from_slice(&neg1);
+        buf[28..32].copy_from_slice(&w.x.to_le_bytes());
+        buf[32..36].copy_from_slice(&w.y.to_le_bytes());
+        buf[36..40].copy_from_slice(&right.to_le_bytes());
+        buf[40..44].copy_from_slice(&bottom.to_le_bytes());
+        memory.write(pl_ptr, &buf).map_err(|e| format!("{e:?}"))?;
+        Ok(1)
+    }
+
+    pub fn get_gui_thread_info(
+        &self,
+        memory: &mut GuestAddressSpace,
+        _tid: u32,
+        info_ptr: u64,
+    ) -> Result<u64, String> {
+        if info_ptr == 0 {
+            return Ok(0);
+        }
+        let mut buf = [0u8; 72];
+        buf[0..4].copy_from_slice(&72u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.active_window().to_le_bytes());
+        buf[16..24].copy_from_slice(&self.focus_window().to_le_bytes());
+        buf[24..32].copy_from_slice(&self.capture_window().to_le_bytes());
+        memory.write(info_ptr, &buf).map_err(|e| format!("{e:?}"))?;
         Ok(1)
     }
 
@@ -2152,6 +3309,8 @@ impl Fronts {
             i32::MIN => 0,
             n => n,
         };
+        let ex_style = args[0];
+        let style = args[3];
         let x = coord(args[4]);
         let y = coord(args[5]);
         let width = dimension(args[6], self.store.width);
@@ -2166,19 +3325,43 @@ impl Fronts {
         } else {
             0
         };
+        let (fl, ft, fr, fb) = window_frame_insets(style as u32, ex_style as u32, false);
+        let h_frame = (fl + fr).max(0) as u32;
+        let v_frame = (ft + fb).max(0) as u32;
+        let client_w = if width > h_frame {
+            width - h_frame
+        } else {
+            width.max(1)
+        };
+        let client_h = if height > v_frame {
+            height - v_frame
+        } else {
+            height.max(1)
+        };
         let surface = self.store.create(
-            width,
-            height,
+            client_w,
+            client_h,
             false,
             PixelFormat::Bgra32,
             &mut guest_memory(memory),
         )?;
         let handle = self.handle();
+        let mut longs = HashMap::new();
+        longs.insert(-16, style);
+        longs.insert(-20, ex_style);
+        let visible = (style & 0x1000_0000) != 0;
+        if input_trace_enabled() {
+            eprintln!(
+                "[win64-input] create_window hwnd={handle:#x} tid={} style={style:#x} ex={ex_style:#x} outer=({x},{y},{width}x{height}) client=({client_w}x{client_h}) visible={visible}",
+                self.user.current_tid()
+            );
+        }
         self.windows.insert(
             handle,
             Window {
+                owner_tid: self.user.current_tid(),
                 surface,
-                visible: false,
+                visible,
                 paint_pending: true,
                 paint_dc: None,
                 x,
@@ -2186,9 +3369,12 @@ impl Fronts {
                 width,
                 height,
                 wndproc,
-                longs: HashMap::new(),
+                longs,
             },
         );
+        if visible {
+            self.user.set_focus_if_unset(handle);
+        }
         Ok(handle)
     }
 
@@ -2559,10 +3745,11 @@ impl Fronts {
                 let fmt = word(6);
                 let usage_ok = usage & !(1 | 0x200) == 0; // plain, RENDERTARGET, DYNAMIC
                 word(3) == D3DFMT_X8R8G8B8
-                    && usage_ok
-                    && matches!(rtype, 1 | 3)
-                    && (d3d_offscreen_format(fmt).is_some()
-                        || matches!(fmt, 21 | 22 | 23 | 25 | 28))
+                    && ((usage == 2 && rtype == 1 && fmt == d3d9_swapchain::D3DFMT_D16)
+                        || (usage_ok
+                            && matches!(rtype, 1 | 3)
+                            && (d3d_offscreen_format(fmt).is_some()
+                                || matches!(fmt, 21 | 22 | 23 | 25 | 28))))
             }
             D3dCheckDeviceMultiSampleType => {
                 if word(5) > 16 {
@@ -2574,7 +3761,11 @@ impl Fronts {
                 }
                 supported
             }
-            D3dCheckDepthStencilMatch => false,
+            D3dCheckDepthStencilMatch => {
+                word(3) == D3DFMT_X8R8G8B8
+                    && d3d_color_format(word(4))
+                    && word(5) == d3d9_swapchain::D3DFMT_D16
+            }
             D3dCheckDeviceFormatConversion => d3d_stretch_formats(word(3), word(4)),
             _ => unreachable!(),
         };
@@ -2827,6 +4018,10 @@ impl Fronts {
         if d3d9_swapchain::lockable(&entire) && present_parameters.is_none() {
             return Ok(D3DERR_INVALIDCALL);
         }
+        let depth = match d3d9_swapchain::Depth16::allocate(&entire, width, height) {
+            Ok(depth) => depth,
+            Err(hr) => return Ok(hr),
+        };
         let backbuffer = self.store.create(
             width,
             height,
@@ -2864,6 +4059,7 @@ impl Fronts {
                 scissor: self.store[backbuffer].rect(),
                 scissor_enabled: false,
                 depth_range: [0.0f32.to_bits(), 1.0f32.to_bits()],
+                depth,
                 hwnd,
                 refs: 1,
                 render_states: HashMap::new(),
@@ -2922,6 +4118,7 @@ impl Fronts {
         };
         let focus = d.focus;
         // Drop the previous implicit chain first: resizing may need the same surface arena.
+        d.depth = None;
         if let Some(old) = d.backbuffer.take() {
             self.store.delete(old);
         }
@@ -2950,6 +4147,10 @@ impl Fronts {
         if copy_swap && !self.windows.contains_key(&hwnd) {
             return Ok(D3DERR_INVALIDCALL);
         }
+        let depth = match d3d9_swapchain::Depth16::allocate(&pp, w, h) {
+            Ok(depth) => depth,
+            Err(hr) => return Ok(hr),
+        };
         let buffer =
             match self
                 .store
@@ -2967,6 +4168,7 @@ impl Fronts {
         let d = self.d3d_devices.get_mut(&args[0]).unwrap();
         d.color_format = color_format;
         d.backbuffer = Some(buffer);
+        d.depth = depth;
         d.in_scene = false; // a successful Reset discards scene state
         d.viewport = self.store[buffer].rect();
         d.scissor = self.store[buffer].rect();
@@ -3128,10 +4330,10 @@ impl Fronts {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u64, String> {
-        let Some(device) = self.d3d_devices.get(&args[0]) else {
+        let Some(device) = self.d3d_devices.get_mut(&args[0]) else {
             return Ok(D3DERR_INVALIDCALL);
         };
-        let Some(surface) = device.backbuffer else {
+        let Some(surface) = device.current_rt.or(device.backbuffer) else {
             return Ok(D3DERR_DEVICELOST);
         };
         if self.store[surface].locked.is_some() {
@@ -3144,32 +4346,44 @@ impl Fronts {
         };
         let count = args[1] as u32;
         let color = args[4] as u32;
-        if (count == 0) != (args[2] == 0) || args[3] as u32 != 1 {
+        let flags = args[3] as u32;
+        let z = f32::from_bits(args[5] as u32);
+        if (count == 0) != (args[2] == 0)
+            || flags == 0
+            || flags & !3 != 0
+            || (flags & 2 != 0 && (device.depth.is_none() || !(0.0..=1.0).contains(&z)))
+        {
             return Ok(D3DERR_INVALIDCALL);
         }
-        if count == 0 {
-            if !viewport.empty() {
-                self.store
-                    .fill_raw(surface, viewport, color, &mut guest_memory(memory))?;
-            }
+        let rects = if count == 0 {
+            vec![viewport]
         } else {
+            let mut rects = Vec::new();
             for i in 0..count {
                 let address = args[2]
                     .checked_add(u64::from(i) * 16)
                     .ok_or("D3DRECT array overflow")?;
                 let [left, top, right, bottom] = rect_words(memory, address)?;
                 let (x, y) = (left.max(0) as u32, top.max(0) as u32);
-                let rect = Rect {
-                    x,
-                    y,
-                    w: (right.max(0) as u32).saturating_sub(x),
-                    h: (bottom.max(0) as u32).saturating_sub(y),
-                }
-                .clipped(viewport);
-                if !rect.empty() {
-                    self.store
-                        .fill_raw(surface, rect, color, &mut guest_memory(memory))?;
-                }
+                rects.push(
+                    Rect {
+                        x,
+                        y,
+                        w: (right.max(0) as u32).saturating_sub(x),
+                        h: (bottom.max(0) as u32).saturating_sub(y),
+                    }
+                    .clipped(viewport),
+                );
+            }
+            rects
+        };
+        for rect in rects.into_iter().filter(|rect| !rect.empty()) {
+            if flags & 1 != 0 {
+                self.store
+                    .fill_raw(surface, rect, color, &mut guest_memory(memory))?;
+            }
+            if flags & 2 != 0 {
+                device.depth.as_mut().unwrap().clear(rect, z);
             }
         }
         Ok(0)
@@ -3266,7 +4480,33 @@ impl Fronts {
         };
         let rect = self.store[present].rect();
         self.store.present(present, &guest_memory(memory), rect)?;
+        self.presented_window = device.hwnd;
         self.presented = self.store.stats.presentations;
+        if input_trace_enabled() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
+            let pf = self.presented_frame_size().unwrap_or([0, 0]);
+            let key = (u64::from(rect.w) << 48)
+                | (u64::from(rect.h) << 32)
+                | (u64::from(pf[0]) << 16)
+                | u64::from(pf[1]);
+            if LAST_KEY.swap(key, Ordering::Relaxed) != key {
+                eprintln!(
+                    "[win64-input] dev_present hwnd={:#x} rect={}x{} presented_frame={}x{} presenter={}x{} (frames={}, presented={}) base_source={:?} primary={:?}",
+                    device.hwnd,
+                    rect.w,
+                    rect.h,
+                    pf[0],
+                    pf[1],
+                    self.store.presenter.width,
+                    self.store.presenter.height,
+                    self.store.presenter.frames,
+                    self.presented,
+                    self.store.base_source(),
+                    self.store.primary_id(),
+                );
+            }
+        }
         Ok(0)
     }
 
@@ -3478,6 +4718,12 @@ const DSBUF_VTBL: &[FrontCall] = &[
     FrontCall::NotImplemented, // AcquireResources
     FrontCall::NotImplemented, // GetObjectInPath
 ];
+const NOTIFY_VTBL: &[FrontCall] = &[
+    FrontCall::DsNotifyQuery,
+    FrontCall::DsNotifyAddRef,
+    FrontCall::DsNotifyRelease,
+    FrontCall::DsNotifySetPositions,
+];
 const GRAPH_VTBL: &[FrontCall] = &[
     FrontCall::GraphQuery,
     FrontCall::GraphAddRef,
@@ -3604,6 +4850,7 @@ fn write_u64(memory: &mut GuestAddressSpace, address: u64, value: u64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::user_core::*;
     use adv_cpu::amd64::{GuestAddressSpace, Permissions};
     use adv_device::surface::SurfaceMemory;
 
@@ -3963,7 +5210,7 @@ mod tests {
         assert!(!f.dcs.contains_key(&ordinary));
         assert!(f.store.get(surface).is_none());
         assert!(f.store.get(other_surface).is_some());
-        assert!(!f.posted.iter().any(|message| message.hwnd == hwnd));
+        assert!(!f.user.posted().iter().any(|message| message.hwnd == hwnd));
         assert_eq!(
             f.dispatch(FrontCall::UserDestroyWindow, &mut m, &args(&[hwnd]))
                 .unwrap(),
@@ -4222,6 +5469,263 @@ mod tests {
         assert_eq!(b.process_dpi(0), 0x22);
     }
 
+    // spec: EXEC-AMD64-65
+    #[test]
+    fn host_mouse_targets_presented_window_and_preserves_click_coordinates() {
+        let (mut mem, mut f) = fronts();
+        mem.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let hwnd = f
+            .create_window(&mut mem, &args(&[0, 0, 0, 0, 30, 40, 320, 240]))
+            .unwrap();
+        let other = f
+            .create_window(&mut mem, &args(&[0, 0, 0, 0, 0, 0, 10, 10]))
+            .unwrap();
+        f.windows.get_mut(&other).unwrap().visible = true;
+        f.presented_window = hwnd;
+        f.store.presenter.width = 640;
+        f.store.presenter.height = 480;
+        f.inject_host_input(0x200, 0, pack_point([20, 40]));
+        f.inject_host_input(0x200, 0, pack_point([40, 60]));
+        f.inject_host_input(0x201, 1, pack_point([50, 80]));
+        assert_eq!(
+            f.dispatch(FrontCall::UserGetKeyState, &mut mem, &args(&[1]))
+                .unwrap(),
+            0x8000
+        );
+        f.inject_host_input(0x202, 0, pack_point([60, 100]));
+        assert_eq!(f.user.posted().len(), 3);
+        assert_eq!(
+            f.dispatch(FrontCall::UserGetAsyncKeyState, &mut mem, &args(&[1]))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::UserGetAsyncKeyState, &mut mem, &args(&[1]))
+                .unwrap(),
+            0
+        );
+        let out = 0x2020;
+        assert_eq!(
+            f.try_get_message(&mut mem, out, hwnd, 0x201, 0x201)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            read_u64(&mem, out + 24).unwrap(),
+            u64::from(pack_point([25, 40]))
+        );
+        assert_eq!(read_i32(&mem, out + 36).unwrap(), 55);
+        assert_eq!(read_i32(&mem, out + 40).unwrap(), 80);
+        assert_eq!(
+            f.dispatch(FrontCall::UserGetMessagePos, &mut mem, &args(&[]))
+                .unwrap(),
+            u64::from(pack_point([55, 80]))
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::UserGetCursorPos, &mut mem, &args(&[out]))
+                .unwrap(),
+            1
+        );
+        assert_eq!(read_i32(&mem, out).unwrap(), 60);
+        assert_eq!(read_i32(&mem, out + 4).unwrap(), 90);
+        f.dispatch(FrontCall::UserScreenToClient, &mut mem, &args(&[hwnd, out]))
+            .unwrap();
+        assert_eq!(read_i32(&mem, out).unwrap(), 30);
+        assert_eq!(read_i32(&mem, out + 4).unwrap(), 50);
+        f.inject_host_input(0x20a, 120 << 16, pack_point([-4, 6]));
+        assert_eq!(
+            f.user.posted().back().unwrap().lparam,
+            u64::from(pack_point([28, 43]))
+        );
+        f.inject_host_input(0x204, 2, 0);
+        f.release_host_input();
+        assert_eq!(
+            f.dispatch(FrontCall::UserGetAsyncKeyState, &mut mem, &args(&[2]))
+                .unwrap(),
+            0
+        );
+    }
+
+    // spec: EXEC-AMD64-78
+    #[test]
+    fn raw_input_devices_receive_host_transitions_and_answer_queries() {
+        let (mut mem, mut f) = fronts();
+        mem.map_zeroed(
+            0x2000,
+            PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let hwnd = f
+            .create_window(&mut mem, &args(&[0, 0, 0, 0, 30, 40, 320, 240]))
+            .unwrap();
+        let mut devices = Vec::new();
+        for (usage, flags) in [
+            (HID_USAGE_GENERIC_MOUSE, RIDEV_INPUTSINK),
+            (HID_USAGE_GENERIC_KEYBOARD, 0),
+        ] {
+            devices.extend_from_slice(&HID_USAGE_PAGE_GENERIC.to_le_bytes());
+            devices.extend_from_slice(&usage.to_le_bytes());
+            devices.extend_from_slice(&flags.to_le_bytes());
+            devices.extend_from_slice(&hwnd.to_le_bytes());
+        }
+        mem.write(0x2100, &devices).unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserRegisterRawInputDevices,
+                &mut mem,
+                &args(&[0x2100, 2, 16])
+            )
+            .unwrap(),
+            1
+        );
+        let out = 0x2020;
+        let buf = 0x2200;
+        let size_ptr = 0x2300;
+        let take_raw = |f: &mut Fronts, mem: &mut GuestAddressSpace| {
+            assert_eq!(
+                f.try_get_message(mem, out, hwnd, WM_INPUT, WM_INPUT)
+                    .unwrap(),
+                Some(1)
+            );
+            assert_eq!(read_u64(mem, out + 8).unwrap() as u32, WM_INPUT);
+            read_u64(mem, out + 24).unwrap()
+        };
+        let read_u16 = |mem: &GuestAddressSpace, at: u64| {
+            let mut b = [0u8; 2];
+            mem.read(at, &mut b).unwrap();
+            u16::from_le_bytes(b)
+        };
+        let read_u32 = |mem: &GuestAddressSpace, at: u64| read_i32(mem, at).unwrap() as u32;
+        let get_data = |f: &mut Fronts, mem: &mut GuestAddressSpace, handle: u64, size: u32| {
+            mem.write(size_ptr, &size.to_le_bytes()).unwrap();
+            f.dispatch(
+                FrontCall::UserGetRawInputData,
+                mem,
+                &args(&[
+                    handle,
+                    0x1000_0003,
+                    buf,
+                    size_ptr,
+                    RAWINPUT_HEADER_SIZE as u64,
+                ]),
+            )
+            .unwrap()
+        };
+
+        f.inject_host_input(0x200, 0, pack_point([20, 40]));
+        let handle = take_raw(&mut f, &mut mem);
+        assert_eq!(get_data(&mut f, &mut mem, handle, 48), 48);
+        assert_eq!(read_u32(&mem, buf), RIM_TYPEMOUSE);
+        assert_eq!(read_u32(&mem, buf + 4), 48);
+        assert_eq!(read_u64(&mem, buf + 8).unwrap(), RAW_MOUSE_HANDLE);
+        assert_eq!(read_u16(&mem, buf + 24), 0); // MOUSE_MOVE_RELATIVE
+        assert_eq!(read_u16(&mem, buf + 28), 0);
+        assert_eq!(read_i32(&mem, buf + 36).unwrap(), 0);
+        assert_eq!(read_i32(&mem, buf + 40).unwrap(), 0);
+
+        f.inject_host_input(0x201, 1, pack_point([50, 80]));
+        let handle = take_raw(&mut f, &mut mem);
+        assert_eq!(get_data(&mut f, &mut mem, handle, 48), 48);
+        assert_eq!(read_u16(&mem, buf + 24), 0); // MOUSE_MOVE_RELATIVE
+        assert_eq!(read_u16(&mem, buf + 28), 0x0001); // RI_MOUSE_BUTTON_1_DOWN
+        assert_eq!(read_i32(&mem, buf + 36).unwrap(), 30);
+        assert_eq!(read_i32(&mem, buf + 40).unwrap(), 40);
+
+        f.inject_host_input(0x100, 0x41, 0x001e_0001);
+        let handle = take_raw(&mut f, &mut mem);
+        assert_eq!(get_data(&mut f, &mut mem, handle, 40), 40);
+        assert_eq!(read_u32(&mem, buf), RIM_TYPEKEYBOARD);
+        assert_eq!(read_u32(&mem, buf + 4), 40);
+        assert_eq!(read_u16(&mem, buf + 24), 0x1e);
+        assert_eq!(read_u16(&mem, buf + 30), 0x41);
+        assert_eq!(read_u32(&mem, buf + 32), 0x100);
+
+        // Device list, info and registered-device queries report the
+        // same virtual mouse and keyboard.
+        mem.write(size_ptr, &2u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserGetRawInputDeviceList,
+                &mut mem,
+                &args(&[0x2400, size_ptr, 16])
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(read_u64(&mem, 0x2400).unwrap(), RAW_MOUSE_HANDLE);
+        assert_eq!(read_u32(&mem, 0x2408), RIM_TYPEMOUSE);
+        assert_eq!(read_u64(&mem, 0x2410).unwrap(), RAW_KEYBOARD_HANDLE);
+        assert_eq!(read_u32(&mem, 0x2418), RIM_TYPEKEYBOARD);
+
+        mem.write(size_ptr, &32u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserGetRawInputDeviceInfo,
+                &mut mem,
+                &args(&[RAW_MOUSE_HANDLE, 0x2000_000b, 0x2500, size_ptr])
+            )
+            .unwrap(),
+            32
+        );
+        assert_eq!(read_u32(&mem, 0x2500), 32);
+        assert_eq!(read_u32(&mem, 0x2504), RIM_TYPEMOUSE);
+        assert_eq!(read_u32(&mem, 0x250c), 5);
+
+        mem.write(size_ptr, &2u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserGetRegisteredRawInputDevices,
+                &mut mem,
+                &args(&[0x2600, size_ptr, 16])
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(read_u16(&mem, 0x2602), HID_USAGE_GENERIC_MOUSE);
+        assert_eq!(read_u32(&mem, 0x2604), RIDEV_INPUTSINK);
+        assert_eq!(read_u64(&mem, 0x2608).unwrap(), hwnd);
+
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserGetRawInputData,
+                &mut mem,
+                &args(&[0xdead, 0x1000_0003, buf, size_ptr, 24])
+            )
+            .unwrap(),
+            u64::from(u32::MAX)
+        );
+
+        // Buffered reads consume still-queued records and their messages.
+        f.inject_host_input(0x100, 0x42, 0x0030_0001);
+        mem.write(size_ptr, &128u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserGetRawInputBuffer,
+                &mut mem,
+                &args(&[0x2700, size_ptr, 24])
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(read_u32(&mem, size_ptr), 40);
+        assert_eq!(read_u32(&mem, 0x2700), RIM_TYPEKEYBOARD);
+        assert_eq!(read_u16(&mem, 0x2700 + 30), 0x42);
+    }
+
     // spec: EXEC-AMD64-61
     #[test]
     fn posted_window_messages_are_filtered_and_only_removed_on_request() {
@@ -4262,7 +5766,7 @@ mod tests {
             1
         );
         assert_eq!(read_i32(&memory, out + 8).unwrap(), 0x403);
-        assert_eq!(f.posted.len(), 4);
+        assert_eq!(f.user.posted().len(), 4);
         assert_eq!(
             f.dispatch(
                 FrontCall::UserGetMessage,
@@ -4307,7 +5811,7 @@ mod tests {
             0
         );
         assert_eq!(read_i32(&memory, out + 8).unwrap(), WM_QUIT as i32);
-        assert_eq!(f.posted.len(), 1);
+        assert_eq!(f.user.posted().len(), 1);
         assert!(
             f.dispatch(
                 FrontCall::UserGetMessage,
@@ -4316,7 +5820,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(f.posted.len(), 1);
+        assert_eq!(f.user.posted().len(), 1);
     }
 
     // spec: EXEC-AMD64-61
@@ -5680,7 +7184,9 @@ mod tests {
         )
         .unwrap();
         // Pull numeric frames from the ordinary device reader, not physical audio.
-        f.audio_out = AudioControl::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(f.attach_audio(&tx));
+        let stream = rx.try_recv().unwrap();
         let desc = 0x2100;
         let fmt = 0x2140;
         let out = 0x2180;
@@ -5770,7 +7276,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        let mut reader = f.audio_out.stream().device_reader(44100, 2).unwrap();
+        let mut reader = stream.device_reader(44100, 2).unwrap();
         let mut samples = vec![0.0; 1024];
         reader.read(&mut samples, 0);
         assert!(
@@ -6442,5 +7948,175 @@ mod tests {
             read_u64(&m, vtbl + 132 * 8).unwrap(),
             f.thunks[&FrontCall::DevReset]
         );
+    }
+
+    #[test]
+    fn raw_input_coalescing_per_thread_queues_focus_and_def_wndproc() {
+        let (mut m, mut f) = fronts();
+        let rw = adv_cpu::amd64::Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let scratch = 0x2000;
+        m.map_zeroed(scratch, PAGE, rw).unwrap();
+
+        // Thread 1 creates hwnd1; Thread 2 creates hwnd2.
+        f.set_current_tid(11);
+        let hwnd1 = f
+            .dispatch(
+                FrontCall::UserCreateWindow,
+                &mut m,
+                &args(&[0, 0, 0, 0, 0, 0, 320, 240]),
+            )
+            .unwrap();
+        assert_eq!(f.window_thread(hwnd1), Some(11));
+        // Showing non-desktop window assigns focus_window when unset.
+        f.dispatch(FrontCall::UserShowWindow, &mut m, &args(&[hwnd1, 5]))
+            .unwrap();
+        assert_eq!(f.focus_window(), hwnd1);
+
+        f.set_current_tid(22);
+        let hwnd2 = f
+            .dispatch(
+                FrontCall::UserCreateWindow,
+                &mut m,
+                &args(&[0, 0, 0, 0, 0, 0, 160, 120]),
+            )
+            .unwrap();
+        assert_eq!(f.window_thread(hwnd2), Some(22));
+
+        // DefWindowProc returns 1 for WM_NCCREATE (0x81) and WM_ERASEBKGND (0x14), 0 otherwise.
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserDefWindowProc,
+                &mut m,
+                &args(&[hwnd1, 0x0081])
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserDefWindowProc,
+                &mut m,
+                &args(&[hwnd1, 0x0014])
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserDefWindowProc,
+                &mut m,
+                &args(&[hwnd1, 0x0400])
+            )
+            .unwrap(),
+            0
+        );
+
+        // Per-thread queue isolation: posting to hwnd1 only wakes/delivers to tid 11.
+        f.dispatch(
+            FrontCall::UserPostMessage,
+            &mut m,
+            &args(&[hwnd1, 0x0401, 7, 8]),
+        )
+        .unwrap();
+        assert!(f.has_pending_message_for_tid(11, 0x0008)); // QS_POSTMESSAGE
+        assert!(!f.has_pending_message_for_tid(22, 0x0008));
+        assert!(
+            f.try_get_message_for_tid(22, &mut m, scratch, 0, 0, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            f.try_get_message_for_tid(11, &mut m, scratch, 0, 0, 0)
+                .unwrap(),
+            Some(1)
+        );
+
+        // Register raw mouse on hwnd1 and test relative coalescing + double-click flags.
+        let dev_ptr = scratch + 0x100;
+        m.write(dev_ptr, &1u16.to_le_bytes()).unwrap(); // usage page = Generic Desktop
+        m.write(dev_ptr + 2, &2u16.to_le_bytes()).unwrap(); // usage = Mouse
+        m.write(dev_ptr + 4, &0u32.to_le_bytes()).unwrap();
+        m.write(dev_ptr + 8, &hwnd1.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::UserRegisterRawInputDevices,
+                &mut m,
+                &args(&[dev_ptr, 1, 16])
+            )
+            .unwrap(),
+            1
+        );
+
+        // First move sets anchor (10, 20) -> dx=0, dy=0; second move (15, 28) -> coalesced dx=+5, dy=+8.
+        f.inject_host_input(0x0200, 0, 10 | (20 << 16));
+        f.inject_host_input(0x0200, 0, 15 | (28 << 16));
+        // Double-click left button (0x203) emits button flag 0x0001 and updates focus.
+        f.inject_host_input(0x0203, 1, 15 | (28 << 16));
+        let msg_out = scratch + 0x200;
+        let raw_out = scratch + 0x300;
+        let raw_sz = scratch + 0x280;
+        // First WM_INPUT: coalesced relative move (+5, +8) with usFlags == 0 (MOUSE_MOVE_RELATIVE).
+        assert_eq!(
+            f.try_get_message_for_tid(11, &mut m, msg_out, hwnd1, WM_INPUT, WM_INPUT)
+                .unwrap(),
+            Some(1)
+        );
+        let hraw1 = read_u64(&m, msg_out + 24).unwrap();
+        m.write(raw_sz, &64u32.to_le_bytes()).unwrap();
+        f.dispatch(
+            FrontCall::UserGetRawInputData,
+            &mut m,
+            &args(&[hraw1, 0x1000_0003, raw_out, raw_sz, 24]),
+        )
+        .unwrap();
+        let mut raw_bytes = [0u8; 48];
+        m.read(raw_out, &mut raw_bytes).unwrap();
+        assert_eq!(u16::from_le_bytes(raw_bytes[24..26].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(raw_bytes[36..40].try_into().unwrap()), 5);
+        assert_eq!(i32::from_le_bytes(raw_bytes[40..44].try_into().unwrap()), 8);
+
+        // Second WM_INPUT: WM_LBUTTONDBLCLK (0x203) has usButtonFlags == 0x0001.
+        assert_eq!(
+            f.try_get_message_for_tid(11, &mut m, msg_out, hwnd1, WM_INPUT, WM_INPUT)
+                .unwrap(),
+            Some(1)
+        );
+        let hraw2 = read_u64(&m, msg_out + 24).unwrap();
+        m.write(raw_sz, &64u32.to_le_bytes()).unwrap();
+        f.dispatch(
+            FrontCall::UserGetRawInputData,
+            &mut m,
+            &args(&[hraw2, 0x1000_0003, raw_out, raw_sz, 24]),
+        )
+        .unwrap();
+        m.read(raw_out, &mut raw_bytes).unwrap();
+        assert_eq!(
+            u16::from_le_bytes(raw_bytes[28..30].try_into().unwrap()),
+            0x0001
+        );
+
+        // release_host_input resets raw_cursor so the next move produces (0, 0) instead of a jump.
+        f.release_host_input();
+        f.inject_host_input(0x0200, 0, 100 | (120 << 16));
+        assert_eq!(
+            f.try_get_message_for_tid(11, &mut m, msg_out, hwnd1, WM_INPUT, WM_INPUT)
+                .unwrap(),
+            Some(1)
+        );
+        let hraw3 = read_u64(&m, msg_out + 24).unwrap();
+        m.write(raw_sz, &64u32.to_le_bytes()).unwrap();
+        f.dispatch(
+            FrontCall::UserGetRawInputData,
+            &mut m,
+            &args(&[hraw3, 0x1000_0003, raw_out, raw_sz, 24]),
+        )
+        .unwrap();
+        m.read(raw_out, &mut raw_bytes).unwrap();
+        assert_eq!(i32::from_le_bytes(raw_bytes[36..40].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(raw_bytes[40..44].try_into().unwrap()), 0);
     }
 }

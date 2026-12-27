@@ -158,6 +158,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_WINE_PROBES` | Fixture | Set by device runners to probes the host built; elsewhere tests build them |
 | `HITODE_ANDROID_ASSET_DIR` | Build | Set by Gradle to the variant's generated assets directory. Unset outside Android packaging |
 | `HITODE_ANDROID_ID_SUFFIX` | Build | Unset: application ID `org.hitode.launcher`; set by `package_launcher.py --side-by-side` |
+| `HITODE_WIN64_PROFILE` | Diagnostic | Off. Set to `1` for Wine64 timing, JIT block visits and software D3D9 counters. |
 | `VK_DRIVER_FILES` | Fixture | Unset: Vulkan loader discovers drivers. The lavapipe CI job selects its software ICD explicitly |
 
 The `adv-dx/d3d9-counters` Cargo feature adds a D3D9 work report: retained

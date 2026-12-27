@@ -99,6 +99,7 @@ mod bench {
         }
     }
 
+    #[derive(Clone)]
     struct Workload {
         name: &'static str,
         code: Vec<u8>,
@@ -153,7 +154,7 @@ mod bench {
             .map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8)
             .collect();
 
-        vec![
+        let mut workloads = vec![
             Workload {
                 name: "integer_arith",
                 code: assemble(CODE_BASE, |a| {
@@ -258,6 +259,30 @@ mod bench {
                 thunk_range: None,
                 init: |_| {},
                 budget: u64::from(n_stack) * 5 + 100,
+            },
+            Workload {
+                name: "memory_span",
+                code: assemble(CODE_BASE, |a| {
+                    let mut top = a.create_label();
+                    a.mov(rsi, DATA_SRC).unwrap();
+                    a.mov(rdi, DATA_DST).unwrap();
+                    a.mov(ecx, n_stack).unwrap();
+                    a.set_label(&mut top).unwrap();
+                    for (i, reg) in [rax, rdx, r8, r9].into_iter().enumerate() {
+                        a.mov(reg, qword_ptr(rsi + i as i32 * 8)).unwrap();
+                    }
+                    for (i, reg) in [rax, rdx, r8, r9].into_iter().enumerate() {
+                        a.mov(qword_ptr(rdi + i as i32 * 8), reg).unwrap();
+                    }
+                    a.dec(ecx).unwrap();
+                    a.jnz(top).unwrap();
+                    a.mov(rax, qword_ptr(rdi + 24)).unwrap();
+                    a.ret().unwrap();
+                }),
+                src_data: copy_src.clone(),
+                thunk_range: None,
+                init: |_| {},
+                budget: u64::from(n_stack) * 10 + 100,
             },
             Workload {
                 name: "memory_copy",
@@ -416,11 +441,27 @@ mod bench {
                 init: |_| {},
                 budget: u64::from(n_mix) * 7 + 100,
             },
-        ]
+        ];
+        let span = workloads
+            .iter()
+            .find(|w| w.name == "memory_span")
+            .unwrap()
+            .clone();
+        workloads.push(Workload {
+            name: "memory_window",
+            ..span
+        });
+        workloads
     }
 
     fn setup_env(w: &Workload) -> (GuestAddressSpace, ScalarState) {
-        let mut mem = GuestAddressSpace::new(24);
+        let mut mem = if w.name == "memory_window" {
+            let mem = GuestAddressSpace::new_windowed(24);
+            assert_ne!(mem.native_window().0, 0, "window reservation unavailable");
+            mem
+        } else {
+            GuestAddressSpace::new(24)
+        };
         let code_len = w.code.len().max(1).next_multiple_of(PAGE_SIZE);
         mem.map_zeroed(CODE_BASE, code_len as u64, RW).unwrap();
         mem.write(CODE_BASE, &w.code).unwrap();

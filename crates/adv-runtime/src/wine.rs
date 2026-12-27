@@ -25,7 +25,7 @@ pub use adv_drv::codec::vorbisfile;
 
 mod class;
 mod dmsynth;
-mod fonts;
+pub(crate) mod fonts;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub mod session;
 /// Codec library acceleration on the image-mapping path.

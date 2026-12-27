@@ -8,7 +8,7 @@ use std::mem::offset_of;
 
 pub const TLB_ENTRIES: usize = 1024;
 pub const TLB_MASK: u32 = (TLB_ENTRIES as u32) - 1;
-pub const INDIRECT_ENTRIES: usize = 8192;
+pub const INDIRECT_ENTRIES: usize = 65536;
 pub const INDIRECT_MASK: u32 = (INDIRECT_ENTRIES as u32) - 1;
 
 /// Invalid guest-page tag (unaligned, so no real 4 KiB page can match).
@@ -167,6 +167,8 @@ pub struct Amd64Runtime {
     pub memory_slow_paths: u64,
 
     pub exit_trampoline: usize,
+    pub mem_read_trampoline: usize,
+    pub mem_write_trampoline: usize,
     pub mem_read_slow: MemReadSlowFn,
     pub mem_write_slow: MemWriteSlowFn,
     pub rdtsc_helper: RdtscHelperFn,
@@ -180,9 +182,15 @@ pub struct Amd64Runtime {
     pub observed_mapping_gen: u64,
     pub observed_code_gen: u64,
 
+    // Keep limit and permissions adjacent for one LDP in generated code.
+    pub window_limit: u64,
+    pub window_flags: usize,
+    pub window_base: usize,
+    /// Engine-owned counters indexed by block ID, refreshed before native entry.
+    pub profile_entries: *mut u64,
+    pub indirect_table: *mut IndirectEntry,
     pub read_tlb: [TlbEntry; TLB_ENTRIES],
     pub write_tlb: [TlbEntry; TLB_ENTRIES],
-    pub indirect_table: [IndirectEntry; INDIRECT_ENTRIES],
 }
 
 pub const RT_OFF_STATE: u32 = offset_of!(Amd64Runtime, state) as u32;
@@ -202,6 +210,8 @@ pub const RT_OFF_EXECUTED_BLOCKS: u32 = offset_of!(Amd64Runtime, executed_blocks
 pub const RT_OFF_BLOCK_LINK_HITS: u32 = offset_of!(Amd64Runtime, block_link_hits) as u32;
 pub const RT_OFF_SELF_LOOP_ITERS: u32 = offset_of!(Amd64Runtime, self_loop_iterations) as u32;
 pub const RT_OFF_EXIT_TRAMPOLINE: u32 = offset_of!(Amd64Runtime, exit_trampoline) as u32;
+pub const RT_OFF_MEM_READ_TRAMPOLINE: u32 = offset_of!(Amd64Runtime, mem_read_trampoline) as u32;
+pub const RT_OFF_MEM_WRITE_TRAMPOLINE: u32 = offset_of!(Amd64Runtime, mem_write_trampoline) as u32;
 pub const RT_OFF_MEM_READ_SLOW: u32 = offset_of!(Amd64Runtime, mem_read_slow) as u32;
 pub const RT_OFF_MEM_WRITE_SLOW: u32 = offset_of!(Amd64Runtime, mem_write_slow) as u32;
 pub const RT_OFF_RDTSC_HELPER: u32 = offset_of!(Amd64Runtime, rdtsc_helper) as u32;
@@ -209,9 +219,30 @@ pub const RT_OFF_CPUID_HELPER: u32 = offset_of!(Amd64Runtime, cpuid_helper) as u
 pub const RT_OFF_DIV_HELPER: u32 = offset_of!(Amd64Runtime, div_helper) as u32;
 pub const RT_OFF_STRING_HELPER: u32 = offset_of!(Amd64Runtime, string_helper) as u32;
 pub const RT_OFF_MASKMOV_HELPER: u32 = offset_of!(Amd64Runtime, maskmov_helper) as u32;
+pub const RT_OFF_WINDOW_LIMIT: u32 = offset_of!(Amd64Runtime, window_limit) as u32;
+pub const RT_OFF_WINDOW_BASE: u32 = offset_of!(Amd64Runtime, window_base) as u32;
+const _: () = assert!(offset_of!(Amd64Runtime, window_flags) == RT_OFF_WINDOW_LIMIT as usize + 8);
 pub const RT_OFF_READ_TLB: u32 = offset_of!(Amd64Runtime, read_tlb) as u32;
 pub const RT_OFF_WRITE_TLB: u32 = offset_of!(Amd64Runtime, write_tlb) as u32;
 pub const RT_OFF_INDIRECT_TABLE: u32 = offset_of!(Amd64Runtime, indirect_table) as u32;
+
+/// Count budget-admitted block visits, including linked entries and backedges.
+/// x0 and x1 are scratch in both tiers. Preserve NZCV and the loop counter.
+pub(crate) fn emit_profile_visit(a: &mut Asm, block_id: u32) {
+    let ptr = Reg::new(0);
+    let value = Reg::new(1);
+    a.emit(encode::ldr(
+        Size::X,
+        ptr,
+        RT_REG,
+        offset_of!(Amd64Runtime, profile_entries) as u32,
+    ));
+    emit_mov_imm64(a, value, u64::from(block_id));
+    a.emit(encode::add(Size::X, ptr, ptr, value, encode::Shift::Lsl, 3));
+    a.emit(encode::ldr(Size::X, value, ptr, 0));
+    a.emit(encode::add_imm(Size::X, value, value, 1, false));
+    a.emit(encode::str(Size::X, value, ptr, 0));
+}
 
 impl Default for Amd64Runtime {
     fn default() -> Self {
@@ -244,6 +275,8 @@ impl Amd64Runtime {
             self_loop_iterations: 0,
             memory_slow_paths: 0,
             exit_trampoline: 0,
+            mem_read_trampoline: 0,
+            mem_write_trampoline: 0,
             mem_read_slow: default_mem_read_slow,
             mem_write_slow: default_mem_write_slow,
             rdtsc_helper: default_rdtsc_helper,
@@ -254,9 +287,15 @@ impl Amd64Runtime {
             observed_space_id: 0,
             observed_mapping_gen: 0,
             observed_code_gen: 0,
+            window_limit: 0,
+            window_flags: 0,
+            window_base: 0,
+            profile_entries: std::ptr::null_mut(),
+            indirect_table: Box::into_raw(
+                vec![IndirectEntry::default(); INDIRECT_ENTRIES].into_boxed_slice(),
+            ) as *mut IndirectEntry,
             read_tlb: [TlbEntry::default(); TLB_ENTRIES],
             write_tlb: [TlbEntry::default(); TLB_ENTRIES],
-            indirect_table: [IndirectEntry::default(); INDIRECT_ENTRIES],
         }
     }
 
@@ -266,7 +305,12 @@ impl Amd64Runtime {
     }
 
     pub fn flush_indirect(&mut self) {
-        self.indirect_table.fill(IndirectEntry::default());
+        if !self.indirect_table.is_null() {
+            // SAFETY: `indirect_table` holds `INDIRECT_ENTRIES` elements allocated in `new()`.
+            let entries =
+                unsafe { std::slice::from_raw_parts_mut(self.indirect_table, INDIRECT_ENTRIES) };
+            entries.fill(IndirectEntry::default());
+        }
     }
 
     pub fn reset_counters(&mut self) {
@@ -280,15 +324,25 @@ impl Amd64Runtime {
     }
 
     pub fn record_indirect(&mut self, guest_rip: u64, host_target: usize) {
-        let idx = ((guest_rip ^ (guest_rip >> 13)) as usize) & INDIRECT_MASK as usize;
-        self.indirect_table[idx] = IndirectEntry {
-            guest_rip,
-            host_target,
-        };
+        if self.indirect_table.is_null() {
+            return;
+        }
+        let idx = ((guest_rip ^ (guest_rip >> 16)) as usize) & INDIRECT_MASK as usize;
+        // SAFETY: `idx < INDIRECT_ENTRIES` and `indirect_table` points to `INDIRECT_ENTRIES` elements.
+        unsafe {
+            *self.indirect_table.add(idx) = IndirectEntry {
+                guest_rip,
+                host_target,
+            };
+        }
     }
 
     pub fn sync_memory_generations(&mut self, memory: &GuestAddressSpace) {
+        (self.window_limit, self.window_flags, self.window_base) = memory.native_window();
         let id = memory.id();
+        if self.observed_space_id != id {
+            self.flush_indirect();
+        }
         let mg = memory.mapping_generation();
         let cg = memory.code_generation();
         if self.observed_space_id != id
@@ -299,6 +353,21 @@ impl Amd64Runtime {
             self.observed_space_id = id;
             self.observed_mapping_gen = mg;
             self.observed_code_gen = cg;
+        }
+    }
+}
+
+impl Drop for Amd64Runtime {
+    fn drop(&mut self) {
+        if !self.indirect_table.is_null() {
+            // SAFETY: `indirect_table` was allocated via `Box::into_raw` with `INDIRECT_ENTRIES` elements.
+            unsafe {
+                let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    self.indirect_table,
+                    INDIRECT_ENTRIES,
+                ));
+            }
+            self.indirect_table = std::ptr::null_mut();
         }
     }
 }
@@ -1005,6 +1074,24 @@ pub fn emit_exit_trampoline() -> Vec<u32> {
     a.finish()
 }
 
+/// Emit shared slow-memory read trampoline wrapping `mem_read_slow` with full
+/// caller-saved GPR + XMM/vector state preservation.
+pub fn emit_mem_read_trampoline() -> Vec<u32> {
+    let mut a = Asm::new();
+    emit_save_and_call_helper(&mut a, RT_OFF_MEM_READ_SLOW, true);
+    a.emit(encode::ret(Reg::LR));
+    a.finish()
+}
+
+/// Emit shared slow-memory write trampoline wrapping `mem_write_slow` with full
+/// caller-saved GPR + XMM/vector state preservation.
+pub fn emit_mem_write_trampoline() -> Vec<u32> {
+    let mut a = Asm::new();
+    emit_save_and_call_helper(&mut a, RT_OFF_MEM_WRITE_SLOW, true);
+    a.emit(encode::ret(Reg::LR));
+    a.finish()
+}
+
 /// Emit a tail-jump to `rt.exit_trampoline` with exit metadata.
 pub fn emit_jump_exit(a: &mut Asm, reason: Amd64Exit, rip: u64, inst_idx: u32, block_id: u32) {
     emit_mov_imm64(a, Reg::new(0), reason as u64);
@@ -1034,10 +1121,11 @@ pub fn emit_jump_exit_dyn_rip(
     a.emit(encode::br(VAL_REG));
 }
 
-/// Save caller-saved resident AMD64 state (`R8..=R15`, `RFLAGS`, `LR`, `XMM0..=XMM15`)
-/// around a C helper call. Arguments must already be in `x0..=x5`, helper pointer in `VAL_REG`.
+/// Save caller-saved resident AMD64 state (`x4..=x5`, `R8..=R15`, `RFLAGS`, `LR`,
+/// `XMM0..=XMM15`, and Tier-2 extra vector pool `v20..=v29`) around a C helper call.
+/// Arguments must already be in `x0..=x5`, helper pointer in `VAL_REG`.
 pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: bool) {
-    let frame = if save_xmm { 352 } else { 96 };
+    let frame = if save_xmm { 528 } else { 112 };
     a.emit(encode::sub_imm(Size::X, SP, SP, frame, false));
     a.emit(encode::stp(
         Size::X,
@@ -1087,6 +1175,14 @@ pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: 
         SP,
         80,
     ));
+    a.emit(encode::stp(
+        Size::X,
+        Index::Offset,
+        Reg::new(4),
+        Reg::new(5),
+        SP,
+        96,
+    ));
     if save_xmm {
         for i in (0..16u8).step_by(2) {
             a.emit(encode::stp_v(
@@ -1095,13 +1191,33 @@ pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: 
                 xmm_reg(i),
                 xmm_reg(i + 1),
                 SP,
-                96 + (i as i32) * 16,
+                112 + (i as i32) * 16,
+            ));
+        }
+        for i in (0..10u8).step_by(2) {
+            a.emit(encode::stp_v(
+                VSize::Q,
+                Index::Offset,
+                VReg::new(20 + i),
+                VReg::new(21 + i),
+                SP,
+                368 + (i as i32) * 16,
             ));
         }
     }
     emit_ldr_x(a, VAL_REG, RT_REG, helper_ptr_offset);
     a.emit(encode::blr(VAL_REG));
     if save_xmm {
+        for i in (0..10u8).step_by(2) {
+            a.emit(encode::ldp_v(
+                VSize::Q,
+                Index::Offset,
+                VReg::new(20 + i),
+                VReg::new(21 + i),
+                SP,
+                368 + (i as i32) * 16,
+            ));
+        }
         for i in (0..16u8).step_by(2) {
             a.emit(encode::ldp_v(
                 VSize::Q,
@@ -1109,10 +1225,18 @@ pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: 
                 xmm_reg(i),
                 xmm_reg(i + 1),
                 SP,
-                96 + (i as i32) * 16,
+                112 + (i as i32) * 16,
             ));
         }
     }
+    a.emit(encode::ldp(
+        Size::X,
+        Index::Offset,
+        Reg::new(4),
+        Reg::new(5),
+        SP,
+        96,
+    ));
     a.emit(encode::ldp(
         Size::X,
         Index::Offset,

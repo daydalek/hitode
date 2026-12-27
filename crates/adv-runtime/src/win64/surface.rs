@@ -15,6 +15,9 @@ pub(super) fn guest_memory(memory: &mut GuestAddressSpace) -> MemoryView<'_, Gue
         memory,
         MemoryOperations {
             read: |memory, addr, len| {
+                if let Some(bytes) = memory.window_bytes(addr, len) {
+                    return Ok(Cow::Borrowed(bytes));
+                }
                 let mut bytes = vec![0; len];
                 memory
                     .read(addr, &mut bytes)
@@ -32,6 +35,9 @@ pub(super) fn guest_memory(memory: &mut GuestAddressSpace) -> MemoryView<'_, Gue
                     .map_err(|error| error_text(addr, error))
             },
             copy: |memory, src, dst, len| {
+                if memory.try_window_copy(src, dst, len) {
+                    return Ok(());
+                }
                 let mut bytes = vec![0; len];
                 memory
                     .read(src, &mut bytes)

@@ -166,7 +166,16 @@ fn assemble(rip: u64, build: impl FnOnce(&mut CodeAssembler)) -> Vec<u8> {
 }
 
 fn build_env(s: &Scenario) -> (GuestAddressSpace, ScalarState, Vec<(u64, usize)>) {
-    let mut mem = GuestAddressSpace::new(s.code_pages.len() + s.data_pages.len() + 8);
+    build_memory(s, false)
+}
+
+fn build_memory(s: &Scenario, window: bool) -> (GuestAddressSpace, ScalarState, Vec<(u64, usize)>) {
+    let pages = s.code_pages.len() + s.data_pages.len() + 8;
+    let mut mem = if window {
+        GuestAddressSpace::new_windowed(pages)
+    } else {
+        GuestAddressSpace::new(pages)
+    };
     let mut watch_ranges = Vec::new();
     for (addr, code) in &s.code_pages {
         let map_len = (code.len().max(1)).next_multiple_of(PAGE_SIZE);
@@ -231,7 +240,10 @@ fn write_guest(
 }
 
 fn run_engine(s: &Scenario, kind: EngineKind) -> RunResult {
-    let (mut mem, mut state, watch_ranges) = build_env(s);
+    run_engine_with_window(s, kind, false)
+}
+fn run_engine_with_window(s: &Scenario, kind: EngineKind, window: bool) -> RunResult {
+    let (mut mem, mut state, watch_ranges) = build_memory(s, window);
     let mut retired = 0u64;
     let stop = match kind {
         EngineKind::Interpreter => {
@@ -456,36 +468,38 @@ fn run_engine(s: &Scenario, kind: EngineKind) -> RunResult {
 
 fn assert_4way(s: &Scenario) {
     let want = run_engine(s, EngineKind::Interpreter);
-    for kind in [
-        EngineKind::RegisterJit,
-        EngineKind::Tier1Block,
-        EngineKind::Tier2Ssa,
+    for (kind, window) in [
+        (EngineKind::RegisterJit, false),
+        (EngineKind::Tier1Block, false),
+        (EngineKind::Tier2Ssa, false),
+        (EngineKind::Tier1Block, true),
+        (EngineKind::Tier2Ssa, true),
     ] {
-        let got = run_engine(s, kind);
+        let got = run_engine_with_window(s, kind, window);
         assert_eq!(
             got.stop, want.stop,
-            "{} [{kind:?}]: stop mismatch (got={:?} want={:?})",
+            "{} [{kind:?}, window={window}]: stop mismatch (got={:?} want={:?})",
             s.name, got.stop, want.stop
         );
         assert_eq!(
             got.retired, want.retired,
-            "{} [{kind:?}]: retired mismatch (got={} want={})",
+            "{} [{kind:?}, window={window}]: retired mismatch (got={} want={})",
             s.name, got.retired, want.retired
         );
         assert_eq!(
             got.state.regs, want.state.regs,
-            "{} [{kind:?}]: GPR mismatch\n  got ={:016x?}\n  want={:016x?}",
+            "{} [{kind:?}, window={window}]: GPR mismatch\n  got ={:016x?}\n  want={:016x?}",
             s.name, got.state.regs, want.state.regs
         );
         assert_eq!(
             got.state.rip, want.state.rip,
-            "{} [{kind:?}]: RIP mismatch (got={:#x} want={:#x})",
+            "{} [{kind:?}, window={window}]: RIP mismatch (got={:#x} want={:#x})",
             s.name, got.state.rip, want.state.rip
         );
         assert_eq!(
             got.state.rflags & s.compare_flags_mask,
             want.state.rflags & s.compare_flags_mask,
-            "{} [{kind:?}]: RFLAGS mismatch (mask={:#x} got={:#x} want={:#x})",
+            "{} [{kind:?}, window={window}]: RFLAGS mismatch (mask={:#x} got={:#x} want={:#x})",
             s.name,
             s.compare_flags_mask,
             got.state.rflags,
@@ -493,12 +507,12 @@ fn assert_4way(s: &Scenario) {
         );
         assert_eq!(
             got.state.xmm, want.state.xmm,
-            "{} [{kind:?}]: XMM mismatch",
+            "{} [{kind:?}, window={window}]: XMM mismatch",
             s.name
         );
         assert_eq!(
             got.snapshots, want.snapshots,
-            "{} [{kind:?}]: guest memory mismatch",
+            "{} [{kind:?}, window={window}]: guest memory mismatch",
             s.name
         );
     }
@@ -1651,4 +1665,533 @@ fn detailed_counters_disabled_matches_interpreter() {
     assert_eq!(engine.stats.executed_blocks, 0);
     assert_eq!(engine.stats.native_instructions, 0);
     assert_eq!(snapshot_ranges(&mem, &watch_ranges), want.snapshots);
+}
+
+#[test]
+fn same_base_tlb_spans_match_interpreter_and_preserve_fault_order() {
+    // 1. Read span (4 aligned qwords from same base), write span (4 qwords),
+    //    base overwrite breaking span, and aligned movaps inside span.
+    let code = assemble(CODE_BASE, |a| {
+        a.mov(rax, qword_ptr(rdi)).unwrap();
+        a.mov(rbx, qword_ptr(rdi + 8)).unwrap();
+        a.mov(rcx, qword_ptr(rdi + 16)).unwrap();
+        a.mov(rdx, qword_ptr(rdi + 24)).unwrap();
+        a.mov(qword_ptr(rsi), rax).unwrap();
+        a.mov(qword_ptr(rsi + 8), rbx).unwrap();
+        a.mov(qword_ptr(rsi + 16), rcx).unwrap();
+        a.mov(qword_ptr(rsi + 24), rdx).unwrap();
+        // Base overwrite terminates the read span cleanly.
+        a.mov(r8, qword_ptr(rdi + 32)).unwrap();
+        a.mov(rdi, qword_ptr(rdi + 40)).unwrap();
+        a.mov(qword_ptr(rsi + 32), r8).unwrap();
+        a.mov(qword_ptr(rsi + 40), rdi).unwrap();
+        // Aligned 16-byte SIMD read/write spans.
+        a.movaps(xmm0, xmmword_ptr(r9)).unwrap();
+        a.movaps(xmm1, xmmword_ptr(r9 + 16)).unwrap();
+        a.movaps(xmmword_ptr(r10), xmm0).unwrap();
+        a.movaps(xmmword_ptr(r10 + 16), xmm1).unwrap();
+        let mut exit = a.create_label();
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    let mut data = vec![0u8; PAGE_SIZE];
+    for i in 0..8u64 {
+        let v = 0x0102_0304_0506_0700u64 + i;
+        data[(i as usize) * 8..(i as usize) * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    data[0x100..0x120].copy_from_slice(&[0x5au8; 0x20]);
+    assert_4way(
+        &Scenario::simple("span_rw_and_base_overwrite", code, 500)
+            .with_data(DATA_BASE, RW, data)
+            .with_init(|s| {
+                s.regs[7] = DATA_BASE; // rdi
+                s.regs[6] = DATA_BASE + 0x200; // rsi
+                s.regs[9] = DATA_BASE + 0x100; // r9
+                s.regs[10] = DATA_BASE + 0x300; // r10
+            }),
+    );
+
+    // 2. Cross-page span forces slow path and preserves all reads.
+    let cross = assemble(CODE_BASE, |a| {
+        a.mov(rax, qword_ptr(rdi)).unwrap();
+        a.mov(rbx, qword_ptr(rdi + 8)).unwrap();
+        a.mov(rcx, qword_ptr(rdi + 16)).unwrap();
+        let mut exit = a.create_label();
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("span_cross_page_read", cross, 200)
+            .with_init(|s| s.regs[7] = DATA_BASE + PAGE_SIZE as u64 - 8),
+    );
+
+    // 3. Write span whose 2nd store hits RO_BASE must commit 1st store and fault on 2nd.
+    let ro_fault = assemble(CODE_BASE, |a| {
+        a.mov(qword_ptr(rdi), rax).unwrap();
+        a.mov(qword_ptr(rdi + 8), rbx).unwrap();
+        let mut exit = a.create_label();
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("span_write_second_ro_fault", ro_fault, 200).with_init(|s| {
+            s.regs[7] = DATA_BASE_2 + PAGE_SIZE as u64 - 8;
+            s.regs[0] = 0x1122_3344_5566_7788;
+            s.regs[3] = 0x99aa_bbcc_ddee_ff00;
+        }),
+    );
+
+    // 4. Read span whose 2nd load hits unmapped page must preserve 1st load and fault on 2nd.
+    let unmap_fault = assemble(CODE_BASE, |a| {
+        a.mov(rax, qword_ptr(rdi)).unwrap();
+        a.mov(rbx, qword_ptr(rdi + 8)).unwrap();
+        let mut exit = a.create_label();
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("span_read_second_unmapped_fault", unmap_fault, 200).with_init(|s| {
+            s.regs[7] = RO_BASE + PAGE_SIZE as u64 - 8;
+            s.regs[3] = 0xdead_beef_cafe_babe;
+        }),
+    );
+
+    // 5. Aligned movaps inside span with misaligned base must raise fault cleanly.
+    let misalign = assemble(CODE_BASE, |a| {
+        a.movaps(xmm0, xmmword_ptr(rdi)).unwrap();
+        a.movaps(xmm1, xmmword_ptr(rdi + 16)).unwrap();
+        let mut exit = a.create_label();
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("span_movaps_misaligned_fault", misalign, 200)
+            .with_init(|s| s.regs[7] = DATA_BASE + 8),
+    );
+
+    // 6. SMC write mid-span on RWX code page must invalidate cleanly.
+    let smc_code = assemble(CODE_BASE, |a| {
+        a.mov(qword_ptr(rdi), rax).unwrap();
+        a.mov(qword_ptr(rdi + 8), rbx).unwrap();
+        let mut exit = a.create_label();
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    let mut page = vec![0x90u8; 0x80];
+    page[..smc_code.len()].copy_from_slice(&smc_code);
+    assert_4way(
+        &Scenario::simple("span_smc_write", page, 200)
+            .with_code_perms(Permissions {
+                read: true,
+                write: true,
+                execute: true,
+            })
+            .with_init(|s| {
+                s.regs[7] = CODE_BASE + 0x40;
+                s.regs[0] = 0x1111_2222_3333_4444;
+                s.regs[3] = 0x5555_6666_7777_8888;
+            }),
+    );
+}
+
+#[test]
+fn warm_spans_preserve_aliases_and_partial_budgets() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.mov(eax, dword_ptr(rsi + 4)).unwrap();
+        a.mov(edx, dword_ptr(rsi + 8)).unwrap();
+        a.mov(dword_ptr(rdi), edx).unwrap();
+        a.mov(dword_ptr(rdi + 4), eax).unwrap();
+        a.movdqu(xmm1, xmmword_ptr(rsi + 16)).unwrap();
+        a.movdqu(xmm2, xmmword_ptr(rsi + 32)).unwrap();
+        a.movdqu(xmmword_ptr(rdi + 16), xmm2).unwrap();
+        a.movdqu(xmmword_ptr(rdi + 32), xmm1).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(top).unwrap();
+        a.ret().unwrap();
+    });
+    for budget in [11, 13, 17, 80] {
+        assert_4way(
+            &Scenario::simple("warm_span", code.clone(), budget)
+                .with_data(DATA_BASE, RW, (0..=255).collect())
+                .with_init(|s| {
+                    s.regs[1] = 4;
+                    s.regs[6] = DATA_BASE + 1;
+                    s.regs[7] = DATA_BASE + 1;
+                }),
+        );
+    }
+}
+
+#[test]
+fn packed_shuffle_fast_paths_match_distinct_and_aliased_inputs() {
+    for imm in [
+        0x00, 0x55, 0xaa, 0xff, 0x88, 0xdd, 0x44, 0xee, 0xe4, 0x39, 0x93, 0x4e, 0x50, 0xfa, 0x21,
+        0x31,
+    ] {
+        let code = assemble(CODE_BASE, |a| {
+            let mut exit = a.create_label();
+            a.pshufd(xmm2, xmm0, imm).unwrap();
+            a.shufps(xmm0, xmm1, imm).unwrap();
+            a.shufps(xmm1, xmm1, imm).unwrap();
+            a.jmp(exit).unwrap();
+            a.set_label(&mut exit).unwrap();
+            a.ret().unwrap();
+        });
+        assert_4way(&Scenario::simple("shuffle32", code, 50).with_init(|s| {
+            s.xmm[0] = std::array::from_fn(|i| i as u8);
+            s.xmm[1] = std::array::from_fn(|i| i as u8 + 16);
+        }));
+    }
+}
+
+#[test]
+fn tier2_ssa_admits_expanded_sse_ops_and_matches_interpreter() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut exit = a.create_label();
+        a.movaps(xmm2, xmm0).unwrap();
+        a.pandn(xmm2, xmm1).unwrap();
+        a.movaps(xmm3, xmm0).unwrap();
+        a.andnps(xmm3, xmm1).unwrap();
+        a.movaps(xmm4, xmm0).unwrap();
+        a.shufps(xmm4, xmm1, 0b10_01_11_00).unwrap();
+        a.pshufd(xmm5, xmm0, 0b01_11_00_10).unwrap();
+        a.pshuflw(xmm6, xmm0, 0b11_00_10_01).unwrap();
+        a.pshufhw(xmm7, xmm0, 0b00_11_01_10).unwrap();
+        a.psllw(xmm5, 4).unwrap();
+        a.psrld(xmm6, 35).unwrap(); // >= 32 -> zero
+        a.psrad(xmm7, 40).unwrap(); // >= 32 -> sign fill
+        a.movq(xmm8, xmm0).unwrap();
+        a.cvtdq2ps(xmm9, xmm0).unwrap();
+        a.cvtdq2pd(xmm10, xmm0).unwrap();
+        a.cvtps2pd(xmm15, xmm9).unwrap();
+        a.cvtpd2ps(xmm1, xmm10).unwrap();
+        a.cvtss2sd(xmm11, xmm9).unwrap();
+        a.cvtsd2ss(xmm12, xmm10).unwrap();
+        a.pextrw(eax, xmm0, 3).unwrap();
+        a.pmovmskb(ebx, xmm0).unwrap();
+        a.minps(xmm2, xmm13).unwrap();
+        a.maxpd(xmm10, xmm14).unwrap();
+        a.minss(xmm12, xmm13).unwrap();
+        a.maxsd(xmm11, xmm14).unwrap();
+        // End with a direct jump so Tier-2 SSA admits the block (ret stays on Tier-1).
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    let init = |s: &mut ScalarState| {
+        s.xmm[0] = [
+            0x81, 0x02, 0x83, 0x04, 0x05, 0x86, 0x07, 0x88, 0x99, 0x0a, 0xab, 0x0c, 0xfd, 0x0e,
+            0x8f, 0xff,
+        ];
+        s.xmm[1] = [
+            0x0f, 0xf0, 0x33, 0xcc, 0x55, 0xaa, 0x11, 0xee, 0x77, 0x88, 0x99, 0x66, 0x22, 0xdd,
+            0x44, 0xbb,
+        ];
+        let f32s: [f32; 4] = [-0.0, f32::NAN, 1.5, -3.5];
+        let f64s: [f64; 2] = [0.0, f64::NAN];
+        for i in 0..4 {
+            s.xmm[13][i * 4..i * 4 + 4].copy_from_slice(&f32s[i].to_le_bytes());
+        }
+        for i in 0..2 {
+            s.xmm[14][i * 8..i * 8 + 8].copy_from_slice(&f64s[i].to_le_bytes());
+        }
+    };
+    let sc = Scenario::simple("tier2_expanded_sse_ops", code, 500).with_init(init);
+    assert_4way(&sc);
+
+    // Explicitly verify the block promoted into Tier-2 SSA (optimized_blocks > 0).
+    let (mut mem, mut state, _) = build_env(&sc);
+    let mut engine = Amd64BlockEngine::new()
+        .unwrap()
+        .with_tier2(true)
+        .with_tier2_threshold(0);
+    let _ = engine
+        .run_slice(
+            &mut state,
+            &mut mem,
+            sc.budget,
+            ROOT_RSP,
+            STACK_BASE,
+            STACK_BASE + STACK_SIZE,
+            None,
+        )
+        .unwrap();
+    assert!(
+        engine.stats.optimized_blocks > 0,
+        "expected expanded SSE block to compile with Tier-2 SSA"
+    );
+}
+
+// spec: EXEC-AMD64-26
+#[test]
+fn packed_word_products_and_byte_shifts_match_across_tiers() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut exit = a.create_label();
+        a.movaps(xmm2, xmm0).unwrap();
+        a.movaps(xmm3, xmm0).unwrap();
+        a.movaps(xmm4, xmm0).unwrap();
+        a.pmaddwd(xmm2, xmm1).unwrap();
+        a.pmulhw(xmm3, xmm1).unwrap();
+        a.pmulhuw(xmm4, xmm1).unwrap();
+        a.movaps(xmm5, xmm2).unwrap();
+        a.pslldq(xmm5, 3).unwrap();
+        a.psrldq(xmm0, 7).unwrap();
+        a.pslldq(xmm1, 16).unwrap();
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    let sc = Scenario::simple("packed_word_products", code, 100).with_init(|s| {
+        s.xmm[0] = 0x8012_7fff_aaaa_ffff_1234_5678_8000_8000u128.to_le_bytes();
+        s.xmm[1] = 0x7ffe_ffff_8001_1234_abcd_aaaa_8000_8000u128.to_le_bytes();
+    });
+    assert_4way(&sc);
+    let (mut mem, mut state, _) = build_env(&sc);
+    let mut engine = Amd64BlockEngine::new()
+        .unwrap()
+        .with_tier2(true)
+        .with_tier2_threshold(0);
+    engine
+        .run_slice(
+            &mut state,
+            &mut mem,
+            sc.budget,
+            ROOT_RSP,
+            STACK_BASE,
+            STACK_BASE + STACK_SIZE,
+            None,
+        )
+        .unwrap();
+    assert!(engine.stats.optimized_blocks > 0);
+}
+
+// spec: EXEC-AMD64-24
+#[test]
+fn byte_mask_gathers_every_sign_pattern_without_clobbering_source() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut exit = a.create_label();
+        a.pmovmskb(eax, xmm0).unwrap();
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    let sc = Scenario::simple("all_byte_masks", code, 10);
+    let (mut mem, initial, _) = build_env(&sc);
+    for tier2 in [false, true] {
+        let mut engine = Amd64BlockEngine::new()
+            .unwrap()
+            .with_tier2(tier2)
+            .with_tier2_threshold(0);
+        for mask in 0..=u16::MAX {
+            let mut state = initial.clone();
+            let bytes =
+                std::array::from_fn(|i| (((mask >> i) & 1) as u8) << 7 | ((i * 53) as u8 & 127));
+            state.xmm[0] = bytes;
+            state.regs[0] = u64::MAX;
+            engine
+                .run_slice(
+                    &mut state,
+                    &mut mem,
+                    sc.budget,
+                    ROOT_RSP,
+                    STACK_BASE,
+                    STACK_BASE + STACK_SIZE,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(state.regs[0], u64::from(mask));
+            assert_eq!(state.xmm[0], bytes);
+        }
+        assert_eq!(engine.stats.optimized_blocks > 0, tier2);
+    }
+}
+
+#[test]
+fn loop_flags_survive_first_and_later_faults_and_partial_budgets() {
+    for compare in [true, false] {
+        let code = assemble(CODE_BASE, |a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.movdqu(xmm1, xmmword_ptr(rsi)).unwrap();
+            a.movdqu(xmmword_ptr(rdi), xmm1).unwrap();
+            a.add(rsi, rdx).unwrap();
+            a.add(rdi, rdx).unwrap();
+            if compare {
+                a.cmp(rsi, rbx).unwrap();
+                a.jb(top).unwrap();
+            } else {
+                a.dec(ecx).unwrap();
+                a.jnz(top).unwrap();
+            }
+            a.ret().unwrap();
+        });
+        for budget in [6, 7, 12, 13, 64] {
+            let s = Scenario::simple("loop_flags", code.clone(), budget).with_data(
+                DATA_BASE,
+                RW,
+                vec![0xa7; PAGE_SIZE],
+            );
+            assert_4way(&s.clone().with_init(|s| {
+                s.regs[1] = 4;
+                s.regs[2] = 16;
+                s.regs[3] = DATA_BASE + 64;
+                s.regs[6] = DATA_BASE;
+                s.regs[7] = RO_BASE - 32;
+                s.rflags = 0xad7;
+            }));
+            assert_4way(&s.clone().with_init(|s| {
+                s.regs[1] = 4;
+                s.regs[2] = 16;
+                s.regs[3] = DATA_BASE + 64;
+                s.regs[6] = DATA_BASE;
+                s.regs[7] = RO_BASE;
+                s.rflags = 0xad7;
+            }));
+            assert_4way(&s.with_init(|s| {
+                s.regs[1] = 4;
+                s.regs[2] = 16;
+                s.regs[3] = DATA_BASE + 64;
+                s.regs[6] = DATA_BASE;
+                s.regs[7] = DATA_BASE_2;
+                s.rflags = 0xad7;
+            }));
+        }
+    }
+}
+
+#[test]
+fn conditional_links_preserve_every_signed_unsigned_and_parity_condition() {
+    for cc in 0..16 {
+        // cmp eax,edx; jcc taken; mov ecx,1; ret; taken: mov ecx,2; ret
+        let code = vec![
+            0x39,
+            0xd0,
+            0x70 + cc,
+            6,
+            0xb9,
+            1,
+            0,
+            0,
+            0,
+            0xc3,
+            0xb9,
+            2,
+            0,
+            0,
+            0,
+            0xc3,
+        ];
+        let scenario = Scenario::simple("conditional_links", code, 10);
+        assert_4way(&scenario);
+        assert_4way(&scenario.clone().with_init(|s| s.regs[2] = 1));
+        assert_4way(&scenario.clone().with_init(|s| s.regs[0] = 1));
+        assert_4way(&scenario.with_init(|s| {
+            s.regs[0] = 1 << 31;
+            s.regs[2] = 1;
+        }));
+    }
+}
+
+#[test]
+fn resident_inputs_survive_borrowed_temporaries_and_fault_exits() {
+    for fault in [false, true] {
+        let code = assemble(CODE_BASE, |a| {
+            a.movdqu(xmm0, xmmword_ptr(rsi)).unwrap();
+            a.paddw(xmm0, xmm1).unwrap();
+            a.pmulhw(xmm0, xmm2).unwrap();
+            a.pxor(xmm0, xmm8).unwrap();
+            a.mov(rax, r8).unwrap();
+            a.adc(rax, r9).unwrap();
+            a.inc(r10).unwrap();
+            a.movdqu(xmmword_ptr(rdi), xmm0).unwrap();
+            if fault {
+                a.mov(word_ptr(rbx), ax).unwrap();
+            }
+            a.ret().unwrap();
+        });
+        assert_4way(
+            &Scenario::simple("resident_inputs", code, 24)
+                .with_data(DATA_BASE, RW, vec![0x3a; PAGE_SIZE])
+                .with_init(|s| {
+                    for (i, v) in s.xmm.iter_mut().enumerate() {
+                        *v = [i as u8 * 13; 16];
+                    }
+                    s.regs[3] = RO_BASE;
+                    s.regs[6] = DATA_BASE;
+                    s.regs[7] = DATA_BASE_2;
+                    for (i, v) in s.regs[8..].iter_mut().enumerate() {
+                        *v = u64::MAX - i as u64;
+                    }
+                    s.rflags = 0xad7;
+                }),
+        );
+    }
+}
+
+#[test]
+fn conditional_links_reuse_only_compatible_native_flags() {
+    // Exercise carry polarity, preserved carry, logical CF/OF clearing,
+    // immediate AF, and conditions that still require packed RFLAGS.
+    for op in [
+        &[0x83, 0xc0, 0x11][..], // add eax,17
+        &[0x83, 0xe8, 0x11],     // sub eax,17
+        &[0xff, 0xc0],           // inc eax
+        &[0xff, 0xc8],           // dec eax
+        &[0x85, 0xc0],           // test eax,eax
+        &[0xf7, 0xd8],           // neg eax
+    ] {
+        for cc in 0..16 {
+            let mut code = op.to_vec();
+            code.extend([0x70 + cc, 6, 0xb9, 1, 0, 0, 0, 0xc3, 0xb9, 2, 0, 0, 0, 0xc3]);
+            let scenario = Scenario::simple("published_condition", code, 10);
+            assert_4way(&scenario.clone().with_init(|s| {
+                s.regs[0] = 0xffff_ffff;
+                s.rflags = 0xad7;
+            }));
+            assert_4way(&scenario.with_init(|s| {
+                s.regs[0] = 0x8000_0000;
+            }));
+        }
+    }
+}
+
+#[test]
+fn linked_exit_hints_preserve_swaps_and_pre_store_fault_state() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut next = a.create_label();
+        a.movaps(xmm4, xmm0).unwrap();
+        a.movaps(xmm0, xmm1).unwrap();
+        a.movaps(xmm1, xmm4).unwrap();
+        a.mov(r8, rax).unwrap();
+        a.mov(rax, rdx).unwrap();
+        a.mov(rdx, r8).unwrap();
+        a.paddw(xmm2, xmm1).unwrap();
+        a.movdqu(xmmword_ptr(rdi), xmm2).unwrap();
+        a.pxor(xmm4, xmm4).unwrap();
+        a.jmp(next).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.paddw(xmm0, xmm2).unwrap();
+        a.add(rax, rdx).unwrap();
+        a.ret().unwrap();
+    });
+    let s = Scenario::simple("exit_hints", code, 32)
+        .with_data(DATA_BASE, RW, vec![0; PAGE_SIZE])
+        .with_init(|s| {
+            s.xmm[0] = [7; 16];
+            s.xmm[1] = [23; 16];
+            s.xmm[2] = [91; 16];
+            s.regs[0] = 13;
+            s.regs[2] = 29;
+            s.regs[7] = DATA_BASE;
+        });
+    assert_4way(&s);
+    assert_4way(&s.with_data(DATA_BASE, RO, vec![0; PAGE_SIZE]));
 }

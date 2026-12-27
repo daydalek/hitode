@@ -46,6 +46,8 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 ### DEV-FRAME-15 Win64 fronts use the shared store
 
 **Rule**: A Win64 personality MUST adapt GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input onto the shared surface store. Software pixels those fronts publish MUST keep 64-bit guest addresses. Software D3D9 devices MUST retain correctly sized backbuffers, clip clears to the viewport and rebuild both on windowed Reset.
+
+Software D3D9 textured rectangles MUST preserve point-sample positions across repeated, skipped and reversed texels. Standard source-alpha blending MUST modulate the texture by the vertex color before truncating the source and destination contributions separately. In-place blending and buffered blending MUST produce identical bytes, including for white vertex colors and alpha-only fades.
 **Verification**: Test
 
 ### DEV-FRAME-16 Win64 DirectDraw software copies
@@ -273,6 +275,11 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 **Rule**: A Win64 software PCM buffer MUST commit unlocked sample bytes to its own shared mixer ring and retain its rate and channel layout. Looping, stopping and seeking MUST operate on that same voice. Classic and extensible mono/stereo PCM (8/16/24/32-bit integer or 32-bit IEEE float) MUST retain their encoding in format queries and in the mixed output.
 
 An extensible format MUST include a complete extension with a supported subtype.
+**Verification**: Test
+
+### DEV-AUDIO-14 Win64 DirectSound position notifications
+
+**Rule**: Win64 DirectSound buffers MUST expose `IDirectSoundNotify` for position notifications. Crossed notification offsets MUST signal the registered guest events.
 **Verification**: Test
 
 ### DEV-AUDIO-5 Owned PCM timing

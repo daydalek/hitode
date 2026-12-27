@@ -11,7 +11,7 @@ pub(in crate::win64) use threads::{ThreadOp, parse_nt_timeout};
 
 use super::jit_console;
 use super::win32k64::WIN32K;
-use super::wine_fronts::{FRONT_CALLS, FrontCall, Fronts};
+use super::wine_fronts::{FRONT_CALLS, FrontCall, Fronts, PLAYBACK_DEVICE_GUID};
 use super::wine_nt::{Nt, SyscallEffect, map_pe_bytes};
 use super::wine_server::{Client, ServerProcess};
 use adv_cpu::amd64::{GuestAddressSpace, Permissions, ScalarState, ScalarStep, ScalarStepError};
@@ -27,8 +27,9 @@ use std::{
 };
 
 const PAGE: u64 = 4096;
-const USER_END: u64 = 1 << 47;
-const STACK_TOP: u64 = USER_END - PAGE;
+// Place stacks, TEB/PEB, and thunks inside the 16 GiB LowWindow (< 0x4_0000_0000)
+// so stack reads/writes take the direct-mapped JIT fast path instead of sparse TLB.
+const STACK_TOP: u64 = 0x0000_0002_f000_0000;
 const KUSER: u64 = 0x7ffe_0000;
 const RCX: usize = 1;
 const RDX: usize = 2;
@@ -91,7 +92,45 @@ fn new_jit_engine(jit: bool) -> io::Result<Option<()>> {
     }
 }
 
+pub struct WineMessageBox {
+    pub caption: String,
+    pub text: String,
+    pub flags: u32,
+}
+
+fn message_string(memory: &GuestAddressSpace, ptr: u64, wide: bool) -> Option<String> {
+    if ptr == 0 {
+        return Some(String::new());
+    }
+    let mut bytes = Vec::new();
+    let stride = if wide { 2 } else { 1 };
+    for i in 0..32768 {
+        let mut unit = [0; 2];
+        memory
+            .read(ptr.checked_add(i * stride)?, &mut unit[..stride as usize])
+            .ok()?;
+        if unit == [0; 2] {
+            return Some(if wide {
+                let units: Vec<_> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                adv_os::nls::Codec::new(932).decode(&bytes)
+            });
+        }
+        bytes.extend_from_slice(&unit[..stride as usize]);
+    }
+    None
+}
+
 pub enum WineHostEvent {
+    MessageBoxResult(u32),
+    FocusLost,
     Input {
         message: u32,
         wparam: u32,
@@ -101,6 +140,8 @@ pub enum WineHostEvent {
 }
 
 pub struct WineHostBridge {
+    pub dialogs: Option<std::sync::mpsc::Sender<WineMessageBox>>,
+    pub audio: Option<std::sync::mpsc::Sender<adv_device::AudioStream>>,
     pub frames: std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>,
     pub events: std::sync::mpsc::Receiver<WineHostEvent>,
     pub wake: Box<dyn Fn() + Send>,
@@ -151,6 +192,28 @@ fn run_wine_inner(
     host: Option<WineHostBridge>,
     captured: &mut Option<CapturedFrame>,
 ) -> io::Result<WineOutcome> {
+    let profile = WallProfile::from_env();
+    let profile_enabled = profile.is_some();
+    super::wine_fronts::set_d3d_draw_profile_enabled(profile_enabled);
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    let jit_engine = new_jit_engine(jit)?.map(|e| e.with_profile(profile_enabled));
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    )))]
     let jit_engine = new_jit_engine(jit)?;
     let backend = if jit_engine.is_some() {
         "jit"
@@ -174,7 +237,11 @@ fn run_wine_inner(
     let ntdll_bytes = fs::read(windows.join("ntdll.dll"))?;
     let ntdll_image = Pe64Image::parse(&ntdll_bytes).map_err(invalid_pe)?;
 
-    let mut memory = GuestAddressSpace::new(1_048_576);
+    let mut memory = if jit_engine.is_some() {
+        GuestAddressSpace::new_windowed(1_048_576)
+    } else {
+        GuestAddressSpace::new(1_048_576)
+    };
     let map_rw = Permissions {
         read: true,
         write: true,
@@ -244,6 +311,7 @@ fn run_wine_inner(
         host,
         last_sent_present: 0,
         host_closed: false,
+        profile,
         #[cfg(all(
             target_arch = "aarch64",
             any(
@@ -287,6 +355,9 @@ fn run_wine_inner(
         session.install_api_set_map(&bytes)?;
     }
     session.install_fronts()?;
+    if let Some(fronts) = session.fronts.as_mut() {
+        fronts.configure_fonts(exe, dist, prefix);
+    }
     session.load_unix_libraries()?;
     let _ = client.seed_japanese_locale();
     client.init_process_done(session.teb, session.peb)?;
@@ -339,6 +410,7 @@ struct Session {
     host: Option<WineHostBridge>,
     last_sent_present: u64,
     host_closed: bool,
+    profile: Option<WallProfile>,
     #[cfg(all(
         target_arch = "aarch64",
         any(
@@ -349,6 +421,335 @@ struct Session {
         )
     ))]
     jit: Option<adv_cpu::amd64_jit::Amd64BlockEngine>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrontBucket {
+    D3dDraw,
+    Present,
+    Other,
+}
+
+fn front_bucket(call: FrontCall) -> FrontBucket {
+    use FrontCall::*;
+    match call {
+        DevPresent | ChainPresent => FrontBucket::Present,
+        D3dCreate9
+        | D3dCreate9Ex
+        | D3dQuery
+        | D3dAddRef
+        | D3dRelease
+        | D3dAdapterCount
+        | D3dAdapterModeCount
+        | D3dEnumAdapterModes
+        | D3dAdapterDisplayMode
+        | D3dAdapterDisplayModeEx
+        | D3dGetAdapterLuid
+        | D3dCheckDeviceType
+        | D3dCheckDeviceFormat
+        | D3dCheckDeviceMultiSampleType
+        | D3dCheckDepthStencilMatch
+        | D3dCheckDeviceFormatConversion
+        | D3dGetDeviceCaps
+        | D3dCreateDevice
+        | D3dCreateDeviceEx
+        | DevQuery
+        | DevAddRef
+        | DevRelease
+        | DevGetDirect3D
+        | DevGetDeviceCaps
+        | DevGetDisplayMode
+        | DevGetCreationParameters
+        | DevCreateAdditionalChain
+        | DevGetSwapChain
+        | DevCountSwapChains
+        | ChainQuery
+        | ChainAddRef
+        | ChainRelease
+        | ChainGetBackBuffer
+        | ChainGetDisplayMode
+        | ChainGetDevice
+        | ChainGetPresentParameters
+        | DevGetBackBuffer
+        | DevCreateUnsupportedTarget
+        | DevSetRenderTarget
+        | DevGetRenderTarget
+        | DevSetDepthStencil
+        | DevGetDepthStencil
+        | DevCreateOffscreen
+        | DevStretchRect
+        | DevColorFill
+        | DevUpdateSurface
+        | DevReadback
+        | SurfQuery
+        | SurfAddRef
+        | SurfRelease
+        | SurfGetDevice
+        | SurfGetType
+        | SurfGetDesc
+        | SurfLockRect
+        | SurfUnlockRect
+        | SurfGetDc
+        | SurfReleaseDc
+        | DevSetRenderState
+        | DevGetRenderState
+        | DevSetScissor
+        | DevGetScissor
+        | DevBeginScene
+        | DevEndScene
+        | DevClear
+        | DevTestCooperativeLevel
+        | DevReset
+        | DevSetViewport
+        | DevGetViewport
+        | DevCreateTexture
+        | DevUpdateTexture
+        | DevCreateVertexBuffer
+        | DevCreateIndexBuffer
+        | DevCreateRenderTarget
+        | DevSetTransform
+        | DevGetTransform
+        | DevSetTexture
+        | DevGetTexture
+        | DevSetTextureStageState
+        | DevGetTextureStageState
+        | DevSetSamplerState
+        | DevGetSamplerState
+        | DevSetFvf
+        | DevGetFvf
+        | DevSetStreamSource
+        | DevGetStreamSource
+        | DevSetIndices
+        | DevGetIndices
+        | DevCreateVertexDeclaration
+        | DevSetVertexDeclaration
+        | DevGetVertexDeclaration
+        | DevCreateVertexShader
+        | DevSetVertexShader
+        | DevGetVertexShader
+        | DevCreatePixelShader
+        | DevSetPixelShader
+        | DevGetPixelShader
+        | DevDrawPrimitive
+        | DevDrawIndexedPrimitive
+        | DevDrawPrimitiveUp
+        | DevDrawIndexedPrimitiveUp
+        | TexQuery
+        | TexAddRef
+        | TexRelease
+        | TexGetDevice
+        | TexGetType
+        | TexGetLevelCount
+        | TexGetLevelDesc
+        | TexGetSurfaceLevel
+        | TexLockRect
+        | TexUnlockRect
+        | TexAddDirtyRect
+        | BufQuery
+        | BufAddRef
+        | BufRelease
+        | BufGetDevice
+        | BufGetType
+        | BufLock
+        | BufUnlock
+        | BufGetDesc => FrontBucket::D3dDraw,
+        _ => FrontBucket::Other,
+    }
+}
+
+#[derive(Default)]
+struct ProfileCounters {
+    jit_ns: u64,
+    jit_slices: u64,
+    d3d_draw_ns: u64,
+    present_ns: u64,
+    present_copy_ns: u64,
+    present_copy_calls: u64,
+    front_other_ns: u64,
+    syscall_ns: u64,
+    syscalls: u64,
+    interp_ns: u64,
+    interp_steps: u64,
+    sleep_ns: u64,
+    front_calls: HashMap<FrontCall, (u64, u64)>,
+}
+
+impl ProfileCounters {
+    fn clear(&mut self) {
+        self.jit_ns = 0;
+        self.jit_slices = 0;
+        self.d3d_draw_ns = 0;
+        self.present_ns = 0;
+        self.present_copy_ns = 0;
+        self.present_copy_calls = 0;
+        self.front_other_ns = 0;
+        self.syscall_ns = 0;
+        self.syscalls = 0;
+        self.interp_ns = 0;
+        self.interp_steps = 0;
+        self.sleep_ns = 0;
+        self.front_calls.clear();
+    }
+
+    fn format_line(&self, label: &str, wall_ns: u64, retired: u64, presented: u64) -> String {
+        let wall_s = (wall_ns as f64 / 1e9).max(1e-6);
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let pct = |ns: u64| (ns as f64 * 100.0) / (wall_ns.max(1) as f64);
+        let accounted = self
+            .jit_ns
+            .saturating_add(self.d3d_draw_ns)
+            .saturating_add(self.present_ns)
+            .saturating_add(self.front_other_ns)
+            .saturating_add(self.syscall_ns)
+            .saturating_add(self.interp_ns)
+            .saturating_add(self.sleep_ns);
+        let other_ns = wall_ns.saturating_sub(accounted);
+        let mut top: Vec<(FrontCall, u64, u64)> = self
+            .front_calls
+            .iter()
+            .map(|(&call, &(cnt, ns))| (call, cnt, ns))
+            .collect();
+        top.sort_by_key(|a| std::cmp::Reverse(a.2));
+        let top_str: Vec<String> = top
+            .into_iter()
+            .take(5)
+            .map(|(call, cnt, ns)| format!("{call:?}:{:.1}ms({cnt})", ms(ns)))
+            .collect();
+        format!(
+            "[win64-profile] {label} wall={:.0}ms fps={:.1} pres={presented} ret={:.1}M/s | jit={:.1}ms({:.1}%) d3d={:.1}ms({:.1}%) pres={:.1}ms({:.1}%,copy={:.1}ms/{}) front={:.1}ms({:.1}%) sys={:.1}ms({:.1}%,n={}) interp={:.1}ms({:.1}%,n={}) sleep={:.1}ms({:.1}%) other={:.1}ms({:.1}%) | slices={} top_front=[{}]",
+            ms(wall_ns),
+            presented as f64 / wall_s,
+            (retired as f64 / wall_s) / 1e6,
+            ms(self.jit_ns),
+            pct(self.jit_ns),
+            ms(self.d3d_draw_ns),
+            pct(self.d3d_draw_ns),
+            ms(self.present_ns),
+            pct(self.present_ns),
+            ms(self.present_copy_ns),
+            self.present_copy_calls,
+            ms(self.front_other_ns),
+            pct(self.front_other_ns),
+            ms(self.syscall_ns),
+            pct(self.syscall_ns),
+            self.syscalls,
+            ms(self.interp_ns),
+            pct(self.interp_ns),
+            self.interp_steps,
+            ms(self.sleep_ns),
+            pct(self.sleep_ns),
+            ms(other_ns),
+            pct(other_ns),
+            self.jit_slices,
+            top_str.join(", "),
+        )
+    }
+}
+
+struct WallProfile {
+    started: Instant,
+    last_report: Instant,
+    last_retired: u64,
+    last_presented: u64,
+    win: ProfileCounters,
+    total: ProfileCounters,
+}
+
+impl WallProfile {
+    fn from_env() -> Option<Self> {
+        let enabled =
+            std::env::var_os("HITODE_WIN64_PROFILE").is_some_and(|v| !v.is_empty() && v != "0");
+        if !enabled {
+            return None;
+        }
+        let now = Instant::now();
+        Some(Self {
+            started: now,
+            last_report: now,
+            last_retired: 0,
+            last_presented: 0,
+            win: ProfileCounters::default(),
+            total: ProfileCounters::default(),
+        })
+    }
+
+    #[allow(dead_code)]
+    fn record_jit(&mut self, dur: Duration) {
+        let ns = dur.as_nanos() as u64;
+        self.win.jit_ns = self.win.jit_ns.saturating_add(ns);
+        self.win.jit_slices = self.win.jit_slices.saturating_add(1);
+        self.total.jit_ns = self.total.jit_ns.saturating_add(ns);
+        self.total.jit_slices = self.total.jit_slices.saturating_add(1);
+    }
+
+    fn record_front(&mut self, call: FrontCall, dur: Duration) {
+        let ns = dur.as_nanos() as u64;
+        let bucket = front_bucket(call);
+        for c in [&mut self.win, &mut self.total] {
+            match bucket {
+                FrontBucket::D3dDraw => c.d3d_draw_ns = c.d3d_draw_ns.saturating_add(ns),
+                FrontBucket::Present => c.present_ns = c.present_ns.saturating_add(ns),
+                FrontBucket::Other => c.front_other_ns = c.front_other_ns.saturating_add(ns),
+            }
+            let entry = c.front_calls.entry(call).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(ns);
+        }
+    }
+
+    fn record_present_copy(&mut self, dur: Duration) {
+        let ns = dur.as_nanos() as u64;
+        for c in [&mut self.win, &mut self.total] {
+            c.present_ns = c.present_ns.saturating_add(ns);
+            c.present_copy_ns = c.present_copy_ns.saturating_add(ns);
+            c.present_copy_calls = c.present_copy_calls.saturating_add(1);
+        }
+    }
+
+    fn record_syscall(&mut self, dur: Duration) {
+        let ns = dur.as_nanos() as u64;
+        for c in [&mut self.win, &mut self.total] {
+            c.syscall_ns = c.syscall_ns.saturating_add(ns);
+            c.syscalls = c.syscalls.saturating_add(1);
+        }
+    }
+
+    fn record_interp(&mut self, dur: Duration) {
+        let ns = dur.as_nanos() as u64;
+        for c in [&mut self.win, &mut self.total] {
+            c.interp_ns = c.interp_ns.saturating_add(ns);
+            c.interp_steps = c.interp_steps.saturating_add(1);
+        }
+    }
+
+    fn record_sleep(&mut self, dur: Duration) {
+        let ns = dur.as_nanos() as u64;
+        self.win.sleep_ns = self.win.sleep_ns.saturating_add(ns);
+        self.total.sleep_ns = self.total.sleep_ns.saturating_add(ns);
+    }
+
+    fn maybe_report(&mut self, retired: u64, presented: u64) {
+        let elapsed = self.last_report.elapsed();
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let wall_ns = elapsed.as_nanos() as u64;
+        let d_ret = retired.saturating_sub(self.last_retired);
+        let d_pres = presented.saturating_sub(self.last_presented);
+        eprintln!("{}", self.win.format_line("1s", wall_ns, d_ret, d_pres));
+        self.last_report = Instant::now();
+        self.last_retired = retired;
+        self.last_presented = presented;
+        self.win.clear();
+    }
+
+    fn report_total(&self, retired: u64, presented: u64) {
+        let wall_ns = self.started.elapsed().as_nanos() as u64;
+        eprintln!(
+            "{}",
+            self.total.format_line("TOTAL", wall_ns, retired, presented)
+        );
+    }
 }
 
 struct Module {
@@ -594,7 +995,7 @@ impl Session {
 
     fn install_fronts(&mut self) -> io::Result<()> {
         let arena = 0x0000_0002_0000_0000;
-        let fronts = match Fronts::new(
+        let mut fronts = match Fronts::new(
             &mut self.memory,
             arena,
             256 * 1024 * 1024,
@@ -609,6 +1010,12 @@ impl Session {
             )
             .map_err(io::Error::other)?,
         };
+        if let Some(host) = &self.host
+            && let Some(tx) = &host.audio
+            && fronts.attach_audio(tx)
+        {
+            (host.wake)();
+        }
         self.fronts = Some(fronts);
         Ok(())
     }
@@ -778,6 +1185,7 @@ impl Session {
             host: None,
             last_sent_present: 0,
             host_closed: false,
+            profile: None,
             #[cfg(all(
                 target_arch = "aarch64",
                 any(
@@ -839,7 +1247,29 @@ impl Session {
     }
 
     fn run_threads(&mut self, threads: &mut threads::ThreadTable) -> io::Result<u32> {
-        match self.run_threads_until(threads, None)? {
+        // Bootstrap images precede the first guest syscall.
+        self.patch_loaded_fronts()?;
+        let result = self.run_threads_until(threads, None);
+        if let Some(prof) = self.profile.as_ref() {
+            let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
+            prof.report_total(self.retired, presented);
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                )
+            ))]
+            if let Some(jit) = self.jit.as_ref()
+                && let Some(line) = jit.format_profile_summary()
+            {
+                eprintln!("{line}");
+            }
+            eprintln!("{}", super::wine_fronts::d3d_draw_profile_summary());
+        }
+        match result? {
             RunStop::Exited(code) => Ok(code),
             RunStop::HitStop(_) => Ok(threads.current().exit_code.unwrap_or(0)),
         }
@@ -851,6 +1281,11 @@ impl Session {
         stop: Option<(usize, u64)>,
     ) -> io::Result<RunStop> {
         let mut shared_clock = clock::SharedClock::default();
+        let mut last_heartbeat = std::time::Instant::now();
+        let mut jit_slices = 0u64;
+        let mut jit_fallbacks = 0u64;
+        let mut fb_mnemonics: std::collections::HashMap<iced_x86::Mnemonic, u64> =
+            std::collections::HashMap::new();
         loop {
             let elapsed = self.nt.started.elapsed();
             if let Some(limit) = self.limit
@@ -866,7 +1301,105 @@ impl Session {
                 ));
             }
             self.pump_host_bridge();
+            if let Some(fronts) = &mut self.fronts {
+                fronts.sync_audio(elapsed);
+            }
+            let signals = self
+                .fronts
+                .as_mut()
+                .map_or_else(Vec::new, Fronts::take_pending_event_signals);
+            for handle in signals {
+                if self.nt.signal_event(handle, None) {
+                    continue;
+                }
+                for slot in &mut threads.slots {
+                    if let Some(client) = slot.client.as_mut()
+                        && self.nt.signal_event(handle, Some(client))
+                    {
+                        break;
+                    }
+                }
+            }
+            if stop.is_none()
+                && let Some(prof) = self.profile.as_mut()
+            {
+                let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
+                prof.maybe_report(self.retired, presented);
+            }
+            if stop.is_none()
+                && super::wine_fronts::input_trace_enabled()
+                && last_heartbeat.elapsed() >= std::time::Duration::from_secs(1)
+            {
+                last_heartbeat = std::time::Instant::now();
+                let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
+                let mut parts = Vec::new();
+                for slot in &threads.slots {
+                    if !slot.is_alive() {
+                        continue;
+                    }
+                    let loc = match self.nt.module_for_address(slot.state.rip) {
+                        Some((name, rva)) => format!("{name}+{rva:#x}"),
+                        None => format!("{:#x}", slot.state.rip),
+                    };
+                    let status = match &slot.status {
+                        threads::ThreadStatus::Ready => "ready".to_string(),
+                        threads::ThreadStatus::Sleeping { .. } => "sleep".to_string(),
+                        threads::ThreadStatus::Waiting(w) => format!("wait({:?})", w.handles),
+                        threads::ThreadStatus::WaitingKeyed { key, .. } => {
+                            format!("keyed({key:#x})")
+                        }
+                        threads::ThreadStatus::WaitingAlertById { address, .. } => {
+                            format!("alert_id({address:#x})")
+                        }
+                        threads::ThreadStatus::WaitingMessage { hwnd, .. } => {
+                            format!("wait_msg(hwnd={hwnd:#x})")
+                        }
+                        threads::ThreadStatus::WaitingMsgWait {
+                            wait, wake_mask, ..
+                        } => format!("msg_wait({:?},mask={wake_mask:#x})", wait.handles),
+                        threads::ThreadStatus::Exited(code) => format!("exited({code})"),
+                    };
+                    parts.push(format!(
+                        "tid={} susp={} {} @{}",
+                        slot.tid, slot.suspend_count, status, loc
+                    ));
+                }
+                let jit_info = self.jit.as_ref().map_or_else(String::new, |jit| {
+                    let s = jit_console::sync_stats(jit);
+                    let mut top_fb: Vec<_> = fb_mnemonics.iter().map(|(&m, &c)| (m, c)).collect();
+                    top_fb.sort_by_key(|a| std::cmp::Reverse(a.1));
+                    top_fb.truncate(6);
+                    let top_fb_str = top_fb
+                        .into_iter()
+                        .map(|(m, c)| format!("{m:?}:{c}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        " compiled={} live={} opt={} inv={} link_miss={} slow_mem={} fb={:?} top_fb=[{top_fb_str}]",
+                        s.compiled_blocks,
+                        jit.live_blocks(),
+                        s.optimized_blocks,
+                        s.code_invalidations,
+                        s.block_link_misses,
+                        s.memory_slow_paths,
+                        s.fallback_reasons,
+                    )
+                });
+                eprintln!(
+                    "[win64-input] heartbeat retired={} presented={} threads=[{}] slices={jit_slices} fallbacks={jit_fallbacks}{jit_info}",
+                    self.retired,
+                    presented,
+                    parts.join("; ")
+                );
+            }
             if self.host_closed {
+                if super::wine_fronts::input_trace_enabled() {
+                    let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
+                    eprintln!(
+                        "[win64-input] exit retired={} presented={} missing={:?}",
+                        self.retired, presented, self.nt.missing
+                    );
+                }
                 return Ok(RunStop::Exited(0));
             }
             shared_clock.refresh(&mut self.memory, elapsed)?;
@@ -902,14 +1435,27 @@ impl Session {
                     })
                     .min(remaining_limit);
                 if !sleep_for.is_zero() {
+                    let t0 = self.profile.as_ref().map(|_| Instant::now());
                     std::thread::sleep(sleep_for);
+                    if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                        prof.record_sleep(t0.elapsed());
+                    }
                 }
                 continue;
             };
             threads.current = active_idx;
+            let (quantum_limit, jit_budget) = if self.jit.is_some() {
+                if threads.runnable_count() <= 1 {
+                    (1_000_000u64, 500_000u64)
+                } else {
+                    (65_536u64, 65_536u64)
+                }
+            } else {
+                (threads::QUANTUM_INSTRUCTIONS, 0u64)
+            };
             let mut quantum = 0u64;
             let mut yield_turn = false;
-            while quantum < threads::QUANTUM_INSTRUCTIONS && !yield_turn {
+            while quantum < quantum_limit && !yield_turn {
                 let elapsed = self.nt.started.elapsed();
                 if let Some(limit) = self.limit
                     && elapsed >= limit
@@ -924,13 +1470,6 @@ impl Session {
                     ));
                 }
                 shared_clock.refresh(&mut self.memory, elapsed)?;
-                self.patch_loaded_fronts().map_err(|error| {
-                    let cur = threads.current();
-                    io::Error::other(format!(
-                        "{error} at {:#x}; rsp={:#x}; retired {}; missing {:?}",
-                        cur.state.rip, cur.state.regs[RSP], self.retired, self.nt.missing
-                    ))
-                })?;
                 if !threads.current().is_runnable() {
                     break;
                 }
@@ -967,8 +1506,6 @@ impl Session {
                         DispatchStep::Yield => yield_turn = true,
                         DispatchStep::Exit(code) => return Ok(RunStop::Exited(code)),
                     }
-                    self.drain_pending_pdata();
-                    self.patch_loaded_fronts()?;
                     self.retired += 1;
                     quantum += 1;
                     continue;
@@ -985,24 +1522,28 @@ impl Session {
                         )
                     ))]
                     if self.jit.is_some() {
-                        let budget = 65_536u64;
+                        let budget = jit_budget;
+                        let jit_t0 = self.profile.as_ref().map(|_| Instant::now());
                         let outcome = {
                             let jit = self.jit.as_mut().expect("jit checked");
-                            let (stack_limit, stack_base, root_rsp) = {
+                            let (stack_limit, stack_base) = {
                                 let slot = threads.current();
-                                (slot.stack_limit, slot.stack_base, slot.state.regs[RSP])
+                                (slot.stack_limit, slot.stack_base)
                             };
                             jit_console::run_slice(
                                 jit,
                                 &mut self.memory,
                                 &mut threads.current_mut().state,
                                 budget,
-                                root_rsp,
+                                u64::MAX,
                                 stack_limit,
                                 stack_base,
                                 Some(thunk_range),
                             )?
                         };
+                        if let (Some(t0), Some(prof)) = (jit_t0, self.profile.as_mut()) {
+                            prof.record_jit(t0.elapsed());
+                        }
                         use adv_cpu::amd64_jit::Amd64SliceOutcome;
                         let slice_retired = match outcome {
                             Amd64SliceOutcome::BudgetExhausted { retired }
@@ -1013,6 +1554,9 @@ impl Session {
                             | Amd64SliceOutcome::Fallback { retired, .. }
                             | Amd64SliceOutcome::Fault { retired, .. } => retired,
                         };
+                        jit_slices += 1;
+                        jit_fallbacks +=
+                            u64::from(matches!(outcome, Amd64SliceOutcome::Fallback { .. }));
                         self.retired += slice_retired;
                         quantum += slice_retired;
                         match outcome {
@@ -1023,7 +1567,7 @@ impl Session {
                                 // interpreter so the guest makes progress
                                 // instead of re-entering the same partial block.
                                 for _ in 0..remaining {
-                                    if quantum >= threads::QUANTUM_INSTRUCTIONS {
+                                    if quantum >= quantum_limit {
                                         break;
                                     }
                                     let cur_rip = threads.current().state.rip;
@@ -1049,8 +1593,6 @@ impl Session {
                                                 return Ok(RunStop::Exited(code));
                                             }
                                         }
-                                        self.drain_pending_pdata();
-                                        self.patch_loaded_fronts()?;
                                         self.retired += 1;
                                         quantum += 1;
                                         if yield_turn {
@@ -1058,7 +1600,11 @@ impl Session {
                                         }
                                         continue;
                                     }
+                                    let t0 = self.profile.as_ref().map(|_| Instant::now());
                                     let step = threads.current_mut().state.step(&mut self.memory);
+                                    if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                                        prof.record_interp(t0.elapsed());
+                                    }
                                     match step {
                                         Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
                                             self.retired += 1;
@@ -1151,7 +1697,11 @@ impl Session {
                                     // The engine stopped at the thunk-range
                                     // entry without retiring; step the entry
                                     // once so the guest keeps making progress.
+                                    let t0 = self.profile.as_ref().map(|_| Instant::now());
                                     let step = threads.current_mut().state.step(&mut self.memory);
+                                    if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                                        prof.record_interp(t0.elapsed());
+                                    }
                                     match step {
                                         Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
                                             self.retired += 1;
@@ -1225,7 +1775,45 @@ impl Session {
                                 if stop == Some((threads.current, cur_rip)) {
                                     return Ok(RunStop::HitStop(threads.current().state.regs[0]));
                                 }
-                                if is_syscall(&self.memory, cur_rip) {
+                                let is_sys = is_syscall(&self.memory, cur_rip);
+                                if matches!(outcome, Amd64SliceOutcome::Fallback { .. })
+                                    && super::wine_fronts::input_trace_enabled()
+                                {
+                                    if is_sys {
+                                        *fb_mnemonics
+                                            .entry(iced_x86::Mnemonic::Syscall)
+                                            .or_default() += 1;
+                                    } else {
+                                        let mut buf = [0u8; 15];
+                                        let mut len = 0usize;
+                                        if self.memory.read(cur_rip, &mut buf).is_ok() {
+                                            len = buf.len();
+                                        } else {
+                                            while len < buf.len()
+                                                && self
+                                                    .memory
+                                                    .read(
+                                                        cur_rip.wrapping_add(len as u64),
+                                                        &mut buf[len..len + 1],
+                                                    )
+                                                    .is_ok()
+                                            {
+                                                len += 1;
+                                            }
+                                        }
+                                        if len > 0 {
+                                            let mut decoder = iced_x86::Decoder::with_ip(
+                                                64,
+                                                &buf[..len],
+                                                cur_rip,
+                                                iced_x86::DecoderOptions::NONE,
+                                            );
+                                            let inst = decoder.decode();
+                                            *fb_mnemonics.entry(inst.mnemonic()).or_default() += 1;
+                                        }
+                                    }
+                                }
+                                if is_sys {
                                     match self.dispatch_syscall(threads).map_err(|error| {
                                         let cur = threads.current();
                                         io::Error::other(format!(
@@ -1242,12 +1830,14 @@ impl Session {
                                             return Ok(RunStop::Exited(code));
                                         }
                                     }
-                                    self.drain_pending_pdata();
-                                    self.patch_loaded_fronts()?;
                                     self.retired += 1;
                                     quantum += 1;
                                 } else {
+                                    let t0 = self.profile.as_ref().map(|_| Instant::now());
                                     let step = threads.current_mut().state.step(&mut self.memory);
+                                    if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                                        prof.record_interp(t0.elapsed());
+                                    }
                                     match step {
                                         Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
                                             self.retired += 1;
@@ -1347,7 +1937,11 @@ impl Session {
                         continue;
                     }
                 }
+                let t0 = self.profile.as_ref().map(|_| Instant::now());
                 let step = threads.current_mut().state.step(&mut self.memory);
+                if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                    prof.record_interp(t0.elapsed());
+                }
                 match step {
                     Ok(ScalarStep::Returned | ScalarStep::Advanced) => {
                         self.retired += 1;
@@ -1532,15 +2126,35 @@ impl Session {
                     hwnd,
                     min,
                     max,
+                    tid,
                 } => {
                     let Some(fronts) = self.fronts.as_mut() else {
                         continue;
                     };
                     if let Some(ret) = fronts
-                        .try_get_message(&mut self.memory, msg_ptr, hwnd, min, max)
+                        .try_get_message_for_tid(tid, &mut self.memory, msg_ptr, hwnd, min, max)
                         .map_err(io::Error::other)?
                     {
                         threads.slots[idx].state.regs[0] = ret;
+                        threads.slots[idx].status = threads::ThreadStatus::Ready;
+                    }
+                }
+                threads::ThreadStatus::WaitingMsgWait {
+                    wait,
+                    wake_mask,
+                    tid,
+                } => {
+                    if !wait.handles.is_empty()
+                        && let Some(status) = self.evaluate_wait(threads, idx, &wait)?
+                    {
+                        threads.slots[idx].state.regs[0] = u64::from(status);
+                        threads.slots[idx].status = threads::ThreadStatus::Ready;
+                    } else if self
+                        .fronts
+                        .as_ref()
+                        .is_some_and(|f| f.has_pending_message_for_tid(tid, wake_mask))
+                    {
+                        threads.slots[idx].state.regs[0] = wait.handles.len() as u64;
                         threads.slots[idx].status = threads::ThreadStatus::Ready;
                     }
                 }
@@ -1632,6 +2246,7 @@ impl Session {
                 return self.dispatch_syscall(threads);
             }
             Thunk::UnixCall => {
+                let t0 = self.profile.as_ref().map(|_| Instant::now());
                 let mut client = threads.current_mut().client.take();
                 let state = &threads.current().state;
                 let status = self
@@ -1640,11 +2255,17 @@ impl Session {
                     .map_err(io::Error::other)?;
                 threads.current_mut().client = client;
                 threads.current_mut().state.regs[0] = u64::from(status);
+                if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                    prof.record_syscall(t0.elapsed());
+                }
             }
             Thunk::Front(call) => {
                 let args = win64_args(&self.memory, &threads.current().state);
                 if call == FrontCall::UserGetMessage {
                     return self.dispatch_get_message(threads, &args, false);
+                }
+                if call == FrontCall::UserMsgWaitForMultipleObjectsEx {
+                    return self.dispatch_msg_wait(threads, &args, false);
                 }
                 if call == FrontCall::UserDispatchMessage {
                     let value = self.dispatch_msg_ptr_wndproc(threads, args[0])?;
@@ -1664,15 +2285,81 @@ impl Session {
                     ret_from_thunk(&self.memory, &mut threads.current_mut().state);
                     return Ok(DispatchStep::Continue);
                 }
+                if call == FrontCall::UserCreateWindow {
+                    let rsp = threads.current().state.regs[RSP];
+                    let value = self.dispatch_create_window(
+                        threads,
+                        &args,
+                        [
+                            read_u64(&self.memory, rsp + 0x60).unwrap_or(0),
+                            read_u64(&self.memory, rsp + 0x58).unwrap_or(0),
+                            read_u64(&self.memory, rsp + 0x50).unwrap_or(0),
+                            read_u64(&self.memory, rsp + 0x48).unwrap_or(0),
+                        ],
+                    )?;
+                    threads.current_mut().state.regs[0] = value;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                if matches!(call, FrontCall::DsEnumerateA | FrontCall::DsEnumerateW) {
+                    let value = self.dispatch_ds_enumerate(
+                        threads,
+                        &args,
+                        call == FrontCall::DsEnumerateW,
+                    )?;
+                    threads.current_mut().state.regs[0] = value;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                let tid = threads.current().tid;
+                let t0 = self.profile.as_ref().map(|_| Instant::now());
                 let fronts = self
                     .fronts
                     .as_mut()
                     .ok_or_else(|| unsupported("Win64 fronts are not installed"))?;
-                let value = match fronts.dispatch(call, &mut self.memory, &args) {
+                fronts.set_current_tid(tid);
+                let dispatch_res = fronts.dispatch(call, &mut self.memory, &args);
+                if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                    prof.record_front(call, t0.elapsed());
+                }
+                let mut value = match dispatch_res {
                     Ok(value) => value,
                     Err(error) if guest_memory_fault(&error) => 0,
                     Err(error) => return Err(io::Error::other(error)),
                 };
+                if matches!(
+                    call,
+                    FrontCall::UserMessageBoxA | FrontCall::UserMessageBoxW
+                ) && let Some(host) = self.host.as_ref()
+                    && let Some(dialogs) = &host.dialogs
+                {
+                    let wide = call == FrontCall::UserMessageBoxW;
+                    let dialog = WineMessageBox {
+                        text: message_string(&self.memory, args[1], wide).unwrap_or_default(),
+                        caption: message_string(&self.memory, args[2], wide).unwrap_or_default(),
+                        flags: args[3] as u32,
+                    };
+                    value = 0;
+                    if dialogs.send(dialog).is_ok() {
+                        fronts.release_host_input();
+                        (host.wake)();
+                        // The sheet owns input until dismissal. A window close must
+                        // still release the worker before the host joins it.
+                        loop {
+                            match host.events.recv() {
+                                Ok(WineHostEvent::MessageBoxResult(id)) => {
+                                    value = id.into();
+                                    break;
+                                }
+                                Ok(WineHostEvent::Close) | Err(_) => {
+                                    self.host_closed = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 threads.current_mut().state.regs[0] = value;
             }
             Thunk::ReturnZero => threads.current_mut().state.regs[0] = 0,
@@ -1762,7 +2449,7 @@ impl Session {
                 is_release,
             } => {
                 let deadline =
-                    match threads::parse_nt_timeout(&self.memory, timeout_ptr, Instant::now(), 0) {
+                    match threads::parse_nt_timeout(&self.memory, timeout_ptr, Instant::now()) {
                         Ok(d) => d,
                         Err(code) => {
                             threads.current_mut().state.regs[0] = u64::from(code);
@@ -1783,7 +2470,7 @@ impl Session {
                 timeout_ptr,
             } => {
                 let deadline =
-                    match threads::parse_nt_timeout(&self.memory, timeout_ptr, Instant::now(), 0) {
+                    match threads::parse_nt_timeout(&self.memory, timeout_ptr, Instant::now()) {
                         Ok(d) => d,
                         Err(code) => {
                             threads.current_mut().state.regs[0] = u64::from(code);
@@ -1937,7 +2624,7 @@ impl Session {
         Ok(DispatchStep::Continue)
     }
 
-    fn win32k(&mut self, state: &ScalarState) -> Result<u64, String> {
+    fn win32k(&mut self, tid: u32, state: &ScalarState) -> Result<u64, String> {
         let number = state.regs[0] as usize;
         let Some(&(name, _)) = WIN32K.get(number - 0x1000) else {
             self.nt.note_missing(format!("syscall {number}"));
@@ -1948,6 +2635,7 @@ impl Session {
             .fronts
             .as_mut()
             .ok_or_else(|| "Win64 fronts are not installed".to_string())?;
+        fronts.set_current_tid(tid);
         let call = match name {
             "NtUserGetSystemDpiForProcess" => return Ok(96),
             "NtUserSetProcessDpiAwarenessContext" => {
@@ -2032,9 +2720,80 @@ impl Session {
             }
             "NtUserEnableWindow" => return Ok(0),
             "NtUserRedrawWindow" => return Ok(1),
-            "NtUserModifyUserStartupInfoFlags" | "NtUserGetThreadState" => return Ok(0),
+            "NtUserModifyUserStartupInfoFlags" => return Ok(0),
+            "NtUserRegisterClassExWOW" => {
+                return fronts.register_class_ex(&self.memory, args[0], args[1]);
+            }
+            "NtUserGetForegroundWindow" => return Ok(fronts.active_window()),
+            "NtUserSetForegroundWindow" => return Ok(fronts.set_foreground_window(args[0])),
+            "NtUserSetActiveWindow" | "NtUserSetFocus" => return Ok(fronts.set_focus(args[0])),
+            "NtUserSetCapture" => return Ok(fronts.set_capture(args[0])),
+            "NtUserReleaseCapture" => return Ok(fronts.release_capture()),
+            "NtUserGetAncestor" => {
+                let hwnd = args[0];
+                if !fronts.has_window(hwnd) {
+                    return Ok(0);
+                }
+                return Ok(match args[1] as u32 {
+                    1 => 0,
+                    2 | 3 => hwnd,
+                    _ => 0,
+                });
+            }
+            "NtUserWindowFromPoint" => {
+                return Ok(fronts.window_from_point(args[0] as i32, args[1] as i32));
+            }
+            "NtUserChildWindowFromPointEx" | "NtUserRealChildWindowFromPoint" => {
+                return Ok(fronts.child_window_from_point(args[0], args[1] as i32, args[2] as i32));
+            }
+            "NtUserTrackMouseEvent" => return Ok(1),
+            "NtUserGetWindowPlacement" => {
+                return fronts.get_window_placement(&mut self.memory, args[0], args[1]);
+            }
+            "NtUserGetGUIThreadInfo" => {
+                return fronts.get_gui_thread_info(&mut self.memory, args[0] as u32, args[1]);
+            }
+            "NtUserSetCursorPos" => {
+                return Ok(fronts.set_cursor_pos(args[0] as i32, args[1] as i32));
+            }
+            "NtUserGetCursorInfo" => {
+                return fronts.get_cursor_info(&mut self.memory, args[0]);
+            }
+            "NtUserGetQueueStatus" => {
+                return Ok(u64::from(fronts.queue_status_for_tid(tid, args[0] as u32)));
+            }
+            "NtUserGetQueueStatusReadonly" => {
+                return Ok(u64::from(fronts.queue_status_for_tid(tid, 0xffff)));
+            }
+            "NtUserCreateMenu" | "NtUserCreatePopupMenu" => return Ok(fronts.create_menu()),
+            "NtUserDestroyMenu" => return Ok(fronts.destroy_menu(args[0])),
+            "NtUserCreateAcceleratorTable" => return Ok(fronts.create_accelerator_table()),
+            "NtUserDestroyAcceleratorTable" => {
+                return Ok(fronts.destroy_accelerator_table(args[0]));
+            }
+            "NtUserThunkedMenuInfo" | "NtUserThunkedMenuItemInfo" => return Ok(1),
+            "NtUserDeleteMenu" | "NtUserRemoveMenu" => return Ok(1),
+            "NtUserSetMenu" => return Ok(1),
+            "NtUserTranslateAccelerator" => return Ok(0),
+            "NtUserCopyAcceleratorTable" => {
+                if args[2] != 0 {
+                    let _ = write_u32(&mut self.memory, args[2], 0);
+                }
+                return Ok(0);
+            }
+            "NtUserGetThreadState" => {
+                return Ok(match args[0] as u32 {
+                    0 => fronts.focus_window(),
+                    1 => fronts.active_window(),
+                    2 => fronts.capture_window(),
+                    9 => u64::from(fronts.message_tick_ms()),
+                    10 => 1,
+                    _ => 0,
+                });
+            }
             "NtUserQueryWindow" => {
                 return Ok(win32k_query_window(
+                    fronts,
                     &self.memory,
                     state.gs_base,
                     args[0],
@@ -2053,7 +2812,10 @@ impl Session {
                 return Ok(fronts.kill_timer(args[0], args[1]));
             }
             "NtGdiGetDCDword" => return Ok(1),
-            "NtGdiHfontCreate" => return Ok(0x000a_0001),
+            "NtGdiHfontCreate" => return Ok(fronts.create_font(&self.memory, args[0])),
+            "NtGdiSelectFont" => return Ok(fronts.select_font(args[0], args[1])),
+            "NtGdiGetGlyphOutline" => FrontCall::GdiGetGlyphOutlineW,
+            "NtGdiGetTextMetricsW" if args[2] as u32 >= 60 => FrontCall::GdiGetTextMetricsW,
             "NtGdiEnumFonts" => {
                 return win32k_enum_fonts(
                     &mut self.memory,
@@ -2109,15 +2871,45 @@ impl Session {
             "NtGdiDeleteObjectApp" => FrontCall::GdiDeleteObject,
             "NtUserGetDC" | "NtUserGetDCEx" | "NtUserGetWindowDC" => FrontCall::UserGetDc,
             "NtUserReleaseDC" => FrontCall::UserReleaseDc,
+            "NtUserGetCursorPos" => FrontCall::UserGetCursorPos,
+            "NtUserGetKeyState" => FrontCall::UserGetKeyState,
             "NtUserGetAsyncKeyState" => FrontCall::UserGetAsyncKeyState,
             "NtUserGetKeyboardState" => FrontCall::UserGetKeyboardState,
-            "NtUserCreateWindowEx" => FrontCall::UserCreateWindow,
+            "NtUserRegisterRawInputDevices" => FrontCall::UserRegisterRawInputDevices,
+            "NtUserGetRawInputData" => FrontCall::UserGetRawInputData,
+            "NtUserGetRawInputBuffer" => FrontCall::UserGetRawInputBuffer,
+            "NtUserGetRawInputDeviceInfo" => FrontCall::UserGetRawInputDeviceInfo,
+            "NtUserGetRawInputDeviceList" => FrontCall::UserGetRawInputDeviceList,
+            "NtUserGetRegisteredRawInputDevices" => FrontCall::UserGetRegisteredRawInputDevices,
+            "NtUserMsgWaitForMultipleObjectsEx" => FrontCall::UserMsgWaitForMultipleObjectsEx,
+            "NtUserCreateWindowEx" => {
+                let height = read_u64(&self.memory, state.regs[RSP] + 0x48).unwrap_or(0);
+                let class_arg = if args[1] >= 0x10000 {
+                    let buf = read_u64(&self.memory, args[1] + 8).unwrap_or(0);
+                    if buf != 0 { buf } else { args[1] }
+                } else {
+                    args[1]
+                };
+                let translated = [
+                    args[0], class_arg, args[3], args[4], args[5], args[6], args[7], height,
+                ];
+                return match fronts.dispatch(
+                    FrontCall::UserCreateWindow,
+                    &mut self.memory,
+                    &translated,
+                ) {
+                    Ok(value) => Ok(value),
+                    Err(error) if guest_memory_fault(&error) => Ok(0),
+                    Err(error) => Err(error),
+                };
+            }
             "NtUserShowWindow" => FrontCall::UserShowWindow,
             "NtUserDestroyWindow" => FrontCall::UserDestroyWindow,
             "NtUserPeekMessage" => FrontCall::UserPeekMessage,
             "NtUserPostMessage" => FrontCall::UserPostMessage,
             "NtUserPostQuitMessage" => FrontCall::UserPostQuitMessage,
             "NtUserTranslateMessage" => return Ok(0),
+            "NtUserInvalidateRect" => return Ok(1),
             _ => {
                 self.nt.note_missing(name);
                 return Ok(0);
@@ -2136,12 +2928,15 @@ impl Session {
         args: &[u64; 8],
         via_syscall: bool,
     ) -> io::Result<DispatchStep> {
+        let tid = threads.current().tid;
         let fronts = self
             .fronts
             .as_mut()
             .ok_or_else(|| unsupported("Win64 fronts are not installed"))?;
+        fronts.set_current_tid(tid);
         match fronts
-            .try_get_message(
+            .try_get_message_for_tid(
+                tid,
                 &mut self.memory,
                 args[0],
                 args[1],
@@ -2159,7 +2954,7 @@ impl Session {
                 }
                 Ok(DispatchStep::Continue)
             }
-            None if threads.live_count() > 1 => {
+            None if self.host.is_some() || threads.live_count() > 1 => {
                 if via_syscall {
                     advance_after_syscall(&self.memory, &mut threads.current_mut().state);
                 } else {
@@ -2170,6 +2965,7 @@ impl Session {
                     hwnd: args[1],
                     min: args[2] as u32,
                     max: args[3] as u32,
+                    tid,
                 };
                 Ok(DispatchStep::Yield)
             }
@@ -2177,6 +2973,105 @@ impl Session {
                 "Win64 GetMessage: blocking on the host event pump is not supported",
             )),
         }
+    }
+
+    fn dispatch_msg_wait(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        args: &[u64; 8],
+        via_syscall: bool,
+    ) -> io::Result<DispatchStep> {
+        const WAIT_IO_COMPLETION: u64 = 0xC0;
+        const WAIT_TIMEOUT: u64 = 0x102;
+        const WAIT_FAILED: u64 = 0xFFFF_FFFF;
+
+        let finish = |memory: &GuestAddressSpace, state: &mut ScalarState, ret: u64| {
+            state.regs[0] = ret;
+            if via_syscall {
+                advance_after_syscall(memory, state);
+            } else {
+                ret_from_thunk(memory, state);
+            }
+        };
+        let count = args[0] as u32;
+        let handles_ptr = args[1];
+        let timeout_ms = args[2] as u32;
+        let wake_mask = args[3] as u32;
+        let flags = args[4] as u32;
+        if count > 64 || (count != 0 && handles_ptr == 0) {
+            finish(&self.memory, &mut threads.current_mut().state, WAIT_FAILED);
+            return Ok(DispatchStep::Continue);
+        }
+        let mut handles = Vec::with_capacity(count as usize);
+        for i in 0..u64::from(count) {
+            let Ok(h) = read_u64(&self.memory, handles_ptr + i * 8) else {
+                finish(&self.memory, &mut threads.current_mut().state, WAIT_FAILED);
+                return Ok(DispatchStep::Continue);
+            };
+            handles.push(h);
+        }
+        let wait_all = flags & 1 != 0;
+        let alertable = flags & 2 != 0;
+        if alertable && (threads.current().alerted || !threads.current().apcs.is_empty()) {
+            threads.current_mut().alerted = false;
+            finish(
+                &self.memory,
+                &mut threads.current_mut().state,
+                WAIT_IO_COMPLETION,
+            );
+            return Ok(DispatchStep::Continue);
+        }
+        let now = Instant::now();
+        let deadline = if timeout_ms == u32::MAX {
+            None
+        } else {
+            Some(now + Duration::from_millis(u64::from(timeout_ms)))
+        };
+        let pending = threads::PendingWait {
+            handles,
+            wait_all,
+            alertable,
+            deadline,
+        };
+        let cur = threads.current;
+        let tid = threads.current().tid;
+        if !pending.handles.is_empty()
+            && let Some(status) = self.evaluate_wait(threads, cur, &pending)?
+        {
+            finish(
+                &self.memory,
+                &mut threads.current_mut().state,
+                u64::from(status),
+            );
+            return Ok(DispatchStep::Continue);
+        }
+        if self
+            .fronts
+            .as_ref()
+            .is_some_and(|f| f.has_pending_message_for_tid(tid, wake_mask))
+        {
+            finish(
+                &self.memory,
+                &mut threads.current_mut().state,
+                u64::from(count),
+            );
+            return Ok(DispatchStep::Continue);
+        }
+        if timeout_ms == 0 {
+            finish(&self.memory, &mut threads.current_mut().state, WAIT_TIMEOUT);
+            return Ok(DispatchStep::Continue);
+        }
+        if via_syscall {
+            advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+        } else {
+            ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+        }
+        threads.current_mut().status = threads::ThreadStatus::WaitingMsgWait {
+            wait: pending,
+            wake_mask,
+            tid,
+        };
+        Ok(DispatchStep::Yield)
     }
 
     fn dispatch_msg_ptr_wndproc(
@@ -2264,10 +3159,168 @@ impl Session {
         wparam: u64,
         lparam: u64,
     ) -> io::Result<u64> {
+        let trace = super::wine_fronts::input_trace_enabled()
+            && matches!(msg, 0x201..=0x209 | 0x0084 | 0x0021 | 0x00ff);
         let Some(proc_va) = self.fronts.as_ref().and_then(|f| f.window_proc(hwnd)) else {
+            if trace {
+                eprintln!(
+                    "[win64-input] wndproc MISSING hwnd={hwnd:#x} msg={msg:#x} wp={wparam:#x} lp={lparam:#x}"
+                );
+            }
             return Ok(0);
         };
-        self.invoke_guest_callback(threads, proc_va, [hwnd, u64::from(msg), wparam, lparam])
+        let ret =
+            self.invoke_guest_callback(threads, proc_va, [hwnd, u64::from(msg), wparam, lparam])?;
+        if trace {
+            let lx = lparam as i16 as i32;
+            let ly = (lparam >> 16) as i16 as i32;
+            eprintln!(
+                "[win64-input] wndproc hwnd={hwnd:#x} msg={msg:#x} wp={wparam:#x} lp=({lx},{ly}) proc={proc_va:#x} -> {ret:#x}"
+            );
+        }
+        Ok(ret)
+    }
+
+    fn dispatch_create_window(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        translated: &[u64; 8],
+        extra: [u64; 4], // [lpCreateParams, hInstance, hMenu, hwndParent]
+    ) -> io::Result<u64> {
+        let tid = threads.current().tid;
+        let hwnd = {
+            let fronts = self
+                .fronts
+                .as_mut()
+                .ok_or_else(|| unsupported("Win64 fronts are not installed"))?;
+            fronts.set_current_tid(tid);
+            match fronts.dispatch(FrontCall::UserCreateWindow, &mut self.memory, translated) {
+                Ok(value) => value,
+                Err(error) if guest_memory_fault(&error) => 0,
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        };
+        if hwnd == 0 {
+            return Ok(0);
+        }
+        let Some(proc_va) = self.fronts.as_ref().and_then(|f| f.window_proc(hwnd)) else {
+            return Ok(hwnd);
+        };
+        // Write 80-byte Win64 CREATESTRUCTW below the current stack pointer and lower RSP
+        // across the nested callbacks so invoke_guest_callback's frame does not overlap it.
+        let saved_rsp = threads.current().state.regs[RSP];
+        let cs_ptr = saved_rsp.wrapping_sub(0x80) & !0xf;
+        let mut cs = [0u8; 80];
+        cs[0x00..0x08].copy_from_slice(&extra[0].to_le_bytes()); // lpCreateParams
+        cs[0x08..0x10].copy_from_slice(&extra[1].to_le_bytes()); // hInstance
+        cs[0x10..0x18].copy_from_slice(&extra[2].to_le_bytes()); // hMenu
+        cs[0x18..0x20].copy_from_slice(&extra[3].to_le_bytes()); // hwndParent
+        cs[0x20..0x24].copy_from_slice(&(translated[7] as i32).to_le_bytes()); // cy
+        cs[0x24..0x28].copy_from_slice(&(translated[6] as i32).to_le_bytes()); // cx
+        cs[0x28..0x2c].copy_from_slice(&(translated[5] as i32).to_le_bytes()); // y
+        cs[0x2c..0x30].copy_from_slice(&(translated[4] as i32).to_le_bytes()); // x
+        cs[0x30..0x34].copy_from_slice(&(translated[3] as i32).to_le_bytes()); // style
+        cs[0x38..0x40].copy_from_slice(&translated[2].to_le_bytes()); // lpszName
+        cs[0x40..0x48].copy_from_slice(&translated[1].to_le_bytes()); // lpszClass
+        cs[0x48..0x4c].copy_from_slice(&(translated[0] as u32).to_le_bytes()); // dwExStyle
+        if self.memory.write(cs_ptr, &cs).is_err() {
+            return Ok(hwnd);
+        }
+        threads.current_mut().state.regs[RSP] = cs_ptr;
+        let nccreate = self.invoke_guest_callback(threads, proc_va, [hwnd, 0x0081, 0, cs_ptr]);
+        let nccreate = match nccreate {
+            Ok(v) => v,
+            Err(e) => {
+                threads.current_mut().state.regs[RSP] = saved_rsp;
+                return Err(e);
+            }
+        };
+        if nccreate == 0 {
+            threads.current_mut().state.regs[RSP] = saved_rsp;
+            if let Some(fronts) = self.fronts.as_mut() {
+                let _ = fronts.dispatch(
+                    FrontCall::UserDestroyWindow,
+                    &mut self.memory,
+                    &[hwnd, 0, 0, 0, 0, 0, 0, 0],
+                );
+            }
+            return Ok(0);
+        }
+        let create = self.invoke_guest_callback(threads, proc_va, [hwnd, 0x0001, 0, cs_ptr]);
+        threads.current_mut().state.regs[RSP] = saved_rsp;
+        let create = create?;
+        if super::wine_fronts::input_trace_enabled() {
+            eprintln!(
+                "[win64-input] create_window_msgs hwnd={hwnd:#x} proc={proc_va:#x} nccreate={nccreate:#x} create={create:#x}"
+            );
+        }
+        if create as i32 == -1 {
+            if let Some(fronts) = self.fronts.as_mut() {
+                let _ = fronts.dispatch(
+                    FrontCall::UserDestroyWindow,
+                    &mut self.memory,
+                    &[hwnd, 0, 0, 0, 0, 0, 0, 0],
+                );
+            }
+            return Ok(0);
+        }
+        Ok(hwnd)
+    }
+
+    fn dispatch_ds_enumerate(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        args: &[u64; 8],
+        wide: bool,
+    ) -> io::Result<u64> {
+        const MODULE: &str = "{0.0.0.00000000}.{2270eaf5-ed98-4c2d-ae2b-97007ff345c1}";
+        let (callback, context) = (args[0], args[1]);
+        if callback == 0 {
+            return Ok(0x8007_0057);
+        }
+        let rsp = threads.current().state.regs[RSP];
+        let scratch = rsp.wrapping_sub(0x200) & !0xf;
+        let (guid_at, desc_at, module_at) = (scratch, scratch + 0x20, scratch + 0x80);
+        let text = |text: &str| -> Vec<u8> {
+            if wide {
+                text.encode_utf16()
+                    .chain(std::iter::once(0))
+                    .flat_map(u16::to_le_bytes)
+                    .collect()
+            } else {
+                let mut bytes = text.as_bytes().to_vec();
+                bytes.push(0);
+                bytes
+            }
+        };
+        let devices: [(Option<[u8; 16]>, &str, &str); 2] = [
+            (None, "Primary Sound Driver", ""),
+            (Some(PLAYBACK_DEVICE_GUID), "Speakers", MODULE),
+        ];
+        for (guid, description, module) in devices {
+            let guid_ptr = match guid {
+                Some(guid) => {
+                    self.memory.write(guid_at, &guid).map_err(map_error)?;
+                    guid_at
+                }
+                None => 0,
+            };
+            self.memory
+                .write(desc_at, &text(description))
+                .map_err(map_error)?;
+            self.memory
+                .write(module_at, &text(module))
+                .map_err(map_error)?;
+            if self.invoke_guest_callback(
+                threads,
+                callback,
+                [guid_ptr, desc_at, module_at, context],
+            )? == 0
+            {
+                break;
+            }
+        }
+        Ok(0)
     }
 
     fn dispatch_enum_display_monitors(
@@ -2329,6 +3382,10 @@ impl Session {
                     let args = win64_args(&self.memory, &threads.current().state);
                     return self.dispatch_get_message(threads, &args, true);
                 }
+                if name == "NtUserMsgWaitForMultipleObjectsEx" {
+                    let args = win64_args(&self.memory, &threads.current().state);
+                    return self.dispatch_msg_wait(threads, &args, true);
+                }
                 if name == "NtUserDispatchMessage" {
                     let args = win64_args(&self.memory, &threads.current().state);
                     let value = self.dispatch_msg_ptr_wndproc(threads, args[0])?;
@@ -2343,13 +3400,52 @@ impl Session {
                     advance_after_syscall(&self.memory, &mut threads.current_mut().state);
                     return Ok(DispatchStep::Continue);
                 }
+                if name == "NtUserCreateWindowEx" {
+                    let args = win64_args(&self.memory, &threads.current().state);
+                    let rsp = threads.current().state.regs[RSP];
+                    let height = read_u64(&self.memory, rsp + 0x48).unwrap_or(0);
+                    let parent = read_u64(&self.memory, rsp + 0x50).unwrap_or(0);
+                    let menu = read_u64(&self.memory, rsp + 0x58).unwrap_or(0);
+                    let params = read_u64(&self.memory, rsp + 0x68).unwrap_or(0);
+                    let instance = read_u64(&self.memory, rsp + 0x78).unwrap_or(0);
+                    let class_arg = if args[1] >= 0x10000 {
+                        let buf = read_u64(&self.memory, args[1] + 8).unwrap_or(0);
+                        if buf != 0 { buf } else { args[1] }
+                    } else {
+                        args[1]
+                    };
+                    let name_arg = if args[3] >= 0x10000 {
+                        let buf = read_u64(&self.memory, args[3] + 8).unwrap_or(0);
+                        if buf != 0 { buf } else { args[3] }
+                    } else {
+                        args[3]
+                    };
+                    let translated = [
+                        args[0], class_arg, name_arg, args[4], args[5], args[6], args[7], height,
+                    ];
+                    let value = self.dispatch_create_window(
+                        threads,
+                        &translated,
+                        [params, instance, menu, parent],
+                    )?;
+                    threads.current_mut().state.regs[0] = value;
+                    advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
             }
-            let status = self.win32k(&threads.current().state).map_err(|error| {
-                io::Error::other(format!(
-                    "{error}; win32k rip={:#x}",
-                    threads.current().state.rip
-                ))
-            })?;
+            let tid = threads.current().tid;
+            let t0 = self.profile.as_ref().map(|_| Instant::now());
+            let status = self
+                .win32k(tid, &threads.current().state)
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "{error}; win32k rip={:#x}",
+                        threads.current().state.rip
+                    ))
+                })?;
+            if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                prof.record_syscall(t0.elapsed());
+            }
             threads.current_mut().state.regs[0] = status;
             advance_after_syscall(&self.memory, &mut threads.current_mut().state);
             return Ok(DispatchStep::Continue);
@@ -2388,15 +3484,24 @@ impl Session {
                     return Ok(DispatchStep::Continue);
                 }
             } else if matches!(name, "NtWaitForSingleObject" | "NtWaitForMultipleObjects") {
-                return self.dispatch_wait(name, threads);
+                let t0 = self.profile.as_ref().map(|_| Instant::now());
+                let res = self.dispatch_wait(name, threads);
+                if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                    prof.record_syscall(t0.elapsed());
+                }
+                return res;
             }
         }
+        let t0 = self.profile.as_ref().map(|_| Instant::now());
         let mut client = threads.current_mut().client.take();
         let effect = {
             let state = &mut threads.current_mut().state;
             self.nt.syscall(&mut self.memory, state, client.as_mut())
         };
         threads.current_mut().client = client;
+        if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+            prof.record_syscall(t0.elapsed());
+        }
         let effect = match effect {
             Err(error) if guest_memory_fault(&error) => SyscallEffect::Status(0xc000_0005),
             Err(error) => {
@@ -2408,6 +3513,12 @@ impl Session {
             }
             Ok(effect) => effect,
         };
+        // Both the SYSCALL instruction and the Wine thunk enter here.
+        // Publish unwind data and hooks before returning to mapped code.
+        self.drain_pending_pdata();
+        if self.nt.mapped_images.len() != self.front_scan_count {
+            self.patch_loaded_fronts()?;
+        }
         match effect {
             SyscallEffect::Continue => Ok(DispatchStep::Continue),
             SyscallEffect::Yield => {
@@ -2436,7 +3547,6 @@ impl Session {
     ) -> io::Result<DispatchStep> {
         let args = win64_args(&self.memory, &threads.current().state);
         let now_inst = Instant::now();
-        let now_ft = super::wine_nt::windows_time();
         let (handles, wait_all, alertable, timeout_ptr) = if name == "NtWaitForSingleObject" {
             (vec![args[0]], false, args[1] as u8 != 0, args[2])
         } else {
@@ -2460,8 +3570,7 @@ impl Session {
             }
             (list, args[2] == 0, args[3] as u8 != 0, args[4])
         };
-        let deadline = match threads::parse_nt_timeout(&self.memory, timeout_ptr, now_inst, now_ft)
-        {
+        let deadline = match threads::parse_nt_timeout(&self.memory, timeout_ptr, now_inst) {
             Ok(d) => d,
             Err(code) => {
                 threads.current_mut().state.regs[0] = u64::from(code);
@@ -2503,10 +3612,16 @@ impl Session {
         };
         while let Ok(event) = host.events.try_recv() {
             match event {
+                WineHostEvent::MessageBoxResult(_) => {}
+                WineHostEvent::FocusLost => {
+                    if let Some(fronts) = self.fronts.as_mut() {
+                        fronts.release_host_input();
+                    }
+                }
                 WineHostEvent::Close => {
                     self.host_closed = true;
                     if let Some(fronts) = self.fronts.as_mut() {
-                        fronts.post_quit_message(0);
+                        fronts.post_quit_message_for_tid(0, 0);
                     }
                 }
                 WineHostEvent::Input {
@@ -2523,9 +3638,13 @@ impl Session {
         if let Some(fronts) = self.fronts.as_ref() {
             let presented = fronts.presented();
             if presented > self.last_sent_present {
+                let t0 = self.profile.as_ref().map(|_| Instant::now());
                 if let Some(frame) = fronts.read_primary_bgra(&self.memory) {
                     let _ = host.frames.try_send(frame);
                     (host.wake)();
+                }
+                if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                    prof.record_present_copy(t0.elapsed());
                 }
                 self.last_sent_present = presented;
             }
@@ -2643,6 +3762,17 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("gdi32.dll", "BitBlt") => FrontCall::GdiBitBlt,
         ("gdi32.dll", "PatBlt") => FrontCall::GdiPatBlt,
         ("gdi32.dll", "GetStockObject") => FrontCall::GdiGetStockObject,
+        ("gdi32.dll", "GetGlyphOutlineA") => FrontCall::GdiGetGlyphOutlineA,
+        ("gdi32.dll", "GetGlyphOutlineW") => FrontCall::GdiGetGlyphOutlineW,
+        ("gdi32.dll", "GetTextMetricsA") => FrontCall::GdiGetTextMetricsA,
+        ("gdi32.dll", "GetTextMetricsW") => FrontCall::GdiGetTextMetricsW,
+        ("gdi32.dll", "TextOutW") => FrontCall::GdiTextOutW,
+        ("gdi32.dll", "SetTextColor") => FrontCall::GdiSetTextColor,
+        ("gdi32.dll", "SetBkColor") => FrontCall::GdiSetBkColor,
+        ("gdi32.dll", "SetBkMode") => FrontCall::GdiSetBkMode,
+        ("gdi32.dll", "GetTextExtentPoint32W") => FrontCall::GdiGetTextExtentPoint32W,
+        ("gdi32.dll", "AddFontMemResourceEx") => FrontCall::GdiAddFontMemResourceEx,
+        ("gdi32.dll", "RemoveFontMemResourceEx") => FrontCall::GdiRemoveFontMemResourceEx,
         ("gdi32.dll", "SelectObject") => FrontCall::GdiSelectObject,
         ("gdi32.dll", "DeleteObject") | ("gdi32.dll", "DeleteDC") => FrontCall::GdiDeleteObject,
         ("gdi32.dll", "CreatePatternBrush") => FrontCall::GdiCreatePatternBrush,
@@ -2682,8 +3812,22 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("user32.dll", "GetClientRect") => FrontCall::UserGetClientRect,
         ("user32.dll", "SetWindowPos") => FrontCall::UserSetWindowPos,
         ("user32.dll", "MoveWindow") => FrontCall::UserMoveWindow,
+        ("user32.dll", "GetKeyState") => FrontCall::UserGetKeyState,
+        ("user32.dll", "GetCursorPos") => FrontCall::UserGetCursorPos,
+        ("user32.dll", "GetMessagePos") => FrontCall::UserGetMessagePos,
+        ("user32.dll", "ScreenToClient") => FrontCall::UserScreenToClient,
+        ("user32.dll", "ClientToScreen") => FrontCall::UserClientToScreen,
         ("user32.dll", "GetAsyncKeyState") => FrontCall::UserGetAsyncKeyState,
         ("user32.dll", "GetKeyboardState") => FrontCall::UserGetKeyboardState,
+        ("user32.dll", "RegisterRawInputDevices") => FrontCall::UserRegisterRawInputDevices,
+        ("user32.dll", "GetRawInputData") => FrontCall::UserGetRawInputData,
+        ("user32.dll", "GetRawInputBuffer") => FrontCall::UserGetRawInputBuffer,
+        ("user32.dll", "GetRawInputDeviceInfo") => FrontCall::UserGetRawInputDeviceInfo,
+        ("user32.dll", "GetRawInputDeviceList") => FrontCall::UserGetRawInputDeviceList,
+        ("user32.dll", "GetRegisteredRawInputDevices") => {
+            FrontCall::UserGetRegisteredRawInputDevices
+        }
+        ("user32.dll", "MsgWaitForMultipleObjectsEx") => FrontCall::UserMsgWaitForMultipleObjectsEx,
         ("user32.dll", "MessageBoxA") | ("user32.dll", "MessageBoxExA") => {
             FrontCall::UserMessageBoxA
         }
@@ -2698,6 +3842,9 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("dsound.dll", "DirectSoundCreate") | ("dsound.dll", "DirectSoundCreate8") => {
             FrontCall::DsCreate
         }
+        ("dsound.dll", "DirectSoundEnumerateA") => FrontCall::DsEnumerateA,
+        ("dsound.dll", "DirectSoundEnumerateW") => FrontCall::DsEnumerateW,
+        ("dsound.dll", "GetDeviceID") => FrontCall::DsGetDeviceId,
         ("ole32.dll", "CoInitialize")
         | ("ole32.dll", "CoInitializeEx")
         | ("combase.dll", "CoInitializeEx") => FrontCall::CoInitialize,
@@ -2906,12 +4053,12 @@ fn win32k_call_one_param(
         5 | 10 => fronts.write_screen_rect(memory, arg),
         6 => Ok(0x00c0_c0c0),
         7 | 8 => Ok(0x200),
-        9 => Ok(system_metric(arg as u32)),
+        9 => Ok(fronts.system_metric(arg as u32)),
         13 => write_d3dkmt_adapter(memory, arg),
         14 => {
             if arg != 0 {
                 memory
-                    .write(arg, &[0u8; 256])
+                    .write(arg, fronts.keyboard_state())
                     .map_err(|error| format!("{error:?}"))?;
             }
             Ok(1)
@@ -2932,17 +4079,26 @@ fn win32k_call_two_param(
     fronts: &mut Fronts,
     memory: &mut adv_cpu::amd64::GuestAddressSpace,
     arg1: u64,
-    _arg2: u64,
+    arg2: u64,
     code: u32,
 ) -> Result<u64, String> {
     match code {
-        0 | 1 | 2 | 11 | 12 => Ok(1),
+        0 | 1 | 11 | 12 => Ok(1),
+        // NtUserCallTwoParam_GetMonitorInfo
+        2 => fronts.get_monitor_info(memory, arg2),
+        // NtUserCallTwoParam_GetSystemMetricsForDpi
+        3 => Ok(fronts.system_metric(arg1 as u32)),
+        // NtUserCallTwoParam_MonitorFromRect
+        4 => Ok(0x0001_0001),
+        // NtUserCallTwoParam_AdjustWindowRect
+        7 => fronts.adjust_window_rect(memory, arg1, arg2),
+        // NtUserCallTwoParam_GetVirtualScreenRect
         8 => fronts.write_screen_rect(memory, arg1),
         _ => Ok(0),
     }
 }
 
-fn win32k_call_hwnd(fronts: &Fronts, hwnd: u64, code: u32) -> u64 {
+fn win32k_call_hwnd(fronts: &mut Fronts, hwnd: u64, code: u32) -> u64 {
     let valid = fronts.has_window(hwnd);
     match code {
         // NtUserCallHwnd_GetDpiForWindow
@@ -2955,13 +4111,17 @@ fn win32k_call_hwnd(fronts: &Fronts, hwnd: u64, code: u32) -> u64 {
                 0
             }
         }
+        // NtUserCallHwnd_GetParent
+        5 => 0,
         // NtUserCallHwnd_GetWindowDpiAwarenessContext
         6 => u64::from(fronts.process_dpi(0)),
-        // IsWindow / IsWindowEnabled / IsWindowUnicode / IsWindowVisible /
+        // IsWindow / IsWindowEnabled / IsWindowUnicode /
         // IsCurrentProcessWindow / IsCurrentThreadWindow
-        10 | 11 | 12 | 13 | 16 | 17 => u64::from(valid),
+        10 | 11 | 12 | 16 | 17 => u64::from(valid),
+        // IsWindowVisible
+        13 => u64::from(fronts.is_window_visible(hwnd)),
         // SetForegroundWindowInternal
-        14 => u64::from(valid),
+        14 => fronts.set_foreground_window(hwnd),
         _ => 0,
     }
 }
@@ -2976,18 +4136,55 @@ fn win32k_call_hwnd_param(
     match code {
         // NtUserCallHwndParam_ClientToScreen
         0 => fronts.client_to_screen(memory, hwnd, param, true),
+        // NtUserCallHwndParam_GetChildRect
+        1 => fronts.get_window_rect(memory, hwnd, param),
+        // NtUserCallHwndParam_GetWindowInfo
+        8 => fronts.get_window_info(memory, hwnd, param),
         // NtUserCallHwndParam_GetWindowLongA/W / GetWindowLongPtrA/W
         9..=12 => Ok(fronts.get_window_long_ptr(hwnd, param as i32)),
-        // NtUserCallHwndParam_GetWindowRect
-        13 => fronts.get_window_rect(memory, hwnd, param),
-        // NtUserCallHwndParam_GetClientRect / GetPresentRect
-        14 | 15 => fronts.get_client_rect(memory, hwnd, param),
+        // NtUserCallHwndParam_GetWindowRect (param = &get_window_rects_params { RECT *rect; UINT dpi; })
+        13 => {
+            let rect_ptr = if param != 0 {
+                read_u64(memory, param).unwrap_or(0)
+            } else {
+                0
+            };
+            fronts.get_window_rect(memory, hwnd, rect_ptr)
+        }
+        // NtUserCallHwndParam_GetClientRect / GetPresentRect (param = &get_window_rects_params)
+        14 | 15 => {
+            let rect_ptr = if param != 0 {
+                read_u64(memory, param).unwrap_or(0)
+            } else {
+                0
+            };
+            fronts.get_client_rect(memory, hwnd, rect_ptr)
+        }
+        // NtUserCallHwndParam_GetWindowRelative
+        16 => Ok(0),
         // NtUserCallHwndParam_GetWindowThread
         17 => {
             if param != 0 {
                 let _ = memory.write(param, &1u32.to_le_bytes());
             }
-            Ok(1)
+            Ok(u64::from(fronts.window_thread(hwnd).unwrap_or(1)))
+        }
+        // NtUserCallHwndParam_IsChild
+        19 => Ok(0),
+        // NtUserCallHwndParam_MapWindowPoints (param = &map_window_points_params)
+        20 => {
+            if param == 0 {
+                return Ok(0);
+            }
+            let hwnd_to = read_u64(memory, param).unwrap_or(0);
+            let points = read_u64(memory, param + 8).unwrap_or(0);
+            let mut count_bytes = [0u8; 4];
+            let count = if memory.read(param + 16, &mut count_bytes).is_ok() {
+                u32::from_le_bytes(count_bytes)
+            } else {
+                0
+            };
+            fronts.map_window_points(memory, hwnd, hwnd_to, points, count)
         }
         // NtUserCallHwndParam_MonitorFromWindow
         22 => Ok(0x0001_0001),
@@ -3080,6 +4277,7 @@ fn win32k_enum_display_devices(
 }
 
 fn win32k_query_window(
+    fronts: &Fronts,
     memory: &adv_cpu::amd64::GuestAddressSpace,
     teb: u64,
     hwnd: u64,
@@ -3092,7 +4290,11 @@ fn win32k_query_window(
         // WindowProcess / WindowProcess2
         0 | 1 => read_u64(memory, teb + 0x40).unwrap_or(0x20),
         // WindowThread
-        2 => read_u64(memory, teb + 0x48).unwrap_or(0x24),
+        2 => u64::from(
+            fronts
+                .window_thread(hwnd)
+                .unwrap_or_else(|| read_u64(memory, teb + 0x48).unwrap_or(0x24) as u32),
+        ),
         // WindowActiveWindow / WindowFocusWindow
         3 | 4 => hwnd,
         // WindowIsHung
@@ -3474,15 +4676,6 @@ fn device_cap(index: i32) -> u64 {
         12 => 32,
         14 => 1,
         88 | 90 => 96,
-        _ => 1,
-    }
-}
-
-fn system_metric(index: u32) -> u64 {
-    match index {
-        0 => 640,
-        1 => 480,
-        2 | 3 | 20 | 21 => 16,
         _ => 1,
     }
 }
@@ -4807,6 +6000,207 @@ mod tests {
         );
     }
 
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn message_box_passes_unicode_to_the_host_and_returns_its_button() {
+        let (mut session, entry, data, stack) = m2_fixture();
+        session.memory.write(data, &[0x42, 0x30, 0, 0]).unwrap();
+        session.memory.write(data + 8, &[65, 0, 0, 0]).unwrap();
+        let (tx, events) = std::sync::mpsc::channel();
+        let (dialogs, rx) = std::sync::mpsc::channel();
+        let (frames, _frames) = std::sync::mpsc::sync_channel(1);
+        session.host = Some(WineHostBridge {
+            dialogs: Some(dialogs),
+            audio: None,
+            frames,
+            events,
+            wake: Box::new(|| {}),
+        });
+        let mut state = ScalarState::new(entry);
+        state.regs[RSP] = stack - 0x28;
+        state.regs[RDX] = data;
+        state.regs[R8] = data + 8;
+        state.regs[R9] = 0x44;
+        let mut threads = threads::ThreadTable::new(
+            state,
+            session.teb,
+            stack,
+            stack - 0x2_0000,
+            entry,
+            None,
+            1,
+            session.peb,
+            session.teb - 0x10_0000,
+            0,
+            0,
+        );
+        tx.send(WineHostEvent::MessageBoxResult(7)).unwrap();
+        session
+            .dispatch(Thunk::Front(FrontCall::UserMessageBoxW), &mut threads)
+            .unwrap();
+        let dialog = rx.try_recv().unwrap();
+        assert_eq!(dialog.text, "あ");
+        assert_eq!(dialog.caption, "A");
+        assert_eq!(dialog.flags, 0x44);
+        assert_eq!(threads.current().state.regs[0], 7);
+    }
+
+    // spec: EXEC-AMD64-65, EXEC-AMD64-76
+    #[test]
+    fn host_click_resumes_a_single_thread_waiting_for_a_window_message() {
+        let (mut session, entry, msg, stack) = m2_fixture();
+        let hwnd = session
+            .fronts
+            .as_mut()
+            .unwrap()
+            .dispatch(
+                FrontCall::UserCreateWindow,
+                &mut session.memory,
+                &[0, 0, 0, 0, 10, 20, 320, 240],
+            )
+            .unwrap();
+        assert_ne!(hwnd, 0);
+        let (tx, events) = std::sync::mpsc::channel();
+        let (frames, _rx) = std::sync::mpsc::sync_channel(1);
+        session.host = Some(WineHostBridge {
+            dialogs: None,
+            audio: None,
+            frames,
+            events,
+            wake: Box::new(|| {}),
+        });
+        let mut state = ScalarState::new(entry);
+        state.regs[RSP] = stack - 0x28;
+        let mut threads = threads::ThreadTable::new(
+            state,
+            session.teb,
+            stack,
+            stack - 0x2_0000,
+            entry,
+            None,
+            1,
+            session.peb,
+            session.teb - 0x10_0000,
+            0,
+            0,
+        );
+        assert!(matches!(
+            session
+                .dispatch_get_message(&mut threads, &[msg, hwnd, 0x201, 0x201, 0, 0, 0, 0], false)
+                .unwrap(),
+            DispatchStep::Yield
+        ));
+        assert!(!threads.current().is_runnable());
+        tx.send(WineHostEvent::Input {
+            message: 0x201,
+            wparam: 1,
+            lparam: 12 | (15 << 16),
+        })
+        .unwrap();
+        session.pump_host_bridge();
+        session.poll_waiting_threads(&mut threads).unwrap();
+        assert!(threads.current().is_runnable());
+        assert_eq!(threads.current().state.regs[0], 1);
+        assert_eq!(read_u64(&session.memory, msg).unwrap(), hwnd);
+        assert_eq!(
+            read_u64(&session.memory, msg + 24).unwrap(),
+            12 | (15 << 16)
+        );
+        assert_eq!(
+            read_u64(&session.memory, msg + 36).unwrap(),
+            22 | (35 << 32)
+        );
+    }
+
+    // spec: DEV-AUDIO-9
+    #[test]
+    fn ds_enumerate_callbacks_report_primary_then_playback_device() {
+        let (mut session, code_base, data_base, stack) = m2_fixture();
+        let cb_va = code_base + 0x400;
+        let cb_false_va = code_base + 0x500;
+        let (count_at, guid_at, desc_at, ctx_at) =
+            (data_base, data_base + 8, data_base + 16, data_base + 24);
+        let mut cb = Vec::new();
+        emit_mov_imm64(&mut cb, 10, count_at);
+        cb.extend_from_slice(&[0x49, 0x8b, 0x02]); // mov rax, [r10]
+        cb.extend_from_slice(&[0x48, 0xff, 0xc0]); // inc rax
+        cb.extend_from_slice(&[0x49, 0x89, 0x02]); // mov [r10], rax
+        emit_mov_imm64(&mut cb, 10, guid_at);
+        cb.extend_from_slice(&[0x49, 0x89, 0x0a]); // mov [r10], rcx
+        emit_mov_imm64(&mut cb, 10, desc_at);
+        cb.extend_from_slice(&[0x49, 0x89, 0x12]); // mov [r10], rdx
+        emit_mov_imm64(&mut cb, 10, ctx_at);
+        cb.extend_from_slice(&[0x4d, 0x89, 0x0a]); // mov [r10], r9
+        emit_mov_imm64(&mut cb, 0, 1);
+        cb.push(0xc3); // ret
+        let mut cb_false = Vec::new();
+        emit_mov_imm64(&mut cb_false, 10, count_at);
+        cb_false.extend_from_slice(&[0x49, 0x8b, 0x02, 0x48, 0xff, 0xc0, 0x49, 0x89, 0x02]);
+        cb_false.extend_from_slice(&[0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+        session.memory.write(cb_va, &cb).unwrap();
+        session.memory.write(cb_false_va, &cb_false).unwrap();
+        session
+            .memory
+            .protect(
+                code_base,
+                0x4000,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+
+        let mut state = ScalarState::new(code_base);
+        state.regs[RSP] = stack - 0x28;
+        let mut threads = threads::ThreadTable::new(
+            state,
+            session.teb,
+            stack,
+            stack - 0x2_0000,
+            code_base,
+            None,
+            1,
+            session.peb,
+            session.teb - 0x10_0000,
+            0,
+            0,
+        );
+        assert_eq!(
+            session
+                .dispatch_ds_enumerate(&mut threads, &[cb_va, 0x77, 0, 0, 0, 0, 0, 0], true)
+                .unwrap(),
+            0
+        );
+        assert_eq!(read_u64(&session.memory, count_at).unwrap(), 2);
+        assert_eq!(read_u64(&session.memory, ctx_at).unwrap(), 0x77);
+        let guid_ptr = read_u64(&session.memory, guid_at).unwrap();
+        assert_ne!(guid_ptr, 0);
+        let mut guid = [0u8; 16];
+        session.memory.read(guid_ptr, &mut guid).unwrap();
+        assert_eq!(guid, PLAYBACK_DEVICE_GUID);
+        let desc_ptr = read_u64(&session.memory, desc_at).unwrap();
+        let mut wide = [0u8; 32];
+        session.memory.read(desc_ptr, &mut wide).unwrap();
+        let units: Vec<u16> = wide
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        assert!(String::from_utf16_lossy(&units).starts_with("Speakers"));
+
+        write_u64(&mut session.memory, count_at, 0).unwrap();
+        assert_eq!(
+            session
+                .dispatch_ds_enumerate(&mut threads, &[cb_false_va, 0, 0, 0, 0, 0, 0, 0], false)
+                .unwrap(),
+            0
+        );
+        assert_eq!(read_u64(&session.memory, count_at).unwrap(), 1);
+    }
+
     // spec: EXEC-AMD64-76
     #[test]
     fn seh_and_wndproc_cooperative_get_message_and_guest_wndproc() {
@@ -4835,10 +6229,6 @@ mod tests {
         let post_msg = *session
             .front_thunks
             .get(&FrontCall::UserPostMessage)
-            .unwrap();
-        let post_quit = *session
-            .front_thunks
-            .get(&FrontCall::UserPostQuitMessage)
             .unwrap();
 
         let wndproc_va = code_base + 0x400;
@@ -4881,7 +6271,7 @@ mod tests {
         emit_mov_imm64(&mut wp, 0, 0x1234);
         wp.push(0xc3);
 
-        // Worker thread: yield twice, post WM_USER+1 (0x0401, 0x77, 0x88), PostQuitMessage(9), exit
+        // Worker thread: yield twice, post WM_USER+1 (0x0401, 0x77, 0x88), post WM_QUIT(9) to hwnd, exit
         let mut w = vec![0x48, 0x83, 0xec, 0x40];
         emit_syscall(&mut w, nt_nr("NtYieldExecution"));
         emit_syscall(&mut w, nt_nr("NtYieldExecution"));
@@ -4891,8 +6281,11 @@ mod tests {
         emit_mov_imm64(&mut w, 9, 0x88);
         emit_mov_imm64(&mut w, 0, post_msg);
         w.extend_from_slice(&[0xff, 0xd0]); // call rax
-        emit_mov_imm64(&mut w, 1, 9);
-        emit_mov_imm64(&mut w, 0, post_quit);
+        emit_load_reg_mem(&mut w, 1, hwnd_ptr);
+        emit_mov_imm64(&mut w, 2, 0x0012); // WM_QUIT
+        emit_mov_imm64(&mut w, 8, 9);
+        emit_mov_imm64(&mut w, 9, 0);
+        emit_mov_imm64(&mut w, 0, post_msg);
         w.extend_from_slice(&[0xff, 0xd0]);
         emit_mov_imm64(&mut w, 1, u64::MAX - 1);
         emit_mov_imm64(&mut w, 2, 0);
@@ -4977,8 +6370,9 @@ mod tests {
             .unwrap();
         assert_eq!(session.run_unit_test(code_base, stack_base).unwrap(), 9);
         assert_eq!(read_u64(&session.memory, send_ret_ptr).unwrap(), 0x1234);
-        assert_eq!(read_u64(&session.memory, wp_count).unwrap(), 2);
-        assert_eq!(read_u64(&session.memory, wp_log1).unwrap() as u32, 0x0402);
+        // WM_NCCREATE (0x0081), WM_CREATE (0x0001), SendMessage (0x0402), DispatchMessage (0x0401).
+        assert_eq!(read_u64(&session.memory, wp_count).unwrap(), 4);
+        assert_eq!(read_u64(&session.memory, wp_log1).unwrap() as u32, 0x0081);
         assert_eq!(read_u64(&session.memory, wp_log2).unwrap() as u32, 0x0401);
         assert_eq!(read_u64(&session.memory, wp_wparam).unwrap(), 0x77);
         assert_eq!(read_u64(&session.memory, wp_lparam).unwrap(), 0x88);
@@ -5129,5 +6523,283 @@ mod tests {
         assert_eq!(read_u64(&session.memory, seen_timer_va).unwrap(), 7);
         assert_eq!(read_u64(&session.memory, kill_ret_ptr).unwrap(), 1);
         assert!(session.nt.missing.is_empty(), "{:?}", session.nt.missing);
+    }
+
+    #[test]
+    fn msg_wait_and_nt_user_create_window_ex_abi_work() {
+        let (mut session, code_base, data_base, stack) = m2_fixture();
+        let mut state = ScalarState::new(code_base);
+        state.regs[RSP] = stack - 0x28;
+        let mut threads = threads::ThreadTable::new(
+            state,
+            session.teb,
+            stack,
+            stack - 0x2_0000,
+            code_base,
+            None,
+            1,
+            session.peb,
+            session.teb - 0x10_0000,
+            0,
+            0,
+        );
+        let tid = threads.current().tid;
+
+        // 1. NtUserCreateWindowEx 16-arg ABI: height at RSP + 0x48 and UNICODE_STRING class at args[1].
+        let class_buf = data_base + 0x20;
+        let class_us = data_base + 0x60;
+        let wc_va = data_base + 0x80;
+        let cname: Vec<u8> = "AbiCls\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        session.memory.write(class_buf, &cname).unwrap();
+        let byte_len = (cname.len() - 2) as u16;
+        session
+            .memory
+            .write(class_us, &byte_len.to_le_bytes())
+            .unwrap();
+        session
+            .memory
+            .write(class_us + 2, &(cname.len() as u16).to_le_bytes())
+            .unwrap();
+        write_u64(&mut session.memory, class_us + 8, class_buf).unwrap();
+        write_u32(&mut session.memory, wc_va, 80).unwrap();
+        write_u64(&mut session.memory, wc_va + 8, 0x0040_1234).unwrap();
+        write_u64(&mut session.memory, wc_va + 64, class_buf).unwrap();
+        session
+            .fronts
+            .as_mut()
+            .unwrap()
+            .dispatch(
+                FrontCall::UserRegisterClass,
+                &mut session.memory,
+                &[wc_va, 0, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+        let mut st = ScalarState::new(code_base);
+        st.regs[0] = u64::from(w32k_nr("NtUserCreateWindowEx"));
+        st.regs[RCX] = 0; // ex_style
+        st.regs[RDX] = class_us; // PUNICODE_STRING class_name
+        st.regs[R8] = 0; // version
+        st.regs[R9] = 0; // window_name
+        st.regs[RSP] = stack - 0x80;
+        write_u64(&mut session.memory, st.regs[RSP] + 0x28, 0x00cf_0000).unwrap(); // style (WS_OVERLAPPEDWINDOW, hidden)
+        write_u64(&mut session.memory, st.regs[RSP] + 0x30, 10).unwrap(); // x
+        write_u64(&mut session.memory, st.regs[RSP] + 0x38, 20).unwrap(); // y
+        write_u64(&mut session.memory, st.regs[RSP] + 0x40, 800).unwrap(); // width
+        write_u64(&mut session.memory, st.regs[RSP] + 0x48, 600).unwrap(); // height
+        let hwnd = session.win32k(tid, &st).unwrap();
+        assert_ne!(hwnd, 0);
+        assert_eq!(
+            session.fronts.as_ref().unwrap().window_proc(hwnd),
+            Some(0x0040_1234)
+        );
+        assert_eq!(
+            session.fronts.as_ref().unwrap().window_thread(hwnd),
+            Some(tid)
+        );
+        let rect_va = data_base + 0x100;
+        session
+            .fronts
+            .as_ref()
+            .unwrap()
+            .get_window_rect(&mut session.memory, hwnd, rect_va)
+            .unwrap();
+        let mut rect = [0u8; 16];
+        session.memory.read(rect_va, &mut rect).unwrap();
+        let win_w = i32::from_le_bytes(rect[8..12].try_into().unwrap())
+            - i32::from_le_bytes(rect[0..4].try_into().unwrap());
+        let win_h = i32::from_le_bytes(rect[12..16].try_into().unwrap())
+            - i32::from_le_bytes(rect[4..8].try_into().unwrap());
+        assert_eq!((win_w, win_h), (800, 600));
+        session
+            .fronts
+            .as_ref()
+            .unwrap()
+            .get_client_rect(&mut session.memory, hwnd, rect_va)
+            .unwrap();
+        session.memory.read(rect_va, &mut rect).unwrap();
+        // WS_OVERLAPPEDWINDOW frame insets: (4, 23, 4, 4) -> client 792 x 573.
+        assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 792);
+        assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 573);
+
+        // 2. MsgWaitForMultipleObjectsEx: timeout 0 returns WAIT_TIMEOUT (0x102).
+        let step = session
+            .dispatch_msg_wait(&mut threads, &[0, 0, 0, 0x04ff, 0, 0, 0, 0], false)
+            .unwrap();
+        assert!(matches!(step, DispatchStep::Continue));
+        assert_eq!(threads.current().state.regs[0], 0x102);
+
+        // 3. Blocking MsgWaitForMultipleObjectsEx yields into WaitingMsgWait and wakes on input.
+        let step = session
+            .dispatch_msg_wait(&mut threads, &[0, 0, 500, 0x04ff, 0, 0, 0, 0], false)
+            .unwrap();
+        assert!(matches!(step, DispatchStep::Yield));
+        assert!(!threads.current().is_runnable());
+        session
+            .fronts
+            .as_mut()
+            .unwrap()
+            .inject_host_input(0x0201, 1, 5 | (6 << 16));
+        session.poll_waiting_threads(&mut threads).unwrap();
+        assert!(threads.current().is_runnable());
+        assert_eq!(threads.current().state.regs[0], 0);
+
+        // 4. Immediate MsgWaitForMultipleObjectsEx with pending message returns nCount (0).
+        let step = session
+            .dispatch_msg_wait(&mut threads, &[0, 0, 0, 0x04ff, 0, 0, 0, 0], false)
+            .unwrap();
+        assert!(matches!(step, DispatchStep::Continue));
+        assert_eq!(threads.current().state.regs[0], 0);
+    }
+
+    #[test]
+    fn win32k_window_geometry_abi_visibility_and_activation_work() {
+        let (mut session, code_base, data_base, stack) = m2_fixture();
+        let tid = 1u32;
+        // NtUserCallTwoParam AdjustWindowRect (7) expands a 1280x720 client rect to outer size.
+        let adj_rect_va = data_base + 0x10;
+        let adj_params_va = data_base + 0x20;
+        write_u32(&mut session.memory, adj_rect_va, 0).unwrap();
+        write_u32(&mut session.memory, adj_rect_va + 4, 0).unwrap();
+        write_u32(&mut session.memory, adj_rect_va + 8, 1280).unwrap();
+        write_u32(&mut session.memory, adj_rect_va + 12, 720).unwrap();
+        write_u32(&mut session.memory, adj_params_va, 0x00cf_0000).unwrap(); // WS_OVERLAPPEDWINDOW
+        write_u32(&mut session.memory, adj_params_va + 4, 0x0000_0100).unwrap(); // ex_style
+        write_u32(&mut session.memory, adj_params_va + 8, 0).unwrap(); // menu = FALSE
+        write_u32(&mut session.memory, adj_params_va + 12, 96).unwrap(); // dpi = 96
+        let mut adj = ScalarState::new(code_base);
+        adj.regs[0] = u64::from(w32k_nr("NtUserCallTwoParam"));
+        adj.regs[RCX] = adj_rect_va;
+        adj.regs[RDX] = adj_params_va;
+        adj.regs[R8] = 7; // NtUserCallTwoParam_AdjustWindowRect
+        adj.regs[RSP] = stack - 0x40;
+        assert_eq!(session.win32k(tid, &adj).unwrap(), 1);
+        let mut adj_rect = [0u8; 16];
+        session.memory.read(adj_rect_va, &mut adj_rect).unwrap();
+        let outer_w = i32::from_le_bytes(adj_rect[8..12].try_into().unwrap())
+            - i32::from_le_bytes(adj_rect[0..4].try_into().unwrap());
+        let outer_h = i32::from_le_bytes(adj_rect[12..16].try_into().unwrap())
+            - i32::from_le_bytes(adj_rect[4..8].try_into().unwrap());
+        assert_eq!((outer_w, outer_h), (1288, 747));
+
+        // GetSystemMetricsForDpi (3): SM_SWAPBUTTON (23) == 0, SM_CYCAPTION (4) == 19.
+        let call_two = |session: &mut Session, a1: u64, a2: u64, code: u32| {
+            let mut s = ScalarState::new(code_base);
+            s.regs[0] = u64::from(w32k_nr("NtUserCallTwoParam"));
+            s.regs[RCX] = a1;
+            s.regs[RDX] = a2;
+            s.regs[R8] = u64::from(code);
+            s.regs[RSP] = stack - 0x40;
+            session.win32k(tid, &s).unwrap()
+        };
+        assert_eq!(call_two(&mut session, 23, 96, 3), 0);
+        assert_eq!(call_two(&mut session, 4, 96, 3), 19);
+
+        let mut st = ScalarState::new(code_base);
+        st.regs[0] = u64::from(w32k_nr("NtUserCreateWindowEx"));
+        st.regs[RCX] = 0x0000_0100; // ex_style
+        st.regs[RDX] = 0;
+        st.regs[R8] = 0;
+        st.regs[R9] = 0;
+        st.regs[RSP] = stack - 0x80;
+        write_u64(&mut session.memory, st.regs[RSP] + 0x28, 0x00cf_0000).unwrap(); // hidden
+        write_u64(&mut session.memory, st.regs[RSP] + 0x30, 50).unwrap(); // x
+        write_u64(&mut session.memory, st.regs[RSP] + 0x38, 80).unwrap(); // y
+        write_u64(&mut session.memory, st.regs[RSP] + 0x40, outer_w as u64).unwrap(); // outer width
+        write_u64(&mut session.memory, st.regs[RSP] + 0x48, outer_h as u64).unwrap(); // outer height
+        let hwnd = session.win32k(tid, &st).unwrap();
+        assert_ne!(hwnd, 0);
+
+        // Hidden initially -> IsWindowVisible (code 13) == 0, GWL_STYLE (-16) stored.
+        let call_hwnd = |session: &mut Session, code: u32| {
+            let mut s = ScalarState::new(code_base);
+            s.regs[0] = u64::from(w32k_nr("NtUserCallHwnd"));
+            s.regs[RCX] = hwnd;
+            s.regs[RDX] = u64::from(code);
+            s.regs[RSP] = stack - 0x40;
+            session.win32k(tid, &s).unwrap()
+        };
+        assert_eq!(call_hwnd(&mut session, 13), 0);
+        assert_eq!(call_hwnd(&mut session, 5), 0); // GetParent
+
+        // ShowWindow -> visible, WS_VISIBLE set, activation messages queued.
+        let mut show = ScalarState::new(code_base);
+        show.regs[0] = u64::from(w32k_nr("NtUserShowWindow"));
+        show.regs[RCX] = hwnd;
+        show.regs[RDX] = 5; // SW_SHOW
+        show.regs[RSP] = stack - 0x40;
+        assert_eq!(session.win32k(tid, &show).unwrap(), 0);
+        assert_eq!(call_hwnd(&mut session, 13), 1);
+        assert_eq!(
+            session
+                .fronts
+                .as_ref()
+                .unwrap()
+                .get_window_long_ptr(hwnd, -16),
+            0x10cf_0000
+        );
+        assert_eq!(
+            session
+                .fronts
+                .as_ref()
+                .unwrap()
+                .get_window_long_ptr(hwnd, -20),
+            0x0000_0100
+        );
+
+        // NtUserCallHwndParam GetWindowRect (13) & GetClientRect (14) deref get_window_rects_params.
+        let params_va = data_base + 0x40;
+        let rect_va = data_base + 0x80;
+        write_u64(&mut session.memory, params_va, rect_va).unwrap();
+        write_u32(&mut session.memory, params_va + 8, 96).unwrap();
+        let call_param = |session: &mut Session, code: u32, param: u64| {
+            let mut s = ScalarState::new(code_base);
+            s.regs[0] = u64::from(w32k_nr("NtUserCallHwndParam"));
+            s.regs[RCX] = hwnd;
+            s.regs[RDX] = param;
+            s.regs[R8] = u64::from(code);
+            s.regs[RSP] = stack - 0x40;
+            session.win32k(tid, &s).unwrap()
+        };
+        assert_eq!(call_param(&mut session, 13, params_va), 1);
+        let mut rect = [0u8; 16];
+        session.memory.read(rect_va, &mut rect).unwrap();
+        assert_eq!(i32::from_le_bytes(rect[0..4].try_into().unwrap()), 50);
+        assert_eq!(i32::from_le_bytes(rect[4..8].try_into().unwrap()), 80);
+        assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 1338);
+        assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 827);
+
+        // Round-trip: GetClientRect returns the exact 1280x720 client area.
+        assert_eq!(call_param(&mut session, 14, params_va), 1);
+        session.memory.read(rect_va, &mut rect).unwrap();
+        assert_eq!(i32::from_le_bytes(rect[0..4].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(rect[4..8].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 1280);
+        assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 720);
+
+        // MapWindowPoints (code 20): client origin is (50+4, 80+23) = (54, 103).
+        // Client (10, 20) -> screen (64, 123).
+        let map_va = data_base + 0xc0;
+        let pt_va = data_base + 0x100;
+        write_u32(&mut session.memory, pt_va, 10).unwrap();
+        write_u32(&mut session.memory, pt_va + 4, 20).unwrap();
+        write_u64(&mut session.memory, map_va, 0).unwrap(); // hwnd_to = desktop
+        write_u64(&mut session.memory, map_va + 8, pt_va).unwrap();
+        write_u32(&mut session.memory, map_va + 16, 1).unwrap();
+        assert_eq!(call_param(&mut session, 20, map_va), (103u64 << 16) | 54u64);
+        let mut pt = [0u8; 8];
+        session.memory.read(pt_va, &mut pt).unwrap();
+        assert_eq!(i32::from_le_bytes(pt[0..4].try_into().unwrap()), 64);
+        assert_eq!(i32::from_le_bytes(pt[4..8].try_into().unwrap()), 123);
+
+        // WindowFromPoint inside window hits hwnd.
+        let mut wfp = ScalarState::new(code_base);
+        wfp.regs[0] = u64::from(w32k_nr("NtUserWindowFromPoint"));
+        wfp.regs[RCX] = 100;
+        wfp.regs[RDX] = 120;
+        wfp.regs[RSP] = stack - 0x40;
+        assert_eq!(session.win32k(tid, &wfp).unwrap(), hwnd);
     }
 }

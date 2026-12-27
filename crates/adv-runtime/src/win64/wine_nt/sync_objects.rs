@@ -297,6 +297,45 @@ fn query_timer(
 }
 
 impl Nt {
+    /// Signal a guest event by handle, for host-side producers such as
+    /// DirectSound position notifications. Local events need no client;
+    /// server events go through the in-process device when one is supplied.
+    pub(super) fn signal_event_handle(&mut self, handle: u64, client: Option<&mut Client>) -> bool {
+        if self
+            .sync_objects
+            .set_local_event_state(handle, true)
+            .is_some()
+        {
+            return true;
+        }
+        let Some(raw) = self
+            .sync_objects
+            .entries
+            .get(&handle)
+            .filter(|object| object.kind == Kind::Event)
+            .map(|object| object.raw)
+        else {
+            return false;
+        };
+        let Some(client) = client else {
+            return false;
+        };
+        if let Ok(Some(Ok(_))) =
+            client.inproc_operation(raw, 2, 2, adv_nt::ntsync::EVENT_SET, [0; 2])
+        {
+            return true;
+        }
+        let mut request = EventOpRequest {
+            handle: raw,
+            op: 1,
+            ..Default::default()
+        };
+        matches!(
+            client.call(&mut request, &[], &mut []),
+            Ok(reply) if success(reply.header.error)
+        )
+    }
+
     fn publish_sync(
         &mut self,
         m: &mut GuestAddressSpace,

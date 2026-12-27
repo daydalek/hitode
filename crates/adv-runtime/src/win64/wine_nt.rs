@@ -149,6 +149,9 @@ impl Nt {
     pub fn note_missing(&mut self, name: impl Into<String>) {
         let name = name.into();
         if !self.missing.contains(&name) {
+            if super::wine_fronts::input_trace_enabled() {
+                eprintln!("[win64-input] missing: {name}");
+            }
             self.missing.push(name);
         }
     }
@@ -185,6 +188,10 @@ impl Nt {
 
     pub(super) fn set_local_event_state(&mut self, handle: u64, signaled: bool) -> Option<bool> {
         self.sync_objects.set_local_event_state(handle, signaled)
+    }
+
+    pub(super) fn signal_event(&mut self, handle: u64, client: Option<&mut Client>) -> bool {
+        self.signal_event_handle(handle, client)
     }
 
     pub(super) fn poll_sync_handles_immediate(
@@ -465,7 +472,7 @@ impl Nt {
             "NtDelayExecution" => {
                 let alertable = args[0] as u8 != 0;
                 let now_inst = std::time::Instant::now();
-                match super::wine::parse_nt_timeout(memory, args[1], now_inst, windows_time()) {
+                match super::wine::parse_nt_timeout(memory, args[1], now_inst) {
                     Ok(Some(until)) if until > now_inst => {
                         SyscallEffect::Sleep { until, alertable }
                     }
@@ -641,6 +648,31 @@ impl Nt {
                 prev: args[1],
                 out_handle: args[5],
             }),
+            "NtOpenProcess" => {
+                // Only the current process can be opened in this session;
+                // other pids stay honestly unimplemented.
+                let foreign = args[3] != 0
+                    && read_u64(memory, args[3]).is_ok_and(|raw| {
+                        let pid = raw as u32;
+                        pid != 0 && client.as_ref().is_some_and(|c| c.pid != pid)
+                    });
+                if foreign {
+                    SyscallEffect::Status(STATUS_NOT_IMPLEMENTED)
+                } else if args[0] == 0
+                    || memory
+                        .check(args[0], 8, adv_cpu::amd64::Access::Write)
+                        .is_err()
+                {
+                    SyscallEffect::Status(STATUS_ACCESS_VIOLATION)
+                } else {
+                    let handle = self.next_handle;
+                    self.next_handle += 4;
+                    match write_u64(memory, args[0], handle) {
+                        Ok(()) => SyscallEffect::Status(STATUS_SUCCESS),
+                        Err(_) => SyscallEffect::Status(STATUS_ACCESS_VIOLATION),
+                    }
+                }
+            }
             _ => {
                 self.note_missing(name);
                 SyscallEffect::Status(STATUS_NOT_IMPLEMENTED)

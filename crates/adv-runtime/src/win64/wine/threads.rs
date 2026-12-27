@@ -100,6 +100,12 @@ pub(super) enum ThreadStatus {
         hwnd: u64,
         min: u32,
         max: u32,
+        tid: u32,
+    },
+    WaitingMsgWait {
+        wait: PendingWait,
+        wake_mask: u32,
+        tid: u32,
     },
     Exited(u32),
 }
@@ -330,6 +336,10 @@ impl ThreadTable {
         self.slots.iter().filter(|s| s.is_alive()).count()
     }
 
+    pub(super) fn runnable_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_runnable()).count()
+    }
+
     pub(super) fn alloc_alias(&mut self, handle: u64) -> Option<u64> {
         let &tid = self.handle_to_tid.get(&handle)?;
         let alias = self.next_handle;
@@ -375,6 +385,7 @@ impl ThreadTable {
             let d = match &slot.status {
                 ThreadStatus::Sleeping { until, .. } => Some(*until),
                 ThreadStatus::Waiting(w) => w.deadline,
+                ThreadStatus::WaitingMsgWait { wait, .. } => wait.deadline,
                 ThreadStatus::WaitingKeyed { deadline, .. } => *deadline,
                 ThreadStatus::WaitingAlertById { deadline, .. } => *deadline,
                 _ => None,
@@ -410,6 +421,18 @@ impl ThreadTable {
                         woke = true;
                     } else if w.deadline.is_some_and(|d| now >= d) {
                         slot.state.regs[0] = u64::from(STATUS_TIMEOUT);
+                        slot.status = ThreadStatus::Ready;
+                        woke = true;
+                    }
+                }
+                ThreadStatus::WaitingMsgWait { wait, .. } => {
+                    if wait.alertable && (slot.alerted || !slot.apcs.is_empty()) {
+                        slot.alerted = false;
+                        slot.state.regs[0] = 0xC0;
+                        slot.status = ThreadStatus::Ready;
+                        woke = true;
+                    } else if wait.deadline.is_some_and(|d| now >= d) {
+                        slot.state.regs[0] = 0x102;
                         slot.status = ThreadStatus::Ready;
                         woke = true;
                     }
@@ -1032,34 +1055,22 @@ pub(in crate::win64) fn parse_nt_timeout(
     memory: &GuestAddressSpace,
     timeout_ptr: u64,
     now_instant: Instant,
-    now_filetime: u64,
 ) -> Result<Option<Instant>, u32> {
     if timeout_ptr == 0 {
         return Ok(None);
     }
-    if memory.check(timeout_ptr, 8, Access::Read).is_err() {
-        return Err(STATUS_ACCESS_VIOLATION);
-    }
     let raw = read_u64(memory, timeout_ptr).map_err(|_| STATUS_ACCESS_VIOLATION)? as i64;
-    if raw == 0 {
-        return Ok(Some(now_instant));
-    }
-    if raw < 0 {
-        let nanos = raw.unsigned_abs().saturating_mul(100);
-        Ok(Some(
-            now_instant
-                .checked_add(Duration::from_nanos(nanos))
-                .unwrap_or(now_instant + Duration::from_secs(86_400 * 365)),
-        ))
+    // Negative intervals are relative. Positive deadlines use the same
+    // FILETIME clock as NtQuerySystemTime, including keyed and address waits.
+    let ticks = if raw <= 0 {
+        raw.unsigned_abs()
     } else {
-        let delta_100ns = (raw as u64).saturating_sub(now_filetime);
-        let nanos = delta_100ns.saturating_mul(100);
-        Ok(Some(
-            now_instant
-                .checked_add(Duration::from_nanos(nanos))
-                .unwrap_or(now_instant + Duration::from_secs(86_400 * 365)),
-        ))
-    }
+        (raw as u64).saturating_sub(crate::win64::wine_nt::windows_time())
+    };
+    let interval = Duration::from_nanos(ticks.saturating_mul(100));
+    Ok(Some(now_instant.checked_add(interval).unwrap_or_else(
+        || now_instant + Duration::from_secs(86_400 * 365),
+    )))
 }
 
 fn write_ps_attribute_list(
@@ -1412,11 +1423,28 @@ mod tests {
         assert_eq!(table.alert_by_id(tid0), STATUS_SUCCESS);
         assert!(matches!(table.slots[0].status, ThreadStatus::Ready));
 
+        // An absolute time in the past must not be treated as a relative
+        // delay measured from the FILETIME epoch.
+        let now = Instant::now();
+        write_u64(&mut memory, 0x4020, 1).unwrap();
+        let past = parse_nt_timeout(&memory, 0x4020, now).unwrap();
+        assert_eq!(past, Some(now));
+        assert_eq!(table.wait_alert_by_id(0x4000, past), Some(STATUS_TIMEOUT));
+        assert_eq!(
+            table.keyed_op(0, 8, false, past, false),
+            Some(STATUS_TIMEOUT)
+        );
+        assert_eq!(parse_nt_timeout(&memory, 0, now).unwrap(), None);
+        assert_eq!(
+            parse_nt_timeout(&memory, 1, now),
+            Err(STATUS_ACCESS_VIOLATION)
+        );
+
         // Sleep: parse relative timeout, park thread, wake early on alert or after expiry.
         write_u64(&mut memory, 0x4020, (-50_000i64) as u64).unwrap(); // 5 ms
         let now = Instant::now();
-        let until = parse_nt_timeout(&memory, 0x4020, now, 0).unwrap().unwrap();
-        assert!(until > now);
+        let until = parse_nt_timeout(&memory, 0x4020, now).unwrap().unwrap();
+        assert_eq!(until, now + Duration::from_millis(5));
         table.slots[0].status = ThreadStatus::Sleeping {
             until: now + Duration::from_secs(10),
             alertable: true,

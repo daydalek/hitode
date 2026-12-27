@@ -60,6 +60,8 @@ mod text_log;
 #[cfg(host_view)]
 mod text_probes;
 
+#[cfg(target_os = "macos")]
+mod macos_host;
 #[cfg(unix)]
 mod win64;
 pub mod window;

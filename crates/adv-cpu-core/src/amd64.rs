@@ -38,6 +38,9 @@ pub struct ScalarState {
     pub gs_base: u64,
     /// 1 GHz guest reference counter returned by `RDTSC`.
     pub tsc: crate::timestamp::Counter,
+    // Keep the JIT-visible prefix stable. TOP lives in x87_status.
+    pub x87_regs: [crate::X87Register; 8],
+    pub x87_tag: u16,
 }
 
 /// A reported return has already committed RIP and popped its stack slot.
@@ -80,6 +83,8 @@ impl ScalarState {
             ss: 0x2b,
             gs_base: 0,
             tsc: crate::timestamp::Counter::new(),
+            x87_regs: [crate::X87Register([0; 10]); 8],
+            x87_tag: 0xffff,
         }
     }
 
@@ -154,19 +159,12 @@ impl ScalarState {
         }
         if matches!(
             insn.mnemonic(),
-            M::Fnstcw
-                | M::Fstcw
-                | M::Fldcw
-                | M::Fnclex
-                | M::Fclex
-                | M::Fninit
-                | M::Finit
-                | M::Fxsave
-                | M::Fxsave64
-                | M::Fxrstor
-                | M::Fxrstor64
+            M::Fxsave | M::Fxsave64 | M::Fxrstor | M::Fxrstor64
         ) {
-            return self.execute_x87(insn, space);
+            return self.execute_fx(insn, space);
+        }
+        if let Some(value) = crate::floating::ValueInstruction::amd64_x87(insn) {
+            return self.execute_x87(insn, value, space);
         }
         if insn.mnemonic() == M::Mov
             && (is_segment(insn.op0_register()) || is_segment(insn.op1_register()))
@@ -1239,34 +1237,87 @@ impl ScalarState {
     fn execute_x87(
         &mut self,
         insn: &Instruction,
+        value: crate::floating::ValueInstruction,
+        mut space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        use crate::floating::{ValueAccess, ValueFrame, ValueOutcome};
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        // Legacy environment images need their own pointer layout in long mode.
+        if matches!(
+            insn.mnemonic(),
+            Mnemonic::Fldenv
+                | Mnemonic::Fnstenv
+                | Mnemonic::Fstenv
+                | Mnemonic::Fnsave
+                | Mnemonic::Fsave
+                | Mnemonic::Frstor
+        ) {
+            return Err(unsupported);
+        }
+        let operands = value.x87_operands().ok_or(unsupported)?;
+        if operands.waits && self.x87_status & 0x80 != 0 {
+            return Err(ScalarStepError::SimdException);
+        }
+        let mut frame = ValueFrame {
+            eflags: self.rflags as u32,
+            x87: crate::X87State {
+                regs: self.x87_regs,
+                control: self.x87_control,
+                status: self.x87_status,
+                tag: self.x87_tag,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        frame.regs[0] = self.regs[0] as u32;
+        let mut address = 0;
+        if let Some(access) = operands.access {
+            address = self.address(insn, 0, true)?;
+            let memory = space.as_deref().ok_or(unsupported)?;
+            // ValueFrame's address is metadata only. All transfers use the
+            // original 64-bit address and commit before the stack and flags.
+            frame.address = address as u32;
+            if let ValueAccess::Read(len) = access {
+                memory
+                    .read(address, &mut frame.operand[..usize::from(len)])
+                    .map_err(ScalarStepError::Read)?;
+            }
+        }
+        match value.evaluate(&mut frame) {
+            ValueOutcome::Complete => {}
+            ValueOutcome::Store { len, mask: None } if matches!(operands.access,Some(ValueAccess::Write(width)) if width==len) =>
+            {
+                space
+                    .as_mut()
+                    .ok_or(unsupported)?
+                    .write(address, &frame.operand[..usize::from(len)])
+                    .map_err(ScalarStepError::Write)?;
+            }
+            ValueOutcome::Exception(16) => return Err(ScalarStepError::SimdException),
+            _ => return Err(unsupported),
+        }
+        self.x87_regs = frame.x87.regs;
+        self.x87_tag = frame.x87.tag;
+        self.x87_control = frame.x87.control;
+        self.x87_status = frame.x87.status;
+        if operands.flags.write_flags {
+            self.rflags = (self.rflags & !0xffff_ffff) | u64::from(frame.eflags);
+        }
+        if operands.flags.write_gpr & 1 != 0 {
+            self.regs[0] = (self.regs[0] & !0xffff) | u64::from(frame.regs[0] as u16);
+        }
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn execute_fx(
+        &mut self,
+        insn: &Instruction,
         mut space: Option<&mut GuestAddressSpace>,
     ) -> Result<ScalarStep, ScalarStepError> {
         use Mnemonic as M;
         let unsupported = ScalarStepError::Unsupported(insn.code());
         match insn.mnemonic() {
-            M::Fninit | M::Finit => {
-                self.x87_control = 0x037f;
-                self.x87_status = 0;
-            }
-            M::Fnclex | M::Fclex => {
-                self.x87_status &= !0x80ff;
-            }
-            M::Fnstcw | M::Fstcw => {
-                let space = space.as_deref_mut().ok_or(unsupported)?;
-                let addr = self.address(insn, 0, true)?;
-                space
-                    .write(addr, &self.x87_control.to_le_bytes())
-                    .map_err(ScalarStepError::Write)?;
-            }
-            M::Fldcw => {
-                let space = space.as_deref().ok_or(unsupported)?;
-                let addr = self.address(insn, 0, true)?;
-                let mut bytes = [0; 2];
-                space
-                    .read(addr, &mut bytes)
-                    .map_err(ScalarStepError::Read)?;
-                self.x87_control = u16::from_le_bytes(bytes);
-            }
             M::Fxsave | M::Fxsave64 => {
                 let space = space.as_deref_mut().ok_or(unsupported)?;
                 let addr = self.address(insn, 0, true)?;
@@ -1276,6 +1327,14 @@ impl ScalarState {
                 let mut image = [0u8; 512];
                 image[0..2].copy_from_slice(&self.x87_control.to_le_bytes());
                 image[2..4].copy_from_slice(&self.x87_status.to_le_bytes());
+                for logical in 0..8 {
+                    let slot = ((self.x87_status >> 11) as usize + logical) & 7;
+                    if self.x87_tag >> (slot * 2) & 3 != 3 {
+                        image[4] |= 1 << slot;
+                    }
+                    image[32 + 16 * logical..42 + 16 * logical]
+                        .copy_from_slice(&self.x87_regs[slot].0);
+                }
                 image[24..28].copy_from_slice(&self.mxcsr.to_le_bytes());
                 image[28..32].copy_from_slice(&0x0000_ffbfu32.to_le_bytes());
                 for (index, xmm) in self.xmm.iter().enumerate() {
@@ -1296,6 +1355,21 @@ impl ScalarState {
                     .map_err(ScalarStepError::Read)?;
                 self.x87_control = u16::from_le_bytes(image[0..2].try_into().unwrap());
                 self.x87_status = u16::from_le_bytes(image[2..4].try_into().unwrap());
+                self.x87_tag = 0;
+                for logical in 0..8 {
+                    let slot = ((self.x87_status >> 11) as usize + logical) & 7;
+                    let reg = crate::X87Register(
+                        image[32 + 16 * logical..42 + 16 * logical]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    self.x87_regs[slot] = reg;
+                    self.x87_tag |= (if image[4] & (1 << slot) == 0 {
+                        3
+                    } else {
+                        reg.tag()
+                    }) << (2 * slot);
+                }
                 self.mxcsr = u32::from_le_bytes(image[24..28].try_into().unwrap());
                 for (index, register) in self.xmm.iter_mut().enumerate() {
                     let at = 160 + index * 16;
@@ -3764,6 +3838,55 @@ mod tests {
             (s.regs[0], s.regs[2]),
             (0xaaaa_bbbb_cccc_dddd, 0xeeee_ffff_0000_1111)
         );
+    }
+
+    // spec: EXEC-AMD64-62
+    #[test]
+    fn x87_high_address_arithmetic_restore_and_fault_retry() {
+        let pc = 0x1_0000_0000;
+        let data = 0x2_0000_0000;
+        let mut mem = GuestAddressSpace::new(4);
+        for addr in [pc, data] {
+            mem.map_zeroed(
+                addr,
+                PAGE_SIZE as u64,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        }
+        // fld qword [r8]; fld1; faddp; fxsave [rdx]; fninit; fxrstor [rdx]; fstp qword [r9]
+        mem.write(
+            pc,
+            &[
+                0x41, 0xdd, 0x00, 0xd9, 0xe8, 0xde, 0xc1, 0x0f, 0xae, 0x02, 0xdb, 0xe3, 0x0f, 0xae,
+                0x0a, 0x41, 0xdd, 0x19,
+            ],
+        )
+        .unwrap();
+        mem.write(data, &2.5f64.to_le_bytes()).unwrap();
+        let mut state = ScalarState::new(pc);
+        state.regs[8] = data;
+        state.regs[2] = data + 16;
+        state.regs[9] = data + PAGE_SIZE as u64;
+        for _ in 0..6 {
+            state.step(&mut mem).unwrap();
+        }
+        let before = state.clone();
+        assert!(matches!(
+            state.step(&mut mem),
+            Err(ScalarStepError::Write(_))
+        ));
+        assert_eq!(state, before);
+        state.regs[9] = data + 8;
+        state.step(&mut mem).unwrap();
+        let mut bytes = [0; 8];
+        mem.read(data + 8, &mut bytes).unwrap();
+        assert_eq!(f64::from_le_bytes(bytes), 3.5);
+        assert_eq!(state.x87_tag, 0xffff);
     }
 
     // spec: EXEC-AMD64-62
