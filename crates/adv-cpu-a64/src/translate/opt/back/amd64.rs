@@ -71,6 +71,9 @@ struct SpanAccess {
 }
 
 enum ColdStub {
+    SideExit {
+        rec: RecordId,
+    },
     Fault {
         rec: RecordId,
     },
@@ -1204,6 +1207,39 @@ impl Amd64SsaEmitter<'_> {
                 self.a.emit(encode::cset(Size::W, d, cc));
                 self.store_gp_dst(dst, d, Type::I32);
             }
+            Op::Amd64ExitIf { flags, cond, pc } => {
+                let rec = self.unit.func.amd64_fault_records[&pc];
+                let cold = self.new_cold(ColdStub::SideExit { rec });
+                let cc = flags::condition(self, self.locations[flags.0 as usize], cond);
+                self.a.b_cond(cc, cold);
+            }
+            Op::Amd64RefundIf { cond, count } => {
+                // Admission charges the longest path. Refund immediately so
+                // later fault and SMC snapshots can use static suffix lengths.
+                let reg = self.gp_at(self.locations[cond.0 as usize], T);
+                let delta = if count == 1 {
+                    reg
+                } else {
+                    self.a.emit(encode::movz(Size::W, U, count.into(), 0));
+                    self.a.emit(encode::mul(Size::W, U, U, reg));
+                    U
+                };
+                self.a.emit(encode::add(
+                    Size::X,
+                    COUNTDOWN_REG,
+                    COUNTDOWN_REG,
+                    delta,
+                    Shift::Lsl,
+                    0,
+                ));
+                if self.detailed_counters {
+                    // The prefix counters include this pure arm on both paths.
+                    emit_ldr_x(&mut self.a, SCRATCH, RT_REG, RT_OFF_PURE_NATIVE);
+                    self.a
+                        .emit(encode::sub(Size::X, SCRATCH, SCRATCH, delta, Shift::Lsl, 0));
+                    emit_str_x(&mut self.a, SCRATCH, RT_REG, RT_OFF_PURE_NATIVE);
+                }
+            }
             Op::Select { cond, a, b } => {
                 let d = match dst {
                     Some(Host::Register(r)) => r,
@@ -1288,7 +1324,11 @@ impl Amd64SsaEmitter<'_> {
                             self.a.emit(encode::mov(Size::W, d, sr));
                         } else if d != sr {
                             self.a.emit(encode::mov(
-                                if to == Type::I64 { Size::X } else { Size::W },
+                                if matches!(to, Type::I64 | Type::Flags) {
+                                    Size::X
+                                } else {
+                                    Size::W
+                                },
                                 d,
                                 sr,
                             ));
@@ -2118,7 +2158,7 @@ impl Amd64SsaEmitter<'_> {
             Amd64SsaExit::Direct {
                 target_rip,
                 link_kind,
-                ..
+                record,
             } => {
                 let miss = self.a.label();
                 let offset = self.a.offset();
@@ -2133,7 +2173,7 @@ impl Amd64SsaEmitter<'_> {
                     &mut self.a,
                     Amd64Exit::LinkMiss,
                     target_rip,
-                    self.unit.inst_count,
+                    self.unit.func.amd64_records[record.0 as usize].inst_idx,
                     self.block_id,
                 );
             }
@@ -2599,6 +2639,16 @@ impl Amd64SsaEmitter<'_> {
                         }
                     }
                     self.a.b(resume);
+                }
+                ColdStub::SideExit { rec } => {
+                    let meta = &self.unit.func.amd64_records[rec.0 as usize];
+                    let counts = self.unit.prefix_counts[meta.inst_idx as usize];
+                    emit_add_countdown(&mut self.a, meta.refund);
+                    self.emit_inc_counts(counts, 1);
+                    self.emit_publish_record(rec);
+                    self.emit_restore_borrowed();
+                    self.emit_teardown_frame();
+                    self.emit_exit_target(self.unit.exits[&rec]);
                 }
                 ColdStub::Fault { rec } => {
                     let meta = &self.unit.func.amd64_records[rec.0 as usize];

@@ -233,6 +233,8 @@ fn map_op(op: &mut Op, aliases: &[Value]) {
         | Op::Aligned { addr: a, .. }
         | Op::FrameLoad { base: a, .. }
         | Op::X87Load { bits: a, .. }
+        | Op::Amd64ExitIf { flags: a, .. }
+        | Op::Amd64RefundIf { cond: a, .. }
         | Op::Test { flags: a, .. } => f(a),
         Op::Int(_, a, b)
         | Op::Fp(_, a, b, _)

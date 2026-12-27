@@ -2195,3 +2195,90 @@ fn linked_exit_hints_preserve_swaps_and_pre_store_fault_state() {
     assert_4way(&s);
     assert_4way(&s.with_data(DATA_BASE, RO, vec![0; PAGE_SIZE]));
 }
+
+#[test]
+fn forward_arm_loop_preserves_partial_registers_faults_and_budgets() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut head = a.create_label();
+        let mut join = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.test(ecx, 1).unwrap();
+        a.jz(join).unwrap();
+        a.mov(eax, edx).unwrap();
+        a.mov(bl, al).unwrap();
+        a.lea(rdx, ptr(rdx + 3)).unwrap();
+        a.set_label(&mut join).unwrap();
+        a.mov(qword_ptr(rdi), rax).unwrap();
+        a.add(rdi, 8).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(head).unwrap();
+        a.ret().unwrap();
+    });
+    for budget in 1..=38 {
+        let s = Scenario::simple("forward_arm", code.clone(), budget).with_data(
+            DATA_BASE,
+            RW,
+            vec![0; PAGE_SIZE],
+        );
+        assert_4way(&s.clone().with_init(|s| {
+            s.regs[0] = u64::MAX;
+            s.regs[1] = 4;
+            s.regs[2] = 19;
+            s.regs[3] = u64::MAX;
+            s.regs[7] = DATA_BASE;
+            s.rflags = 0xad7;
+        }));
+        assert_4way(&s.with_init(|s| {
+            s.regs[1] = 4;
+            s.regs[2] = 23;
+            s.regs[7] = DATA_BASE + PAGE_SIZE as u64 - 16;
+        }));
+    }
+}
+
+#[test]
+fn loops_read_previous_carry_and_auxiliary_flags() {
+    for sub in [false, true] {
+        let code = assemble(CODE_BASE, |a| {
+            let mut head = a.create_label();
+            a.set_label(&mut head).unwrap();
+            if sub {
+                a.sbb(eax, edx).unwrap();
+            } else {
+                a.adc(eax, edx).unwrap();
+            }
+            a.dec(ecx).unwrap();
+            a.jnz(head).unwrap();
+            a.ret().unwrap();
+        });
+        for budget in 1..=25 {
+            assert_4way(
+                &Scenario::simple("carry_loop", code.clone(), budget).with_init(|s| {
+                    s.regs[0] = 0xffff_ffff;
+                    s.regs[1] = 7;
+                    s.regs[2] = 0x8000_0000;
+                    s.rflags = 0xad7;
+                }),
+            );
+        }
+    }
+    let code = assemble(CODE_BASE, |a| {
+        let mut head = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.xor(eax, ebx).unwrap();
+        a.mov(rax, qword_ptr(rdi)).unwrap();
+        a.add(rdi, 8).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(head).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("logic_fault", code, 50)
+            .with_data(DATA_BASE, RW, vec![0; PAGE_SIZE])
+            .with_init(|s| {
+                s.regs[1] = 3;
+                s.regs[7] = DATA_BASE + PAGE_SIZE as u64 - 8;
+                s.rflags = 0xad7;
+            }),
+    );
+}

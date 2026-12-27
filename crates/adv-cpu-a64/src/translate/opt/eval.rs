@@ -1266,6 +1266,7 @@ fn step(
             }
             0
         }
+        Op::Amd64ExitIf { .. } | Op::Amd64RefundIf { .. } => unreachable!("Win32 evaluator"),
         Op::Validate | Op::ScopeWritten(_) => 0,
     })
 }

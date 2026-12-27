@@ -596,6 +596,18 @@ pub(crate) enum Op {
         values: [Option<Value>; 4],
         strict: u8,
     },
+    /// Publish the state after an internal AMD64 branch when taken.
+    Amd64ExitIf {
+        flags: Value,
+        cond: ConditionCode,
+        pc: u32,
+    },
+    /// Return the unused part of the longest-path charge when an AMD64
+    /// forward branch bypasses a non-faulting register-only arm.
+    Amd64RefundIf {
+        cond: Value,
+        count: u8,
+    },
     /// Effect boundary for floating-point checks.
     Validate,
 }
@@ -639,6 +651,8 @@ impl Op {
             | Op::Aligned { addr: a, .. }
             | Op::FrameLoad { base: a, .. }
             | Op::X87Load { bits: a, .. }
+            | Op::Amd64ExitIf { flags: a, .. }
+            | Op::Amd64RefundIf { cond: a, .. }
             | Op::Test { flags: a, .. } => [Some(a), None, None, None],
             Op::Int(_, a, b)
             | Op::Fp(_, a, b, _)
@@ -745,6 +759,7 @@ impl Op {
                     | Op::FromInt(_)
                     | Op::PageCross { .. }
                     | Op::FrameDisjoint { .. }
+                    | Op::Amd64ExitIf { .. }
                     | Op::Aligned { .. }
                     | Op::Load { .. }
                     | Op::VecDeintLoad { .. }
@@ -771,6 +786,7 @@ impl Op {
             || matches!(
                 self,
                 Op::FrameStore { .. }
+                    | Op::Amd64RefundIf { .. }
                     | Op::Validate
                     | Op::FpValidate { .. }
                     | Op::PlainPage { .. }
@@ -1051,6 +1067,8 @@ impl Func {
             | Op::FrameStore { .. }
             | Op::SseInput { .. }
             | Op::FpValidate { .. }
+            | Op::Amd64ExitIf { .. }
+            | Op::Amd64RefundIf { .. }
             | Op::Validate
             | Op::ScopeWritten(_)
             | Op::PlainPage { .. }

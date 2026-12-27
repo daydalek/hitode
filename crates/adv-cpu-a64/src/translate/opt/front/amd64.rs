@@ -1,7 +1,7 @@
 //! AMD64 basic-block lowering into Hitode's shared SSA IR (`translate::opt::ir`).
 //!
 //! Converts validated `Amd64Block` units (both straight-line blocks and
-//! internal self-loops) into `Func` values with `GuestMode::Amd64`, runs the
+//! loops with a short register-only arm) into `Func` values with `GuestMode::Amd64`, runs the
 //! shared SSA optimization pipeline (`passes::run_amd64`), and verifies SSA
 //! dominance, types, effects and recovery records before and after optimization.
 
@@ -266,26 +266,6 @@ pub(crate) fn tier2_decline_reason(block: &Amd64Block) -> Option<&'static str> {
 
     if block.is_self_loop {
         let total_writes = block.insts.iter().fold(0u8, |acc, i| acc | i.writes_flags);
-        let mut written_so_far = 0u8;
-        for inst in &block.insts {
-            let is_var_shift = matches!(inst.op, Amd64Op::ShiftCl { .. });
-            let inherited = if is_var_shift {
-                ARITH_FLAGS
-            } else {
-                inst.reads_flags
-                    | if inst.writes_flags != 0 {
-                        ARITH_FLAGS & !inst.writes_flags
-                    } else {
-                        0
-                    }
-            };
-            if (inherited & !written_so_far & total_writes) != 0 {
-                return Some("self_loop_flags");
-            }
-            if !is_var_shift {
-                written_so_far |= inst.writes_flags;
-            }
-        }
         // Reject self-loops with variable shifts that could write flags conditionally.
         if block
             .insts
@@ -1765,6 +1745,23 @@ impl<'a> Lowerer<'a> {
     }
 }
 
+// An early flag read or a partially defining arithmetic instruction
+// can observe the preceding iteration. Other loops keep lazy fault recovery.
+fn reads_loop_flags(block: &Amd64Block, written: u8) -> bool {
+    let mut defined = 0u8;
+    for inst in &block.insts {
+        let mut inherited = inst.reads_flags;
+        if inst.writes_flags != 0 {
+            inherited |= ARITH_FLAGS & !inst.writes_flags;
+        }
+        if inherited & !defined & written != 0 {
+            return true;
+        }
+        defined |= inst.writes_flags;
+    }
+    false
+}
+
 /// Lower a validated `Amd64Block` through the shared SSA IR and optimization
 /// pipeline. Returns `None` if the block is kept on Tier-1.
 pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
@@ -1846,12 +1843,15 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
         let carried_xmms: Vec<u8> = (0..16u8)
             .filter(|&i| (usage.write_xmm >> i) & 1 != 0)
             .collect();
+        let carried_flags = reads_loop_flags(block, usage.total_writes_flags);
         let (fixup, fixup_fault_before_idx) = match detect_backedge_flag_fixup(block, &usage) {
+            _ if carried_flags => (None, None),
             Some((fx, fb)) => (Some(fx), fb),
             None => (None, None),
         };
-        let need_loop_rflags =
-            fixup.is_none() && usage.has_faulting_op && usage.total_writes_flags != 0;
+        let need_loop_rflags = fixup.is_none()
+            && (usage.has_faulting_op || carried_flags)
+            && usage.total_writes_flags != 0;
 
         let init_rflags = need_loop_rflags.then(|| {
             func.push(
@@ -1942,8 +1942,47 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             store_inst_indices: BTreeMap::new(),
         };
         let last_idx = block.insts.len() - 1;
-        for idx in 0..last_idx {
-            low.lower_inst(idx);
+        if carried_flags && let Some(value) = loop_rflags {
+            low.cur_flags = low.push(Op::Bits {
+                to: Type::Flags,
+                value,
+            });
+        }
+        let mut idx = 0;
+        while idx < last_idx {
+            if let Amd64Op::Jcc { cc, target } = block.insts[idx].op {
+                // The decoder proved that the skipped arm has no memory,
+                // flag or control effects. Merge whole 64-bit registers so
+                // a skipped 32-bit write preserves the original high half.
+                let join = block.insts.iter().position(|i| i.rip == target)?;
+                let count = u8::try_from(join.checked_sub(idx + 1)?).ok()?;
+                if count == 0 || join > last_idx {
+                    return None;
+                }
+                let cond = low.push(Op::Test {
+                    flags: low.cur_flags,
+                    cond: cond_to_cc(cc),
+                });
+                low.emit_effect(Op::Amd64RefundIf { cond, count });
+                let saved = low.regs;
+                for arm in idx + 1..join {
+                    low.lower_inst(arm);
+                }
+                for (g, before) in saved.into_iter().enumerate() {
+                    if before != low.regs[g] {
+                        let next = low.push(Op::Select {
+                            cond,
+                            a: before?,
+                            b: low.regs[g]?,
+                        });
+                        low.regs[g] = Some(next);
+                    }
+                }
+                idx = join;
+            } else {
+                low.lower_inst(idx);
+                idx += 1;
+            }
         }
         let Amd64Terminator::Branch {
             cc, fallthrough, ..
@@ -2075,8 +2114,27 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
         } else {
             block.insts.len()
         };
-        for idx in 0..body_len {
-            low.lower_inst(idx);
+        for (idx, inst) in block.insts.iter().take(body_len).enumerate() {
+            if let Amd64Op::Jcc { cc, target } = inst.op {
+                let pc = idx as u32;
+                let record = low.snapshot_record(target, pc + 1, n - pc - 1);
+                low.func.amd64_fault_records.insert(pc, record);
+                exits.insert(
+                    record,
+                    Amd64SsaExit::Direct {
+                        record,
+                        target_rip: target,
+                        link_kind: Amd64LinkKind::BranchTaken,
+                    },
+                );
+                low.emit_effect(Op::Amd64ExitIf {
+                    flags: low.cur_flags,
+                    cond: cond_to_cc(cc),
+                    pc,
+                });
+            } else {
+                low.lower_inst(idx);
+            }
         }
         match block.terminator {
             Amd64Terminator::Branch {
@@ -2618,7 +2676,7 @@ mod tests {
     }
 
     #[test]
-    fn declines_push_ret_div_and_carried_flags_loop() {
+    fn declines_push_ret_div_but_carries_early_flag_inputs() {
         // push rax; ret
         let push_ret = build_from_bytes(&[0x50, 0xc3], 0x1_4000_7000);
         assert!(lower_amd64_block(&push_ret).is_none());
@@ -2630,7 +2688,12 @@ mod tests {
         // loop: adc eax, 1; dec ecx; jnz loop (reads CF before writing it)
         let adc_loop = build_from_bytes(&[0x83, 0xd0, 0x01, 0xff, 0xc9, 0x75, 0xf9], 0x1_4000_9000);
         assert!(adc_loop.is_self_loop);
-        assert!(lower_amd64_block(&adc_loop).is_none());
+        assert!(
+            lower_amd64_block(&adc_loop)
+                .unwrap()
+                .loop_rflags_param
+                .is_some()
+        );
 
         // loop: xor eax, ebx; add eax, 1; dec ecx; jnz loop (xor preserves AF written by add)
         let xor_af_loop = build_from_bytes(
@@ -2638,7 +2701,12 @@ mod tests {
             0x1_4000_a000,
         );
         assert!(xor_af_loop.is_self_loop);
-        assert!(lower_amd64_block(&xor_af_loop).is_none());
+        assert!(
+            lower_amd64_block(&xor_af_loop)
+                .unwrap()
+                .loop_rflags_param
+                .is_some()
+        );
     }
 
     #[test]

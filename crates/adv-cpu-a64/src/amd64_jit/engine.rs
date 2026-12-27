@@ -88,6 +88,7 @@ pub struct Amd64BlockEngine {
 }
 
 struct BlockProfileMeta {
+    joined: bool,
     inst_count: u32,
     is_self_loop: bool,
     optimized: bool,
@@ -260,9 +261,15 @@ impl Amd64BlockEngine {
         // Weight visits by static instruction count. A fault can truncate a
         // visit, so this is a work estimate, separate from exact retirement.
         let mut tiers = [0u64; 2];
+        let mut joined_regions = 0;
+        let mut joined_visits = 0u64;
         let mut hot = Vec::new();
         for (&id, meta) in &prof.block_meta {
             let visits = self.profile_entries.get(id as usize).copied().unwrap_or(0);
+            if meta.joined {
+                joined_regions += 1;
+                joined_visits += visits;
+            }
             let work = visits.saturating_mul(u64::from(meta.inst_count));
             tiers[usize::from(meta.optimized)] += work;
             if work > 0 {
@@ -299,7 +306,7 @@ impl Amd64BlockEngine {
             .map(|(k, v)| format!("{k}:{v}"))
             .collect();
         Some(format!(
-            "[win64-jit-profile] compile={:.1}ms blocks={} opt={} inv={} dispatches={} link_miss={} | weighted_visits T1={:.1}% T2={:.1}% | exits(budget={} link={} ind={} thunk={} fb={} other={}) | t2_rej=[{}] | top_hot={}",
+            "[win64-jit-profile] compile={:.1}ms blocks={} opt={} inv={} dispatches={} link_miss={} | weighted_visits T1={:.1}% T2={:.1}% | joined_regions={joined_regions} joined_visits={joined_visits} | exits(budget={} link={} ind={} thunk={} fb={} other={}) | t2_rej=[{}] | top_hot={}",
             self.stats.jit_compile_time.as_secs_f64() * 1000.0,
             self.stats.compiled_blocks,
             self.stats.optimized_blocks,
@@ -590,6 +597,7 @@ impl Amd64BlockEngine {
                     state.rip = exit_rip;
                 }
                 r if r == Amd64Exit::RootReturn as u32 => {
+                    self.maybe_sample_hot_exit(exit_block_id, retired);
                     self.stats.record_fallback(FallbackReason::RootReturn);
                     return Ok(Amd64SliceOutcome::RootReturn {
                         retired: total_retired,
@@ -754,6 +762,7 @@ impl Amd64BlockEngine {
                 prof.block_meta.insert(
                     new_id,
                     BlockProfileMeta {
+                        joined: false,
                         inst_count,
                         is_self_loop,
                         optimized: true,
@@ -844,6 +853,37 @@ impl Amd64BlockEngine {
             return Ok(BlockLookup::Fallback(reason));
         }
 
+        // Compile speculative regions before installing watches. A declined
+        // region must never reach the linear Tier-1 emitter or widen its key.
+        let next_id = self.cache.next_id();
+        let joined = self
+            .tier2_enabled
+            .then(|| {
+                let stop = |at| {
+                    thunk_range
+                        .as_ref()
+                        .is_some_and(|range| range.contains(&at))
+                };
+                let region = self
+                    .builder
+                    .loop_region(memory, &block, stop)
+                    .or_else(|| self.builder.vector_region(memory, &block, stop))?;
+                let unit = lower_amd64_block(&region)?;
+                let code = compile_amd64_ssa_with_options_profile(
+                    &unit,
+                    next_id,
+                    self.detailed_counters,
+                    self.profile.is_some(),
+                )?;
+                Some((region, code))
+            })
+            .flatten();
+        let is_joined = joined.is_some();
+        let (block, joined_code) = match joined {
+            Some((region, code)) => (region, Some(code)),
+            None => (block, None),
+        };
+
         // Watch every code span for SMC invalidation and collect page versions.
         let mut page_versions = Vec::new();
         for &(span_addr, span_len) in &block.spans {
@@ -864,9 +904,10 @@ impl Amd64BlockEngine {
             page_versions,
             config_flags: self.config_flags,
         };
-        let next_id = self.cache.next_id();
         let try_ssa = self.tier2_enabled && (block.is_self_loop || self.tier2_threshold == 0);
-        let compiled = if try_ssa {
+        let compiled = if let Some(code) = joined_code {
+            code
+        } else if try_ssa {
             if let Some(opt) = lower_amd64_block(&block).and_then(|unit| {
                 compile_amd64_ssa_with_options_profile(
                     &unit,
@@ -901,6 +942,7 @@ impl Amd64BlockEngine {
                 None
             };
             BlockProfileMeta {
+                joined: is_joined,
                 inst_count: block.insts.len() as u32,
                 is_self_loop: block.is_self_loop,
                 optimized: is_optimized,
@@ -1667,6 +1709,142 @@ mod tests {
             engine.stats.code_invalidations > 0,
             "expected cache evictions on the one-page pool"
         );
+    }
+
+    #[test]
+    fn vector_region_recovers_branch_and_fault_state_across_pages() {
+        const BASE: u64 = 0x1_4002_0000;
+        let mut mem = GuestAddressSpace::new(4);
+        mem.map_zeroed(BASE, 8192, RWX).unwrap();
+        let code = BASE + 4096 - 8;
+        // pxor xmm0,xmm1; test ecx,ecx; jz done
+        // paddb xmm0,xmm2; mov eax,[rdx]; dec ecx; jz other; done: ret; other: ret
+        mem.write(
+            code,
+            &[
+                0x66, 0x0f, 0xef, 0xc1, 0x85, 0xc9, 0x74, 10, 0x66, 0x0f, 0xfc, 0xc2, 0x8b, 0x02,
+                0xff, 0xc9, 0x74, 1, 0xc3, 0xc3,
+            ],
+        )
+        .unwrap();
+        let mut engine = Amd64BlockEngine::new().unwrap();
+        for (counter, valid) in [
+            (0, false),
+            (1, true),
+            (2, true),
+            (1, false),
+            (0, false),
+            (2, true),
+        ] {
+            let mut state = ScalarState::new(code);
+            state.regs[1] = counter;
+            state.regs[2] = if valid { BASE } else { 0 };
+            state.xmm[0] = [37; 16];
+            state.xmm[1] = [5; 16];
+            state.xmm[2] = [3; 16];
+            let mut reference = state.clone();
+            let steps = if counter == 0 {
+                3
+            } else if valid {
+                7
+            } else {
+                4
+            };
+            for _ in 0..steps {
+                reference.step(&mut mem).unwrap();
+            }
+            let out = engine
+                .run_slice(&mut state, &mut mem, 100, 0, 0, 0, None)
+                .unwrap();
+            if !valid && counter != 0 {
+                assert!(matches!(out, Amd64SliceOutcome::Fault { retired: 4, .. }));
+                assert_eq!(state.rip, reference.rip);
+            } else {
+                assert!(
+                    matches!(out, Amd64SliceOutcome::RootReturn { retired } if retired == steps),
+                    "{out:?}"
+                );
+            }
+            assert_eq!(state.regs, reference.regs);
+            assert_eq!(state.xmm, reference.xmm);
+            assert_eq!(state.rflags, reference.rflags);
+            let block = engine
+                .cache
+                .lookup(code, mem.id(), engine.config_flags, |p| mem.page_version(p))
+                .unwrap();
+            assert!(block.optimized && !block.is_self_loop);
+            assert_eq!(block.inst_count, 7);
+            assert_eq!(block.key.page_versions.len(), 2);
+            if counter == 1 && !valid {
+                mem.write(code + 10, &[0xf8]).unwrap(); // psubb
+            }
+        }
+        assert!(engine.stats.code_invalidations > 0);
+    }
+
+    #[test]
+    fn joined_loop_charges_only_executed_instructions_and_watches_the_tail() {
+        const BASE: u64 = 0x1_4002_0000;
+        let mut mem = GuestAddressSpace::new(4);
+        mem.map_zeroed(BASE, 8192, RWX).unwrap();
+        let code = BASE + 4096 - 8;
+        // test ecx,1; jz join; mov eax,edx; join: dec ecx; jnz head; ret
+        mem.write(
+            code,
+            &[
+                0xf7, 0xc1, 1, 0, 0, 0, 0x74, 2, 0x89, 0xd0, 0xff, 0xc9, 0x75, 0xf2, 0xc3,
+            ],
+        )
+        .unwrap();
+        let mut engine = Amd64BlockEngine::new().unwrap();
+        for expected in [29, 41] {
+            let before = engine.stats.native_instructions;
+            let mut state = ScalarState::new(code);
+            state.regs[1] = 4;
+            state.regs[2] = 29;
+            state.regs[3] = 41;
+            let out = engine
+                .run_slice(&mut state, &mut mem, 100, 0, 0, 0, None)
+                .unwrap();
+            assert!(matches!(out, Amd64SliceOutcome::RootReturn { retired: 18 }));
+            assert_eq!(engine.stats.native_instructions - before, 18);
+            assert_eq!(state.regs[0], expected);
+            let block = engine
+                .cache
+                .lookup(code, mem.id(), engine.config_flags, |p| mem.page_version(p))
+                .unwrap();
+            assert!(block.optimized && block.is_self_loop);
+            assert_eq!(block.key.page_versions.len(), 2);
+            if expected == 29 {
+                mem.write(code + 9, &[0xd8]).unwrap(); // mov eax,ebx
+            }
+        }
+        assert!(engine.stats.code_invalidations > 0);
+    }
+
+    #[test]
+    fn loop_region_declines_skipped_loads_and_thunk_boundaries() {
+        let base = 0x1_4002_0000;
+        let mut mem = GuestAddressSpace::new(2);
+        // test ecx,ecx; jz join; mov eax,[rdx]; join: dec ecx; jnz head
+        mem.map_zeroed(base, 4096, RWX).unwrap();
+        mem.write(
+            base,
+            &[0x85, 0xc9, 0x74, 2, 0x8b, 2, 0xff, 0xc9, 0x75, 0xf6],
+        )
+        .unwrap();
+        let builder = Amd64BlockBuilder::new(Amd64BlockConfig::default());
+        let head = builder.build(&mem, base, |_| false).unwrap();
+        assert!(builder.loop_region(&mem, &head, |_| false).is_none());
+        mem.write(base + 4, &[0x89, 0xd0]).unwrap();
+        assert!(builder.loop_region(&mem, &head, |_| false).is_some());
+        for boundary in [base + 4, base + 6, base + 8] {
+            assert!(
+                builder
+                    .loop_region(&mem, &head, |at| at == boundary)
+                    .is_none()
+            );
+        }
     }
 
     #[test]

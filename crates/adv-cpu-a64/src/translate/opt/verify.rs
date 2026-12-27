@@ -161,6 +161,11 @@ pub(crate) fn verify(func: &Func) -> Result<(), Error> {
                         return Err(Error::Shape(Block(b as u32)));
                     }
                 }
+                Op::Amd64ExitIf { pc, .. } => {
+                    let id = func.amd64_fault_records[&pc];
+                    activate(id, (b, i + 1), true)?;
+                    seen_entry_effect = true;
+                }
                 Op::Store { after, .. } => {
                     if b == 0 {
                         seen_entry_effect = true;
@@ -266,6 +271,14 @@ fn typed(func: &Func, op: &Op) -> bool {
             ok_operands && prior.is_none_or(|p| is(p, Type::Flags))
         }
         Op::Test { flags, .. } => is(flags, Type::Flags),
+        Op::Amd64ExitIf { flags, pc, .. } => {
+            func.guest_mode == adv_cpu_core::GuestMode::Amd64
+                && is(flags, Type::Flags)
+                && func.amd64_fault_records.contains_key(&pc)
+        }
+        Op::Amd64RefundIf { cond, count } => {
+            func.guest_mode == adv_cpu_core::GuestMode::Amd64 && count != 0 && is(cond, Type::I32)
+        }
         Op::Select { cond, a, b } => is(cond, Type::I32) && func.ty(a) == func.ty(b),
         Op::Fp32(_, a, b) | Op::SsePackedFp { a, b, .. } | Op::SseMinMax { a, b, .. } => {
             is(a, Type::V128) && is(b, Type::V128)

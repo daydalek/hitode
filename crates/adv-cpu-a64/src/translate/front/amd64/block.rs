@@ -723,6 +723,109 @@ impl Amd64BlockBuilder {
         Self { config }
     }
 
+    /// Recognize a short forward diamond whose join ends at a backedge
+    /// to this header. Only the SSA front end may consume the joined form.
+    pub(crate) fn loop_region(
+        &self,
+        memory: &GuestAddressSpace,
+        head: &Amd64Block,
+        stop_at: impl Fn(u64) -> bool,
+    ) -> Option<Amd64Block> {
+        let Amd64Terminator::Branch {
+            taken, fallthrough, ..
+        } = head.terminator
+        else {
+            return None;
+        };
+        if !(1..=32).contains(&taken.checked_sub(fallthrough)?) || stop_at(fallthrough) {
+            return None;
+        }
+        let tail = self.build(memory, fallthrough, stop_at).ok()?;
+        if !matches!(tail.terminator, Amd64Terminator::Branch { taken, .. } if taken == head.entry_rip)
+            || head.insts.len() + tail.insts.len() > self.config.max_instructions
+        {
+            return None;
+        }
+        let join = tail.insts.iter().position(|i| i.rip == taken)?;
+        if !(1..=4).contains(&join)
+            || tail.insts[..join].iter().any(|i| {
+                i.can_fault
+                    || i.modifies_rsp
+                    || !matches!(
+                        i.op,
+                        Amd64Op::Nop
+                            | Amd64Op::MovRR { .. }
+                            | Amd64Op::MovRImm { .. }
+                            | Amd64Op::Lea { .. }
+                            | Amd64Op::NotR(_)
+                            | Amd64Op::Bswap(_)
+                    )
+            })
+        {
+            return None;
+        }
+        Some(Self::join(head, tail, true))
+    }
+
+    /// Keep vector intermediates live across a forward conditional exit.
+    /// Both components end in a conditional branch and have independent
+    /// decode limits. Leave inner loops to the loop compiler.
+    pub(crate) fn vector_region(
+        &self,
+        memory: &GuestAddressSpace,
+        head: &Amd64Block,
+        stop_at: impl Fn(u64) -> bool,
+    ) -> Option<Amd64Block> {
+        let Amd64Terminator::Branch {
+            taken, fallthrough, ..
+        } = head.terminator
+        else {
+            return None;
+        };
+        if !head.uses_xmm || taken <= fallthrough || stop_at(fallthrough) {
+            return None;
+        }
+        let tail = self.build(memory, fallthrough, stop_at).ok()?;
+        if !tail.uses_xmm
+            || tail.is_self_loop
+            || !matches!(tail.terminator, Amd64Terminator::Branch { taken, .. } if taken != head.entry_rip)
+            || head.insts.len() + tail.insts.len() > 96
+            || head
+                .insts
+                .iter()
+                .chain(&tail.insts)
+                .filter(|i| i.can_fault)
+                .count()
+                > 16
+        {
+            return None;
+        }
+        Some(Self::join(head, tail, false))
+    }
+
+    fn join(head: &Amd64Block, tail: Amd64Block, is_loop: bool) -> Amd64Block {
+        let mut region = head.clone();
+        region.insts.extend(tail.insts);
+        region.terminator = tail.terminator;
+        region.end_rip = tail.end_rip;
+        region.is_self_loop = is_loop;
+        region.uses_xmm |= tail.uses_xmm;
+        region.uses_mem |= tail.uses_mem;
+        region.uses_gs |= tail.uses_gs;
+        for (at, len) in tail.spans {
+            push_span(&mut region.spans, at, len);
+        }
+        let base = head.total_counts();
+        for mut c in tail.prefix_counts.into_iter().skip(1) {
+            c.native += base.native;
+            c.checked_read += base.checked_read;
+            c.checked_write += base.checked_write;
+            region.prefix_counts.push(c);
+        }
+        compute_flag_liveness(&mut region.insts, is_loop);
+        region
+    }
+
     pub(crate) fn build(
         &self,
         memory: &GuestAddressSpace,

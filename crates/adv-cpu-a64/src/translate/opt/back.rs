@@ -4012,6 +4012,7 @@ impl<'a> Emitter<'a> {
             Op::ScopeWritten(mask) => {
                 crate::translate::lower::access::scope_written(&mut self.asm, RT, T, U, mask)
             }
+            Op::Amd64ExitIf { .. } | Op::Amd64RefundIf { .. } => unreachable!("AMD64-only charge"),
             Op::Validate => {}
         }
         if let Some(loc) = loc

@@ -281,7 +281,10 @@ fn allocate_with(
             if op.can_fail() {
                 let record = if is_amd64 {
                     match op {
-                        Op::Load { pc, .. } | Op::Store { pc, .. } | Op::Aligned { pc, .. } => {
+                        Op::Load { pc, .. }
+                        | Op::Store { pc, .. }
+                        | Op::Amd64ExitIf { pc, .. }
+                        | Op::Aligned { pc, .. } => {
                             func.amd64_fault_records.get(pc).copied().unwrap_or(region)
                         }
                         _ => region,
