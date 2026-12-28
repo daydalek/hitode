@@ -117,7 +117,18 @@ keeping small calls and fault/watched-page fallbacks in guest code. Win64 Tier-2
 strip-mined self-loops validate multi-page `LowWindow` permissions in 32 KiB
 qword batches, unroll compact side-exit-free bodies 4x while eliding dead upper
 `Pack` halves, and accelerate non-overlapping pure copy self-loops through an
-inline 64-byte NEON `ldp`/`stp` fast-path. Wine64 queues sampled Tier-1
+inline 64-byte NEON `ldp`/`stp` fast-path.
+
+The AMD64 dispatcher recognizes two packed byte interpolation loops by their
+decoded operations and register dependencies. It checks disjoint source and
+destination spans, invariant widening bytes, permissions and the instruction
+budget before running a NEON prefix. Apple hosts divide prefixes of at least
+1 MiB into 32 KiB chunks with synchronous dispatch. The final iteration runs
+in translated code to produce exact registers and flags. A failed check leaves
+the entire loop to the JIT. Wine64 allows two million instructions per slice
+when only one thread is runnable. Contended slices retain the shorter budget.
+
+Wine64 queues sampled Tier-1
 blocks for SSA compilation on a worker, with up to 32 outstanding jobs.
 The execution thread reserves block IDs and checks address space and page
 versions after invalidation before installing code between slices. First-visit

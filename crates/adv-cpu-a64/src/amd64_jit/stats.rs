@@ -28,6 +28,8 @@ pub struct Amd64Stats {
     pub fallback_reasons: BTreeMap<FallbackReason, u64>,
     pub translated_code_bytes: u64,
     pub optimized_blocks: u64,
+    pub blend_iterations: u64,
+    pub parallel_blend_iterations: u64,
     pub code_invalidations: u64,
     pub memory_slow_paths: u64,
 }

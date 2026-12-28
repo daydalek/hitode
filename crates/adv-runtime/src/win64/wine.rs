@@ -1463,7 +1463,8 @@ impl Session {
             threads.current = active_idx;
             let (quantum_limit, jit_budget) = if self.jit.is_some() {
                 if threads.runnable_count() <= 1 {
-                    (1_000_000u64, 500_000u64)
+                    // Allow a full 1 MiB pixel strip when no other thread is runnable.
+                    (2_000_000u64, 2_000_000u64)
                 } else {
                     (65_536u64, 65_536u64)
                 }

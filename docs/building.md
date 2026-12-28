@@ -724,7 +724,9 @@ For Wine64 runs, `HITODE_WIN64_PROFILE=1` enables per-second timing and
 a final JIT summary. Each interval reports execution-thread compilation
 and installation time inside the JIT total. Background SSA work runs in
 parallel and does not count toward that time.
-Tier percentages and hotspots weight admitted visits
+`blend_iters` counts packed byte interpolation iterations completed by NEON.
+`parallel_blend_iters` counts the subset submitted for parallel execution,
+not the number of physical cores used. Tier percentages and hotspots weight admitted visits
 by guest block length, including direct links and loop iterations. A fault
 or a skipped arm can reduce the actual work. Use the retirement counter
 for exact work. `joined_regions` counts compiled loops and vector blocks

@@ -10,6 +10,8 @@ mod cache;
 #[cfg(native)]
 mod engine;
 #[cfg(native)]
+mod pixels;
+#[cfg(native)]
 mod register;
 
 #[cfg(native)]

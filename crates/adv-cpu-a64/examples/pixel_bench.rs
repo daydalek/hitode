@@ -258,8 +258,9 @@ fn bench_amd64(kind: usize, name: &str, src: &[u8], dst: &[u8], reference: &[u8]
     assert!(pixels == reference, "{name} AMD64 pixel mismatch");
     times.sort_by(f64::total_cmp);
     println!(
-        "{name}-amd64: {:.3} ms/frame, {} optimized blocks",
+        "{name}-amd64: {:.3} ms/frame, {} optimized blocks, {} parallel blend iterations",
         times[times.len() / 2],
-        jit.stats.optimized_blocks
+        jit.stats.optimized_blocks,
+        jit.stats.parallel_blend_iterations
     );
 }

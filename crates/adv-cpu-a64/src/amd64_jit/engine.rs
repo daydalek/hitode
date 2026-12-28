@@ -118,6 +118,7 @@ pub enum Amd64SliceOutcome {
 
 enum BlockLookup {
     Native {
+        blend: Option<super::pixels::Blend>,
         id: u32,
         exec_addr: usize,
         inst_count: u32,
@@ -366,10 +367,12 @@ impl Amd64BlockEngine {
             .map(|(k, v)| format!("{k}:{v}"))
             .collect();
         Some(format!(
-            "[win64-jit-profile] compile={:.1}ms blocks={} opt={} inv={} dispatches={} link_miss={} | weighted_visits T1={:.1}% T2={:.1}% | joined_regions={joined_regions} joined_visits={joined_visits} | exits(budget={} link={} ind={} thunk={} fb={} other={}) | t2_rej=[{}] | top_hot={}",
+            "[win64-jit-profile] compile={:.1}ms blocks={} opt={} blend_iters={} parallel_blend_iters={} inv={} dispatches={} link_miss={} | weighted_visits T1={:.1}% T2={:.1}% | joined_regions={joined_regions} joined_visits={joined_visits} | exits(budget={} link={} ind={} thunk={} fb={} other={}) | t2_rej=[{}] | top_hot={}",
             self.stats.jit_compile_time.as_secs_f64() * 1000.0,
             self.stats.compiled_blocks,
             self.stats.optimized_blocks,
+            self.stats.blend_iterations,
+            self.stats.parallel_blend_iterations,
             self.stats.code_invalidations,
             self.stats.dispatches,
             self.stats.block_link_misses,
@@ -548,13 +551,14 @@ impl Amd64BlockEngine {
                 });
             }
 
-            let (block_id, exec_addr, inst_count) =
+            let (block_id, exec_addr, inst_count, blend) =
                 match self.lookup_or_compile(state.rip, memory, &thunk_range) {
                     Ok(BlockLookup::Native {
                         id,
                         exec_addr,
                         inst_count,
-                    }) => (id, exec_addr, inst_count),
+                        blend,
+                    }) => (id, exec_addr, inst_count, blend),
                     Ok(BlockLookup::Fallback(reason)) => {
                         self.stats.record_fallback(reason);
                         return Ok(Amd64SliceOutcome::Fallback {
@@ -571,12 +575,15 @@ impl Amd64BlockEngine {
                 };
 
             if let Some((from_id, site_idx, target_rip)) = pending_link.take()
+                && blend.is_none()
                 && target_rip == state.rip
             {
                 self.cache.link_site(from_id, site_idx, block_id);
             }
             if record_indirect_rip == Some(state.rip) {
-                self.runtime.record_indirect(state.rip, exec_addr);
+                if blend.is_none() {
+                    self.runtime.record_indirect(state.rip, exec_addr);
+                }
                 record_indirect_rip = None;
             }
 
@@ -595,6 +602,26 @@ impl Amd64BlockEngine {
                     self.profile_entries.resize(n, 0);
                 }
                 self.runtime.profile_entries = self.profile_entries.as_mut_ptr();
+            }
+            if let Some(plan) = blend {
+                let n = plan.run(state, memory, remaining as u64, inst_count);
+                let retired = n * u64::from(inst_count);
+                remaining -= retired as i64;
+                total_retired += retired;
+                self.stats.guest_instructions += retired;
+                self.stats.blend_iterations += n;
+                if cfg!(target_vendor = "apple") && n * 8 >= super::pixels::PARALLEL_BYTES as u64 {
+                    self.stats.parallel_blend_iterations += n;
+                }
+                if self.detailed_counters {
+                    self.stats.executed_blocks += n;
+                    self.stats.native_instructions += retired - 3 * n;
+                    self.stats.checked_read_instructions += 2 * n;
+                    self.stats.checked_write_instructions += n;
+                }
+                if let Some(visits) = self.profile_entries.get_mut(block_id as usize) {
+                    *visits += n;
+                }
             }
             // Enter native ARM64 code.
             if self.detailed_counters {
@@ -927,6 +954,7 @@ impl Amd64BlockEngine {
             memory.page_version(p)
         }) {
             let hit_id = hit.id;
+            let blend = hit.blend;
             let hit_exec = hit.exec_addr;
             let hit_inst_count = hit.inst_count;
             let hit_optimized = hit.optimized;
@@ -939,12 +967,14 @@ impl Amd64BlockEngine {
                 let entry = self.cache.get(id).unwrap();
                 return Ok(BlockLookup::Native {
                     id,
+                    blend: entry.blend,
                     exec_addr: entry.exec_addr,
                     inst_count: entry.inst_count,
                 });
             }
 
             return Ok(BlockLookup::Native {
+                blend,
                 id: hit_id,
                 exec_addr: hit_exec,
                 inst_count: hit_inst_count,
@@ -1126,6 +1156,9 @@ impl Amd64BlockEngine {
             prof.block_meta.insert(id, meta);
         }
         if is_optimized {
+            if let Some(plan) = super::pixels::Blend::detect(&block) {
+                self.cache.set_blend(id, plan);
+            }
             self.stats.optimized_blocks += 1;
         } else if self.tier2_enabled && !try_ssa {
             self.decoded.insert(id, block);
@@ -1136,6 +1169,7 @@ impl Amd64BlockEngine {
         let entry = self.cache.get(id).unwrap();
         Ok(BlockLookup::Native {
             id,
+            blend: entry.blend,
             exec_addr: entry.exec_addr,
             inst_count: entry.inst_count,
         })
@@ -2643,6 +2677,67 @@ mod tests {
             mem_j.read(dst, &mut got).unwrap();
             mem_i.read(dst, &mut want).unwrap();
             assert_eq!(got, want, "copy1 mismatch src={src:#x} dst={dst:#x}");
+        }
+
+        // Exercise a full parallel strip, a budget boundary, overlap, and
+        // non-zero widening bytes. Only the first two admit independent work.
+        for (offset, pad, limit) in [(0, 0, 17001), (0, 0, 99), (8, 0, 101), (0, 1, 101)] {
+            let len = 36 * PAGE_SIZE;
+            let setup = || {
+                let mut memory = GuestAddressSpace::new_windowed(128);
+                map_rx(&mut memory, BLEND8_CODE, &blend8);
+                for base in [SRC_BASE, DST_BASE] {
+                    memory.map_zeroed(base, len as u64, RW).unwrap();
+                    let bytes: Vec<_> = (0..len)
+                        .map(|i| ((i * 37) ^ (i >> 5) ^ (base >> 20) as usize) as u8)
+                        .collect();
+                    memory.write(base, &bytes).unwrap();
+                }
+                memory
+            };
+            let mut memory = setup();
+            let mut reference = setup();
+            let mut state = ScalarState::new(BLEND8_CODE);
+            state.regs[2] = SRC_BASE;
+            state.regs[0] = if offset == 0 {
+                DST_BASE
+            } else {
+                SRC_BASE + offset
+            };
+            state.regs[1] = 17001;
+            state.xmm[2] = [pad; 16];
+            state.xmm[3] = [77, 0, 255, 255, 128, 0, 1, 128, 0, 0, 64, 0, 200, 2, 37, 16];
+            let mut expected = state.clone();
+            let budget = limit * 14;
+            for _ in 0..budget {
+                expected.step(&mut reference).unwrap();
+            }
+            let before = engine.stats.blend_iterations;
+            let result = engine
+                .run_slice(&mut state, &mut memory, budget, 0, 0, 0, None)
+                .unwrap();
+            assert!(
+                matches!(result,Amd64SliceOutcome::BudgetExhausted{retired} if retired==budget)
+            );
+            assert_eq!(
+                engine.stats.blend_iterations - before,
+                if offset == 0 && pad == 0 {
+                    limit - 1
+                } else {
+                    0
+                }
+            );
+            assert_eq!(state.regs, expected.regs);
+            assert_eq!(state.rip, expected.rip);
+            assert_eq!(state.xmm, expected.xmm);
+            assert_eq!(state.rflags, expected.rflags);
+            for base in [SRC_BASE, DST_BASE] {
+                let mut got = vec![0; len];
+                let mut want = vec![0; len];
+                memory.read(base, &mut got).unwrap();
+                reference.read(base, &mut want).unwrap();
+                assert!(got == want);
+            }
         }
 
         // 3. Multi-page 8-byte SSE2 alpha cross-fade (4x unroll + dead-high packuswb) + mid-range RO fault.

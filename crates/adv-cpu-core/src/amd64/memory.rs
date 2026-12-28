@@ -802,6 +802,24 @@ impl GuestAddressSpace {
         Some(unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len) })
     }
 
+    /// Borrow independent input and read-modify-write streams for a native loop.
+    pub fn window_streams(&mut self, src: u64, dst: u64, len: usize) -> Option<(&[u8], &mut [u8])> {
+        if src.abs_diff(dst) < len as u64 {
+            return None;
+        }
+        let from = self.window_range(src, len, Access::Read)?;
+        self.window_range(dst, len, Access::Read)?;
+        let to = self.window_range(dst, len, Access::Write)?;
+        // SAFETY: the linear window preserves disjointness. Both complete
+        // spans are committed and the exclusive borrow pins their mappings.
+        unsafe {
+            Some((
+                std::slice::from_raw_parts(from as *const u8, len),
+                std::slice::from_raw_parts_mut(to as *mut u8, len),
+            ))
+        }
+    }
+
     /// Try an overlap-safe move entirely within unwatched writable backing.
     /// On a miss no bytes change and the caller can use ordinary read/write.
     pub fn try_window_copy(&mut self, src: u64, dst: u64, len: usize) -> bool {
@@ -1425,6 +1443,9 @@ mod tests {
         m.window_bytes_mut(at, 6)
             .unwrap()
             .copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        assert!(m.window_streams(at, at + 1, 5).is_none());
+        assert!(m.window_streams(at + 1, at, 5).is_none());
+        assert!(m.window_streams(BASE, at, 6).is_some());
         assert!(m.try_window_copy(at, at + 1, 5));
         assert_eq!(m.window_bytes(at, 6).unwrap(), [1, 1, 2, 3, 4, 5]);
         // Strided 2D copy with negative destination stride flips row order.
@@ -1435,6 +1456,7 @@ mod tests {
         assert_eq!(m.window_bytes(BASE + 0x110, 4).unwrap(), [20, 21, 22, 23]);
         m.protect(BASE + PAGE, PAGE, RO).unwrap();
         assert!(m.window_bytes_mut(at, 6).is_none());
+        assert!(m.window_streams(BASE, at, 6).is_none());
         assert!(!m.try_window_copy(BASE, at, 6));
         assert!(m.write(at, &[0; 6]).is_err());
         assert_eq!(m.window_bytes(at, 6).unwrap(), [1, 1, 2, 3, 4, 5]);
@@ -1445,6 +1467,7 @@ mod tests {
         m.watch_code(BASE + PAGE, 4);
         let generation = m.code_generation();
         assert!(m.window_bytes_mut(at, 6).is_none());
+        assert!(m.window_streams(BASE, at, 6).is_none());
         assert!(!m.try_window_copy(BASE, at, 6));
         m.write(at, &[0; 6]).unwrap();
         assert_ne!(m.code_generation(), generation);

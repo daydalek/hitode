@@ -27,6 +27,7 @@ pub struct Amd64BlockKey {
 
 #[derive(Clone, Debug)]
 pub struct CachedBlock {
+    pub(super) blend: Option<super::pixels::Blend>,
     pub id: u32,
     pub key: Amd64BlockKey,
     pub exec_addr: usize,
@@ -160,6 +161,10 @@ impl Amd64BlockCache {
         None
     }
 
+    pub(super) fn set_blend(&mut self, id: u32, plan: super::pixels::Blend) {
+        self.blocks.get_mut(&id).unwrap().blend = Some(plan);
+    }
+
     pub fn get(&self, id: u32) -> Option<&CachedBlock> {
         self.blocks.get(&id)
     }
@@ -239,6 +244,7 @@ impl Amd64BlockCache {
         self.blocks.insert(
             id,
             CachedBlock {
+                blend: None,
                 id,
                 key,
                 exec_addr,
