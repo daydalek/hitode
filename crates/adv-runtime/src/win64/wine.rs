@@ -4785,25 +4785,24 @@ impl Session {
         if let Some(fronts) = self.fronts.as_ref() {
             let presented = fronts.presented();
             if presented > self.last_sent_present {
+                #[cfg(feature = "gpu")]
+                if host.display_gpu.is_some() {
+                    // Windowed GPU sessions attach both SurfaceStore (D3D9,
+                    // DirectDraw, DirectShow/MF video layers) and D3D11 to this
+                    // execution thread's native display GPU. Submitting an extra
+                    // CPU `present_bgra` here would overwrite active video layers
+                    // with the uncomposited base surface and flicker.
+                    self.last_sent_present = presented;
+                    return;
+                }
                 if fronts.presented_native() == presented {
                     self.last_sent_present = presented;
                     return;
                 }
                 let t0 = self.profile.as_ref().map(|_| Instant::now());
                 if let Some(frame) = fronts.read_primary_bgra(&self.memory) {
-                    #[cfg(feature = "gpu")]
-                    let presented_directly = if let Some(gpu) = host.display_gpu.as_ref() {
-                        let _ = gpu.present_bgra(frame.0, frame.1, &frame.2, presented);
-                        true
-                    } else {
-                        false
-                    };
-                    #[cfg(not(feature = "gpu"))]
-                    let presented_directly = false;
-                    if !presented_directly {
-                        let _ = host.frames.try_send(frame);
-                        (host.wake)();
-                    }
+                    let _ = host.frames.try_send(frame);
+                    (host.wake)();
                 }
                 if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
                     prof.record_present_copy(t0.elapsed());
@@ -7956,6 +7955,64 @@ mod tests {
         assert_eq!(dialog.caption, "A");
         assert_eq!(dialog.flags, 0x44);
         assert_eq!(threads.current().state.regs[0], 7);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn native_display_session_skips_duplicate_present_bgra_for_surface_store_and_video() {
+        let (mut session, _entry, _data, _stack) = m2_fixture();
+        let (_tx, events) = std::sync::mpsc::channel();
+        let (frames, frames_rx) = std::sync::mpsc::sync_channel(4);
+        let gpu = adv_device::gpu::Gpu::request(false).expect("execution GPU");
+        session.host = Some(WineHostBridge {
+            dialogs: None,
+            audio: None,
+            frames,
+            events,
+            wake: Box::new(|| {}),
+            display_gpu: Some(gpu),
+        });
+        let fronts = session.fronts.as_mut().unwrap();
+        fronts.set_native_present(true);
+        let buf = 0x2_0000u64;
+        session
+            .memory
+            .map_zeroed(
+                buf,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        session
+            .memory
+            .write(buf, &[10, 20, 30, 255, 40, 50, 60, 255])
+            .unwrap();
+        let sink = fronts
+            .sample_sink(&mut session.memory, true, 0, (2, 1))
+            .unwrap();
+        let mut a = [0u64; 8];
+        a[0] = sink;
+        a[5] = buf;
+        a[6] = 8;
+        assert_eq!(
+            fronts
+                .sample_callback(&mut session.memory, "OnProcessSample", &a, 0)
+                .unwrap(),
+            0
+        );
+        assert_eq!(fronts.presented(), 1);
+        assert_eq!(fronts.presented_native(), 0);
+
+        session.pump_host_bridge();
+        assert_eq!(session.last_sent_present, 1);
+        assert!(
+            frames_rx.try_recv().is_err(),
+            "native display sessions must not emit duplicate CPU frames over SurfaceStore"
+        );
     }
 
     // spec: EXEC-AMD64-65, EXEC-AMD64-76
