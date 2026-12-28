@@ -95,7 +95,9 @@ when resource bindings exceed the native storage descriptor limit. D3D10 and
 D3D10.1 use the same device core. The Wine session derives feature levels from
 the attached backend and supplies DXGI with window geometry and the shared surface store. DXGI swap
 chains use D3D11 resources for back buffers and publish through the same
-presenter as Direct3D 9.
+presenter as Direct3D 9. Win64 places D3D11 resource mirrors in the direct
+memory window when possible. Map and Unmap copy directly between the device
+and a checked guest slice. Sparse or watched ranges retain the buffered path.
 
 For the Wine stack, `adv-abi::dll` writes host-module PE images through `adv-pe` and calls their imports through the machine. `adv-unix::builtin` installs those images in the prefix before process startup. `adv-runtime::wine` assembles the graphics fronts on that stack: our DirectDraw as such an image, with memory DCs from Wine's GDI. `adv-drv` holds the driver modules win32u loads, such as the user driver whose window reports give the fronts their geometry.
 

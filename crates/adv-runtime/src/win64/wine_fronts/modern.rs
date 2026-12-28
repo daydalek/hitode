@@ -19,6 +19,10 @@ const CONTEXT: &str = "ID3D11DeviceContext2";
 const DXGI: &str = "IDXGIDevice3";
 const SWAP_CHAIN: &str = "IDXGISwapChain2";
 const MAX_UPLOAD: u32 = 16 * 1024 * 1024;
+// Keep D3D11 mirrors in the direct guest window between the surface
+// arena and thread stacks. Leave the original sparse range as overflow.
+const MAP_WINDOW_START: u64 = 0x2_2000_0000;
+const MAP_WINDOW_END: u64 = 0x2_a000_0000;
 const MAP_VA_START: u64 = 0x20_0000_0000;
 const FACES: &[&str] = &[
     DEVICE,
@@ -105,6 +109,7 @@ pub(super) struct Runtime {
     next_hwnd_id: u32,
     mappings: HashMap<(u32, u32), MappedSlot>,
     next_map_va: u64,
+    next_window_va: u64,
     copy_buf: Vec<u8>,
     /// Guest module that issued the current call, when the dispatcher knows it.
     caller: Option<String>,
@@ -299,6 +304,7 @@ impl Runtime {
             next_hwnd_id: 1,
             mappings: HashMap::new(),
             next_map_va: MAP_VA_START,
+            next_window_va: MAP_WINDOW_START,
             copy_buf: Vec::new(),
             caller: None,
         })
@@ -775,9 +781,25 @@ impl Runtime {
                     let _ = m.unmap(old.guest64, old.mapped_len);
                 }
                 let mut mapped_va = None;
-                for _ in 0..64 {
-                    let va = self.next_map_va;
-                    self.next_map_va = va.saturating_add(needed_pages + PAGE);
+                let span = needed_pages + PAGE;
+                let window_attempts = if span <= MAP_WINDOW_END - MAP_WINDOW_START {
+                    8
+                } else {
+                    0
+                };
+                for attempt in 0..window_attempts + 64 {
+                    let va = if attempt < window_attempts {
+                        if self.next_window_va + span > MAP_WINDOW_END {
+                            self.next_window_va = MAP_WINDOW_START;
+                        }
+                        let va = self.next_window_va;
+                        self.next_window_va += span;
+                        va
+                    } else {
+                        let va = self.next_map_va;
+                        self.next_map_va = va.saturating_add(span);
+                        va
+                    };
                     match m.map_zeroed(
                         va,
                         needed_pages,
@@ -811,13 +833,17 @@ impl Runtime {
         };
         // Copy existing bytes into the 64-bit mirror unless the caller discards previous contents.
         if mode != 4 && size > 0 {
-            self.copy_buf.resize(size, 0);
-            self.machine
-                .cpu
-                .read(p32, &mut self.copy_buf)
-                .map_err(err)?;
-            m.write(guest64, &self.copy_buf)
-                .map_err(|e| format!("{e:?}"))?;
+            if let Some(dst) = m.window_bytes_mut(guest64, size) {
+                self.machine.cpu.read(p32, dst).map_err(err)?;
+            } else {
+                self.copy_buf.resize(size, 0);
+                self.machine
+                    .cpu
+                    .read(p32, &mut self.copy_buf)
+                    .map_err(err)?;
+                m.write(guest64, &self.copy_buf)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
         }
         let mut out = [0u8; 16];
         out[0..8].copy_from_slice(&guest64.to_le_bytes());
@@ -845,12 +871,16 @@ impl Runtime {
             && active.mode != 1
             && active.size > 0
         {
-            self.copy_buf.resize(active.size, 0);
-            if m.read(slot.guest64, &mut self.copy_buf).is_ok() {
-                self.machine
-                    .cpu
-                    .write(active.p32, &self.copy_buf)
-                    .map_err(err)?;
+            if let Some(src) = m.window_bytes(slot.guest64, active.size) {
+                self.machine.cpu.write(active.p32, src).map_err(err)?;
+            } else {
+                self.copy_buf.resize(active.size, 0);
+                if m.read(slot.guest64, &mut self.copy_buf).is_ok() {
+                    self.machine
+                        .cpu
+                        .write(active.p32, &self.copy_buf)
+                        .map_err(err)?;
+                }
             }
         }
         self.invoke(CONTEXT, "Unmap", vec![ctx_id, res_id, subresource])
@@ -2536,7 +2566,7 @@ impl Fronts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::win64::wine_fronts::tests::{args, fronts};
+    use crate::win64::wine_fronts::tests::{args, fronts_with_memory};
     use adv_cpu::amd64::Permissions;
 
     fn call_slot(
@@ -2581,7 +2611,12 @@ mod tests {
     // spec: EXEC-AMD64-61
     #[test]
     fn d3d11_initial_texture_view_map_update_and_swap_chain_present_round_trip() {
-        let (mut m, mut f) = fronts();
+        round_trip(GuestAddressSpace::new(8192));
+        round_trip(GuestAddressSpace::new_windowed(8192));
+    }
+
+    fn round_trip(memory: GuestAddressSpace) {
+        let (mut m, mut f) = fronts_with_memory(memory);
         let rw = Permissions {
             read: true,
             write: true,
@@ -2655,7 +2690,7 @@ mod tests {
 
         // Create dynamic buffer, Map(WRITE_DISCARD), write bytes, Unmap.
         let buf_desc = 0x2_0300;
-        let buf_words: [u32; 6] = [64, 2, 4, 0x10000, 0, 0]; // 64B, Dynamic, CONSTANT_BUFFER, CPU_WRITE
+        let buf_words: [u32; 6] = [64, 2, 1, 0x10000, 0, 0]; // 64B, Dynamic, VERTEX_BUFFER, CPU_WRITE
         for (i, w) in buf_words.into_iter().enumerate() {
             m.write(buf_desc + i as u64 * 4, &w.to_le_bytes()).unwrap();
         }
@@ -2685,6 +2720,38 @@ mod tests {
         let mapped_ptr = read_u64(&m, mapped_out).unwrap();
         assert_ne!(mapped_ptr, 0);
         m.write(mapped_ptr, &[0xabu8; 64]).unwrap();
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "Unmap"),
+                &[buf, 0],
+            ),
+            0
+        );
+
+        // Poison the inactive mirror. WRITE_NO_OVERWRITE must reload the
+        // bytes that Unmap sent to the device, even without a native window.
+        m.write(mapped_ptr, &[0; 64]).unwrap();
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "Map"),
+                &[buf, 0, 5, 0, mapped_out],
+            ),
+            0
+        );
+        let ptr = read_u64(&m, mapped_out).unwrap();
+        assert_eq!(ptr, mapped_ptr);
+        let mut bytes = [0; 64];
+        m.read(ptr, &mut bytes).unwrap();
+        assert_eq!(bytes, [0xab; 64]);
+        let direct = m.native_window().0 != 0;
+        assert_eq!(m.window_bytes(ptr, 64).is_some(), direct);
+        assert_eq!(f.modern.as_ref().unwrap().copy_buf.is_empty(), direct);
         assert_eq!(
             call_slot(
                 &mut f,

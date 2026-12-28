@@ -5072,7 +5072,10 @@ mod tests {
     use adv_device::surface::SurfaceMemory;
 
     pub(super) fn fronts() -> (GuestAddressSpace, Fronts) {
-        let mut memory = GuestAddressSpace::new(8192);
+        fronts_with_memory(GuestAddressSpace::new(8192))
+    }
+
+    pub(super) fn fronts_with_memory(mut memory: GuestAddressSpace) -> (GuestAddressSpace, Fronts) {
         let mut thunks = HashMap::new();
         let calls = FRONT_CALLS
             .iter()

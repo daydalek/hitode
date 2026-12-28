@@ -583,6 +583,7 @@ fn front_bucket(call: FrontCall) -> FrontBucket {
 #[derive(Default)]
 struct ProfileCounters {
     jit_ns: u64,
+    compile_ns: u64,
     jit_slices: u64,
     d3d_draw_ns: u64,
     present_ns: u64,
@@ -601,6 +602,7 @@ struct ProfileCounters {
 impl ProfileCounters {
     fn clear(&mut self) {
         self.jit_ns = 0;
+        self.compile_ns = 0;
         self.jit_slices = 0;
         self.d3d_draw_ns = 0;
         self.present_ns = 0;
@@ -641,12 +643,13 @@ impl ProfileCounters {
             .map(|(call, cnt, ns)| format!("{call:?}:{:.1}ms({cnt})", ms(ns)))
             .collect();
         format!(
-            "[win64-profile] {label} wall={:.0}ms fps={:.1} pres={presented} ret={:.1}M/s | jit={:.1}ms({:.1}%) d3d={:.1}ms({:.1}%) pres={:.1}ms({:.1}%,copy={:.1}ms/{}) front={:.1}ms({:.1}%) sys={:.1}ms({:.1}%,n={}) interp={:.1}ms({:.1}%,n={}) sleep={:.1}ms({:.1}%) other={:.1}ms({:.1}%) | slices={} top_front=[{}]",
+            "[win64-profile] {label} wall={:.0}ms fps={:.1} pres={presented} ret={:.1}M/s | jit={:.1}ms({:.1}%,compile={:.1}ms) d3d={:.1}ms({:.1}%) pres={:.1}ms({:.1}%,copy={:.1}ms/{}) front={:.1}ms({:.1}%) sys={:.1}ms({:.1}%,n={}) interp={:.1}ms({:.1}%,n={}) sleep={:.1}ms({:.1}%) other={:.1}ms({:.1}%) | slices={} top_front=[{}]",
             ms(wall_ns),
             presented as f64 / wall_s,
             (retired as f64 / wall_s) / 1e6,
             ms(self.jit_ns),
             pct(self.jit_ns),
+            ms(self.compile_ns),
             ms(self.d3d_draw_ns),
             pct(self.d3d_draw_ns),
             ms(self.present_ns),
@@ -699,7 +702,10 @@ impl WallProfile {
     }
 
     #[allow(dead_code)]
-    fn record_jit(&mut self, dur: Duration) {
+    fn record_jit(&mut self, dur: Duration, cumulative_compile: Duration) {
+        let compile_ns = cumulative_compile.as_nanos() as u64;
+        self.win.compile_ns += compile_ns.saturating_sub(self.total.compile_ns);
+        self.total.compile_ns = compile_ns;
         let ns = dur.as_nanos() as u64;
         self.win.jit_ns = self.win.jit_ns.saturating_add(ns);
         self.win.jit_slices = self.win.jit_slices.saturating_add(1);
@@ -1534,7 +1540,8 @@ impl Session {
                             )?
                         };
                         if let (Some(t0), Some(prof)) = (jit_t0, self.profile.as_mut()) {
-                            prof.record_jit(t0.elapsed());
+                            let jit = self.jit.as_ref().expect("jit checked");
+                            prof.record_jit(t0.elapsed(), jit.stats.jit_compile_time);
                         }
                         use adv_cpu::amd64_jit::Amd64SliceOutcome;
                         let slice_retired = match outcome {
