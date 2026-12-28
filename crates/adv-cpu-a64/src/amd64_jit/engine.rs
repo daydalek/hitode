@@ -2354,4 +2354,186 @@ mod tests {
         assert!(matches!(out, Amd64SliceOutcome::RootReturn { .. }));
         assert_eq!(jit.xmm, interp.xmm);
     }
+
+    #[test]
+    fn multi_page_strip_bulk_copy_and_sse_blend_match_interpreter_with_overlaps_and_faults() {
+        const COPY16_CODE: u64 = 0x1_0001_0000;
+        const COPY1_CODE: u64 = 0x1_0001_1000;
+        const BLEND8_CODE: u64 = 0x1_0001_2000;
+        const SRC_BASE: u64 = 0x1_0010_0000;
+        const DST_BASE: u64 = 0x1_0020_0000;
+        const OVERLAP_BASE: u64 = 0x1_0030_0000;
+
+        // 16-byte SSE copy self-loop matching real hot pattern:
+        //   movups xmm0, [r8 + rcx]; mov rax, rcx; add rcx, 16; movaps [rax], xmm0; add edx, -1; jne -21; ret
+        let copy16: [u8; 22] = [
+            0x41, 0x0f, 0x10, 0x04, 0x08, // movups xmm0, [r8 + rcx]
+            0x48, 0x89, 0xc8, // mov rax, rcx
+            0x48, 0x83, 0xc1, 0x10, // add rcx, 16
+            0x0f, 0x29, 0x00, // movaps [rax], xmm0
+            0x83, 0xc2, 0xff, // add edx, -1
+            0x75, 0xec, // jne -20 (to 0)
+            0xc3, // ret
+            0x90,
+        ];
+        // 1-byte copy self-loop:
+        //   movzx eax, byte [r8]; lea r8, [r8+1]; mov [r10], al; inc r10; sub ecx, 1; jne -19; ret
+        let copy1: [u8; 20] = [
+            0x41, 0x0f, 0xb6, 0x00, // movzx eax, byte [r8]
+            0x4d, 0x8d, 0x40, 0x01, // lea r8, [r8 + 1]
+            0x41, 0x88, 0x02, // mov [r10], al
+            0x49, 0xff, 0xc2, // inc r10
+            0x83, 0xe9, 0x01, // sub ecx, 1
+            0x75, 0xed, // jne -19 (to 0)
+            0xc3, // ret
+        ];
+        // 8-byte SSE2 alpha cross-fade self-loop (dead-high-half packuswb + 4x unroll + multi-page):
+        //   movsd xmm0, [rdx]; add rdx, 8; movsd xmm1, [rax]; punpcklbw xmm1, xmm2; punpcklbw xmm0, xmm2;
+        //   psubw xmm1, xmm0; pmullw xmm1, xmm3; psraw xmm1, 7; paddw xmm1, xmm0; packuswb xmm1, xmm2;
+        //   movsd [rax], xmm1; add rax, 8; add ecx, -1; jne loop; ret
+        let blend8: [u8; 55] = [
+            0xf2, 0x0f, 0x10, 0x02, // movsd xmm0, [rdx]
+            0x48, 0x83, 0xc2, 0x08, // add rdx, 8
+            0xf2, 0x0f, 0x10, 0x08, // movsd xmm1, [rax]
+            0x66, 0x0f, 0x60, 0xca, // punpcklbw xmm1, xmm2
+            0x66, 0x0f, 0x60, 0xc2, // punpcklbw xmm0, xmm2
+            0x66, 0x0f, 0xf9, 0xc8, // psubw xmm1, xmm0
+            0x66, 0x0f, 0xd5, 0xcb, // pmullw xmm1, xmm3
+            0x66, 0x0f, 0x71, 0xe1, 0x07, // psraw xmm1, 7
+            0x66, 0x0f, 0xfd, 0xc8, // paddw xmm1, xmm0
+            0x66, 0x0f, 0x67, 0xca, // packuswb xmm1, xmm2
+            0xf2, 0x0f, 0x11, 0x08, // movsd [rax], xmm1
+            0x48, 0x83, 0xc0, 0x08, // add rax, 8
+            0x83, 0xc1, 0xff, // add ecx, -1
+            0x75, 0xca, // jne -54 (to 0)
+            0xc3, // ret
+        ];
+
+        let pages = 14usize; // 56 KiB (> 1x 32 KiB qword perm chunk + tail pages)
+        let buf_len = pages * PAGE_SIZE;
+        let setup_mem = || {
+            let mut mem = GuestAddressSpace::new_windowed(128);
+            map_rx(&mut mem, COPY16_CODE, &copy16);
+            map_rx(&mut mem, COPY1_CODE, &copy1);
+            map_rx(&mut mem, BLEND8_CODE, &blend8);
+            mem.map_zeroed(SRC_BASE, buf_len as u64, RW).unwrap();
+            mem.map_zeroed(DST_BASE, buf_len as u64, RW).unwrap();
+            mem.map_zeroed(OVERLAP_BASE, buf_len as u64, RW).unwrap();
+            let src_bytes: Vec<u8> = (0..buf_len)
+                .map(|i| ((i * 73 + 19) ^ (i >> 5)) as u8)
+                .collect();
+            let dst_bytes: Vec<u8> = (0..buf_len)
+                .map(|i| ((i * 37 + 101) ^ (i >> 3)) as u8)
+                .collect();
+            mem.write(SRC_BASE, &src_bytes).unwrap();
+            mem.write(DST_BASE, &dst_bytes).unwrap();
+            mem.write(OVERLAP_BASE, &src_bytes).unwrap();
+            mem
+        };
+
+        let mut engine = Amd64BlockEngine::new()
+            .unwrap()
+            .with_tier2(true)
+            .with_tier2_threshold(0);
+
+        // 1. Multi-page disjoint 16-byte copy (56 KiB - 16 B = 3583 iters) vs interpreter.
+        {
+            let mut mem_j = setup_mem();
+            let mut mem_i = setup_mem();
+            let count = (buf_len / 16 - 1) as u64;
+            let mut st_j = ScalarState::new(COPY16_CODE);
+            st_j.regs[1] = DST_BASE;
+            st_j.regs[2] = count;
+            st_j.regs[8] = SRC_BASE.wrapping_sub(DST_BASE);
+            let mut st_i = st_j.clone();
+            while st_i.rip != COPY16_CODE + 20 {
+                st_i.step(&mut mem_i).unwrap();
+            }
+            let out = engine
+                .run_slice(&mut st_j, &mut mem_j, 1_000_000, 0, 0, 0, None)
+                .unwrap();
+            assert!(matches!(out, Amd64SliceOutcome::RootReturn { .. }));
+            assert_eq!(st_j.regs, st_i.regs);
+            assert_eq!(st_j.xmm[0], st_i.xmm[0]);
+            let mut got = vec![0u8; buf_len];
+            let mut want = vec![0u8; buf_len];
+            mem_j.read(DST_BASE, &mut got).unwrap();
+            mem_i.read(DST_BASE, &mut want).unwrap();
+            assert_eq!(got, want);
+        }
+
+        // 2. 1-byte copy: disjoint, backward overlap (dst < src), and forward LZ77 overlap (dst > src).
+        for (src, dst, count) in [
+            (SRC_BASE + 3, DST_BASE + 5, 50_000u64),
+            (OVERLAP_BASE + 5, OVERLAP_BASE + 1, 20_000u64),
+            (OVERLAP_BASE + 1, OVERLAP_BASE + 8, 20_000u64),
+        ] {
+            let mut mem_j = setup_mem();
+            let mut mem_i = setup_mem();
+            let mut st_j = ScalarState::new(COPY1_CODE);
+            st_j.regs[8] = src;
+            st_j.regs[10] = dst;
+            st_j.regs[1] = count;
+            let mut st_i = st_j.clone();
+            while st_i.rip != COPY1_CODE + 19 {
+                st_i.step(&mut mem_i).unwrap();
+            }
+            let out = engine
+                .run_slice(&mut st_j, &mut mem_j, 2_000_000, 0, 0, 0, None)
+                .unwrap();
+            assert!(matches!(out, Amd64SliceOutcome::RootReturn { .. }));
+            assert_eq!(st_j.regs, st_i.regs);
+            let mut got = vec![0u8; count as usize];
+            let mut want = vec![0u8; count as usize];
+            mem_j.read(dst, &mut got).unwrap();
+            mem_i.read(dst, &mut want).unwrap();
+            assert_eq!(got, want, "copy1 mismatch src={src:#x} dst={dst:#x}");
+        }
+
+        // 3. Multi-page 8-byte SSE2 alpha cross-fade (4x unroll + dead-high packuswb) + mid-range RO fault.
+        {
+            let mut mem_j = setup_mem();
+            let mut mem_i = setup_mem();
+            // Protect page 11 of DST as read-only so multi-page scan must stop at page 11 and fault identically.
+            let ro_page = DST_BASE + 11 * PAGE_SIZE as u64;
+            let ro = Permissions {
+                read: true,
+                write: false,
+                execute: false,
+            };
+            mem_j.protect(ro_page, PAGE_SIZE as u64, ro).unwrap();
+            mem_i.protect(ro_page, PAGE_SIZE as u64, ro).unwrap();
+
+            let mut st_j = ScalarState::new(BLEND8_CODE);
+            st_j.regs[2] = SRC_BASE + 8;
+            st_j.regs[0] = DST_BASE + 8;
+            st_j.regs[1] = (buf_len / 8 - 1) as u64;
+            st_j.xmm[2] = [0u8; 16];
+            // Weight = 77 in each u16 lane.
+            st_j.xmm[3] = [77, 0, 77, 0, 77, 0, 77, 0, 77, 0, 77, 0, 77, 0, 77, 0];
+            let mut st_i = st_j.clone();
+            let interp_fault = loop {
+                if let Err(e) = st_i.step(&mut mem_i) {
+                    break e;
+                }
+            };
+            let out = engine
+                .run_slice(&mut st_j, &mut mem_j, 2_000_000, 0, 0, 0, None)
+                .unwrap();
+            match out {
+                Amd64SliceOutcome::Fault { error, .. } => {
+                    assert_eq!(error, interp_fault);
+                }
+                other => panic!("expected fault at RO page, got {other:?}"),
+            }
+            assert_eq!(st_j.rip, st_i.rip);
+            assert_eq!(st_j.regs, st_i.regs);
+            assert_eq!(st_j.xmm, st_i.xmm);
+            let mut got = vec![0u8; 11 * PAGE_SIZE];
+            let mut want = vec![0u8; 11 * PAGE_SIZE];
+            mem_j.read(DST_BASE, &mut got).unwrap();
+            mem_i.read(DST_BASE, &mut want).unwrap();
+            assert_eq!(got, want);
+        }
+    }
 }

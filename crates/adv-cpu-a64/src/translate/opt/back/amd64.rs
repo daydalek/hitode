@@ -115,12 +115,28 @@ enum StripTrip {
     },
 }
 
+#[derive(Clone, Copy)]
+struct CopyIv {
+    reg: Reg,
+    width: u8,
+    step: i64,
+}
+
+#[derive(Clone)]
+struct PureCopyPlan {
+    src: StripStream,
+    dst: StripStream,
+    width: u32,
+    ivs: Vec<CopyIv>,
+}
+
 #[derive(Clone)]
 struct StripPlan {
     ctr: Reg,
     trip: StripTrip,
     streams: Vec<StripStream>,
     has_side_exit: bool,
+    pure_copy: Option<PureCopyPlan>,
 }
 
 enum ColdStub {
@@ -452,6 +468,7 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
         window_bounds,
         strip_plan,
         unchecked_strip: false,
+        dead_pack_high: Vec::new(),
         skip_deferred_tag: false,
         strip_half: None,
         deferred,
@@ -949,11 +966,146 @@ fn plan_strip(
             need_align16,
         });
     }
+    let pure_copy = if !has_side_exit {
+        detect_pure_copy(unit, locations, defs, &streams)
+    } else {
+        None
+    };
     Some(StripPlan {
         ctr,
         trip,
         streams,
         has_side_exit,
+        pure_copy,
+    })
+}
+
+fn unwrap_copy_value(defs: &[Option<Op>], mut v: Value) -> Value {
+    loop {
+        match defs[v.0 as usize] {
+            Some(Op::Bits { value, .. })
+            | Some(Op::IntUnary(
+                IntUnary::Low32 | IntUnary::ZeroExtend32 | IntUnary::Widen,
+                value,
+            )) => v = value,
+            _ => return v,
+        }
+    }
+}
+
+/// Detect a pure contiguous forward copy self-loop (`dst[i] = src[i]` with
+/// `width in {1, 2, 4, 8, 16}` and `stride == width`) whose only carried state
+/// is loop-invariant values, affine induction variables, and dead-on-entry
+/// temporaries overwritten on every iteration.
+fn detect_pure_copy(
+    unit: &Amd64SsaUnit,
+    locations: &[Host],
+    defs: &[Option<Op>],
+    streams: &[StripStream],
+) -> Option<PureCopyPlan> {
+    if streams.len() != 2 {
+        return None;
+    }
+    let (src, dst) =
+        if streams[0].reads && !streams[0].writes && !streams[1].reads && streams[1].writes {
+            (streams[0], streams[1])
+        } else if streams[1].reads && !streams[1].writes && !streams[0].reads && streams[0].writes {
+            (streams[1], streams[0])
+        } else {
+            return None;
+        };
+    let width = src.stride;
+    if !matches!(width, 1 | 2 | 4 | 8 | 16)
+        || dst.stride != width
+        || src.span != width
+        || dst.span != width
+    {
+        return None;
+    }
+    let data = &unit.func.blocks[1];
+    let End::Branch { cond, taken, fall } = &data.end else {
+        return None;
+    };
+    let mut load_res: Option<Value> = None;
+    let mut store_count = 0usize;
+    for &(res, op) in &data.insts {
+        match op {
+            Op::Load { width: w, .. } => {
+                if u32::from(w) != width || load_res.is_some() {
+                    return None;
+                }
+                load_res = res;
+            }
+            Op::Store {
+                width: w, value, ..
+            } => {
+                if u32::from(w) != width || store_count > 0 {
+                    return None;
+                }
+                let loaded = load_res?;
+                if unwrap_copy_value(defs, value) != loaded {
+                    return None;
+                }
+                store_count += 1;
+            }
+            _ => {}
+        }
+    }
+    if load_res.is_none() || store_count != 1 {
+        return None;
+    }
+
+    let mut ivs = Vec::new();
+    for (idx, &param) in data.params.iter().enumerate() {
+        let next = taken.args[idx];
+        if next == param {
+            continue;
+        }
+        // Deferred flag tags are recomputed by the trailing iteration(s) before exit.
+        if unit.func.ty(param) == Type::Flags {
+            continue;
+        }
+        if let Some(step) = iv_step_of_w(data, &taken.args, defs, param, 8)
+            && let Host::Register(reg) = locations[param.0 as usize]
+        {
+            ivs.push(CopyIv {
+                reg,
+                width: 8,
+                step,
+            });
+            continue;
+        }
+        if let Some(step) = iv_step_of_w(data, &taken.args, defs, param, 4)
+            && let Host::Register(reg) = locations[param.0 as usize]
+        {
+            ivs.push(CopyIv {
+                reg,
+                width: 4,
+                step,
+            });
+            continue;
+        }
+        // A non-IV carried value is safe only if it is dead on entry to the
+        // loop body (overwritten unconditionally before any use in `single`).
+        let used_in_body = data
+            .insts
+            .iter()
+            .any(|(_, op)| op.uses().any(|u| u == param))
+            || *cond == param
+            || taken.args.contains(&param)
+            || fall.args.contains(&param);
+        if used_in_body {
+            return None;
+        }
+    }
+    if ivs.is_empty() {
+        return None;
+    }
+    Some(PureCopyPlan {
+        src,
+        dst,
+        width,
+        ivs,
     })
 }
 
@@ -1086,6 +1238,7 @@ struct Amd64SsaEmitter<'a> {
     window_bounds: Option<(Reg, Reg)>,
     strip_plan: Option<StripPlan>,
     unchecked_strip: bool,
+    dead_pack_high: Vec<Value>,
     skip_deferred_tag: bool,
     strip_half: Option<(Reg, u8)>,
     block_spans: Vec<Vec<Option<SpanAccess>>>,
@@ -1523,6 +1676,9 @@ impl Amd64SsaEmitter<'_> {
             }
         }
 
+        // Ensure `ctr >= 1` before Step 3/3b subtract 1 from `ctr`.
+        self.a.cbz(Size::X, false, ctr, single);
+
         // 2. Clamp by slice instruction budget (leaving >= inst_count for `single`).
         let inst_shift = self.unit.inst_count.next_power_of_two().trailing_zeros();
         self.a.emit(encode::lsr_imm(
@@ -1620,19 +1776,22 @@ impl Amd64SsaEmitter<'_> {
                 12,
             ));
             self.a.emit(encode::ldrb(Reg::new(3), Reg::new(2), 0));
-            if stream.reads && stream.writes {
+            let req_byte: u8 = if stream.reads && stream.writes {
                 self.a
                     .emit(encode::and_imm(Size::W, Reg::new(3), Reg::new(3), 3));
                 self.a.emit(encode::cmp_imm(Size::W, Reg::new(3), 3, false));
                 self.a.b_cond(Cond::Ne, single);
+                3
             } else if stream.writes {
                 self.a.tbz(false, Reg::new(3), 1, single);
+                2
             } else {
                 self.a.tbz(false, Reg::new(3), 0, single);
-            }
-            self.a
-                .emit(encode::and_imm(Size::X, Reg::new(1), Reg::new(0), 0xfff));
+                1
+            };
             if stream.stride == 0 {
+                self.a
+                    .emit(encode::and_imm(Size::X, Reg::new(1), Reg::new(0), 0xfff));
                 self.a.emit(encode::cmp_imm(
                     Size::X,
                     Reg::new(1),
@@ -1641,38 +1800,389 @@ impl Amd64SsaEmitter<'_> {
                 ));
                 self.a.b_cond(Cond::Hi, single);
             } else {
-                let limit_off = 4096 - stream.span.saturating_sub(stream.stride);
-                self.a
-                    .emit(encode::movz(Size::X, Reg::new(2), limit_off as u16, 0));
-                self.a.emit(encode::subs(
+                let stride_shift = stream.stride.trailing_zeros();
+                let tail_extra = stream.span.saturating_sub(stream.stride);
+                // Clamp `ctr` so `x0 + (ctr - 1) * stride + span <= limit_reg`.
+                self.a.emit(encode::sub(
                     Size::X,
                     Reg::new(1),
-                    Reg::new(2),
-                    Reg::new(1),
+                    limit_reg,
+                    Reg::new(0),
                     Shift::Lsl,
                     0,
                 ));
-                self.a.b_cond(Cond::Le, single);
-                let shift = stream.stride.trailing_zeros();
-                if shift > 0 {
-                    self.a
-                        .emit(encode::lsr_imm(Size::X, Reg::new(1), Reg::new(1), shift));
+                if tail_extra > 0 {
+                    self.a.emit(encode::subs_imm(
+                        Size::X,
+                        Reg::new(1),
+                        Reg::new(1),
+                        tail_extra,
+                        false,
+                    ));
+                    self.a.b_cond(Cond::Le, single);
                 }
+                if stride_shift > 0 {
+                    self.a.emit(encode::lsr_imm(
+                        Size::X,
+                        Reg::new(1),
+                        Reg::new(1),
+                        stride_shift,
+                    ));
+                }
+                self.a.cbz(Size::X, false, Reg::new(1), single);
                 self.a
                     .emit(encode::cmp(Size::X, ctr, Reg::new(1), Shift::Lsl, 0));
                 self.a
                     .emit(encode::csel(Size::X, ctr, Reg::new(1), ctr, Cond::Hi));
+
+                // Compute `extra_pages = end_page - start_page` where `end_page` is the
+                // page of the final byte `x0 + (ctr - 1) * stride + (span - 1) < limit_reg`.
+                self.a
+                    .emit(encode::sub_imm(Size::X, Reg::new(1), ctr, 1, false));
+                self.a.emit(encode::add(
+                    Size::X,
+                    Reg::new(1),
+                    Reg::new(0),
+                    Reg::new(1),
+                    Shift::Lsl,
+                    stride_shift,
+                ));
+                if stream.span > 1 {
+                    self.a.emit(encode::add_imm(
+                        Size::X,
+                        Reg::new(1),
+                        Reg::new(1),
+                        stream.span - 1,
+                        false,
+                    ));
+                }
+                self.a
+                    .emit(encode::lsr_imm(Size::X, Reg::new(1), Reg::new(1), 12));
+                self.a.emit(encode::sub(
+                    Size::X,
+                    Reg::new(1),
+                    Reg::new(1),
+                    Reg::new(0),
+                    Shift::Lsr,
+                    12,
+                ));
+
+                // Fast path: entire span fits inside page 0 (already verified).
+                let stream_done = self.a.label();
+                self.a.cbz(Size::X, false, Reg::new(1), stream_done);
+
+                // Multi-page scan starting at page 1: 8 pages (32 KiB) per `ldr x`.
+                let req_mask_8x = u64::from(req_byte) * 0x0101_0101_0101_0101u64;
+                self.a
+                    .emit(encode::add_imm(Size::X, Reg::new(2), Reg::new(2), 1, false));
+                self.a.emit(encode::movz(Size::X, SCRATCH, 1, 0));
+                let qword_loop = self.a.label();
+                let byte_loop = self.a.label();
+                let hit_bad = self.a.label();
+                self.a.bind(qword_loop);
+                self.a.emit(encode::cmp_imm(Size::X, Reg::new(1), 8, false));
+                self.a.b_cond(Cond::Lo, byte_loop);
+                self.a
+                    .emit(encode::ldr(Size::X, Reg::new(3), Reg::new(2), 0));
+                self.a.emit(encode::and_imm(
+                    Size::X,
+                    Reg::new(3),
+                    Reg::new(3),
+                    req_mask_8x,
+                ));
+                self.a.emit(encode::eor_imm(
+                    Size::X,
+                    Reg::new(3),
+                    Reg::new(3),
+                    req_mask_8x,
+                ));
+                self.a.cbz(Size::X, true, Reg::new(3), byte_loop);
+                self.a
+                    .emit(encode::add_imm(Size::X, Reg::new(2), Reg::new(2), 8, false));
+                self.a
+                    .emit(encode::add_imm(Size::X, SCRATCH, SCRATCH, 8, false));
+                self.a
+                    .emit(encode::sub_imm(Size::X, Reg::new(1), Reg::new(1), 8, false));
+                self.a.b(qword_loop);
+
+                self.a.bind(byte_loop);
+                self.a.cbz(Size::X, false, Reg::new(1), stream_done);
+                self.a.emit(encode::ldrb(Reg::new(3), Reg::new(2), 0));
+                if req_byte == 3 {
+                    self.a
+                        .emit(encode::and_imm(Size::W, Reg::new(3), Reg::new(3), 3));
+                    self.a.emit(encode::cmp_imm(Size::W, Reg::new(3), 3, false));
+                    self.a.b_cond(Cond::Ne, hit_bad);
+                } else {
+                    self.a
+                        .tbz(false, Reg::new(3), u32::from(req_byte == 2), hit_bad);
+                }
+                self.a
+                    .emit(encode::add_imm(Size::X, Reg::new(2), Reg::new(2), 1, false));
+                self.a
+                    .emit(encode::add_imm(Size::X, SCRATCH, SCRATCH, 1, false));
+                self.a
+                    .emit(encode::sub_imm(Size::X, Reg::new(1), Reg::new(1), 1, false));
+                self.a.b(byte_loop);
+
+                self.a.bind(hit_bad);
+                // Safe byte count = (good_pages << 12) - (x0 & 0xfff).
+                self.a
+                    .emit(encode::and_imm(Size::X, Reg::new(3), Reg::new(0), 0xfff));
+                self.a.emit(encode::lsl_imm(Size::X, SCRATCH, SCRATCH, 12));
+                self.a.emit(encode::sub(
+                    Size::X,
+                    SCRATCH,
+                    SCRATCH,
+                    Reg::new(3),
+                    Shift::Lsl,
+                    0,
+                ));
+                if tail_extra > 0 {
+                    self.a.emit(encode::subs_imm(
+                        Size::X,
+                        SCRATCH,
+                        SCRATCH,
+                        tail_extra,
+                        false,
+                    ));
+                    self.a.b_cond(Cond::Le, single);
+                }
+                if stride_shift > 0 {
+                    self.a
+                        .emit(encode::lsr_imm(Size::X, SCRATCH, SCRATCH, stride_shift));
+                }
+                self.a.cbz(Size::X, false, SCRATCH, single);
+                self.a
+                    .emit(encode::cmp(Size::X, ctr, SCRATCH, Shift::Lsl, 0));
+                self.a
+                    .emit(encode::csel(Size::X, ctr, SCRATCH, ctr, Cond::Hi));
+
+                self.a.bind(stream_done);
             }
         }
 
-        // 4. Convert safe iterations into 2x pairs and charge budget/counters once.
-        self.a.emit(encode::lsr_imm(Size::X, ctr, ctr, 1));
+        // 3b. Pure contiguous copy fast-path: 64-byte/iter `ldp`/`stp` NEON copy
+        // when non-overlapping (or `dst < src`), leaving `>= 1` validated iteration
+        // so overwritten temporaries and deferred flags remain exact.
+        if let Some(copy) = &plan.pure_copy {
+            let iters_per_64_shift = 6 - copy.width.trailing_zeros();
+            let skip_bulk = self.a.label();
+            self.a
+                .emit(encode::sub_imm(Size::X, ADDR_REG, ctr, 1, false));
+            self.a.emit(encode::lsr_imm(
+                Size::X,
+                ADDR_REG,
+                ADDR_REG,
+                iters_per_64_shift,
+            ));
+            self.a.cbz(Size::X, false, ADDR_REG, skip_bulk);
+
+            // Compute `x1 = src_start`, `x2 = dst_start`, `x3 = bulk_bytes = chunks << 6`.
+            emit_strip_addr_unchecked(&mut self.a, copy.src.addr, copy.src.min_disp, Reg::new(1));
+            emit_strip_addr_unchecked(&mut self.a, copy.dst.addr, copy.dst.min_disp, Reg::new(2));
+            self.a
+                .emit(encode::lsl_imm(Size::X, Reg::new(3), ADDR_REG, 6));
+            // Overlap guard: fall back if `0 <= dst - src < bulk_bytes` (forward overlap or self-copy).
+            self.a.emit(encode::sub(
+                Size::X,
+                Reg::new(4),
+                Reg::new(2),
+                Reg::new(1),
+                Shift::Lsl,
+                0,
+            ));
+            self.a.emit(encode::cmp(
+                Size::X,
+                Reg::new(4),
+                Reg::new(3),
+                Shift::Lsl,
+                0,
+            ));
+            self.a.b_cond(Cond::Lo, skip_bulk);
+
+            if !self.cache_window {
+                self.a.emit(encode::ldr(
+                    Size::X,
+                    SPAN_PTR,
+                    RT_REG,
+                    abi::RT_OFF_WINDOW_BASE,
+                ));
+            }
+            self.a.emit(encode::add(
+                Size::X,
+                Reg::new(1),
+                SPAN_PTR,
+                Reg::new(1),
+                Shift::Lsl,
+                0,
+            ));
+            self.a.emit(encode::add(
+                Size::X,
+                Reg::new(2),
+                SPAN_PTR,
+                Reg::new(2),
+                Shift::Lsl,
+                0,
+            ));
+            self.a.emit(encode::mov(Size::X, Reg::new(4), ADDR_REG));
+            let copy_loop = self.a.label();
+            self.a.bind(copy_loop);
+            self.a.emit(encode::ldp_v(
+                VSize::Q,
+                Index::Post,
+                VReg::new(16),
+                VReg::new(17),
+                Reg::new(1),
+                32,
+            ));
+            self.a.emit(encode::ldp_v(
+                VSize::Q,
+                Index::Post,
+                VReg::new(18),
+                VReg::new(19),
+                Reg::new(1),
+                32,
+            ));
+            self.a.emit(encode::stp_v(
+                VSize::Q,
+                Index::Post,
+                VReg::new(16),
+                VReg::new(17),
+                Reg::new(2),
+                32,
+            ));
+            self.a.emit(encode::stp_v(
+                VSize::Q,
+                Index::Post,
+                VReg::new(18),
+                VReg::new(19),
+                Reg::new(2),
+                32,
+            ));
+            self.a.emit(encode::subs_imm(
+                Size::X,
+                Reg::new(4),
+                Reg::new(4),
+                1,
+                false,
+            ));
+            self.a.b_cond(Cond::Ne, copy_loop);
+
+            // `VAL_REG = bulk_iters = chunks << iters_per_64_shift`.
+            self.a.emit(encode::lsl_imm(
+                Size::X,
+                VAL_REG,
+                ADDR_REG,
+                iters_per_64_shift,
+            ));
+            for iv in &copy.ivs {
+                let sz = if iv.width == 4 { Size::W } else { Size::X };
+                let abs_step = iv.step.unsigned_abs();
+                if abs_step == 1 {
+                    if iv.step > 0 {
+                        self.a
+                            .emit(encode::add(sz, iv.reg, iv.reg, VAL_REG, Shift::Lsl, 0));
+                    } else {
+                        self.a
+                            .emit(encode::sub(sz, iv.reg, iv.reg, VAL_REG, Shift::Lsl, 0));
+                    }
+                } else if abs_step.is_power_of_two() && abs_step <= (1u64 << 31) {
+                    let sh = abs_step.trailing_zeros();
+                    if iv.step > 0 {
+                        self.a
+                            .emit(encode::add(sz, iv.reg, iv.reg, VAL_REG, Shift::Lsl, sh));
+                    } else {
+                        self.a
+                            .emit(encode::sub(sz, iv.reg, iv.reg, VAL_REG, Shift::Lsl, sh));
+                    }
+                } else {
+                    emit_mov_imm64(&mut self.a, Reg::new(1), abs_step);
+                    self.a
+                        .emit(encode::mul(sz, Reg::new(1), VAL_REG, Reg::new(1)));
+                    if iv.step > 0 {
+                        self.a
+                            .emit(encode::add(sz, iv.reg, iv.reg, Reg::new(1), Shift::Lsl, 0));
+                    } else {
+                        self.a
+                            .emit(encode::sub(sz, iv.reg, iv.reg, Reg::new(1), Shift::Lsl, 0));
+                    }
+                }
+            }
+            emit_mov_imm64(&mut self.a, Reg::new(0), u64::from(self.unit.inst_count));
+            self.a
+                .emit(encode::mul(Size::X, Reg::new(0), VAL_REG, Reg::new(0)));
+            self.a.emit(encode::sub(
+                Size::X,
+                COUNTDOWN_REG,
+                COUNTDOWN_REG,
+                Reg::new(0),
+                Shift::Lsl,
+                0,
+            ));
+            if self.detailed_counters {
+                let counts = self.total_counts();
+                emit_add_counter_scaled(&mut self.a, RT_OFF_EXECUTED_BLOCKS, VAL_REG, 1);
+                emit_add_counter_scaled(&mut self.a, RT_OFF_SELF_LOOP_ITERS, VAL_REG, 1);
+                if counts.native > 0 {
+                    emit_add_counter_scaled(
+                        &mut self.a,
+                        RT_OFF_PURE_NATIVE,
+                        VAL_REG,
+                        u64::from(counts.native),
+                    );
+                }
+                if counts.checked_read > 0 {
+                    emit_add_counter_scaled(
+                        &mut self.a,
+                        RT_OFF_CHECKED_READS,
+                        VAL_REG,
+                        u64::from(counts.checked_read),
+                    );
+                }
+                if counts.checked_write > 0 {
+                    emit_add_counter_scaled(
+                        &mut self.a,
+                        RT_OFF_CHECKED_WRITES,
+                        VAL_REG,
+                        u64::from(counts.checked_write),
+                    );
+                }
+            }
+            if self.profile {
+                abi::emit_profile_visit_scaled(
+                    &mut self.a,
+                    self.block_id,
+                    ADDR_REG,
+                    iters_per_64_shift,
+                );
+            }
+            if self.use_iteration_tag
+                && let Some(off) = self.iteration_off
+            {
+                self.a.emit(encode::movz(Size::W, SCRATCH, 1, 0));
+                self.a.emit(encode::str(Size::W, SCRATCH, SP, off));
+            }
+            self.a
+                .emit(encode::sub(Size::X, ctr, ctr, VAL_REG, Shift::Lsl, 0));
+            self.a.bind(skip_bulk);
+        }
+
+        // 4. Convert safe iterations into 4x (compact) or 2x unrolled chunks and charge once.
+        let unroll: u32 = if self.unit.inst_count <= 20 && !plan.has_side_exit {
+            4
+        } else {
+            2
+        };
+        let unroll_shift = unroll.trailing_zeros();
+        self.a
+            .emit(encode::lsr_imm(Size::X, ctr, ctr, unroll_shift));
         self.a.cbz(Size::X, false, ctr, single);
 
         emit_mov_imm64(
             &mut self.a,
             Reg::new(0),
-            u64::from(self.unit.inst_count) * 2,
+            u64::from(self.unit.inst_count) * u64::from(unroll),
         );
         self.a
             .emit(encode::mul(Size::X, Reg::new(0), ctr, Reg::new(0)));
@@ -1686,14 +2196,14 @@ impl Amd64SsaEmitter<'_> {
         ));
         if self.detailed_counters {
             let counts = self.total_counts();
-            emit_add_counter_scaled(&mut self.a, RT_OFF_EXECUTED_BLOCKS, ctr, 2);
-            emit_add_counter_scaled(&mut self.a, RT_OFF_SELF_LOOP_ITERS, ctr, 2);
+            emit_add_counter_scaled(&mut self.a, RT_OFF_EXECUTED_BLOCKS, ctr, u64::from(unroll));
+            emit_add_counter_scaled(&mut self.a, RT_OFF_SELF_LOOP_ITERS, ctr, u64::from(unroll));
             if counts.native > 0 {
                 emit_add_counter_scaled(
                     &mut self.a,
                     RT_OFF_PURE_NATIVE,
                     ctr,
-                    u64::from(counts.native) * 2,
+                    u64::from(counts.native) * u64::from(unroll),
                 );
             }
             if counts.checked_read > 0 {
@@ -1701,7 +2211,7 @@ impl Amd64SsaEmitter<'_> {
                     &mut self.a,
                     RT_OFF_CHECKED_READS,
                     ctr,
-                    u64::from(counts.checked_read) * 2,
+                    u64::from(counts.checked_read) * u64::from(unroll),
                 );
             }
             if counts.checked_write > 0 {
@@ -1709,15 +2219,15 @@ impl Amd64SsaEmitter<'_> {
                     &mut self.a,
                     RT_OFF_CHECKED_WRITES,
                     ctr,
-                    u64::from(counts.checked_write) * 2,
+                    u64::from(counts.checked_write) * u64::from(unroll),
                 );
             }
         }
         if self.profile {
-            abi::emit_profile_visit_scaled(&mut self.a, self.block_id, ctr, 1);
+            abi::emit_profile_visit_scaled(&mut self.a, self.block_id, ctr, unroll_shift);
         }
 
-        // 5. Emit the 2x-unrolled unchecked strip body.
+        // 5. Emit the unrolled unchecked strip body.
         let data = &self.unit.func.blocks[b];
         let fused_cond = match data.end {
             End::Branch { cond, .. } => match self.defs[cond.0 as usize] {
@@ -1726,11 +2236,44 @@ impl Amd64SsaEmitter<'_> {
             },
             _ => None,
         };
-        let End::Branch { taken, .. } = data.end.clone() else {
+        let End::Branch { taken, fall, .. } = data.end.clone() else {
             unreachable!();
         };
         let dst_params = self.unit.func.blocks[taken.block.0 as usize].params.clone();
         let insts = data.insts.clone();
+
+        // Detect `VecOp::Pack` values whose high 64 bits are dead inside this
+        // side-exit-free strip body (e.g. fed solely into `movsd [mem], xmm`).
+        self.dead_pack_high.clear();
+        if !plan.has_side_exit {
+            for &(res, op) in &insts {
+                if let (Some(r), Op::Vec(VecOp::Pack(..), ..)) = (res, op)
+                    && !taken.args.contains(&r)
+                    && !fall.args.contains(&r)
+                {
+                    let all_low64 = insts.iter().all(|&(_, use_op)| {
+                        if !use_op.uses().any(|u| u == r) {
+                            return true;
+                        }
+                        match use_op {
+                            Op::Store {
+                                width: 8,
+                                addr,
+                                value,
+                                ..
+                            } => value == r && addr != r,
+                            Op::Vec(VecOp::Unpack(encode::Permute::Zip1, _, true), a, b) => {
+                                a == r || b == r
+                            }
+                            _ => false,
+                        }
+                    });
+                    if all_low64 {
+                        self.dead_pack_high.push(r);
+                    }
+                }
+            }
+        }
 
         if !self.cache_window {
             self.a.emit(encode::ldr(
@@ -1744,8 +2287,8 @@ impl Amd64SsaEmitter<'_> {
         let strip_top = self.a.label();
         self.a.bind(strip_top);
         self.unchecked_strip = true;
-        for half in 0..2u8 {
-            self.skip_deferred_tag = half == 0 && !plan.has_side_exit;
+        for half in 0..unroll as u8 {
+            self.skip_deferred_tag = (u32::from(half) + 1 < unroll) && !plan.has_side_exit;
             self.strip_half = plan.has_side_exit.then_some((ctr, half));
             let mut aligned_addrs: Vec<Value> = Vec::new();
             for &(result, op) in &insts {
@@ -1760,6 +2303,7 @@ impl Amd64SsaEmitter<'_> {
             self.emit_edge_moves(&taken.args, &dst_params);
         }
         self.unchecked_strip = false;
+        self.dead_pack_high.clear();
         self.skip_deferred_tag = false;
         self.strip_half = None;
         self.a.emit(encode::subs_imm(Size::X, ctr, ctr, 1, false));
@@ -2672,7 +3216,21 @@ impl Amd64SsaEmitter<'_> {
                         vb,
                     )),
                     VecOp::Pack(op, size, true) => {
-                        crate::translate::lower::amd64::emit_pack(&mut self.a, op, size, vd, va, vb)
+                        if self.unchecked_strip
+                            && result.is_some_and(|r| self.dead_pack_high.contains(&r))
+                        {
+                            self.a
+                                .emit(encode::vnarrow(op, Arr::new(size.into(), false), vd, va));
+                        } else {
+                            crate::translate::lower::amd64::emit_pack(
+                                &mut self.a,
+                                op,
+                                size,
+                                vd,
+                                va,
+                                vb,
+                            );
+                        }
                     }
                     VecOp::MulHigh(signed, true) => {
                         let lo = VReg::new(18);
@@ -4189,6 +4747,34 @@ fn emit_sub_counter_scaled(a: &mut Asm, offset: u32, count_reg: Reg, factor: u64
         ));
     }
     emit_str_x(a, SCRATCH, RT_REG, offset);
+}
+
+fn emit_strip_addr_unchecked(a: &mut Asm, addr: StripAddr, min_disp: i32, dst: Reg) {
+    match addr {
+        StripAddr::Direct(r) => {
+            if min_disp == 0 {
+                a.emit(encode::mov(Size::X, dst, r));
+            } else if min_disp > 0 {
+                a.emit(encode::add_imm(Size::X, dst, r, min_disp as u32, false));
+            } else {
+                a.emit(encode::sub_imm(Size::X, dst, r, (-min_disp) as u32, false));
+            }
+        }
+        StripAddr::Indexed { base, index, shift } => {
+            a.emit(encode::add(Size::X, dst, base, index, Shift::Lsl, shift));
+            if min_disp > 0 {
+                a.emit(encode::add_imm(Size::X, dst, dst, min_disp as u32, false));
+            } else if min_disp < 0 {
+                a.emit(encode::sub_imm(
+                    Size::X,
+                    dst,
+                    dst,
+                    (-min_disp) as u32,
+                    false,
+                ));
+            }
+        }
+    }
 }
 
 fn emit_add_counter_scaled(a: &mut Asm, offset: u32, count_reg: Reg, factor: u64) {
