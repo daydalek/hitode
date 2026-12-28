@@ -5,6 +5,7 @@
 //! from guest `win32u` use those same fronts.
 
 mod clock;
+mod pacing;
 mod threads;
 
 pub(in crate::win64) use threads::{ThreadOp, parse_nt_timeout};
@@ -694,6 +695,7 @@ struct WallProfile {
     last_report: Instant,
     last_retired: u64,
     last_presented: u64,
+    pacing: Box<pacing::Pacing>,
     win: ProfileCounters,
     total: ProfileCounters,
 }
@@ -711,6 +713,7 @@ impl WallProfile {
             last_report: now,
             last_retired: 0,
             last_presented: 0,
+            pacing: Box::default(),
             win: ProfileCounters::default(),
             total: ProfileCounters::default(),
         })
@@ -775,7 +778,9 @@ impl WallProfile {
     }
 
     fn maybe_report(&mut self, retired: u64, presented: u64) {
-        let elapsed = self.last_report.elapsed();
+        let now = Instant::now();
+        self.pacing.observe(now, presented, &self.total);
+        let elapsed = now.duration_since(self.last_report);
         if elapsed < Duration::from_secs(1) {
             return;
         }
@@ -783,6 +788,7 @@ impl WallProfile {
         let d_ret = retired.saturating_sub(self.last_retired);
         let d_pres = presented.saturating_sub(self.last_presented);
         eprintln!("{}", self.win.format_line("1s", wall_ns, d_ret, d_pres));
+        self.pacing.report_window();
         let mut services: Vec<_> = self
             .win
             .services
@@ -804,6 +810,7 @@ impl WallProfile {
             "{}",
             self.total.format_line("TOTAL", wall_ns, retired, presented)
         );
+        self.pacing.report_total();
     }
 }
 
@@ -3490,7 +3497,10 @@ impl Session {
                     _ => fronts.dispatch(call, &mut self.memory, &args),
                 };
                 if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
-                    prof.record_front(call, t0.elapsed());
+                    let now = Instant::now();
+                    prof.record_front(call, now.duration_since(t0));
+                    // A single scheduler quantum may submit several frames.
+                    prof.pacing.observe(now, fronts.presented(), &prof.total);
                 }
                 let mut value = match dispatch_res {
                     Ok(value) => value,
