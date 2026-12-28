@@ -525,13 +525,62 @@ impl Layout {
     }
 }
 
+// When both coefficients fit in bytes, the weighted sum fits in a word.
+// For shift 7 the signed difference product is also in [-32640, 32640],
+// so distributing the add across the shift preserves arithmetic rounding.
+// Shift 8 takes the high byte of a modular sum with reversed coefficients.
+fn weighted<const SHIFT: i32>(
+    src: &[u8],
+    dst: &mut [u8],
+    a: std::arch::aarch64::uint8x8_t,
+    b: std::arch::aarch64::uint8x8_t,
+) {
+    use std::arch::aarch64::*;
+    let (src, tail) = src.as_chunks::<16>();
+    let (dst, end) = dst.as_chunks_mut::<16>();
+    // SAFETY: AArch64 NEON. All loads and stores use complete chunks;
+    // the remaining bytes, if any, form one complete guest iteration.
+    unsafe {
+        let aa = vcombine_u8(a, a);
+        let bb = vcombine_u8(b, b);
+        for (s, d) in src.iter().zip(dst) {
+            let x = vld1q_u8(s.as_ptr());
+            let y = vld1q_u8(d.as_ptr());
+            let lower = vmlal_u8(vmull_u8(vget_low_u8(x), a), vget_low_u8(y), b);
+            let upper = vmlal_high_u8(vmull_high_u8(x, aa), y, bb);
+            let bytes = vshrn_high_n_u16::<SHIFT>(vshrn_n_u16::<SHIFT>(lower), upper);
+            vst1q_u8(d.as_mut_ptr(), bytes);
+        }
+        if tail.len() == 8 && end.len() == 8 {
+            let sum = vmlal_u8(
+                vmull_u8(vld1_u8(tail.as_ptr()), a),
+                vld1_u8(end.as_ptr()),
+                b,
+            );
+            vst1_u8(end.as_mut_ptr(), vshrn_n_u16::<SHIFT>(sum));
+        }
+    }
+}
+
 fn lanes(src: &[u8], dst: &mut [u8], weight: [u8; 16], shift: u8) {
     use std::arch::aarch64::*;
     debug_assert_eq!(src.len(), dst.len());
     // SAFETY: AArch64 NEON, unaligned loads within complete 8-byte chunks.
     // SSE2 low-word multiply and add wrap before unsigned saturation.
     unsafe {
-        let w = vreinterpretq_s16_u8(vld1q_u8(weight.as_ptr()));
+        let words = vreinterpretq_u16_u8(vld1q_u8(weight.as_ptr()));
+        if src.len() >= 128 {
+            let high = vmaxvq_u16(words);
+            if shift == 7 && high <= 128 {
+                let b = vmovn_u16(words);
+                return weighted::<7>(src, dst, vsub_u8(vdup_n_u8(128), b), b);
+            }
+            if shift == 8 && high < 256 && vminvq_u16(words) > 0 {
+                let a = vmovn_u16(words);
+                return weighted::<8>(src, dst, a, vsub_u8(vdup_n_u8(0), a));
+            }
+        }
+        let w = vreinterpretq_s16_u16(words);
         for (s, d) in src
             .as_chunks::<8>()
             .0
@@ -555,6 +604,39 @@ fn lanes(src: &[u8], dst: &mut [u8], weight: [u8; 16], shift: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: EXEC-AMD64-72
+    #[test]
+    fn byte_coefficients_match_signed_and_wrapping_words() {
+        let src: Vec<u8> = (0..520).map(|i| (i * 73) as u8).collect();
+        for shift in [7, 8] {
+            for weight in 0..=257u16 {
+                let mut w = [0; 16];
+                for (i, pair) in w.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let lane = if i == 0 {
+                        weight
+                    } else {
+                        1 + (weight + 17 * i as u16) % 127
+                    };
+                    pair.copy_from_slice(&lane.to_le_bytes());
+                }
+                let mut dst: Vec<u8> = src.iter().map(|x| !x).collect();
+                let mut expected = dst.clone();
+                for (i, byte) in expected.iter_mut().enumerate() {
+                    let a = i16::from(src[i]);
+                    let b = i16::from(*byte);
+                    let k = i16::from_le_bytes(w.as_chunks::<2>().0[i % 8]);
+                    *byte = if shift == 7 {
+                        (a + ((b - a).wrapping_mul(k) >> 7)).clamp(0, 255) as u8
+                    } else {
+                        ((a - b).wrapping_mul(k).wrapping_add(b << 8) as u16 >> 8) as u8
+                    };
+                }
+                lanes(&src, &mut dst, w, shift);
+                assert_eq!(dst, expected, "shift={shift}, weight={weight}");
+            }
+        }
+    }
 
     // spec: EXEC-AMD64-72
     #[test]
