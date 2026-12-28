@@ -21,7 +21,7 @@ use crate::translate::lower::amd64::abi::{
 use crate::translate::lower::amd64::mem::{
     WINDOW_PERMISSIONS, can_encode_span_off, emit_slow_read, emit_slow_write_smc, emit_span_load,
     emit_span_store, emit_sparse_tlb_probe, emit_tlb_read, emit_tlb_write_smc, emit_window_access,
-    emit_window_probe,
+    emit_window_probe, load_window_bounds,
 };
 use crate::translate::lower::amd64::{Amd64LinkKind, Amd64LinkSite, CompiledAmd64Block};
 use crate::translate::opt::front::amd64::{
@@ -237,6 +237,7 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
     let mut borrowed_gprs = Vec::new();
     let mut borrowed_xmms = Vec::new();
     let mut used_gprs = 0u16;
+    let mut free = unit.func.kept_gpr;
     let mut used_xmms = 0u16;
     // An entry parameter already in its architectural register is a read,
     // not a clobber. A later allocation to that register still counts.
@@ -251,10 +252,11 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
             .map(|(_, src)| *src);
         match *loc {
             Host::Register(r) => {
-                if let Some(idx) = gpr_index(r)
-                    && !matches!(source, Some(Source::Reg64(i)) if i == idx)
-                {
-                    used_gprs |= 1 << idx;
+                if let Some(idx) = gpr_index(r) {
+                    free &= !(1 << idx);
+                    if !matches!(source, Some(Source::Reg64(i)) if i == idx) {
+                        used_gprs |= 1 << idx;
+                    }
                 }
             }
             Host::Vector(v) => {
@@ -275,6 +277,17 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
         }
     }
 
+    // Borrow only kept registers unused by every SSA value, including
+    // entry parameters. The usual save/restore covers all cold exits and
+    // memory helpers preserve the resident GPRs.
+    let window_bounds = if unit.is_self_loop && unit.uses_mem && free.count_ones() >= 2 {
+        let limit = free.trailing_zeros() as u8;
+        let permissions = (free & (free - 1)).trailing_zeros() as u8;
+        borrowed_gprs.extend([limit, permissions]);
+        Some((gpr_reg(limit), gpr_reg(permissions)))
+    } else {
+        None
+    };
     let spill_bytes = alloc.spill_cells * 16;
     let kept_gpr_bytes = borrowed_gprs.len().div_ceil(2) * 16;
     let kept_xmm_bytes = borrowed_xmms.len() * 16;
@@ -288,8 +301,17 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
     let max_stack_spans = planned_spans.iter().map(|&(_, n)| n).max().unwrap_or(0);
     let span_bytes = max_stack_spans.div_ceil(2) * 16;
     let need_iter_gt1 = unit.backedge_flag_fixup.is_some() && unit.fixup_fault_before_idx.is_some();
-    let iter_gt1_off = need_iter_gt1
+    let iteration_off = need_iter_gt1
         .then_some((spill_bytes + kept_gpr_bytes + kept_xmm_bytes + span_bytes) as u32);
+    // The charged countdown identifies the first iteration unless an arm
+    // can refund instructions inside the loop. Keep an explicit tag then.
+    let use_iteration_tag = need_iter_gt1
+        && unit.func.blocks.iter().any(|block| {
+            block
+                .insts
+                .iter()
+                .any(|(_, op)| matches!(op, Op::Amd64RefundIf { .. }))
+        });
     let iter_bytes = if need_iter_gt1 { 16 } else { 0 };
     let total_frame = spill_bytes + kept_gpr_bytes + kept_xmm_bytes + span_bytes + iter_bytes;
     let deferred = deferred_loop_flags(unit, &alloc.locations, &flags, total_frame);
@@ -307,6 +329,7 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
         unit.uses_mem && !use_loop_counter && block_spans.iter().flatten().all(Option::is_none);
     let mut e = Amd64SsaEmitter {
         cache_window,
+        window_bounds,
         deferred,
         unit,
         block_id,
@@ -320,7 +343,8 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
         spill_bytes,
         kept_gpr_bytes,
         total_frame,
-        iter_gt1_off,
+        iteration_off,
+        use_iteration_tag,
         profile,
         body_bytes: 0,
         detailed_counters,
@@ -485,13 +509,15 @@ struct Amd64SsaEmitter<'a> {
     spill_bytes: usize,
     kept_gpr_bytes: usize,
     total_frame: usize,
-    iter_gt1_off: Option<u32>,
+    iteration_off: Option<u32>,
+    use_iteration_tag: bool,
     profile: bool,
     body_bytes: usize,
     detailed_counters: bool,
     use_loop_counter: bool,
     deferred: Option<DeferredLoopFlags>,
     cache_window: bool,
+    window_bounds: Option<(Reg, Reg)>,
     block_spans: Vec<Vec<Option<SpanAccess>>>,
     block_labels: Vec<Label>,
     links: Vec<Amd64LinkSite>,
@@ -611,14 +637,22 @@ impl Amd64SsaEmitter<'_> {
             ));
         }
         self.emit_save_borrowed();
-        if let Some(off) = self.iter_gt1_off {
-            self.a.emit(encode::str(Size::W, Reg::ZR, SP, off));
+        if let Some(off) = self.iteration_off {
+            let initial = if self.use_iteration_tag {
+                Reg::ZR
+            } else {
+                COUNTDOWN_REG
+            };
+            self.a.emit(encode::str(Size::X, initial, SP, off));
         }
         if self.use_loop_counter {
             self.a.emit(encode::movz(Size::X, LOOP_CTR, 0, 0));
         }
 
         self.emit_entry_moves();
+        if let Some(bounds) = self.window_bounds {
+            load_window_bounds(&mut self.a, bounds);
+        }
         if self.cache_window {
             self.a.emit(encode::ldr(
                 Size::X,
@@ -946,7 +980,9 @@ impl Amd64SsaEmitter<'_> {
                         };
                         self.a.b_cond(arm_cc.invert(), fall_lbl);
                     }
-                    if let Some(off) = self.iter_gt1_off {
+                    if self.use_iteration_tag
+                        && let Some(off) = self.iteration_off
+                    {
                         self.a.emit(encode::movz(Size::W, SCRATCH, 1, 0));
                         self.a.emit(encode::str(Size::W, SCRATCH, SP, off));
                     }
@@ -2529,6 +2565,7 @@ impl Amd64SsaEmitter<'_> {
                     smc.is_some(),
                     aligned_16 && width == 16,
                     slow,
+                    self.window_bounds,
                 );
             }
             let base = if self.cache_window {
@@ -2569,6 +2606,7 @@ impl Amd64SsaEmitter<'_> {
                         smc.is_some(),
                         aligned_16 && len == 16,
                         slow,
+                        self.window_bounds,
                     );
                     self.a.emit(encode::ldr(
                         Size::X,
@@ -2599,6 +2637,7 @@ impl Amd64SsaEmitter<'_> {
                         smc.is_some(),
                         aligned_16 && len == 16,
                         slow,
+                        self.window_bounds,
                     );
                     self.a.emit(encode::ldr(
                         Size::X,
@@ -2628,6 +2667,48 @@ impl Amd64SsaEmitter<'_> {
             emit_span_load(&mut self.a, base_reg, access.offset, width, gp, vec);
         }
         self.a.bind(resume);
+    }
+
+    fn emit_memory_exit(&mut self, rec: RecordId, reason: Amd64Exit) {
+        let meta = &self.unit.func.amd64_records[rec.0 as usize];
+        let (rip, inst_idx, refund) = (meta.rip, meta.inst_idx, meta.refund);
+        let counts = self.unit.prefix_counts[inst_idx as usize];
+        // SMC records point just past the store, faults at the instruction.
+        let fixup = match (
+            self.unit.backedge_flag_fixup,
+            self.unit.fixup_fault_before_idx,
+            self.iteration_off,
+        ) {
+            (Some(fx), Some(before), Some(off))
+                if inst_idx < before
+                    || (inst_idx == before && matches!(reason, Amd64Exit::SelfModifyingCode)) =>
+            {
+                Some((fx, off))
+            }
+            _ => None,
+        };
+        self.emit_inc_counts(counts, 1);
+        self.emit_publish_record(rec);
+        self.emit_restore_borrowed();
+        if let Some((_, off)) = fixup {
+            self.a.emit(encode::ldr(Size::X, VAL_REG, SP, off));
+        }
+        self.emit_teardown_frame();
+        if let Some((fx, _)) = fixup {
+            let skip = self.a.label();
+            if self.use_iteration_tag {
+                self.a.cbz(Size::W, false, VAL_REG, skip);
+            } else {
+                // Compare before refunding the unexecuted suffix.
+                self.a
+                    .emit(encode::cmp(Size::X, VAL_REG, COUNTDOWN_REG, Shift::Lsl, 0));
+                self.a.b_cond(Cond::Eq, skip);
+            }
+            self.emit_backedge_flag_fixup(fx);
+            self.a.bind(skip);
+        }
+        emit_add_countdown(&mut self.a, refund);
+        emit_jump_exit(&mut self.a, reason, rip, inst_idx, self.block_id);
     }
 
     fn emit_cold_stubs(&mut self) {
@@ -2712,34 +2793,7 @@ impl Amd64SsaEmitter<'_> {
                     self.emit_teardown_frame();
                     self.emit_exit_target(self.unit.exits[&rec]);
                 }
-                ColdStub::Fault { rec } => {
-                    let meta = &self.unit.func.amd64_records[rec.0 as usize];
-                    let (rip, inst_idx, refund) = (meta.rip, meta.inst_idx, meta.refund);
-                    let counts = self.unit.prefix_counts[inst_idx as usize];
-                    let need_fx = match (
-                        self.unit.backedge_flag_fixup,
-                        self.unit.fixup_fault_before_idx,
-                        self.iter_gt1_off,
-                    ) {
-                        (Some(fx), Some(before), Some(off)) if inst_idx < before => Some((fx, off)),
-                        _ => None,
-                    };
-                    self.emit_inc_counts(counts, 1);
-                    emit_add_countdown(&mut self.a, refund);
-                    self.emit_publish_record(rec);
-                    self.emit_restore_borrowed();
-                    if let Some((_, off)) = need_fx {
-                        self.a.emit(encode::ldr(Size::W, VAL_REG, SP, off));
-                    }
-                    self.emit_teardown_frame();
-                    if let Some((fx, _)) = need_fx {
-                        let skip_fx = self.a.label();
-                        self.a.cbz(Size::W, false, VAL_REG, skip_fx);
-                        self.emit_backedge_flag_fixup(fx);
-                        self.a.bind(skip_fx);
-                    }
-                    emit_jump_exit(&mut self.a, Amd64Exit::Fault, rip, inst_idx, self.block_id);
-                }
+                ColdStub::Fault { rec } => self.emit_memory_exit(rec, Amd64Exit::Fault),
                 ColdStub::Misaligned { rec, addr_reg } => {
                     if addr_reg != ADDR_REG {
                         self.a.emit(encode::mov(Size::X, ADDR_REG, addr_reg));
@@ -2749,68 +2803,10 @@ impl Amd64SsaEmitter<'_> {
                         .emit(encode::str(Size::W, SCRATCH, RT_REG, RT_OFF_FAULT_KIND));
                     self.a
                         .emit(encode::str(Size::X, ADDR_REG, RT_REG, RT_OFF_FAULT_ADDR));
-                    let meta = &self.unit.func.amd64_records[rec.0 as usize];
-                    let (rip, inst_idx, refund) = (meta.rip, meta.inst_idx, meta.refund);
-                    let counts = self.unit.prefix_counts[inst_idx as usize];
-                    let need_fx = match (
-                        self.unit.backedge_flag_fixup,
-                        self.unit.fixup_fault_before_idx,
-                        self.iter_gt1_off,
-                    ) {
-                        (Some(fx), Some(before), Some(off)) if inst_idx < before => Some((fx, off)),
-                        _ => None,
-                    };
-                    self.emit_inc_counts(counts, 1);
-                    emit_add_countdown(&mut self.a, refund);
-                    self.emit_publish_record(rec);
-                    self.emit_restore_borrowed();
-                    if let Some((_, off)) = need_fx {
-                        self.a.emit(encode::ldr(Size::W, VAL_REG, SP, off));
-                    }
-                    self.emit_teardown_frame();
-                    if let Some((fx, _)) = need_fx {
-                        let skip_fx = self.a.label();
-                        self.a.cbz(Size::W, false, VAL_REG, skip_fx);
-                        self.emit_backedge_flag_fixup(fx);
-                        self.a.bind(skip_fx);
-                    }
-                    emit_jump_exit(&mut self.a, Amd64Exit::Fault, rip, inst_idx, self.block_id);
+                    self.emit_memory_exit(rec, Amd64Exit::Fault);
                 }
                 ColdStub::Smc { after_rec } => {
-                    let meta = &self.unit.func.amd64_records[after_rec.0 as usize];
-                    let (rip, inst_idx, refund) = (meta.rip, meta.inst_idx, meta.refund);
-                    let counts = self.unit.prefix_counts[inst_idx as usize];
-                    let need_fx = match (
-                        self.unit.backedge_flag_fixup,
-                        self.unit.fixup_fault_before_idx,
-                        self.iter_gt1_off,
-                    ) {
-                        (Some(fx), Some(before), Some(off)) if inst_idx <= before => {
-                            Some((fx, off))
-                        }
-                        _ => None,
-                    };
-                    self.emit_inc_counts(counts, 1);
-                    emit_add_countdown(&mut self.a, refund);
-                    self.emit_publish_record(after_rec);
-                    self.emit_restore_borrowed();
-                    if let Some((_, off)) = need_fx {
-                        self.a.emit(encode::ldr(Size::W, VAL_REG, SP, off));
-                    }
-                    self.emit_teardown_frame();
-                    if let Some((fx, _)) = need_fx {
-                        let skip_fx = self.a.label();
-                        self.a.cbz(Size::W, false, VAL_REG, skip_fx);
-                        self.emit_backedge_flag_fixup(fx);
-                        self.a.bind(skip_fx);
-                    }
-                    emit_jump_exit(
-                        &mut self.a,
-                        Amd64Exit::SelfModifyingCode,
-                        rip,
-                        inst_idx,
-                        self.block_id,
-                    );
+                    self.emit_memory_exit(after_rec, Amd64Exit::SelfModifyingCode);
                 }
                 ColdStub::BackedgeBudget { rec } => {
                     emit_add_countdown(&mut self.a, self.unit.inst_count);

@@ -216,6 +216,18 @@ pub fn emit_tlb_probe(a: &mut Asm, width: usize, write: bool, slow: Label) {
 /// The permission byte remains live here on a successful window probe.
 pub const WINDOW_PERMISSIONS: Reg = Reg::new(3);
 
+/// The window limit and permission table address are stable during a native slice.
+pub fn load_window_bounds(a: &mut Asm, (limit, permissions): (Reg, Reg)) {
+    a.emit(encode::ldp(
+        Size::X,
+        Index::Offset,
+        limit,
+        permissions,
+        RT_REG,
+        super::abi::RT_OFF_WINDOW_LIMIT as i32,
+    ));
+}
+
 /// Fast-path-only flat window check (`x0..=x3` clobbered).
 /// Branches to `slow` on page crossing, address >= window_limit, or permission miss.
 pub fn emit_window_probe(
@@ -225,6 +237,7 @@ pub fn emit_window_probe(
     write: bool,
     skip_page_check: bool,
     slow: Label,
+    bounds: Option<(Reg, Reg)>,
 ) {
     debug_assert!((1..=4096).contains(&width));
     let check_page = width > 1 && !skip_page_check;
@@ -237,26 +250,23 @@ pub fn emit_window_probe(
             false,
         ));
     }
-    a.emit(encode::ldp(
-        Size::X,
-        Index::Offset,
-        Reg::new(1),
-        Reg::new(2),
-        RT_REG,
-        super::abi::RT_OFF_WINDOW_LIMIT as i32,
-    ));
+    let (limit, permissions) = bounds.unwrap_or_else(|| {
+        let pair = (Reg::new(1), Reg::new(2));
+        load_window_bounds(a, pair);
+        pair
+    });
     // LDP preserves the page comparison. A crossing sets C directly,
     // sharing the unsigned out-of-window branch with the limit check.
     a.emit(if check_page {
-        encode::ccmp(Size::X, addr, Reg::new(1), 0b0010, Cond::Ls)
+        encode::ccmp(Size::X, addr, limit, 0b0010, Cond::Ls)
     } else {
-        encode::cmp(Size::X, addr, Reg::new(1), Shift::Lsl, 0)
+        encode::cmp(Size::X, addr, limit, Shift::Lsl, 0)
     });
     a.b_cond(Cond::Hs, slow);
     a.emit(encode::add(
         Size::X,
         Reg::new(2),
-        Reg::new(2),
+        permissions,
         addr,
         Shift::Lsr,
         12,

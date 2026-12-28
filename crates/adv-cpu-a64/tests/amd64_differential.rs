@@ -2149,6 +2149,12 @@ fn byte_mask_gathers_every_sign_pattern_without_clobbering_source() {
 
 #[test]
 fn loop_flags_survive_first_and_later_faults_and_partial_budgets() {
+    fn seed_unused(s: &mut ScalarState) {
+        // Detect clobbers of guest registers borrowed for loop invariants.
+        for i in [0, 5, 8, 9, 10, 11, 12, 13, 14, 15] {
+            s.regs[i] = 0x1234_5678_0000_0000 + i as u64;
+        }
+    }
     for compare in [true, false] {
         let code = assemble(CODE_BASE, |a| {
             let mut top = a.create_label();
@@ -2173,6 +2179,7 @@ fn loop_flags_survive_first_and_later_faults_and_partial_budgets() {
                 vec![0xa7; PAGE_SIZE],
             );
             assert_4way(&s.clone().with_init(|s| {
+                seed_unused(s);
                 s.regs[1] = 4;
                 s.regs[2] = 16;
                 s.regs[3] = DATA_BASE + 64;
@@ -2181,6 +2188,7 @@ fn loop_flags_survive_first_and_later_faults_and_partial_budgets() {
                 s.rflags = 0xad7;
             }));
             assert_4way(&s.clone().with_init(|s| {
+                seed_unused(s);
                 s.regs[1] = 4;
                 s.regs[2] = 16;
                 s.regs[3] = DATA_BASE + 64;
@@ -2189,6 +2197,7 @@ fn loop_flags_survive_first_and_later_faults_and_partial_budgets() {
                 s.rflags = 0xad7;
             }));
             assert_4way(&s.with_init(|s| {
+                seed_unused(s);
                 s.regs[1] = 4;
                 s.regs[2] = 16;
                 s.regs[3] = DATA_BASE + 64;
