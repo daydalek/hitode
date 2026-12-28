@@ -138,6 +138,9 @@ impl WineMedia {
 
     /// Drain worker completions without blocking.
     pub(super) fn pump(&mut self) -> bool {
+        if self.sources.is_empty() {
+            return false;
+        }
         if let Some(wake) = &self.wake {
             let _ = wake.take_interrupt();
         }
@@ -184,6 +187,16 @@ impl WineMedia {
         args: u64,
     ) -> Result<MediaCall, String> {
         self.pump();
+        self.dispatch_after_pump(memory, code, args)
+    }
+
+    /// The scheduler drains all workers once before retrying parked calls.
+    pub(super) fn dispatch_after_pump(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        code: u32,
+        args: u64,
+    ) -> Result<MediaCall, String> {
         match code {
             0 => Ok(MediaCall::Ready(0)),
             1..=19 => self.parser_call(memory, code, args),
@@ -237,6 +250,19 @@ impl WineMedia {
             return Ok(MediaCall::Ready(0));
         }
         let handle = read_u64(memory, args)?;
+        // A parked read can be retried on every scheduler pass. It only
+        // observes the source, so leave the parser and its tracks in place.
+        if code == 5 {
+            let Some(source) = self.sources.get(&handle).filter(|s| s.connected) else {
+                return Ok(MediaCall::Ready(WRONG_STATE));
+            };
+            let Some((offset, size)) = source.read else {
+                return Ok(MediaCall::Pending);
+            };
+            write_u32(memory, args + 8, size)?;
+            write_u64(memory, args + 16, offset)?;
+            return Ok(MediaCall::Ready(0));
+        }
         let (source_id, index) = if matches!(code, 2..=8 | 13) {
             (handle, 0)
         } else {
@@ -301,17 +327,6 @@ impl WineMedia {
                 for track in &mut source.tracks {
                     track.samples.clear();
                     track.eof = true;
-                }
-            }
-            // wg_parser_get_next_read_offset: +0 parser, +8 out size (u32), +16 out offset (u64)
-            5 => {
-                if !source.connected {
-                    status = WRONG_STATE;
-                } else if let Some((offset, size)) = source.read {
-                    write_u32(memory, args + 8, size)?;
-                    write_u64(memory, args + 16, offset)?;
-                } else {
-                    return Ok(MediaCall::Pending);
                 }
             }
             // wg_parser_push_data: +0 parser, +8 data ptr (u64), +16 size (u32)
@@ -1129,6 +1144,36 @@ mod tests {
         );
         let parser = read_u64(&memory, 0x10_0000).unwrap();
         assert_ne!(parser, 0);
+        // spec: EXEC-AMD64-61
+        // Retrying a parked read must preserve it until the guest pushes data.
+        media.sources.get_mut(&parser).unwrap().connected = true;
+        assert_eq!(
+            media
+                .dispatch_after_pump(&mut memory, 5, 0x10_0000)
+                .unwrap(),
+            MediaCall::Pending
+        );
+        media.sources.get_mut(&parser).unwrap().read = Some((0x1_0000_1000, 256));
+        for _ in 0..2 {
+            assert_eq!(
+                media
+                    .dispatch_after_pump(&mut memory, 5, 0x10_0000)
+                    .unwrap(),
+                MediaCall::Ready(0)
+            );
+            assert_eq!(read_u32(&memory, 0x10_0008).unwrap(), 256);
+            assert_eq!(read_u64(&memory, 0x10_0010).unwrap(), 0x1_0000_1000);
+        }
+        assert_eq!(
+            media.dispatch(&mut memory, 4, 0x10_0000).unwrap(),
+            MediaCall::Ready(0)
+        );
+        assert_eq!(
+            media
+                .dispatch_after_pump(&mut memory, 5, 0x10_0000)
+                .unwrap(),
+            MediaCall::Ready(WRONG_STATE)
+        );
         // wg_parser_destroy
         assert_eq!(
             media.dispatch(&mut memory, 2, 0x10_0000).unwrap(),

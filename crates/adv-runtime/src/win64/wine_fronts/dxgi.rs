@@ -323,8 +323,7 @@ impl Fronts {
                 put(m, a[1], &bytes[..size])
             }
             ("GetDesc", Kind::Output) => {
-                let display =
-                    dxgi::display_for_size((self.store.width.max(640), self.store.height.max(480)));
+                let display = dxgi::display_for_size(DESKTOP);
                 let mut bytes = [0u8; 96];
                 for (chunk, unit) in bytes
                     .as_chunks_mut::<2>()
@@ -346,8 +345,7 @@ impl Fronts {
                 put(m, a[1], &bytes)
             }
             ("GetDisplayModeList", Kind::Output) => {
-                let display =
-                    dxgi::display_for_size((self.store.width.max(640), self.store.height.max(480)));
+                let display = dxgi::display_for_size(DESKTOP);
                 let modes = display.modes;
                 let capacity = if a[4] != 0 {
                     Self::raw_read_u32(m, a[3])?

@@ -11,7 +11,7 @@ pub(in crate::win64) use threads::{ThreadOp, parse_nt_timeout};
 
 use super::jit_console;
 use super::win32k64::WIN32K;
-use super::wine_fronts::{FRONT_CALLS, FrontCall, Fronts, PLAYBACK_DEVICE_GUID};
+use super::wine_fronts::{DESKTOP, FRONT_CALLS, FrontCall, Fronts, PLAYBACK_DEVICE_GUID};
 use super::wine_nt::{Nt, SyscallEffect, map_pe_bytes};
 use super::wine_server::{Client, ServerProcess};
 use adv_cpu::amd64::{GuestAddressSpace, Permissions, ScalarState, ScalarStep, ScalarStepError};
@@ -2098,7 +2098,7 @@ impl Session {
                 threads::ThreadStatus::WaitingUnixMedia { code, args } => {
                     if let super::wine_media::MediaCall::Ready(status) = self
                         .media
-                        .dispatch(&mut self.memory, code, args)
+                        .dispatch_after_pump(&mut self.memory, code, args)
                         .map_err(io::Error::other)?
                     {
                         threads.slots[idx].state.regs[0] = u64::from(status);
@@ -2848,6 +2848,9 @@ impl Session {
             "NtUserSetWindowLongPtr" | "NtUserSetWindowLong" => {
                 return Ok(fronts.set_window_long_ptr(args[0], args[1] as i32, args[2]));
             }
+            "NtUserEnumDisplaySettings" => {
+                return enum_display_settings(&mut self.memory, args[1] as u32, args[2]);
+            }
             "NtUserEnumDisplayDevices" => {
                 return win32k_enum_display_devices(
                     &mut self.memory,
@@ -3474,18 +3477,8 @@ impl Session {
             advance_after_syscall(&self.memory, &mut threads.current_mut().state);
             return Ok(DispatchStep::Continue);
         }
-        let (mut left, mut top, mut right, mut bottom) = {
-            let fronts = self
-                .fronts
-                .as_ref()
-                .ok_or_else(|| unsupported("Win64 fronts are not installed"))?;
-            (
-                0i32,
-                0i32,
-                fronts.store.width as i32,
-                fronts.store.height as i32,
-            )
-        };
+        let (mut left, mut top, mut right, mut bottom) =
+            (0i32, 0i32, DESKTOP.0 as i32, DESKTOP.1 as i32);
         if clip_ptr != 0 {
             let mut raw = [0u8; 16];
             if self.memory.read(clip_ptr, &mut raw).is_ok() {
@@ -4768,6 +4761,53 @@ fn win32k_call_hwnd_param(
     }
 }
 
+fn enum_display_settings(
+    memory: &mut GuestAddressSpace,
+    index: u32,
+    ptr: u64,
+) -> Result<u64, String> {
+    // DEVMODEW through dmDisplayFrequency. Respect the caller's dmSize.
+    let mut size = [0; 2];
+    if ptr == 0
+        || memory.read(ptr.saturating_add(68), &mut size).is_err()
+        || u16::from_le_bytes(size) < 188
+    {
+        return Ok(0);
+    }
+    let (width, height) = match index {
+        0xffff_ffff | 0xffff_fffe => DESKTOP,
+        _ => {
+            let display = adv_dx::dxgi::display_for_size(DESKTOP);
+            let Some(mode) = display.modes.get(index as usize) else {
+                return Ok(0);
+            };
+            mode.size
+        }
+    };
+    let mut mode = [0u8; 220];
+    let len = usize::from(u16::from_le_bytes(size)).min(mode.len());
+    for (chunk, unit) in mode
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(r"\\.\DISPLAY1".encode_utf16())
+    {
+        chunk.copy_from_slice(&unit.to_le_bytes());
+    }
+    mode[64..66].copy_from_slice(&0x401u16.to_le_bytes());
+    mode[68..70].copy_from_slice(&(len as u16).to_le_bytes());
+    for (offset, value) in [
+        (72, 0x005c_0000u32),
+        (168, 32),
+        (172, width),
+        (176, height),
+        (184, 60),
+    ] {
+        mode[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(u64::from(memory.write(ptr, &mode[..len]).is_ok()))
+}
+
 fn win32k_enum_display_devices(
     memory: &mut adv_cpu::amd64::GuestAddressSpace,
     device_us: u64,
@@ -5123,15 +5163,7 @@ fn win32k_system_parameters_info(
     };
     match action {
         // SPI_GETWORKAREA
-        0x30 => {
-            if pv != 0 {
-                let mut rect = [0u8; 16];
-                rect[8..12].copy_from_slice(&(fronts.store.width as i32).to_le_bytes());
-                rect[12..16].copy_from_slice(&(fronts.store.height as i32).to_le_bytes());
-                memory.write(pv, &rect).map_err(|e| format!("{e:?}"))?;
-            }
-            Ok(1)
-        }
+        0x30 => fronts.write_screen_rect(memory, pv),
         // SPI_GETNONCLIENTMETRICS
         0x29 => {
             if pv != 0 {
@@ -5224,8 +5256,8 @@ fn write_icon_size(
 
 fn device_cap(index: i32) -> u64 {
     match index {
-        8 => 640,
-        10 => 480,
+        8 | 118 => DESKTOP.0.into(),
+        10 | 117 => DESKTOP.1.into(),
         12 => 32,
         14 => 1,
         88 | 90 => 96,
@@ -6061,6 +6093,32 @@ mod tests {
                 .unwrap(),
             1
         );
+        // spec: EXEC-AMD64-61
+        let mode = data_base + 0x500;
+        session
+            .memory
+            .write(mode + 68, &220u16.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            enum_display_settings(&mut session.memory, u32::MAX, mode).unwrap(),
+            1
+        );
+        assert_eq!(
+            read_u64(&session.memory, mode + 172).unwrap(),
+            1920 | (1080 << 32)
+        );
+        assert_eq!(
+            enum_display_settings(&mut session.memory, 0, mode).unwrap(),
+            1
+        );
+        assert_eq!(
+            read_u64(&session.memory, mode + 172).unwrap(),
+            640 | (480 << 32)
+        );
+        assert_eq!(
+            enum_display_settings(&mut session.memory, 100, mode).unwrap(),
+            0
+        );
         // 3. Guest-executed NtUserEnumDisplayMonitors, NtUserSystemParametersInfo, NtUserCallTwoParam.
         let cb_va = code_base + 0x400;
         let cb_rect_out = data_base + 0x100;
@@ -6123,18 +6181,18 @@ mod tests {
         assert_eq!(read_u64(&session.memory, cb_lparam_out).unwrap(), 0x55aa);
         assert_eq!(
             read_u64(&session.memory, cb_rect_out).unwrap(),
-            640u64 | (480u64 << 32)
+            1920u64 | (1080u64 << 32)
         );
         let mut rect = [0u8; 16];
         session.memory.read(spi_workarea, &mut rect).unwrap();
-        assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 640);
-        assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 480);
+        assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 1920);
+        assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 1080);
         let mut wheel = [0u8; 4];
         session.memory.read(spi_wheel, &mut wheel).unwrap();
         assert_eq!(u32::from_le_bytes(wheel), 3);
         session.memory.read(vscreen, &mut rect).unwrap();
-        assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 640);
-        assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 480);
+        assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 1920);
+        assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 1080);
         assert!(session.nt.missing.is_empty(), "{:?}", session.nt.missing);
     }
 

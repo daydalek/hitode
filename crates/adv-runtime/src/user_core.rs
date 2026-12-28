@@ -400,7 +400,7 @@ impl UserCore {
         resolve_tid: impl Fn(u64) -> u32,
     ) {
         let is_mouse = (0x200..=0x20e).contains(&message);
-        let is_keyboard = (0x100..=0x105).contains(&message);
+        let is_keyboard = matches!(message, 0x100 | 0x101 | 0x104 | 0x105);
         if !is_mouse && !is_keyboard {
             return;
         }
@@ -490,7 +490,8 @@ impl UserCore {
                 if lparam >> 24 & 1 != 0 {
                     flags |= 2; // RI_KEY_E0
                 }
-                body.extend_from_slice(&((lparam >> 16) as u16).to_le_bytes());
+                // RAWKEYBOARD.MakeCode excludes extended, Alt, repeat and release bits.
+                body.extend_from_slice(&(((lparam >> 16) & 0xff) as u16).to_le_bytes());
                 body.extend_from_slice(&flags.to_le_bytes());
                 body.extend_from_slice(&0u16.to_le_bytes());
                 body.extend_from_slice(&((wparam & 0xff) as u16).to_le_bytes());
@@ -924,6 +925,33 @@ mod tests {
         let err = core.dequeue_message_with::<&str>(1, 0, 0, 0, true, |_| Err("fault"));
         assert_eq!(err, Err("fault"));
         assert_eq!(core.posted().len(), 1);
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn raw_alt_make_code_excludes_message_flags() {
+        let mut core = UserCore::new();
+        let win = target(0x100, 1);
+        assert!(core.register_raw_input_devices(&[RawInputDevice {
+            usage_page: HID_USAGE_PAGE_GENERIC,
+            usage: HID_USAGE_GENERIC_KEYBOARD,
+            flags: 0,
+            target: win.hwnd,
+        }]));
+        for (message, lp, flags) in [
+            (0x104, 0x2038_0001, 0),
+            (0x104, 0x6038_0001, 0),
+            (0x105, 0xc038_0001, 1),
+            (0x104, 0x2138_0001, 2),
+            (0x105, 0xc138_0001, 3),
+        ] {
+            core.inject_host_input(Some(win), message, 0x12, lp, |_| 1);
+            let raw = core.posted().back().unwrap();
+            assert_eq!(raw.id, WM_INPUT);
+            let data = core.raw_input_bytes(raw.lparam, RID_INPUT).unwrap();
+            assert_eq!(&data[RAWINPUT_HEADER_SIZE..][..4], &[0x38, 0, flags, 0]);
+        }
+        assert_eq!(core.key_state(0x12, false), 0);
     }
 
     #[test]

@@ -3,6 +3,9 @@
 //! These fronts decode the Microsoft x64 ABI and draw, mix and decode through
 //! the shared `adv-device` store. They do not add a second device stack.
 
+// Keep the virtual monitor independent of the last window or backbuffer size.
+pub(super) const DESKTOP: (u32, u32) = (1920, 1080);
+
 mod d3d9_pipeline;
 pub(crate) use d3d9_pipeline::{d3d_draw_profile_summary, set_d3d_draw_profile_enabled};
 mod d3d9_surface;
@@ -1400,7 +1403,10 @@ impl Fronts {
         if self.desktop != 0 {
             return Ok(self.desktop);
         }
-        let hwnd = self.create_window(memory, &[0, 0, 0, 0, 0, 0, 640, 480])?;
+        let hwnd = self.create_window(
+            memory,
+            &[0, 0, 0, 0, 0, 0, DESKTOP.0.into(), DESKTOP.1.into()],
+        )?;
         self.desktop = hwnd;
         Ok(hwnd)
     }
@@ -1418,18 +1424,18 @@ impl Fronts {
                 .write(rect + 4, &0i32.to_le_bytes())
                 .map_err(|error| format!("{error:?}"))?;
             memory
-                .write(rect + 8, &640i32.to_le_bytes())
+                .write(rect + 8, &DESKTOP.0.to_le_bytes())
                 .map_err(|error| format!("{error:?}"))?;
             memory
-                .write(rect + 12, &480i32.to_le_bytes())
+                .write(rect + 12, &DESKTOP.1.to_le_bytes())
                 .map_err(|error| format!("{error:?}"))?;
         }
         Ok(1)
     }
 
     pub fn system_metric(&self, index: u32) -> u64 {
-        let w = u64::from(self.store.width.max(640));
-        let h = u64::from(self.store.height.max(480));
+        let w = u64::from(DESKTOP.0);
+        let h = u64::from(DESKTOP.1);
         match index {
             // SM_CXSCREEN / SM_CXFULLSCREEN / SM_CXVIRTUALSCREEN
             0 | 16 | 78 => w,
@@ -1502,8 +1508,8 @@ impl Fronts {
         if cb < 40 {
             return Ok(0);
         }
-        let w = self.store.width.max(640) as i32;
-        let h = self.store.height.max(480) as i32;
+        let w = DESKTOP.0 as i32;
+        let h = DESKTOP.1 as i32;
         let mut body = [0u8; 36];
         // rcMonitor (offset 4) and rcWork (offset 20)
         for off in [0usize, 16usize] {
