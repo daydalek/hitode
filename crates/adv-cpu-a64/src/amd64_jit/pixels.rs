@@ -341,8 +341,10 @@ impl Blend {
         let bytes = usize::try_from(iterations.checked_mul(8)?).ok()?;
         // Include the first native iteration in the proof so a fault cannot
         // expose the skipped instructions' stale XMM or flag state.
-        let span = ss.max(ds).checked_mul(count)?.checked_add(extra * 8 + 8)?;
-        let (input, output) = memory.window_streams(src, dst, usize::try_from(span).ok()?)?;
+        let span = |stride: u64| {
+            usize::try_from(stride.checked_mul(count)?.checked_add(extra * 8 + 8)?).ok()
+        };
+        let (input, output) = memory.window_stream_ranges(src, span(ss)?, dst, span(ds)?)?;
         let layout = Layout {
             width: pitch as usize,
             src_stride: ss as usize,

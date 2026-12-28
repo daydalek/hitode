@@ -2790,6 +2790,7 @@ mod tests {
                 (640, 1, 2, false),
                 (640, 75, 2, false),
                 (648, 3, 2, false),
+                (1024, 3, 2, false),
                 (632, 3, 0, false),
                 (640, 1, 0, true),
             ] {
@@ -2798,6 +2799,13 @@ mod tests {
                     DST_BASE + PAGE_SIZE as u64 - 1280
                 } else {
                     DST_BASE
+                };
+                // With a wide destination pitch, the final source load
+                // ends exactly at the last byte of the readable page.
+                let src = if stride == 1024 {
+                    SRC_BASE + PAGE_SIZE as u64 - 2 * 640 - extra * 8
+                } else {
+                    SRC_BASE
                 };
                 let setup = || {
                     let mut mem = GuestAddressSpace::new_windowed(128);
@@ -2814,9 +2822,9 @@ mod tests {
                 for (index, value) in [
                     (0, dst),
                     (1, 80),
-                    (2, SRC_BASE),
+                    (2, src),
                     (8, dst),
-                    (9, SRC_BASE),
+                    (9, src),
                     (10, stride),
                     (11, 640),
                     (12, 2),

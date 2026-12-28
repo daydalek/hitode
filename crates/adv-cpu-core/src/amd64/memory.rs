@@ -90,6 +90,31 @@ fn native_flag(perms: Permissions, watched: u64) -> u8 {
     u8::from(perms.read) | (u8::from(perms.write && watched == 0) << 1)
 }
 
+// Native bits shared with the JIT. Execute permission and watched writes
+// always require the page table.
+#[derive(Clone, Copy)]
+enum WindowAccess {
+    Read = 1,
+    Write = 2,
+    Update = 3,
+}
+
+#[inline]
+fn pages_allow(pages: &[u8], access: WindowAccess) -> bool {
+    let mask = access as u8;
+    match pages {
+        [page] => return page & mask == mask,
+        [first, last] => return first & last & mask == mask,
+        _ if pages.len() < 8 => return pages.iter().all(|bits| bits & mask == mask),
+        _ => {}
+    }
+    // A bit survives the AND only if every page grants it. Bound the
+    // work on a miss while letting the compiler vectorize each group.
+    pages
+        .chunks(256)
+        .all(|group| group.iter().copied().fold(u8::MAX, |a, b| a & b) & mask == mask)
+}
+
 /// Dense metadata for one 1 MiB (256 × 4 KiB) chunk inside `LowWindow`.
 struct LowChunk {
     mapped: [u64; 4],
@@ -764,28 +789,20 @@ impl GuestAddressSpace {
     // Consult the same permission bytes as the JIT. Any sparse page, code
     // watch on a write, or missing permission requires the normal page walk.
     #[inline]
-    fn window_range(&self, address: u64, len: usize, access: Access) -> Option<usize> {
+    fn window_range(&self, address: u64, len: usize, access: WindowAccess) -> Option<usize> {
         let window = self.window.as_ref()?;
         let last = address.checked_add(len.checked_sub(1)? as u64)?;
         if last >= WINDOW_LEN {
             return None;
         }
-        let mask = match access {
-            Access::Read => 1,
-            Access::Write => 2,
-            Access::Execute => return None,
-        };
         let pages = &window.flags[address as usize / PAGE_SIZE..=last as usize / PAGE_SIZE];
-        pages
-            .iter()
-            .all(|bits| bits & mask != 0)
-            .then(|| window.base + address as usize)
+        pages_allow(pages, access).then(|| window.base + address as usize)
     }
 
     /// Borrow a contiguous readable span while the address space is immutable.
     /// A miss requires a checked read through the sparse page API.
     pub fn window_bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        let at = self.window_range(address, len, Access::Read)?;
+        let at = self.window_range(address, len, WindowAccess::Read)?;
         // SAFETY: every page is committed in the same reservation. The borrow
         // prevents mutation, execution and unmapping until the view expires.
         Some(unsafe { std::slice::from_raw_parts(at as *const u8, len) })
@@ -794,8 +811,7 @@ impl GuestAddressSpace {
     /// Borrow an entire readable and writable span for in-place updates.
     /// Watched code and sparse pages still require checked reads and writes.
     pub fn window_bytes_mut(&mut self, address: u64, len: usize) -> Option<&mut [u8]> {
-        self.window_range(address, len, Access::Read)?;
-        let at = self.window_range(address, len, Access::Write)?;
+        let at = self.window_range(address, len, WindowAccess::Update)?;
         // SAFETY: the full span is committed in one reservation and checked
         // for both permissions. The exclusive borrow prevents aliasing,
         // remapping and code watch changes for the lifetime of the slice.
@@ -804,18 +820,30 @@ impl GuestAddressSpace {
 
     /// Borrow independent input and read-modify-write streams for a native loop.
     pub fn window_streams(&mut self, src: u64, dst: u64, len: usize) -> Option<(&[u8], &mut [u8])> {
-        if src.abs_diff(dst) < len as u64 {
+        self.window_stream_ranges(src, len, dst, len)
+    }
+
+    /// Borrow streams with independent extents, including any row padding.
+    pub fn window_stream_ranges(
+        &mut self,
+        src: u64,
+        src_len: usize,
+        dst: u64,
+        dst_len: usize,
+    ) -> Option<(&[u8], &mut [u8])> {
+        // Only the lower span can reach the start of the other one.
+        let lower_len = if src < dst { src_len } else { dst_len };
+        if src.abs_diff(dst) < lower_len as u64 {
             return None;
         }
-        let from = self.window_range(src, len, Access::Read)?;
-        self.window_range(dst, len, Access::Read)?;
-        let to = self.window_range(dst, len, Access::Write)?;
+        let from = self.window_range(src, src_len, WindowAccess::Read)?;
+        let to = self.window_range(dst, dst_len, WindowAccess::Update)?;
         // SAFETY: the linear window preserves disjointness. Both complete
         // spans are committed and the exclusive borrow pins their mappings.
         unsafe {
             Some((
-                std::slice::from_raw_parts(from as *const u8, len),
-                std::slice::from_raw_parts_mut(to as *mut u8, len),
+                std::slice::from_raw_parts(from as *const u8, src_len),
+                std::slice::from_raw_parts_mut(to as *mut u8, dst_len),
             ))
         }
     }
@@ -826,10 +854,10 @@ impl GuestAddressSpace {
         if len == 0 {
             return true;
         }
-        let Some(from) = self.window_range(src, len, Access::Read) else {
+        let Some(from) = self.window_range(src, len, WindowAccess::Read) else {
             return false;
         };
-        let Some(to) = self.window_range(dst, len, Access::Write) else {
+        let Some(to) = self.window_range(dst, len, WindowAccess::Write) else {
             return false;
         };
         // SAFETY: both ranges were checked in full under an exclusive borrow.
@@ -844,7 +872,7 @@ impl GuestAddressSpace {
         if len == 0 {
             return true;
         }
-        let Some(to) = self.window_range(dst, len, Access::Write) else {
+        let Some(to) = self.window_range(dst, len, WindowAccess::Write) else {
             return false;
         };
         // SAFETY: destination range was checked in full under an exclusive borrow.
@@ -889,10 +917,10 @@ impl GuestAddressSpace {
         let Some((dst_min, dst_span)) = span_bounds(dst, dst_stride) else {
             return false;
         };
-        let Some(src_min_host) = self.window_range(src_min, src_span, Access::Read) else {
+        let Some(src_min_host) = self.window_range(src_min, src_span, WindowAccess::Read) else {
             return false;
         };
-        let Some(dst_min_host) = self.window_range(dst_min, dst_span, Access::Write) else {
+        let Some(dst_min_host) = self.window_range(dst_min, dst_span, WindowAccess::Write) else {
             return false;
         };
         let src_base_host = src_min_host + (src - src_min) as usize;
@@ -1209,7 +1237,12 @@ impl GuestAddressSpace {
 
     /// Reject a range that is unmapped or lacks `access` permission.
     pub fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError> {
-        if self.window_range(address, len, access).is_some() {
+        let required = match access {
+            Access::Read => WindowAccess::Read,
+            Access::Write => WindowAccess::Write,
+            Access::Execute => return self.preflight(address, len, access),
+        };
+        if self.window_range(address, len, required).is_some() {
             return Ok(());
         }
         self.preflight(address, len, access)
@@ -1217,7 +1250,7 @@ impl GuestAddressSpace {
 
     /// Check every destination page before writing any guest bytes.
     pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-        if let Some(at) = self.window_range(address, bytes.len(), Access::Write) {
+        if let Some(at) = self.window_range(address, bytes.len(), WindowAccess::Write) {
             // SAFETY: the exclusive borrow covers all destination pages, and
             // their native write bits rule out code watches and sparse pages.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
@@ -1433,6 +1466,24 @@ mod tests {
 
     // spec: EXEC-AMD64-3
     #[test]
+    fn window_permission_groups_require_every_requested_bit_on_every_page() {
+        for len in [1, 2, 3, 7, 8, 15, 16, 63, 255, 256, 257, 513] {
+            let mut flags = vec![3; len];
+            assert!(pages_allow(&flags, WindowAccess::Update));
+            for i in 0..len {
+                for bits in [0, 1, 2, NEEDS_ZERO] {
+                    flags[i] = bits;
+                    assert_eq!(pages_allow(&flags, WindowAccess::Read), bits == 1);
+                    assert_eq!(pages_allow(&flags, WindowAccess::Write), bits == 2);
+                    assert!(!pages_allow(&flags, WindowAccess::Update));
+                }
+                flags[i] = 3;
+            }
+        }
+    }
+
+    // spec: EXEC-AMD64-3
+    #[test]
     fn bulk_window_checks_the_whole_span_and_preserves_code_watches() {
         let mut m = GuestAddressSpace::new_windowed(8);
         if m.window.is_none() {
@@ -1446,6 +1497,13 @@ mod tests {
         assert!(m.window_streams(at, at + 1, 5).is_none());
         assert!(m.window_streams(at + 1, at, 5).is_none());
         assert!(m.window_streams(BASE, at, 6).is_some());
+        for (src, dst, a, b) in [(BASE, BASE + 8, 8, 24), (BASE + 8, BASE, 24, 8)] {
+            let (input, output) = m.window_stream_ranges(src, a, dst, b).unwrap();
+            assert_eq!((input.len(), output.len()), (a, b));
+            assert!(m.window_stream_ranges(src, a + 1, dst, b + 1).is_none());
+        }
+        assert!(m.window_stream_ranges(BASE, 8, BASE, 1).is_none());
+        assert!(m.window_stream_ranges(BASE, 8, u64::MAX, 2).is_none());
         assert!(m.try_window_copy(at, at + 1, 5));
         assert_eq!(m.window_bytes(at, 6).unwrap(), [1, 1, 2, 3, 4, 5]);
         // Strided 2D copy with negative destination stride flips row order.

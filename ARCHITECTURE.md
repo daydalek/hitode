@@ -143,7 +143,10 @@ combine two guest iterations per 16-byte vector. Other weights retain the
 wrapping word arithmetic. For independent rows with no scalar
 tail, the dispatcher also validates the row advances, loop test and register
 resets, and watches those code spans for invalidation. Source and destination
-strides may differ. Workers skip all row padding. Each complete row
+strides may differ. Each stream is checked to its own last byte, and
+workers skip all row padding. Bulk window checks intersect the native
+permission bits in groups of up to 256 guest pages, testing read and
+unwatched write access together for in-place updates. Each complete row
 charges twelve control instructions. The span check includes the next native
 iteration so faults cannot expose stale temporaries. Apple hosts divide
 prefixes of at least 1 MiB into 32 KiB chunks with synchronous dispatch.
