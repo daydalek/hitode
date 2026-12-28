@@ -13,6 +13,12 @@ pub(super) struct Texture {
     pub(super) pool: u32,
     pub(super) refs: u32,
     dirty: Option<Rect>,
+    #[cfg(feature = "gpu")]
+    pub(super) gpu_image: Option<adv_device::gpu::Image>,
+    #[cfg(feature = "gpu")]
+    gpu_dirty: Option<Rect>,
+    #[cfg(feature = "gpu")]
+    gpu_version: u64,
 }
 
 pub(super) struct Buffer {
@@ -87,6 +93,10 @@ struct RasterVertex {
     x: f32,
     y: f32,
     z: f32,
+    #[cfg(feature = "gpu")]
+    rhw: f32,
+    #[cfg(feature = "gpu")]
+    clip: Option<[f32; 4]>,
     u: f32,
     v: f32,
     color: [u8; 4], // BGRA
@@ -213,6 +223,54 @@ impl Fronts {
             28 => PixelFormat::Indexed8,
             _ => PixelFormat::Bgra32,
         };
+        #[cfg(feature = "gpu")]
+        let native_rt = if usage & 1 != 0
+            && pool == 0
+            && matches!(format, 21 | 22)
+            && self
+                .d3d_devices
+                .get(&a[0])
+                .and_then(|d| d.backbuffer)
+                .is_some_and(|id| self.is_native_surface(id))
+            && self.init_d3d9_gpu()
+        {
+            let target = self
+                .d3d9_gpu
+                .as_ref()
+                .unwrap()
+                .borrow()
+                .target(width, height, false)
+                .ok();
+            if let Some(target) = target {
+                let target = if format == 22 {
+                    target.with_alpha_mode(adv_device::gpu::AlphaMode::Opaque)
+                } else {
+                    target
+                };
+                let image = target.image.clone();
+                Some((self.store.insert_native(target)?, image))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "gpu")]
+        let (surface_id, gpu_image) = if let Some((id, img)) = native_rt {
+            (id, Some(img))
+        } else {
+            let id =
+                match self
+                    .store
+                    .create(width, height, false, pixel_format, &mut guest_memory(m))
+                {
+                    Ok(id) => id,
+                    Err(e) if e == "surface arena exhausted" => return Ok(0x8876_017c),
+                    Err(e) => return Err(e),
+                };
+            (id, None)
+        };
+        #[cfg(not(feature = "gpu"))]
         let surface_id =
             match self
                 .store
@@ -235,6 +293,12 @@ impl Fronts {
                 pool,
                 refs: 1,
                 dirty: Some(self.store[surface_id].rect()),
+                #[cfg(feature = "gpu")]
+                gpu_version: if gpu_image.is_some() { 0 } else { u64::MAX },
+                #[cfg(feature = "gpu")]
+                gpu_image,
+                #[cfg(feature = "gpu")]
+                gpu_dirty: None,
             },
         );
         if let Some(d) = self.d3d_devices.get_mut(&a[0]) {
@@ -268,13 +332,49 @@ impl Fronts {
         // The software frontend exposes one level. The store completes the
         // copy synchronously before we retire the source's dirty region.
         if let Some(rect) = src.dirty {
-            self.store.copy(
-                src.surface_id,
-                rect,
-                dst.surface_id,
-                rect,
-                &mut guest_memory(m),
-            )?;
+            let src_sid = src.surface_id;
+            let dst_sid = dst.surface_id;
+            let dst_format = dst.format;
+            let dst_w = dst.width;
+            let dst_h = dst.height;
+            #[cfg(feature = "gpu")]
+            let use_gpu = self
+                .d3d_devices
+                .get(&a[0])
+                .and_then(|d| d.backbuffer)
+                .is_some_and(|id| self.is_native_surface(id));
+            #[cfg(feature = "gpu")]
+            if use_gpu && self.init_d3d9_gpu() {
+                let mut gpu = self.d3d9_gpu.as_ref().unwrap().borrow_mut();
+                let dst_tex = self.d3d_textures.get_mut(&a[2]).unwrap();
+                let image = match dst_tex.gpu_image.as_ref() {
+                    Some(img) => img.clone(),
+                    None => {
+                        let texel = d3d9_texel_format(dst_format);
+                        let img = gpu
+                            .texture(dst_w, dst_h, 1, texel)
+                            .map_err(|e| e.to_string())?;
+                        dst_tex.gpu_image = Some(img.clone());
+                        img
+                    }
+                };
+                upload_surface_rect_to_gpu(
+                    &self.store,
+                    src_sid,
+                    dst_format,
+                    rect,
+                    m,
+                    &mut gpu,
+                    &image,
+                )?;
+                dst_tex.gpu_dirty = None;
+                dst_tex.gpu_version = self.store[dst_sid].version;
+                self.d3d_textures.get_mut(&a[1]).unwrap().dirty = None;
+                return Ok(0);
+            }
+            let _ = (dst_format, dst_w, dst_h);
+            self.store
+                .copy(src_sid, rect, dst_sid, rect, &mut guest_memory(m))?;
             self.d3d_textures.get_mut(&a[1]).unwrap().dirty = None;
         }
         Ok(0)
@@ -337,6 +437,55 @@ impl Fronts {
         let width = (a[1] as u32).max(1);
         let height = (a[2] as u32).max(1);
         let format = a[3] as u32;
+        let lockable = a[6] as u32 != 0;
+        #[cfg(feature = "gpu")]
+        let native_id = if !lockable
+            && matches!(format, 21 | 22)
+            && self
+                .d3d_devices
+                .get(&a[0])
+                .and_then(|d| d.backbuffer)
+                .is_some_and(|id| self.is_native_surface(id))
+            && self.init_d3d9_gpu()
+        {
+            let target = self
+                .d3d9_gpu
+                .as_ref()
+                .unwrap()
+                .borrow()
+                .target(width, height, false)
+                .ok();
+            if let Some(target) = target {
+                let target = if format == 22 {
+                    target.with_alpha_mode(adv_device::gpu::AlphaMode::Opaque)
+                } else {
+                    target
+                };
+                Some(self.store.insert_native(target)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = lockable;
+        #[cfg(feature = "gpu")]
+        let surface_id = if let Some(id) = native_id {
+            id
+        } else {
+            match self.store.create(
+                width,
+                height,
+                false,
+                PixelFormat::Bgra32,
+                &mut guest_memory(m),
+            ) {
+                Ok(id) => id,
+                Err(e) if e == "surface arena exhausted" => return Ok(0x8876_017c),
+                Err(e) => return Err(e),
+            }
+        };
+        #[cfg(not(feature = "gpu"))]
         let surface_id = match self.store.create(
             width,
             height,
@@ -697,11 +846,16 @@ impl Fronts {
                     return Ok(D3DERR_INVALIDCALL);
                 }
                 let surface = self.store.get_mut(tex.surface_id).unwrap();
-                let Some((_, read)) = surface.locked.take() else {
+                let Some((rect, read)) = surface.locked.take() else {
                     return Ok(D3DERR_INVALIDCALL);
                 };
                 if !read {
                     surface.version += 1;
+                    #[cfg(feature = "gpu")]
+                    {
+                        tex.gpu_dirty = Some(tex.gpu_dirty.map_or(rect, |old| old.union(rect)));
+                    }
+                    let _ = rect;
                 }
                 Ok(0)
             }
@@ -1014,6 +1168,12 @@ impl Fronts {
             return Ok(0);
         };
         let (rt_w, rt_h) = (rt.width, rt.height);
+
+        #[cfg(feature = "gpu")]
+        if let Some(target) = self.store.native_target(rt_id) {
+            return self.draw_primitives_gpu(m, dev_handle, rt_id, target, prim_type, &verts);
+        }
+
         let rt_rows: Vec<u64> = (0..rt_h).map(|y| rt.row(0, y)).collect();
 
         // Build triangle list from primitive topology.
@@ -1224,6 +1384,477 @@ impl Fronts {
         }
         Ok(0)
     }
+
+    #[cfg(feature = "gpu")]
+    fn draw_primitives_gpu(
+        &mut self,
+        m: &GuestAddressSpace,
+        dev_handle: u64,
+        rt_id: u32,
+        target: adv_device::gpu::Target,
+        prim_type: u32,
+        verts: &[RasterVertex],
+    ) -> Result<u64, String> {
+        use adv_device::gpu::{
+            Blend, Compare, Cull, DrawState, Filter, Sampler, TextureOp, Topology, Vertex, Viewport,
+        };
+        let d = &self.d3d_devices[&dev_handle];
+        let vp = d.viewport;
+        let depth_range = d.depth_range.map(f32::from_bits);
+        let scissor = d.scissor_enabled.then_some(d.scissor);
+        let rs = |id: u32, default: u32| d.render_states.get(&id).copied().unwrap_or(default);
+        let ss =
+            |kind: u32, default: u32| d.stage_states.get(&(0, kind)).copied().unwrap_or(default);
+        let samp =
+            |kind: u32, default: u32| d.sampler_states.get(&(0, kind)).copied().unwrap_or(default);
+
+        let alpha_blend_en = rs(27, 0) != 0;
+        let src_blend = d3d9_blend_factor(rs(19, 5));
+        let dst_blend = d3d9_blend_factor(rs(20, 6));
+        let blend_op = d3d9_blend_op(rs(171, 1));
+        let blend = alpha_blend_en.then_some(Blend {
+            source: src_blend,
+            destination: dst_blend,
+            operation: blend_op,
+        });
+        let separate_alpha = alpha_blend_en && rs(206, 0) != 0;
+        let alpha_blend = separate_alpha.then(|| Blend {
+            source: d3d9_blend_factor(rs(207, 2)),
+            destination: d3d9_blend_factor(rs(208, 1)),
+            operation: d3d9_blend_op(rs(209, 1)),
+        });
+        let blend_constant = d.render_states.get(&193).copied();
+        let cull = match rs(22, 1) {
+            2 => Cull::Clockwise,
+            3 => Cull::CounterClockwise,
+            _ => Cull::None,
+        };
+        let z_enable = rs(7, u32::from(target.depth().is_some())) != 0 && target.depth().is_some();
+        let depth = z_enable.then(|| d3d9_compare(rs(23, 4)));
+        let depth_write = z_enable && rs(14, 1) != 0;
+        let color_write = (rs(168, 15) & 15) as u8;
+        let alpha_test_en = rs(15, 0) != 0;
+        let alpha_test = if alpha_test_en {
+            d3d9_compare(rs(25, 8))
+        } else {
+            Compare::Always
+        };
+        let alpha_reference = f32::from((rs(24, 0) & 0xff) as u8) / 255.0;
+
+        let border_argb = samp(4, 0);
+        let border_rgba = ((border_argb >> 16) & 0xff)
+            | (border_argb & 0xff00)
+            | ((border_argb & 0xff) << 16)
+            | (border_argb & 0xff00_0000);
+        let sampler = Sampler {
+            min: if samp(6, 1) == 2 {
+                Filter::Linear
+            } else {
+                Filter::Nearest
+            },
+            mag: if samp(5, 1) == 2 {
+                Filter::Linear
+            } else {
+                Filter::Nearest
+            },
+            mip: None,
+            first_level: 0,
+            u: d3d9_address(samp(1, 3)),
+            v: d3d9_address(samp(2, 3)),
+            border_color: border_rgba,
+        };
+        let color_op_raw = ss(1, 4);
+        let color_arg1 = ss(2, 2);
+        let color_arg2 = ss(3, 0);
+        let alpha_op_raw = ss(4, 4);
+        let alpha_arg1 = ss(5, 2);
+        let alpha_arg2 = ss(6, 0);
+        let tex_handle = d.textures[0];
+
+        let (topology, gpu_verts): (Topology, Vec<Vertex>) = {
+            let to_gpu_vert = |v: &RasterVertex| -> Vertex {
+                let position = if let Some(clip) = v.clip {
+                    clip
+                } else {
+                    let w = if v.rhw != 0.0 && v.rhw.is_finite() {
+                        1.0 / v.rhw
+                    } else {
+                        1.0
+                    };
+                    let ndc_x = (((v.x + 0.5 - vp.x as f32) / vp.w.max(1) as f32) * 2.0 - 1.0) * w;
+                    let ndc_y = (1.0 - ((v.y + 0.5 - vp.y as f32) / vp.h.max(1) as f32) * 2.0) * w;
+                    [ndc_x, ndc_y, v.z * w, w]
+                };
+                Vertex {
+                    position,
+                    color: [
+                        f32::from(v.color[2]) / 255.0,
+                        f32::from(v.color[1]) / 255.0,
+                        f32::from(v.color[0]) / 255.0,
+                        f32::from(v.color[3]) / 255.0,
+                    ],
+                    uv: [v.u, v.v],
+                }
+            };
+            match prim_type {
+                1 => (Topology::Points, verts.iter().map(to_gpu_vert).collect()),
+                2 => {
+                    let len = verts.len() & !1;
+                    (
+                        Topology::Lines,
+                        verts[..len].iter().map(to_gpu_vert).collect(),
+                    )
+                }
+                3 => {
+                    if verts.len() < 2 {
+                        return Ok(0);
+                    }
+                    (Topology::LineStrip, verts.iter().map(to_gpu_vert).collect())
+                }
+                4 => {
+                    let len = (verts.len() / 3) * 3;
+                    (
+                        Topology::Triangles,
+                        verts[..len].iter().map(to_gpu_vert).collect(),
+                    )
+                }
+                5 => {
+                    if verts.len() < 3 {
+                        return Ok(0);
+                    }
+                    (
+                        Topology::TriangleStrip,
+                        verts.iter().map(to_gpu_vert).collect(),
+                    )
+                }
+                6 => {
+                    if verts.len() < 3 {
+                        return Ok(0);
+                    }
+                    let mut out = Vec::with_capacity((verts.len() - 2) * 3);
+                    let v0 = to_gpu_vert(&verts[0]);
+                    for i in 1..verts.len() - 1 {
+                        out.push(v0);
+                        out.push(to_gpu_vert(&verts[i]));
+                        out.push(to_gpu_vert(&verts[i + 1]));
+                    }
+                    (Topology::Triangles, out)
+                }
+                _ => return Ok(0),
+            }
+        };
+        if gpu_verts.is_empty() {
+            return Ok(0);
+        }
+
+        if !self.init_d3d9_gpu() {
+            return Err("D3D9 GPU unavailable".into());
+        }
+        let mut gpu = self.d3d9_gpu.as_ref().unwrap().borrow_mut();
+
+        // Synchronize stage-0 texture to GPU if bound.
+        let mut tex_image: Option<adv_device::gpu::Image> = None;
+        if let Some(h) = tex_handle
+            && let Some(tex) = self.d3d_textures.get_mut(&h)
+        {
+            let sid = tex.surface_id;
+            if self.store.native_target(sid).is_some() {
+                let mut img = tex
+                    .gpu_image
+                    .clone()
+                    .or_else(|| self.store.native_target(sid).map(|t| t.image));
+                // Avoid sampling the active render target directly.
+                if sid == rt_id
+                    && let Some(src_img) = img.take()
+                {
+                    let copy = gpu
+                        .texture(src_img.width(), src_img.height(), 1, src_img.texel_format())
+                        .map_err(|e| e.to_string())?;
+                    let full = Rect {
+                        x: 0,
+                        y: 0,
+                        w: src_img.width(),
+                        h: src_img.height(),
+                    };
+                    gpu.copy(&src_img, full, &copy, 0, 0)
+                        .map_err(|e| e.to_string())?;
+                    img = Some(copy);
+                }
+                tex_image = img;
+            } else {
+                let surface_ver = self.store[sid].version;
+                let need_create = tex.gpu_image.is_none();
+                let upload_rect = if need_create {
+                    Some(Rect {
+                        x: 0,
+                        y: 0,
+                        w: tex.width,
+                        h: tex.height,
+                    })
+                } else if let Some(dirty) = tex.gpu_dirty.take() {
+                    Some(dirty)
+                } else if tex.gpu_version != surface_ver {
+                    Some(Rect {
+                        x: 0,
+                        y: 0,
+                        w: tex.width,
+                        h: tex.height,
+                    })
+                } else {
+                    None
+                };
+                let image = match tex.gpu_image.as_ref() {
+                    Some(img) => img.clone(),
+                    None => {
+                        let texel = d3d9_texel_format(tex.format);
+                        let img = gpu
+                            .texture(tex.width, tex.height, 1, texel)
+                            .map_err(|e| e.to_string())?;
+                        tex.gpu_image = Some(img.clone());
+                        img
+                    }
+                };
+                if let Some(rect) = upload_rect {
+                    upload_surface_rect_to_gpu(
+                        &self.store,
+                        sid,
+                        tex.format,
+                        rect,
+                        m,
+                        &mut gpu,
+                        &image,
+                    )?;
+                }
+                tex.gpu_version = surface_ver;
+                tex_image = Some(image);
+            }
+        }
+
+        let (texture_op, alpha_texture_op) = if tex_image.is_some() {
+            (
+                d3d9_texture_op(color_op_raw, color_arg1, color_arg2),
+                d3d9_texture_op(alpha_op_raw, alpha_arg1, alpha_arg2),
+            )
+        } else {
+            (TextureOp::Color, TextureOp::Color)
+        };
+
+        let state = DrawState {
+            topology,
+            last_pixel: true,
+            cull,
+            blend,
+            alpha_blend,
+            blend_constant,
+            depth,
+            depth_write,
+            stencil: None,
+            stencil_reference: 0,
+            viewport: Viewport {
+                x: vp.x as f32,
+                y: vp.y as f32,
+                width: vp.w as f32,
+                height: vp.h as f32,
+                minimum_depth: depth_range[0],
+                maximum_depth: depth_range[1],
+            },
+            scissor,
+            sampler,
+            texture_op,
+            alpha_texture_op,
+            color_write,
+            alpha_test,
+            alpha_reference,
+        };
+        gpu.draw(&target, &gpu_verts, tex_image.as_ref(), state)
+            .map_err(|e| e.to_string())?;
+        if d3d_draw_profile_enabled() {
+            D3D_PROF_GPU_DRAW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(0)
+    }
+}
+
+#[cfg(feature = "gpu")]
+pub(super) fn d3d9_texel_format(d3d_fmt: u32) -> adv_device::gpu::TexelFormat {
+    use adv_device::gpu::TexelFormat;
+    match d3d_fmt {
+        22 => TexelFormat::Bgrx8,
+        23 => TexelFormat::B5g6r5,
+        28 => TexelFormat::A8,
+        // 21 (A8R8G8B8), 25 (A1R5G5B5 expanded on upload), and fallback
+        _ => TexelFormat::Bgra8,
+    }
+}
+
+#[cfg(feature = "gpu")]
+pub(super) fn upload_surface_rect_to_gpu(
+    store: &SurfaceStore,
+    src_sid: u32,
+    d3d_fmt: u32,
+    rect: Rect,
+    m: &GuestAddressSpace,
+    gpu: &mut adv_device::gpu::Gpu,
+    image: &adv_device::gpu::Image,
+) -> Result<(), String> {
+    upload_surface_rect_at_to_gpu(store, src_sid, d3d_fmt, rect, rect, m, gpu, image)
+}
+
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn upload_surface_rect_at_to_gpu(
+    store: &SurfaceStore,
+    src_sid: u32,
+    d3d_fmt: u32,
+    src_rect: Rect,
+    dst_rect: Rect,
+    m: &GuestAddressSpace,
+    gpu: &mut adv_device::gpu::Gpu,
+    image: &adv_device::gpu::Image,
+) -> Result<(), String> {
+    if src_rect.empty() || dst_rect.empty() {
+        return Ok(());
+    }
+    let s = &store[src_sid];
+    let texel = image.texel_format();
+    let dst_bpp = texel.bytes();
+    let row_bytes = src_rect.w * dst_bpp;
+    let expand_1555 = d3d_fmt == 25 && dst_bpp == 4;
+    let staged = gpu
+        .stage_image_bytes(row_bytes, row_bytes, src_rect.h, |buf| {
+            if !expand_1555
+                && !s.bottom_up
+                && src_rect.x == 0
+                && src_rect.w == s.width
+                && s.pitch == row_bytes
+            {
+                let _ = m.read(s.row(0, src_rect.y), buf);
+            } else if expand_1555 {
+                let mut raw = vec![0u8; (src_rect.w as usize) * 2];
+                for y in 0..src_rect.h {
+                    let _ = m.read(s.row(src_rect.x, src_rect.y + y), &mut raw);
+                    let dst_row = &mut buf[(y as usize) * (row_bytes as usize)
+                        ..((y as usize) + 1) * (row_bytes as usize)];
+                    for (px, dst) in raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0)
+                    {
+                        let v = u16::from_le_bytes(*px);
+                        let b5 = (v & 0x1f) as u8;
+                        let g5 = ((v >> 5) & 0x1f) as u8;
+                        let r5 = ((v >> 10) & 0x1f) as u8;
+                        let a = if v & 0x8000 != 0 { 0xff } else { 0 };
+                        *dst = [
+                            (b5 << 3) | (b5 >> 2),
+                            (g5 << 3) | (g5 >> 2),
+                            (r5 << 3) | (r5 >> 2),
+                            a,
+                        ];
+                    }
+                }
+            } else {
+                for y in 0..src_rect.h {
+                    let off = (y as usize) * (row_bytes as usize);
+                    let _ = m.read(
+                        s.row(src_rect.x, src_rect.y + y),
+                        &mut buf[off..off + row_bytes as usize],
+                    );
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    gpu.upload_staged(image, dst_rect, &staged)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "gpu")]
+fn d3d9_blend_factor(mode: u32) -> adv_device::gpu::Factor {
+    use adv_device::gpu::Factor;
+    match mode {
+        1 => Factor::Zero,
+        2 => Factor::One,
+        3 => Factor::SourceColor,
+        4 => Factor::OneMinusSourceColor,
+        5 => Factor::SourceAlpha,
+        6 => Factor::OneMinusSourceAlpha,
+        7 => Factor::DestinationAlpha,
+        8 => Factor::OneMinusDestinationAlpha,
+        9 => Factor::DestinationColor,
+        10 => Factor::OneMinusDestinationColor,
+        11 => Factor::SourceAlphaSaturated,
+        14 => Factor::Constant,
+        15 => Factor::OneMinusConstant,
+        _ => Factor::One,
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn d3d9_blend_op(op: u32) -> adv_device::gpu::BlendOp {
+    use adv_device::gpu::BlendOp;
+    match op {
+        2 => BlendOp::Subtract,
+        3 => BlendOp::ReverseSubtract,
+        4 => BlendOp::Minimum,
+        5 => BlendOp::Maximum,
+        _ => BlendOp::Add,
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn d3d9_compare(func: u32) -> adv_device::gpu::Compare {
+    use adv_device::gpu::Compare;
+    match func {
+        1 => Compare::Never,
+        2 => Compare::Less,
+        3 => Compare::Equal,
+        4 => Compare::LessEqual,
+        5 => Compare::Greater,
+        6 => Compare::NotEqual,
+        7 => Compare::GreaterEqual,
+        _ => Compare::Always,
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn d3d9_address(mode: u32) -> adv_device::gpu::Address {
+    use adv_device::gpu::Address;
+    match mode {
+        1 => Address::Repeat,
+        2 => Address::Mirror,
+        4 => Address::Border,
+        _ => Address::Clamp,
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn d3d9_texture_op(op: u32, arg1: u32, arg2: u32) -> adv_device::gpu::TextureOp {
+    use adv_device::gpu::TextureOp;
+    match op {
+        1 => TextureOp::Color, // D3DTOP_DISABLE
+        2 => {
+            // D3DTOP_SELECTARG1
+            if (arg1 & 0xf) == 0 {
+                TextureOp::Color
+            } else {
+                TextureOp::Texture
+            }
+        }
+        3 => {
+            // D3DTOP_SELECTARG2
+            if (arg2 & 0xf) == 2 {
+                TextureOp::Texture
+            } else {
+                TextureOp::Color
+            }
+        }
+        5 => TextureOp::Multiply2x,
+        6 => TextureOp::Multiply4x,
+        7 => TextureOp::Add,
+        10 => TextureOp::Subtract,
+        _ => TextureOp::Multiply,
+    }
 }
 
 #[inline(always)]
@@ -1233,6 +1864,7 @@ fn div255(x: u16) -> u8 {
 }
 
 static D3D_PROF_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static D3D_PROF_GPU_DRAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static D3D_PROF_QUAD_DIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static D3D_PROF_QUAD_ALPHA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static D3D_PROF_QUAD_GENERAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1251,14 +1883,15 @@ pub(crate) fn set_d3d_draw_profile_enabled(enabled: bool) {
 }
 
 #[inline(always)]
-fn d3d_draw_profile_enabled() -> bool {
+pub(super) fn d3d_draw_profile_enabled() -> bool {
     D3D_PROF_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn d3d_draw_profile_summary() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     format!(
-        "[win64-d3d-profile] quad_direct={} quad_alpha={} quad_general={} quad_depth={} tri_fallback={} (miss_depth={} miss_quad={} miss_self_rt={} | gen_non_white={} gen_non_1to1={} gen_non_std_blend={})",
+        "[win64-d3d-profile] gpu_draw={} quad_direct={} quad_alpha={} quad_general={} quad_depth={} tri_fallback={} (miss_depth={} miss_quad={} miss_self_rt={} | gen_non_white={} gen_non_1to1={} gen_non_std_blend={})",
+        D3D_PROF_GPU_DRAW.load(Relaxed),
         D3D_PROF_QUAD_DIRECT.load(Relaxed),
         D3D_PROF_QUAD_ALPHA.load(Relaxed),
         D3D_PROF_QUAD_GENERAL.load(Relaxed),
@@ -1827,7 +2460,7 @@ fn decode_vertex(
         m.read(base + off, &mut b).ok()?;
         Some(f32::from_le_bytes(b))
     };
-    let (x, y, z, mut off) = if fvf & 0x0e == 0x02 {
+    let (x, y, z, rhw, clip, mut off) = if fvf & 0x0e == 0x02 {
         // D3DFVF_XYZ: transform via WVP + viewport
         let px = read_f32(0)?;
         let py = read_f32(4)?;
@@ -1842,14 +2475,24 @@ fn decode_vertex(
             vp.x as f32 + (nx * 0.5 + 0.5) * vp.w as f32,
             vp.y as f32 + (0.5 - ny * 0.5) * vp.h as f32,
             depth_range[0] + (cz / cw) * (depth_range[1] - depth_range[0]),
+            1.0f32,
+            Some([
+                cx + cw / (vp.w.max(1) as f32),
+                cy - cw / (vp.h.max(1) as f32),
+                cz,
+                cw,
+            ]),
             12u64,
         )
     } else {
         // D3DFVF_XYZRHW
         let px = read_f32(0)?;
         let py = read_f32(4)?;
-        (px, py, read_f32(8)?, 16u64)
+        let pz = read_f32(8)?;
+        let rhw = read_f32(12)?;
+        (px, py, pz, rhw, None, 16u64)
     };
+    let _ = (rhw, clip);
     if fvf & 0x10 != 0 {
         off += 12; // NORMAL
     }
@@ -1873,6 +2516,10 @@ fn decode_vertex(
         x,
         y,
         z,
+        #[cfg(feature = "gpu")]
+        rhw,
+        #[cfg(feature = "gpu")]
+        clip,
         u,
         v,
         color,
@@ -1973,9 +2620,58 @@ mod tests {
             f.dispatch(TEX_VTBL[20], &mut m, &args(&[src, 0])).unwrap(),
             0
         );
+        let read_tex_top_row = |f: &mut Fronts, m: &mut GuestAddressSpace| -> [u8; 8] {
+            #[cfg(feature = "gpu")]
+            if f.d3d_textures[&dst].gpu_image.is_some() {
+                let verts = 0x2500u64;
+                assert_eq!(
+                    f.dispatch(FrontCall::DevSetTexture, m, &args(&[dev, 0, dst]))
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    f.dispatch(FrontCall::DevSetFvf, m, &args(&[dev, 0x144]))
+                        .unwrap(),
+                    0
+                );
+                for (idx, (x, y, u, v)) in [
+                    (-0.5f32, -0.5f32, 0.0f32, 0.0f32),
+                    (1.5, -0.5, 1.0, 0.0),
+                    (-0.5, 1.5, 0.0, 1.0),
+                    (1.5, 1.5, 1.0, 1.0),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let base = verts + (idx as u64) * 28;
+                    m.write(base, &x.to_le_bytes()).unwrap();
+                    m.write(base + 4, &y.to_le_bytes()).unwrap();
+                    m.write(base + 8, &0.0f32.to_le_bytes()).unwrap();
+                    m.write(base + 12, &1.0f32.to_le_bytes()).unwrap();
+                    m.write(base + 16, &0xffff_ffffu32.to_le_bytes()).unwrap();
+                    m.write(base + 20, &u.to_le_bytes()).unwrap();
+                    m.write(base + 24, &v.to_le_bytes()).unwrap();
+                }
+                assert_eq!(
+                    f.dispatch(
+                        FrontCall::DevDrawPrimitiveUp,
+                        m,
+                        &args(&[dev, 5, 2, verts, 28])
+                    )
+                    .unwrap(),
+                    0
+                );
+                let bb = f.d3d_devices[&dev].backbuffer.unwrap();
+                let mut out_row = [0u8; 8];
+                out_row[0..4].copy_from_slice(&f.surface_pixel(m, bb, 0, 0).to_le_bytes());
+                out_row[4..8].copy_from_slice(&f.surface_pixel(m, bb, 1, 0).to_le_bytes());
+                return out_row;
+            }
+            let target = f.store[f.d3d_textures[&dst].surface_id].row(0, 0);
+            read_u64(m, target).unwrap().to_le_bytes()
+        };
         assert_eq!(f.dispatch(DEV_VTBL[31], &mut m, &upload).unwrap(), 0);
-        let target = f.store[f.d3d_textures[&dst].surface_id].row(0, 0);
-        assert_eq!(read_u64(&m, target).unwrap().to_le_bytes(), [1; 8]);
+        assert_eq!(read_tex_top_row(&mut f, &mut m), [1; 8]);
         assert_eq!(
             f.dispatch(TEX_VTBL[19], &mut m, &args(&[src, 0, locked, 0, 0x8000]))
                 .unwrap(),
@@ -2000,10 +2696,7 @@ mod tests {
             );
         }
         assert_eq!(f.dispatch(DEV_VTBL[31], &mut m, &upload).unwrap(), 0);
-        assert_eq!(
-            read_u64(&m, target).unwrap().to_le_bytes(),
-            [1, 1, 1, 1, 2, 2, 2, 2]
-        );
+        assert_eq!(read_tex_top_row(&mut f, &mut m), [1, 1, 1, 1, 2, 2, 2, 2]);
     }
 
     #[test]
@@ -2296,6 +2989,120 @@ mod tests {
         );
         let (_, _, px2) = f.read_primary_bgra(&m).unwrap();
         assert_eq!(px2[0], 128);
-        assert_eq!(px2[15 * 4], (128 + (150u16 * 127) / 255) as u8);
+        let expected = (128 + (150u16 * 127) / 255) as u8;
+        assert!(
+            px2[15 * 4].abs_diff(expected) <= 1,
+            "got {}, expected {expected} (±1)",
+            px2[15 * 4]
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn native_gpu_d3d9_update_texture_tinted_scaled_draw_and_present() {
+        let (mut m, mut f, dev) = small_device();
+        let bb = f.d3d_devices[&dev].backbuffer.unwrap();
+        assert!(
+            f.is_native_surface(bb),
+            "non-lockable discard backbuffer must use native GPU"
+        );
+        let (out, locked, verts) = (0x2200, 0x2300, 0x2400);
+        // System-memory source texture + default-pool GPU destination texture (2x2).
+        let [src, dst] = [2u64, 0u64].map(|pool| {
+            assert_eq!(
+                f.dispatch(
+                    DEV_VTBL[23],
+                    &mut m,
+                    &args(&[dev, 2, 2, 1, 0, 21, pool, out])
+                )
+                .unwrap(),
+                0
+            );
+            read_u64(&m, out).unwrap()
+        });
+        assert_eq!(
+            f.dispatch(TEX_VTBL[19], &mut m, &args(&[src, 0, locked, 0, 0]))
+                .unwrap(),
+            0
+        );
+        let bits = read_u64(&m, locked + 8).unwrap();
+        // Fill 2x2 texture with pure green BGRA [0, 200, 0, 255].
+        for i in 0..4u64 {
+            m.write(bits + i * 4, &[0, 200, 0, 255]).unwrap();
+        }
+        assert_eq!(
+            f.dispatch(TEX_VTBL[20], &mut m, &args(&[src, 0])).unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[31], &mut m, &args(&[dev, src, dst]))
+                .unwrap(),
+            0
+        );
+        assert!(f.d3d_textures[&dst].gpu_image.is_some());
+
+        // Clear backbuffer to red, then alpha-blend tinted quad across 4x4.
+        assert_eq!(
+            f.dispatch(DEV_VTBL[43], &mut m, &args(&[dev, 0, 0, 1, 0xffff_0000]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::DevSetTexture, &mut m, &args(&[dev, 0, dst]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::DevSetFvf, &mut m, &args(&[dev, 0x144]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(FrontCall::DevSetRenderState, &mut m, &args(&[dev, 27, 1]))
+                .unwrap(),
+            0
+        );
+        // Diffuse color = 50% alpha white (0x80ffffff).
+        for (idx, (x, y, u, v)) in [
+            (-0.5f32, -0.5f32, 0.0f32, 0.0f32),
+            (3.5, -0.5, 1.0, 0.0),
+            (-0.5, 3.5, 0.0, 1.0),
+            (3.5, 3.5, 1.0, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = verts + (idx as u64) * 28;
+            m.write(base, &x.to_le_bytes()).unwrap();
+            m.write(base + 4, &y.to_le_bytes()).unwrap();
+            m.write(base + 8, &0.0f32.to_le_bytes()).unwrap();
+            m.write(base + 12, &1.0f32.to_le_bytes()).unwrap();
+            m.write(base + 16, &0x80ff_ffffu32.to_le_bytes()).unwrap();
+            m.write(base + 20, &u.to_le_bytes()).unwrap();
+            m.write(base + 24, &v.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DevDrawPrimitiveUp,
+                &mut m,
+                &args(&[dev, 5, 2, verts, 28])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.dispatch(DEV_VTBL[17], &mut m, &args(&[dev, 0, 0, 0, 0]))
+                .unwrap(),
+            0
+        );
+        let (w, h, px) = f.read_primary_bgra(&m).unwrap();
+        assert_eq!((w, h), (4, 4));
+        // BGRA: B=0, G=~100 (200 * 0.5), R=~127 (255 * 0.5)
+        for corner in [0usize, 3, 12, 15] {
+            let p = &px[corner * 4..corner * 4 + 4];
+            assert_eq!(p[0], 0);
+            assert!(p[1].abs_diff(100) <= 1, "corner {corner} G={}", p[1]);
+            assert!(p[2].abs_diff(127) <= 1, "corner {corner} R={}", p[2]);
+        }
     }
 }

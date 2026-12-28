@@ -101,7 +101,11 @@ chains use D3D11 resources for back buffers and publish through the same
 presenter as Direct3D 9. Windowed Win64 sessions start the display presenter on
 the execution thread so both `SurfaceStore` (D3D9, DirectDraw, and video layers)
 and D3D11 swap chains present natively without per-frame readback or redundant
-CPU frame submission. Win64 places D3D11 resource mirrors in the direct
+CPU frame submission. When built with `gpu`, Win64 D3D9 allocates non-lockable
+backbuffers and render targets as native `SurfaceStore` GPU targets, uploads
+dirty texture rectangles directly into GPU images, and executes `Clear`,
+`DrawPrimitive*`, `ColorFill`, `StretchRect`, and `Present` on the shared GPU
+owner (falling back to software surfaces for lockable backbuffers or `--no-default-features`). Win64 places D3D11 resource mirrors in the direct
 memory window when possible. Map and Unmap copy directly between the device
 and a checked guest slice, skipping redundant Staging mirror reloads when the
 32-bit shadow revision is unchanged since Unmap. Sparse or watched ranges retain

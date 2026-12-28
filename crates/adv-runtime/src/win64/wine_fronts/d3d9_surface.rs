@@ -138,6 +138,16 @@ impl Fronts {
                                 .present_parameters
                                 .as_ref()
                                 .is_some_and(d3d9_swapchain::lockable))
+                            || {
+                                #[cfg(feature = "gpu")]
+                                {
+                                    self.is_native_surface(id)
+                                }
+                                #[cfg(not(feature = "gpu"))]
+                                {
+                                    false
+                                }
+                            }
                             || a[1] == 0
                             || m.check(a[1], 16, adv_cpu::amd64::Access::Write).is_err()
                             || (a[3] as u32) & !(0x10 | 0x800 | 0x4000) != 0
@@ -436,6 +446,19 @@ impl Fronts {
         };
         if fill {
             let argb = a[3] as u32;
+            #[cfg(feature = "gpu")]
+            if let Some(target) = self.store.native_target(dst.id) {
+                if !self.init_d3d9_gpu() {
+                    return Err("D3D9 GPU unavailable".into());
+                }
+                self.d3d9_gpu
+                    .as_ref()
+                    .unwrap()
+                    .borrow_mut()
+                    .clear_region(&target, dr, Some(Self::argb_to_f64_rgba(argb)), None, None)
+                    .map_err(|e| e.to_string())?;
+                return Ok(0);
+            }
             let raw = if dst.format == D3DFMT_R5G6B5 {
                 u32::from(adv_device::surface::d3d_rgb565(argb.to_le_bytes()))
             } else {
@@ -466,6 +489,77 @@ impl Fronts {
             let scaled = (sr.w, sr.h) != (dr.w, dr.h);
             if scaled && !dst.implicit {
                 return Ok(D3DERR_INVALIDCALL);
+            }
+            #[cfg(feature = "gpu")]
+            if self.is_native_surface(src.id) || self.is_native_surface(dst.id) {
+                let src_id = src.id;
+                let dst_id = dst.id;
+                let src_fmt = src.format;
+                let gpu_filter = if filter == 2 {
+                    adv_device::gpu::Filter::Linear
+                } else {
+                    adv_device::gpu::Filter::Nearest
+                };
+                if !self.init_d3d9_gpu() {
+                    return Err("D3D9 GPU unavailable".into());
+                }
+                if let (Some(src_t), Some(dst_t)) = (
+                    self.store.native_target(src_id),
+                    self.store.native_target(dst_id),
+                ) {
+                    self.d3d9_gpu
+                        .as_ref()
+                        .unwrap()
+                        .borrow_mut()
+                        .blit(&src_t.image, sr, &dst_t.image, dr, gpu_filter)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(0);
+                }
+                if let Some(dst_t) = self.store.native_target(dst_id) {
+                    let mut gpu = self.d3d9_gpu.as_ref().unwrap().borrow_mut();
+                    let texel = d3d9_pipeline::d3d9_texel_format(src_fmt);
+                    let s = &self.store[src_id];
+                    let temp = gpu
+                        .texture(s.width, s.height, 1, texel)
+                        .map_err(|e| e.to_string())?;
+                    d3d9_pipeline::upload_surface_rect_to_gpu(
+                        &self.store,
+                        src_id,
+                        src_fmt,
+                        sr,
+                        m,
+                        &mut gpu,
+                        &temp,
+                    )?;
+                    gpu.blit(&temp, sr, &dst_t.image, dr, gpu_filter)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(0);
+                }
+                // src is native, dst is CPU
+                let bytes = {
+                    let mut gpu = self.d3d9_gpu.as_ref().unwrap().borrow_mut();
+                    Self::readback_native_surface(&self.store, src_id, &mut gpu)?
+                };
+                let sw = self.store[src_id].width;
+                let sh = self.store[src_id].height;
+                let dst_s = self.store[dst_id].clone();
+                for dy in 0..dr.h {
+                    let sy = sr.y + ((u64::from(dy) * u64::from(sr.h)) / u64::from(dr.h)) as u32;
+                    let sy = sy.min(sh - 1);
+                    let mut row_out = vec![0u8; (dr.w as usize) * 4];
+                    for dx in 0..dr.w {
+                        let sx =
+                            sr.x + ((u64::from(dx) * u64::from(sr.w)) / u64::from(dr.w)) as u32;
+                        let sx = sx.min(sw - 1);
+                        let off = ((sy * sw + sx) * 4) as usize;
+                        row_out[dx as usize * 4..dx as usize * 4 + 4]
+                            .copy_from_slice(&bytes[off..off + 4]);
+                    }
+                    m.write(dst_s.row(dr.x, dr.y + dy), &row_out)
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                self.store.get_mut(dst_id).unwrap().version += 1;
+                return Ok(0);
             }
             if src.format == D3DFMT_X8R8G8B8 && dst.format == D3DFMT_R5G6B5 {
                 // RGB565 is offscreen-only here, so a valid destination cannot scale.
@@ -562,8 +656,47 @@ impl Fronts {
                 },
             )
         };
+        let (src_id, dst_id, src_fmt) = (src.id, dst.id, src.format);
+        #[cfg(feature = "gpu")]
+        if self.is_native_surface(src_id) || self.is_native_surface(dst_id) {
+            if !self.init_d3d9_gpu() {
+                return Err("D3D9 GPU unavailable".into());
+            }
+            if readback {
+                let bytes = {
+                    let mut gpu = self.d3d9_gpu.as_ref().unwrap().borrow_mut();
+                    Self::readback_native_surface(&self.store, src_id, &mut gpu)?
+                };
+                let dst_s = self.store[dst_id].clone();
+                let row_bytes = (dr.w as usize) * 4;
+                for y in 0..dr.h {
+                    let src_off = (y as usize) * row_bytes;
+                    m.write(
+                        dst_s.row(dr.x, dr.y + y),
+                        &bytes[src_off..src_off + row_bytes],
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                }
+                self.store.get_mut(dst_id).unwrap().version += 1;
+                return Ok(0);
+            } else if let Some(dst_t) = self.store.native_target(dst_id) {
+                let mut gpu = self.d3d9_gpu.as_ref().unwrap().borrow_mut();
+                d3d9_pipeline::upload_surface_rect_at_to_gpu(
+                    &self.store,
+                    src_id,
+                    src_fmt,
+                    sr,
+                    dr,
+                    m,
+                    &mut gpu,
+                    &dst_t.image,
+                )?;
+                return Ok(0);
+            }
+        }
+        let _ = src_fmt;
         self.store
-            .copy(src.id, sr, dst.id, dr, &mut guest_memory(m))?;
+            .copy(src_id, sr, dst_id, dr, &mut guest_memory(m))?;
         Ok(0)
     }
 }
@@ -1040,11 +1173,8 @@ mod target_tests {
         assert_eq!(read_u64(&m, out).unwrap(), 0);
         assert_eq!(call(&mut f, &mut m, 43, &[dev, 0, 0, 1, 0xff102030]), 0);
         let id = f.d3d_devices[&dev].backbuffer.unwrap();
-        assert_eq!(
-            read_i32(&m, f.store[id].row(1, 1)).unwrap() as u32,
-            0xff102030
-        );
-        assert_eq!(read_i32(&m, f.store[id].row(3, 2)).unwrap(), 0);
+        assert_eq!(f.surface_pixel(&m, id, 1, 1), 0xff102030);
+        assert_eq!(f.surface_pixel(&m, id, 3, 2), 0);
 
         assert_eq!(call(&mut f, &mut m, 37, &[dev, 0, back]), 0);
         assert_eq!(call(&mut f, &mut m, 48, &[dev, vp]), 0);
@@ -1052,10 +1182,7 @@ mod target_tests {
             assert_eq!(read_i32(&m, vp + (i * 4) as u64).unwrap() as u32, want);
         }
         assert_eq!(call(&mut f, &mut m, 43, &[dev, 0, 0, 1, 0xff345678]), 0);
-        assert_eq!(
-            read_i32(&m, f.store[id].row(3, 2)).unwrap() as u32,
-            0xff345678
-        );
+        assert_eq!(f.surface_pixel(&m, id, 3, 2), 0xff345678);
         assert_eq!(
             f.dispatch(FrontCall::SurfRelease, &mut m, &args(&[plain]))
                 .unwrap(),

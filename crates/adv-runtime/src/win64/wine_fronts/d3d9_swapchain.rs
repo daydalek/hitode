@@ -387,11 +387,8 @@ mod tests {
         assert_eq!(slot(&mut f, &mut m, dev, 43, &[0, 0, 1, 0xff98_ba76]), 0);
         assert_eq!(slot(&mut f, &mut m, chain, 3, &[0, 0, 0, 0, 0]), 0);
         assert_eq!(f.presented(), 1);
-        let window = f.windows[&hwnd].surface;
-        assert_eq!(
-            read_i32(&m, f.store[window].row(6, 2)).unwrap() as u32,
-            0xff98_ba76
-        );
+        let presented_id = f.store.base_source().unwrap();
+        assert_eq!(f.surface_pixel(&m, presented_id, 6, 2), 0xff98_ba76);
         assert_eq!(
             slot(&mut f, &mut m, chain, 3, &[0, 0, 0, 0, 1]),
             D3DERR_NOTAVAILABLE

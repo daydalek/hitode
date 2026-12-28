@@ -687,6 +687,8 @@ pub struct Fronts {
     #[cfg(feature = "gpu")]
     modern: Option<Box<modern::Runtime>>,
     #[cfg(feature = "gpu")]
+    d3d9_gpu: Option<std::cell::RefCell<adv_device::gpu::Gpu>>,
+    #[cfg(feature = "gpu")]
     native_present: bool,
     #[cfg(feature = "gpu")]
     presented_native: u64,
@@ -969,6 +971,8 @@ impl Fronts {
             #[cfg(feature = "gpu")]
             modern: None,
             #[cfg(feature = "gpu")]
+            d3d9_gpu: None,
+            #[cfg(feature = "gpu")]
             native_present: false,
             #[cfg(feature = "gpu")]
             presented_native: 0,
@@ -1046,6 +1050,97 @@ impl Fronts {
         self.read_primary_bgra(memory)
     }
 
+    #[cfg(feature = "gpu")]
+    pub(super) fn init_d3d9_gpu(&mut self) -> bool {
+        if self.d3d9_gpu.is_none() {
+            self.d3d9_gpu = adv_device::gpu::Gpu::request(false)
+                .ok()
+                .map(std::cell::RefCell::new);
+        }
+        self.d3d9_gpu.is_some()
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn is_native_surface(&self, id: u32) -> bool {
+        self.store.native_target(id).is_some()
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn readback_native_surface(
+        store: &SurfaceStore,
+        id: u32,
+        gpu: &mut adv_device::gpu::Gpu,
+    ) -> Result<Vec<u8>, String> {
+        let mut rb = store.readback_native(id, gpu)?;
+        if let Some(job) = rb.take_completion_job() {
+            job();
+        }
+        rb.poll()
+            .ok_or_else(|| "D3D9 native surface readback incomplete".to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    pub(super) fn surface_pixel(&self, m: &GuestAddressSpace, id: u32, x: u32, y: u32) -> u32 {
+        #[cfg(feature = "gpu")]
+        if self.is_native_surface(id) {
+            let mut gpu = self.d3d9_gpu.as_ref().unwrap().borrow_mut();
+            let bytes = Self::readback_native_surface(&self.store, id, &mut gpu).unwrap();
+            let w = self.store[id].width as usize;
+            let off = (y as usize * w + x as usize) * 4;
+            return u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        }
+        read_i32(m, self.store[id].row(x, y)).unwrap() as u32
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn argb_to_f64_rgba(argb: u32) -> [f64; 4] {
+        [
+            f64::from((argb >> 16) & 0xff) / 255.0,
+            f64::from((argb >> 8) & 0xff) / 255.0,
+            f64::from(argb & 0xff) / 255.0,
+            f64::from((argb >> 24) & 0xff) / 255.0,
+        ]
+    }
+
+    fn alloc_d3d9_backbuffer(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        width: u32,
+        height: u32,
+        has_depth: bool,
+        lockable: bool,
+        copy_swap: bool,
+    ) -> Result<u32, String> {
+        #[cfg(feature = "gpu")]
+        if !lockable
+            && self.init_d3d9_gpu()
+            && let Some(gpu_cell) = self.d3d9_gpu.as_ref()
+            && let Ok(gpu) = gpu_cell.try_borrow()
+        {
+            let res = if copy_swap {
+                // D3DSWAPEFFECT_COPY preserves backbuffer pixels across Present,
+                // so allocate a persistent GPU render target instead of a Swap ring.
+                gpu.target(width, height, has_depth)
+                    .map_err(|e| e.to_string())
+                    .and_then(|target| self.store.insert_native(target))
+            } else {
+                self.store.create_native(&gpu, width, height, has_depth)
+            };
+            if let Ok(id) = res {
+                return Ok(id);
+            }
+        }
+        let _ = (has_depth, lockable, copy_swap);
+        self.store.create(
+            width,
+            height,
+            false,
+            PixelFormat::Bgra32,
+            &mut guest_memory(memory),
+        )
+    }
+
     pub fn read_primary_bgra(&self, memory: &GuestAddressSpace) -> Option<(u32, u32, Vec<u8>)> {
         // Present can publish a backbuffer distinct from the window's GDI
         // surface. Prefer the store's converted pixels, frozen at Present.
@@ -1069,6 +1164,14 @@ impl Fronts {
         let (width, height) = (surface.width, surface.height);
         if width == 0 || height == 0 {
             return None;
+        }
+        #[cfg(feature = "gpu")]
+        if self.is_native_surface(surface_id)
+            && let Some(gpu_cell) = self.d3d9_gpu.as_ref()
+            && let Ok(mut gpu) = gpu_cell.try_borrow_mut()
+            && let Ok(pixels) = Self::readback_native_surface(&self.store, surface_id, &mut gpu)
+        {
+            return Some((width, height, pixels));
         }
         let row_bytes = (width as usize).checked_mul(4)?;
         let total = row_bytes.checked_mul(height as usize)?;
@@ -4334,12 +4437,13 @@ impl Fronts {
             Ok(depth) => depth,
             Err(hr) => return Ok(hr),
         };
-        let backbuffer = self.store.create(
+        let backbuffer = self.alloc_d3d9_backbuffer(
+            memory,
             width,
             height,
-            false,
-            PixelFormat::Bgra32,
-            &mut guest_memory(memory),
+            depth.is_some(),
+            d3d9_swapchain::lockable(&entire),
+            copy_swap,
         )?;
         let object = match self.create_d3d9_device_object(memory) {
             Ok(obj) => obj,
@@ -4463,15 +4567,18 @@ impl Fronts {
             Ok(depth) => depth,
             Err(hr) => return Ok(hr),
         };
-        let buffer =
-            match self
-                .store
-                .create(w, h, false, PixelFormat::Bgra32, &mut guest_memory(memory))
-            {
-                Ok(id) => id,
-                Err(e) if e == "surface arena exhausted" => return Ok(0x8876_017c),
-                Err(e) => return Err(e),
-            };
+        let buffer = match self.alloc_d3d9_backbuffer(
+            memory,
+            w,
+            h,
+            depth.is_some(),
+            d3d9_swapchain::lockable(&pp),
+            copy_swap,
+        ) {
+            Ok(id) => id,
+            Err(e) if e == "surface arena exhausted" => return Ok(0x8876_017c),
+            Err(e) => return Err(e),
+        };
         // Reset clears width, height, format (in windowed mode) and count on return.
         if let Err(error) = memory.write(args[1], &[0; 16]) {
             self.store.delete(buffer);
@@ -4689,6 +4796,22 @@ impl Fronts {
             }
             rects
         };
+        #[cfg(feature = "gpu")]
+        if let Some(target) = self.store.native_target(surface) {
+            if !self.init_d3d9_gpu() {
+                return Err("D3D9 GPU unavailable".into());
+            }
+            let mut gpu = self.d3d9_gpu.as_ref().unwrap().borrow_mut();
+            let clear_color = (flags & 1 != 0).then(|| Self::argb_to_f64_rgba(color));
+            let clear_depth = (flags & 2 != 0 && target.depth().is_some()).then_some(z);
+            for rect in rects.into_iter().filter(|rect| !rect.empty()) {
+                if clear_color.is_some() || clear_depth.is_some() {
+                    gpu.clear_region(&target, rect, clear_color, clear_depth, None)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            return Ok(0);
+        }
         for rect in rects.into_iter().filter(|rect| !rect.empty()) {
             if flags & 1 != 0 {
                 self.store
@@ -4715,7 +4838,9 @@ impl Fronts {
         if device.in_scene && device.backbuffer.is_some() {
             return Ok(D3DERR_INVALIDCALL);
         }
-        if (args[3] != 0 && args[3] != device.hwnd) || args[4] != 0 {
+        let device_hwnd = device.hwnd;
+        let copy_swap = device.copy_swap;
+        if (args[3] != 0 && args[3] != device_hwnd) || args[4] != 0 {
             return Ok(D3DERR_INVALIDCALL);
         }
         let Some(surface) = device.backbuffer else {
@@ -4724,8 +4849,8 @@ impl Fronts {
         if self.store[surface].locked.is_some() {
             return Ok(D3DERR_INVALIDCALL);
         }
-        let present = if device.copy_swap {
-            let Some(window) = self.windows.get(&device.hwnd) else {
+        let present = if copy_swap {
+            let Some(window) = self.windows.get(&device_hwnd) else {
                 return Ok(D3DERR_INVALIDCALL);
             };
             let target = window.surface;
@@ -4751,21 +4876,104 @@ impl Fronts {
             if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
                 return Ok(D3DERR_INVALIDCALL);
             }
-            if (sw, sh) == (dw, dh) {
-                if let Some((sr, dr)) = adv_device::surface::translated_rects(
-                    source,
-                    destination,
-                    (src.w, src.h),
-                    (dst.w, dst.h),
-                ) {
-                    self.store
-                        .copy(surface, sr, target, dr, &mut guest_memory(memory))?;
+            #[cfg(feature = "gpu")]
+            if self.is_native_surface(surface) {
+                if args[1] == 0
+                    && args[2] == 0
+                    && (self.native_present || (src.w, src.h) == (dst.w, dst.h))
+                {
+                    surface
+                } else {
+                    if !self.init_d3d9_gpu() {
+                        return Err("D3D9 GPU unavailable".into());
+                    }
+                    if (sw, sh) == (dw, dh) {
+                        if let Some((sr, dr)) = adv_device::surface::translated_rects(
+                            source,
+                            destination,
+                            (src.w, src.h),
+                            (dst.w, dst.h),
+                        ) {
+                            let bytes = {
+                                let mut gpu = self.d3d9_gpu.as_ref().unwrap().borrow_mut();
+                                Self::readback_native_surface(&self.store, surface, &mut gpu)?
+                            };
+                            let dst_s = self.store[target].clone();
+                            let src_stride = (src.w as usize) * 4;
+                            let row_bytes = (dr.w as usize) * 4;
+                            for y in 0..dr.h {
+                                let src_off =
+                                    ((sr.y + y) as usize) * src_stride + (sr.x as usize) * 4;
+                                memory
+                                    .write(
+                                        dst_s.row(dr.x, dr.y + y),
+                                        &bytes[src_off..src_off + row_bytes],
+                                    )
+                                    .map_err(|e| format!("{e:?}"))?;
+                            }
+                            self.store.get_mut(target).unwrap().version += 1;
+                        }
+                    } else {
+                        let Some(sr) = self.surface_region(memory, surface, args[1]) else {
+                            return Ok(D3DERR_INVALIDCALL);
+                        };
+                        let Some(dr) = self.surface_region(memory, target, args[2]) else {
+                            return Ok(D3DERR_INVALIDCALL);
+                        };
+                        let src_t = self.store.native_target(surface).unwrap();
+                        let bytes = {
+                            let mut gpu = self.d3d9_gpu.as_ref().unwrap().borrow_mut();
+                            let temp = gpu.target(dr.w, dr.h, false).map_err(|e| e.to_string())?;
+                            let full = Rect {
+                                x: 0,
+                                y: 0,
+                                w: dr.w,
+                                h: dr.h,
+                            };
+                            gpu.blit(
+                                &src_t.image,
+                                sr,
+                                &temp.image,
+                                full,
+                                adv_device::gpu::Filter::Linear,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let mut rb =
+                                gpu.readback(&temp.image, None).map_err(|e| e.to_string())?;
+                            if let Some(job) = rb.take_completion_job() {
+                                job();
+                            }
+                            rb.poll()
+                                .ok_or_else(|| "D3D9 copy present readback incomplete".to_string())?
+                                .map_err(|e| e.to_string())?
+                        };
+                        let dst_s = self.store[target].clone();
+                        let row_bytes = (dr.w as usize) * 4;
+                        for y in 0..dr.h {
+                            let src_off = (y as usize) * row_bytes;
+                            memory
+                                .write(
+                                    dst_s.row(dr.x, dr.y + y),
+                                    &bytes[src_off..src_off + row_bytes],
+                                )
+                                .map_err(|e| format!("{e:?}"))?;
+                        }
+                        self.store.get_mut(target).unwrap().version += 1;
+                    }
+                    target
                 }
             } else {
-                // Reuse the same linear GPU sampling path as StretchRect; clipped
-                // scaling needs a separate phase-aware mapping, not a point fallback.
-                #[cfg(feature = "gpu")]
-                {
+                if (sw, sh) == (dw, dh) {
+                    if let Some((sr, dr)) = adv_device::surface::translated_rects(
+                        source,
+                        destination,
+                        (src.w, src.h),
+                        (dst.w, dst.h),
+                    ) {
+                        self.store
+                            .copy(surface, sr, target, dr, &mut guest_memory(memory))?;
+                    }
+                } else {
                     let Some(sr) = self.surface_region(memory, surface, args[1]) else {
                         return Ok(D3DERR_INVALIDCALL);
                     };
@@ -4780,10 +4988,25 @@ impl Fronts {
                         &mut guest_memory(memory),
                     )?;
                 }
-                #[cfg(not(feature = "gpu"))]
-                return Ok(D3DERR_INVALIDCALL);
+                target
             }
-            target
+            #[cfg(not(feature = "gpu"))]
+            {
+                if (sw, sh) == (dw, dh) {
+                    if let Some((sr, dr)) = adv_device::surface::translated_rects(
+                        source,
+                        destination,
+                        (src.w, src.h),
+                        (dst.w, dst.h),
+                    ) {
+                        self.store
+                            .copy(surface, sr, target, dr, &mut guest_memory(memory))?;
+                    }
+                } else {
+                    return Ok(D3DERR_INVALIDCALL);
+                }
+                target
+            }
         } else {
             if args[1] != 0 || args[2] != 0 {
                 return Ok(D3DERR_INVALIDCALL);
@@ -4791,8 +5014,17 @@ impl Fronts {
             surface
         };
         let rect = self.store[present].rect();
+        #[cfg(feature = "gpu")]
+        if self.is_native_surface(present) {
+            let gpu_cell = self.d3d9_gpu.as_ref().ok_or("D3D9 GPU unavailable")?;
+            let mut gpu = gpu_cell.borrow_mut();
+            self.store.present_native(present, None, &mut gpu)?;
+        } else {
+            self.store.present(present, &guest_memory(memory), rect)?;
+        }
+        #[cfg(not(feature = "gpu"))]
         self.store.present(present, &guest_memory(memory), rect)?;
-        self.presented_window = device.hwnd;
+        self.presented_window = device_hwnd;
         self.presented = self.store.stats.presentations;
         if input_trace_enabled() {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -4805,7 +5037,7 @@ impl Fronts {
             if LAST_KEY.swap(key, Ordering::Relaxed) != key {
                 eprintln!(
                     "[win64-input] dev_present hwnd={:#x} rect={}x{} presented_frame={}x{} presenter={}x{} (frames={}, presented={}) base_source={:?} primary={:?}",
-                    device.hwnd,
+                    device_hwnd,
                     rect.w,
                     rect.h,
                     pf[0],
@@ -5196,10 +5428,7 @@ mod tests {
             0
         );
         let id = f.d3d_devices[&dev].backbuffer.unwrap();
-        assert_eq!(
-            read_i32(&m, f.store[id].row(3, 2)).unwrap() as u32,
-            0xff123456
-        );
+        assert_eq!(f.surface_pixel(&m, id, 3, 2), 0xff123456);
         assert_eq!(call(&mut f, &mut m, DEV_VTBL[17], &[other]), 0);
         let frames = f.presented();
         assert_eq!(
@@ -5320,7 +5549,7 @@ mod tests {
         let target = f.d3d_devices[&dev].backbuffer.unwrap();
         for y in 0..4 {
             for x in 0..6 {
-                assert_eq!(read_i32(&m, f.store[target].row(x, y)).unwrap() as u32, a);
+                assert_eq!(f.surface_pixel(&m, target, x, y), a);
             }
         }
         put(&mut m, areas, &[0, 0, 3, 3, 4, 2, 6, 4]);
@@ -5332,16 +5561,13 @@ mod tests {
                 } else {
                     a
                 };
-                assert_eq!(
-                    read_i32(&m, f.store[target].row(x, y)).unwrap() as u32,
-                    expected
-                );
+                assert_eq!(f.surface_pixel(&m, target, x, y), expected);
             }
         }
         put(&mut m, sr, &[0, 3, 1, 4]);
         assert_eq!(slot(&mut f, &mut m, 75, &[sr]), 0);
         assert_eq!(slot(&mut f, &mut m, 43, &[0, 0, 1, 0]), 0);
-        assert_eq!(read_i32(&m, f.store[target].row(2, 1)).unwrap() as u32, b);
+        assert_eq!(f.surface_pixel(&m, target, 2, 1), b);
         assert_eq!(slot(&mut f, &mut m, 38, &[0, out]), 0);
         let back = read_u64(&m, out).unwrap();
         assert_eq!(slot(&mut f, &mut m, 37, &[0, back]), 0);
@@ -6665,10 +6891,7 @@ mod tests {
             0
         );
         let back_id = f.d3d_devices[&dev].backbuffer.unwrap();
-        assert_eq!(
-            read_i32(&m, f.store[back_id].row(1, 0)).unwrap() as u32,
-            fill
-        );
+        assert_eq!(f.surface_pixel(&m, back_id, 1, 0), fill);
         // Source rectangle 2x2 maps to destination 4x2; 0x0123 has G=9/63 and B=3/31.
         assert_eq!(stretch(&mut f, &mut m, stage, backbuffer, 1), 0);
         let create = |f: &mut Fronts, m: &mut GuestAddressSpace, format, pool| {
@@ -6703,11 +6926,23 @@ mod tests {
         );
         let pitch = read_i32(&m, out).unwrap() as u64;
         let bits = read_u64(&m, out + 8).unwrap();
+        let rgb565_0123 = {
+            #[cfg(feature = "gpu")]
+            if f.is_native_surface(back_id) {
+                0x002419 // exact Metal unorm: round(3/31 * 255) = 25
+            } else {
+                0x002418
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                0x002418
+            }
+        };
         for y in 0..3 {
             for x in 0..6 {
                 let got = read_i32(&m, bits + x * 4 + y * pitch).unwrap() as u32;
                 let expected = match (x, y) {
-                    (1 | 2, 0) => 0x002418,
+                    (1 | 2, 0) => rgb565_0123,
                     (1 | 2, 1) => 0xff0000,
                     (3 | 4, 0 | 1) => 0x00ff00,
                     _ => {
@@ -7280,12 +7515,7 @@ mod tests {
             let (width, height, pixels) = fronts.read_primary_bgra(&memory).unwrap();
             assert_eq!((width, height), (701, 47));
             assert_eq!(&pixels[pixels.len() - 4..], &color.to_le_bytes());
-            let last = fronts.store[surface].pixels
-                + 46 * u64::from(fronts.store[surface].pitch)
-                + 700 * 4;
-            let mut pixel = [0u8; 4];
-            memory.read(last, &mut pixel).unwrap();
-            assert_eq!(pixel, color.to_le_bytes());
+            assert_eq!(fronts.surface_pixel(&memory, surface, 700, 46), color);
             #[cfg(not(feature = "gpu"))]
             {
                 let snap = &fronts.store.presenter;
@@ -7351,8 +7581,6 @@ mod tests {
                 .unwrap(),
             0
         );
-        let pixels = fronts.store[surface].pixels;
-        let pitch = u64::from(fronts.store[surface].pitch);
         for (x, y, color) in [
             (1, 3, 0xffabcdef),
             (2, 3, patch_color),
@@ -7360,9 +7588,11 @@ mod tests {
             (9, 9, patch_color),
             (10, 9, 0xffabcdef),
         ] {
-            let mut pixel = [0; 4];
-            memory.read(pixels + y * pitch + x * 4, &mut pixel).unwrap();
-            assert_eq!(u32::from_le_bytes(pixel), color, "at ({x},{y})");
+            assert_eq!(
+                fronts.surface_pixel(&memory, surface, x as u32, y as u32),
+                color,
+                "at ({x},{y})"
+            );
         }
         assert_eq!(
             fronts
@@ -7468,8 +7698,7 @@ mod tests {
             0
         );
         assert_eq!(f.store.base_source(), Some(id));
-        let last = f.store[id].pixels + u64::from(f.store[id].pitch) * 32 + 40 * 4;
-        assert_eq!(read_i32(&m, last).unwrap() as u32, 0xff39a517);
+        assert_eq!(f.surface_pixel(&m, id, 40, 32), 0xff39a517);
     }
 
     // spec: DEV-FRAME-16
