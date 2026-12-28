@@ -9,7 +9,8 @@ use crate::translate::front::amd64::block::{
     Amd64Block, Amd64BlockBuilder, Amd64BlockConfig, Amd64Terminator, FallbackReason,
 };
 use crate::translate::jit::amd64::{
-    Amd64Exit, Amd64FaultKind, Amd64Runtime, alu::compile_block_with_options_profile,
+    Amd64Exit, Amd64FaultKind, Amd64Runtime, CompiledAmd64Block,
+    alu::compile_block_with_options_profile,
 };
 #[cfg(test)]
 use crate::translate::opt::back::amd64::compile_amd64_ssa_with_options;
@@ -21,7 +22,62 @@ use adv_cpu_core::GuestMode;
 use adv_cpu_core::amd64::{Access, GuestAddressSpace, MemoryError, ScalarState, ScalarStepError};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::mpsc;
 use std::time::Instant;
+
+struct Promotion {
+    old: u32,
+    reserved: u32,
+    block: Amd64Block,
+    detailed: bool,
+    profile: bool,
+}
+
+impl Promotion {
+    fn compile(self) -> (Self, Option<CompiledAmd64Block>) {
+        let code = lower_amd64_block(&self.block).and_then(|unit| {
+            compile_amd64_ssa_with_options_profile(
+                &unit,
+                self.reserved,
+                self.detailed,
+                self.profile,
+            )
+        });
+        (self, code)
+    }
+}
+
+// Only decoded instructions cross the thread boundary. The execution thread
+// owns all guest memory, code installation, invalidation and branch patching.
+struct Compiler {
+    jobs: mpsc::SyncSender<Promotion>,
+    results: mpsc::Receiver<(Promotion, Option<CompiledAmd64Block>)>,
+    pending: usize,
+}
+
+impl Compiler {
+    const LIMIT: usize = 32;
+
+    fn start() -> Option<Self> {
+        let (jobs, rx) = mpsc::sync_channel::<Promotion>(Self::LIMIT);
+        let (tx, results) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("amd64-tier2".into())
+            .spawn(move || {
+                for job in rx {
+                    if tx.send(job.compile()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            jobs,
+            results,
+            pending: 0,
+        })
+    }
+}
 
 const DEFAULT_TIER2_THRESHOLD: u32 = 16;
 
@@ -79,6 +135,7 @@ pub struct Amd64BlockEngine {
     entry_fn: extern "C" fn(*mut Amd64Runtime, *const u32, i64) -> i64,
     /// Decoded Tier-1 blocks kept for hot Tier-2 SSA promotion.
     decoded: HashMap<u32, Amd64Block>,
+    compiler: Option<Compiler>,
     /// Cached fallback RIPs `(mem_id, page_version, reason)` to avoid
     /// re-decoding known-unsupported instructions on every fallback.
     known_fallbacks: HashMap<u64, (u64, u64, FallbackReason)>,
@@ -239,6 +296,7 @@ impl Amd64BlockEngine {
             config_flags: 0,
             entry_fn,
             decoded: HashMap::new(),
+            compiler: None,
             known_fallbacks: HashMap::new(),
             tier2_enabled: true,
             tier2_threshold: DEFAULT_TIER2_THRESHOLD,
@@ -326,6 +384,36 @@ impl Amd64BlockEngine {
             rej_str.join(", "),
             hot_str.join(" "),
         ))
+    }
+
+    /// Keep Tier-1 runnable while a bounded worker compiles sampled hot blocks.
+    pub fn with_background_compilation(mut self) -> Self {
+        self.compiler = Compiler::start();
+        self
+    }
+
+    fn install_ready(&mut self, memory: &GuestAddressSpace) {
+        while let Some(worker) = self.compiler.as_mut().filter(|w| w.pending > 0) {
+            let (job, compiled) = match worker.results.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.compiler = None;
+                    break;
+                }
+            };
+            worker.pending -= 1;
+            if let Some(old) = self.cache.get(job.old)
+                && old.key.address_space_id == memory.id()
+                && old
+                    .key
+                    .page_versions
+                    .iter()
+                    .all(|&(page, v)| memory.page_version(page) == Some(v))
+            {
+                self.finish_promotion(job, compiled, Instant::now());
+            }
+        }
     }
 
     pub fn with_tier2(mut self, enabled: bool) -> Self {
@@ -436,6 +524,7 @@ impl Amd64BlockEngine {
 
         // Sync SMC dirty pages and mapping generations before entering native code.
         let _ = self.sync_memory_changes(memory);
+        self.install_ready(memory);
         self.runtime.root_rsp = root_rsp;
         self.runtime.stack_committed_low = stack_committed_low;
         self.runtime.stack_end = stack_end;
@@ -726,7 +815,7 @@ impl Amd64BlockEngine {
     }
 
     fn sample_for_promotion(&mut self, hit_id: u32) -> Option<u32> {
-        let decoded_block = self.decoded.get(&hit_id)?;
+        self.decoded.get(&hit_id)?;
         let visits = self.visits.entry(hit_id).or_default();
         *visits = visits.saturating_add(1);
         if *visits < self.tier2_threshold {
@@ -734,7 +823,40 @@ impl Amd64BlockEngine {
         }
         self.visits.remove(&hit_id);
         let promote_start = Instant::now();
-        let next_id = self.cache.next_id();
+        let job = Promotion {
+            old: hit_id,
+            reserved: self.cache.reserve_id(),
+            block: self.decoded.remove(&hit_id)?,
+            detailed: self.detailed_counters,
+            profile: self.profile.is_some(),
+        };
+        let job = if let Some(worker) = self
+            .compiler
+            .as_mut()
+            .filter(|w| w.pending < Compiler::LIMIT)
+        {
+            match worker.jobs.try_send(job) {
+                Ok(()) => {
+                    worker.pending += 1;
+                    return None;
+                }
+                Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) => job,
+            }
+        } else {
+            job
+        };
+        let (job, code) = job.compile();
+        self.finish_promotion(job, code, promote_start)
+    }
+
+    fn finish_promotion(
+        &mut self,
+        job: Promotion,
+        compiled: Option<CompiledAmd64Block>,
+        promote_start: Instant,
+    ) -> Option<u32> {
+        let hit_id = job.old;
+        let decoded_block = &job.block;
         let decline_reason = if self.profile.is_some() {
             tier2_decline_reason(decoded_block)
         } else {
@@ -746,14 +868,7 @@ impl Amd64BlockEngine {
             .profile
             .as_ref()
             .map(|_| summarize_block_ops(decoded_block));
-        if let Some(compiled) = lower_amd64_block(decoded_block).and_then(|unit| {
-            compile_amd64_ssa_with_options_profile(
-                &unit,
-                next_id,
-                self.detailed_counters,
-                self.profile.is_some(),
-            )
-        }) {
+        if let Some(compiled) = compiled {
             let code_bytes = compiled.words.len() * 4;
             let (body, spills, mem) = (
                 compiled.body_bytes,
@@ -762,14 +877,12 @@ impl Amd64BlockEngine {
             );
             let (new_id, evicted) = self
                 .cache
-                .promote_block(hit_id, compiled, &mut self.runtime)
+                .promote_block(hit_id, job.reserved, compiled, &mut self.runtime)
                 .expect("AMD64 block promotion");
             if evicted {
                 self.stats.code_invalidations += 1;
                 self.decoded.clear();
                 self.visits.clear();
-            } else {
-                self.decoded.remove(&hit_id);
             }
             if let (Some(prof), Some(op_sig)) = (self.profile.as_mut(), op_sig) {
                 prof.block_meta.insert(
@@ -800,7 +913,6 @@ impl Amd64BlockEngine {
                     meta.decline_reason = Some(reason);
                 }
             }
-            self.decoded.remove(&hit_id);
             None
         }
     }
@@ -1174,6 +1286,49 @@ mod tests {
             engine.stats.optimized_blocks > before,
             "expected straight-line block promoted to Tier-2"
         );
+    }
+
+    // spec: EXEC-AMD64-72
+    #[test]
+    fn background_promotion_preserves_ids_and_discards_invalidated_code() {
+        const CODE: u64 = 0x1_4000_1000;
+        for invalidate in [false, true] {
+            let mut mem = GuestAddressSpace::new(4);
+            mem.map_zeroed(CODE, PAGE_SIZE as u64, RW).unwrap();
+            // add eax,5; jmp next
+            mem.write(CODE, &[0x83, 0xc0, 5, 0xeb, 0]).unwrap();
+            mem.protect(CODE, PAGE_SIZE as u64, RX).unwrap();
+            let mut engine = Amd64BlockEngine::new()
+                .unwrap()
+                .with_tier2_threshold(1)
+                .with_background_compilation();
+            for _ in 0..2 {
+                engine.lookup_or_compile(CODE, &mut mem, &None).unwrap();
+            }
+            assert_eq!(engine.compiler.as_ref().unwrap().pending, 1);
+            let reserved = engine.cache.next_id() - 1;
+            if invalidate {
+                engine.invalidate_all(&mut mem);
+            }
+            // Installation races neither new translations nor cache eviction.
+            engine.cache.reserve_id();
+            let start = Instant::now();
+            while engine.compiler.as_ref().unwrap().pending != 0 {
+                assert!(start.elapsed().as_secs() < 5);
+                engine.install_ready(&mem);
+                std::thread::yield_now();
+            }
+            if invalidate {
+                assert_eq!(engine.live_blocks(), 0);
+            } else {
+                assert!(engine.cache.get(reserved).unwrap().optimized);
+                let mut state = ScalarState::new(CODE);
+                engine
+                    .run_slice(&mut state, &mut mem, 2, u64::MAX, 0, 0, None)
+                    .unwrap();
+                assert_eq!(state.regs[0], 5);
+            }
+        }
     }
 
     const RW: Permissions = Permissions {

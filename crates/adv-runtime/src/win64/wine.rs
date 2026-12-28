@@ -206,7 +206,10 @@ fn run_wine_inner(
             target_os = "ios"
         )
     ))]
-    let jit_engine = new_jit_engine(jit)?.map(|e| e.with_profile(profile_enabled));
+    let jit_engine = new_jit_engine(jit)?.map(|e| {
+        e.with_profile(profile_enabled)
+            .with_background_compilation()
+    });
     #[cfg(not(all(
         target_arch = "aarch64",
         any(

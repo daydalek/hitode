@@ -721,8 +721,9 @@ window. Bulk writes check every page first. A watched destination goes
 through the regular write path for code invalidation.
 
 For Wine64 runs, `HITODE_WIN64_PROFILE=1` enables per-second timing and
-a final JIT summary. Each interval reports compilation time inside the
-JIT total so you can distinguish compilation from running translated code.
+a final JIT summary. Each interval reports execution-thread compilation
+and installation time inside the JIT total. Background SSA work runs in
+parallel and does not count toward that time.
 Tier percentages and hotspots weight admitted visits
 by guest block length, including direct links and loop iterations. A fault
 or a skipped arm can reduce the actual work. Use the retirement counter

@@ -117,7 +117,11 @@ keeping small calls and fault/watched-page fallbacks in guest code. Win64 Tier-2
 strip-mined self-loops validate multi-page `LowWindow` permissions in 32 KiB
 qword batches, unroll compact side-exit-free bodies 4x while eliding dead upper
 `Pack` halves, and accelerate non-overlapping pure copy self-loops through an
-inline 64-byte NEON `ldp`/`stp` fast-path.
+inline 64-byte NEON `ldp`/`stp` fast-path. Wine64 queues sampled Tier-1
+blocks for SSA compilation on a worker, with up to 32 outstanding jobs.
+The execution thread reserves block IDs and checks address space and page
+versions after invalidation before installing code between slices. First-visit
+loop compilation and overflow work remain synchronous.
 
 For the Wine stack, `adv-abi::dll` writes host-module PE images through `adv-pe` and calls their imports through the machine. `adv-unix::builtin` installs those images in the prefix before process startup. `adv-runtime::wine` assembles the graphics fronts on that stack: our DirectDraw as such an image, with memory DCs from Wine's GDI. `adv-drv` holds the driver modules win32u loads, such as the user driver whose window reports give the fronts their geometry.
 

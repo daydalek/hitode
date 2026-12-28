@@ -192,6 +192,25 @@ impl Amd64BlockCache {
         compiled: CompiledAmd64Block,
         rt: &mut Amd64Runtime,
     ) -> Result<(u32, bool), String> {
+        let id = self.reserve_id();
+        self.insert_reserved(id, key, compiled, rt)
+    }
+
+    // Generated exits embed this ID. Other blocks can be installed while a
+    // worker compiles, so allocate it before handing the block to the worker.
+    pub(super) fn reserve_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn insert_reserved(
+        &mut self,
+        id: u32,
+        key: Amd64BlockKey,
+        compiled: CompiledAmd64Block,
+        rt: &mut Amd64Runtime,
+    ) -> Result<(u32, bool), String> {
         let mut evicted = false;
         let exec_addr = match self.code.append(&compiled.words) {
             Some(addr) => addr,
@@ -209,8 +228,6 @@ impl Amd64BlockCache {
         }
         self.code.sync();
 
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
         let code_bytes = compiled.words.len() * 4;
         let pages: Vec<u64> = key.page_versions.iter().map(|&(p, _)| p).collect();
         for &page in &pages {
@@ -243,13 +260,14 @@ impl Amd64BlockCache {
     pub(crate) fn promote_block(
         &mut self,
         old_id: u32,
+        reserved: u32,
         compiled: CompiledAmd64Block,
         rt: &mut Amd64Runtime,
     ) -> Result<(u32, bool), String> {
         let Some(old) = self.blocks.get(&old_id).cloned() else {
             return Err("missing block to promote".into());
         };
-        let (new_id, evicted) = self.insert(old.key.clone(), compiled, rt)?;
+        let (new_id, evicted) = self.insert_reserved(reserved, old.key.clone(), compiled, rt)?;
         if evicted {
             return Ok((new_id, true));
         }
