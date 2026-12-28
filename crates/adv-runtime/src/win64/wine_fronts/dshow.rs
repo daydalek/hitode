@@ -23,6 +23,8 @@ const ERROR_ABORT: u32 = 3;
 pub(super) struct SampleSink {
     refs: u32,
     video: bool,
+    #[cfg(all(feature = "gpu", feature = "media"))]
+    output: Option<adv_device::media::RawVideoOutput>,
     owner: u64,
     format: (u32, u32),
     destination: Option<BlitRect>,
@@ -280,6 +282,8 @@ impl Fronts {
             SampleSink {
                 refs: 1,
                 video,
+                #[cfg(all(feature = "gpu", feature = "media"))]
+                output: None,
                 owner,
                 format,
                 destination: None,
@@ -340,6 +344,8 @@ impl Fronts {
                 if !sink.shutdown {
                     sink.shutdown = true;
                     if sink.video {
+                        #[cfg(all(feature = "gpu", feature = "media"))]
+                        drop(sink.output.take());
                         self.presented = self.store.set_video_layer(id, None, &guest_memory(m))?;
                     } else {
                         self.audio_out.end_pcm(id);
@@ -401,7 +407,28 @@ impl Fronts {
                             (w, h)
                         })
                         .unwrap_or((x, y));
-                    let frame = adv_device::surface::VideoFrame::from_bgra(x, y, pitch, buf.into());
+                    // Native composition only consumes picture-backed video layers.
+                    let frame = {
+                        #[cfg(all(feature = "gpu", feature = "media"))]
+                        if self.native_present {
+                            let output = sink.output.get_or_insert_with(Default::default);
+                            let pts = (a[3] as i64).max(0) as u64 / 10;
+                            match output.push_bgra_slice(pts, x, y, &buf) {
+                                Ok(frame) => frame.into_surface(),
+                                // Keep the last picture while all four leases are busy.
+                                Err(adv_device::media::Error::Decode(e))
+                                    if e.contains("exhausted") =>
+                                {
+                                    return Ok(0);
+                                }
+                                Err(_) => return Ok(UNSUPPORTED),
+                            }
+                        } else {
+                            adv_device::surface::VideoFrame::from_bgra(x, y, pitch, buf.into())
+                        }
+                        #[cfg(not(all(feature = "gpu", feature = "media")))]
+                        adv_device::surface::VideoFrame::from_bgra(x, y, pitch, buf.into())
+                    };
                     let layer = VideoLayer {
                         frame,
                         source: Rect {
@@ -997,6 +1024,37 @@ pub(super) mod tests {
     pub(in crate::win64) const FILTER_GRAPH: [u8; 16] = [
         0xb3, 0xeb, 0x36, 0xe4, 0x4f, 0x52, 0xce, 0x11, 0x9f, 0x53, 0, 0x20, 0xaf, 0xb, 0xa7, 0x70,
     ];
+
+    // spec: MEDIA-VIDEO-4 MEDIA-VIDEO-7 DEV-FRAME-15
+    #[cfg(all(
+        feature = "gpu",
+        feature = "media",
+        any(target_vendor = "apple", target_os = "android")
+    ))]
+    #[test]
+    fn native_sample_sink_publishes_pictures_and_retires_the_layer() {
+        let (mut m, mut f) = fronts();
+        f.set_native_present(true);
+        let p = 0x20000;
+        map_write(&mut m, p, PAGE).unwrap();
+        let id = f.sample_sink(&mut m, true, 0, (32, 32)).unwrap();
+        for value in [80, 160] {
+            m.write(p, &[value; 4096]).unwrap();
+            let a = args(&[id, 0, 0, 0, 0, p, 4096]);
+            assert_eq!(
+                f.sample_callback(&mut m, "OnProcessSample", &a, 0).unwrap(),
+                0
+            );
+            let layers = f.store.latest_frame().unwrap().video_layers();
+            assert_eq!(layers.len(), 1);
+            let frame = &layers[0].1.frame;
+            assert!(frame.picture.is_some());
+            assert_eq!(frame.bgra()[0], value);
+        }
+        f.sample_callback(&mut m, "OnShutdown", &args(&[id]), 0)
+            .unwrap();
+        assert!(f.store.latest_frame().unwrap().video_layers().is_empty());
+    }
 
     // spec: EXEC-AMD64-61 DEV-FRAME-15
     #[test]
