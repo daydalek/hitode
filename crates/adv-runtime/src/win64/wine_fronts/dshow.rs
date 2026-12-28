@@ -20,6 +20,467 @@ const WRONG_STATE: u64 = 0x8004_0227;
 const COMPLETE: u32 = 1;
 const ERROR_ABORT: u32 = 3;
 
+pub(super) struct SampleSink {
+    refs: u32,
+    video: bool,
+    owner: u64,
+    format: (u32, u32),
+    destination: Option<BlitRect>,
+    master_volume: f32,
+    muted: bool,
+    channel_volumes: Vec<f32>,
+    audio_anchor_us: Option<u64>,
+    audio_frames: u64,
+    audio_last_100ns: Option<i64>,
+    shutdown: bool,
+}
+
+pub(super) struct AudioVolumeObj {
+    refs: u32,
+    sink_id: u64,
+    simple: bool,
+}
+
+impl Fronts {
+    pub(in crate::win64) fn active_sample_sink(
+        &self,
+        video: bool,
+    ) -> Option<(u64, u64, (u32, u32))> {
+        self.sinks
+            .iter()
+            .filter(|(_, sink)| sink.video == video && !sink.shutdown)
+            .max_by_key(|(id, _)| *id)
+            .map(|(&id, sink)| (id, sink.owner, sink.format))
+    }
+
+    pub(in crate::win64) fn sample_sink_format(&self, id: u64) -> Option<(u32, u32)> {
+        self.sinks.get(&id).map(|sink| sink.format)
+    }
+
+    pub(in crate::win64) fn set_sample_sink_window(&mut self, id: u64, owner: u64) {
+        if let Some(sink) = self.sinks.get_mut(&id)
+            && owner != 0
+        {
+            sink.owner = owner;
+        }
+    }
+
+    pub(in crate::win64) fn set_sample_sink_destination(
+        &mut self,
+        id: u64,
+        destination: Option<BlitRect>,
+    ) {
+        if let Some(sink) = self.sinks.get_mut(&id) {
+            sink.destination = destination;
+        }
+    }
+
+    pub(in crate::win64) fn create_audio_volume(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        sink_id: u64,
+        simple: bool,
+    ) -> Result<u64, String> {
+        use FrontCall::MfAudioVol;
+        let slots: &[FrontCall] = if simple {
+            &[
+                MfAudioVol("QueryInterface"),
+                MfAudioVol("AddRef"),
+                MfAudioVol("Release"),
+                MfAudioVol("SetMasterVolume"),
+                MfAudioVol("GetMasterVolume"),
+                MfAudioVol("SetMute"),
+                MfAudioVol("GetMute"),
+            ]
+        } else {
+            &[
+                MfAudioVol("QueryInterface"),
+                MfAudioVol("AddRef"),
+                MfAudioVol("Release"),
+                MfAudioVol("GetChannelCount"),
+                MfAudioVol("SetChannelVolume"),
+                MfAudioVol("GetChannelVolume"),
+                MfAudioVol("SetAllVolumes"),
+                MfAudioVol("GetAllVolumes"),
+            ]
+        };
+        let id = self.create_object(m, 0x4d56, slots)?;
+        self.mf_audio_vols.insert(
+            id,
+            AudioVolumeObj {
+                refs: 1,
+                sink_id,
+                simple,
+            },
+        );
+        Ok(id)
+    }
+
+    pub(in crate::win64) fn audio_volume_call(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        method: &str,
+        a: &[u64; 8],
+        xmm1: f32,
+        xmm2: f32,
+    ) -> Result<u64, String> {
+        const INVALID_ARG: u64 = 0x8007_0057;
+        const STREAM_VOL_IID: Iid = [
+            0xdb, 0xbb, 0xb1, 0x76, 0xc8, 0x4e, 0x36, 0x4f, 0xb1, 0x06, 0x70, 0xa9, 0x31, 0x6d,
+            0xf5, 0x93,
+        ];
+        const SIMPLE_VOL_IID: Iid = [
+            0x13, 0xdf, 0x9e, 0x08, 0x71, 0xcf, 0x38, 0x43, 0x8d, 0x13, 0x9e, 0x56, 0x9d, 0xbd,
+            0xc3, 0x19,
+        ];
+        let id = a[0];
+        let Some(obj) = self.mf_audio_vols.get_mut(&id) else {
+            return Ok(WRONG_STATE);
+        };
+        match method {
+            "QueryInterface" => {
+                let mut iid = [0; 16];
+                if put(m, a[2], &[0; 8]) != 0 || m.read(a[1], &mut iid).is_err() {
+                    return Ok(POINTER);
+                }
+                let expected = if obj.simple {
+                    SIMPLE_VOL_IID
+                } else {
+                    STREAM_VOL_IID
+                };
+                if iid != IUNKNOWN && iid != expected {
+                    return Ok(NO_INTERFACE);
+                }
+                obj.refs += 1;
+                Ok(put(m, a[2], &id.to_le_bytes()))
+            }
+            "AddRef" => {
+                obj.refs += 1;
+                Ok(obj.refs.into())
+            }
+            "Release" => {
+                obj.refs = obj.refs.saturating_sub(1);
+                let rem = obj.refs;
+                if rem == 0 {
+                    self.mf_audio_vols.remove(&id);
+                }
+                Ok(rem.into())
+            }
+            _ => {
+                let sink_id = obj.sink_id;
+                let Some(sink) = self.sinks.get_mut(&sink_id) else {
+                    return Ok(WRONG_STATE);
+                };
+                match method {
+                    "GetChannelCount" => {
+                        let count = sink.channel_volumes.len().max(1) as u32;
+                        Ok(put(m, a[1], &count.to_le_bytes()))
+                    }
+                    "SetChannelVolume" => {
+                        let idx = a[1] as u32 as usize;
+                        if idx >= sink.channel_volumes.len() || !xmm2.is_finite() || xmm2 < 0.0 {
+                            return Ok(INVALID_ARG);
+                        }
+                        sink.channel_volumes[idx] = xmm2;
+                        Ok(0)
+                    }
+                    "GetChannelVolume" => {
+                        let idx = a[1] as u32 as usize;
+                        let Some(&level) = sink.channel_volumes.get(idx) else {
+                            return Ok(INVALID_ARG);
+                        };
+                        Ok(put(m, a[2], &level.to_le_bytes()))
+                    }
+                    "SetAllVolumes" => {
+                        let count = a[1] as u32 as usize;
+                        if count != sink.channel_volumes.len() {
+                            return Ok(INVALID_ARG);
+                        }
+                        if a[2] == 0 {
+                            return Ok(POINTER);
+                        }
+                        let mut raw = vec![0u8; count * 4];
+                        if m.read(a[2], &mut raw).is_err() {
+                            return Ok(POINTER);
+                        }
+                        let vals: Vec<f32> = raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|b| f32::from_le_bytes(*b))
+                            .collect();
+                        if vals.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                            return Ok(INVALID_ARG);
+                        }
+                        sink.channel_volumes = vals;
+                        Ok(0)
+                    }
+                    "GetAllVolumes" => {
+                        let count = a[1] as u32 as usize;
+                        if count != sink.channel_volumes.len() {
+                            return Ok(INVALID_ARG);
+                        }
+                        let mut raw = Vec::with_capacity(count * 4);
+                        for v in &sink.channel_volumes {
+                            raw.extend_from_slice(&v.to_le_bytes());
+                        }
+                        Ok(put(m, a[2], &raw))
+                    }
+                    "SetMasterVolume" => {
+                        if !xmm1.is_finite() || !(0.0..=1.0).contains(&xmm1) {
+                            return Ok(INVALID_ARG);
+                        }
+                        sink.master_volume = xmm1;
+                        Ok(0)
+                    }
+                    "GetMasterVolume" => Ok(put(m, a[1], &sink.master_volume.to_le_bytes())),
+                    "SetMute" => {
+                        sink.muted = (a[1] as i32) != 0;
+                        Ok(0)
+                    }
+                    "GetMute" => Ok(put(m, a[1], &i32::from(sink.muted).to_le_bytes())),
+                    _ => Ok(NOT_IMPL),
+                }
+            }
+        }
+    }
+
+    pub(in crate::win64) fn sample_sink(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        video: bool,
+        owner: u64,
+        format: (u32, u32),
+    ) -> Result<u64, String> {
+        use FrontCall::{MfCallback, ReturnZero};
+        let id = self.create_object(
+            m,
+            0x4d46,
+            &[
+                MfCallback("QueryInterface"),
+                MfCallback("AddRef"),
+                MfCallback("Release"),
+                MfCallback("OnClockStart"),
+                MfCallback("OnClockStop"),
+                MfCallback("OnClockPause"),
+                MfCallback("OnClockRestart"),
+                ReturnZero,
+                ReturnZero,
+                MfCallback("OnProcessSample"),
+                MfCallback("OnShutdown"),
+            ],
+        )?;
+        let channel_volumes = if video {
+            Vec::new()
+        } else {
+            vec![1.0; (format.0 as usize).clamp(1, 8)]
+        };
+        self.sinks.insert(
+            id,
+            SampleSink {
+                refs: 1,
+                video,
+                owner,
+                format,
+                destination: None,
+                master_volume: 1.0,
+                muted: false,
+                channel_volumes,
+                audio_anchor_us: None,
+                audio_frames: 0,
+                audio_last_100ns: None,
+                shutdown: false,
+            },
+        );
+        Ok(id)
+    }
+
+    pub(in crate::win64) fn sample_callback(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        method: &str,
+        a: &[u64; 8],
+        now: u64,
+    ) -> Result<u64, String> {
+        let id = a[0];
+        let Some(sink) = self.sinks.get_mut(&id) else {
+            return Ok(WRONG_STATE);
+        };
+        match method {
+            "QueryInterface" => {
+                const CLOCK: Iid = [
+                    0x82, 0x6e, 0x69, 0xf6, 0xf7, 0x74, 0x3d, 0x4f, 0xa1, 0x78, 0x8a, 0x5e, 0x09,
+                    0xc3, 0x65, 0x9f,
+                ];
+                const CALLBACK: Iid = [
+                    0xbf, 0x80, 0x7b, 0x8c, 0x42, 0xee, 0x59, 0x4b, 0xb1, 0xdf, 0x55, 0x66, 0x8e,
+                    0x1b, 0xdc, 0xa8,
+                ];
+                let mut iid = [0; 16];
+                if put(m, a[2], &[0; 8]) != 0 || m.read(a[1], &mut iid).is_err() {
+                    return Ok(POINTER);
+                }
+                if ![IUNKNOWN, CLOCK, CALLBACK].contains(&iid) {
+                    return Ok(NO_INTERFACE);
+                }
+                sink.refs += 1;
+                Ok(put(m, a[2], &id.to_le_bytes()))
+            }
+            "AddRef" => {
+                sink.refs += 1;
+                Ok(sink.refs.into())
+            }
+            "Release" | "OnShutdown" => {
+                if method == "Release" {
+                    sink.refs -= 1;
+                    if sink.refs != 0 {
+                        return Ok(sink.refs.into());
+                    }
+                }
+                if !sink.shutdown {
+                    sink.shutdown = true;
+                    if sink.video {
+                        self.presented = self.store.set_video_layer(id, None, &guest_memory(m))?;
+                    } else {
+                        self.audio_out.end_pcm(id);
+                    }
+                }
+                if sink.refs == 0 {
+                    self.sinks.remove(&id);
+                }
+                Ok(0)
+            }
+            "OnClockStart" | "OnClockRestart" => {
+                sink.audio_anchor_us = None;
+                sink.audio_frames = 0;
+                sink.audio_last_100ns = None;
+                if !sink.video {
+                    self.audio_out.pause_pcm(id, false, now);
+                }
+                Ok(0)
+            }
+            "OnClockPause" => {
+                if !sink.video {
+                    self.audio_out.pause_pcm(id, true, now);
+                }
+                Ok(0)
+            }
+            "OnClockStop" => {
+                sink.audio_anchor_us = None;
+                sink.audio_frames = 0;
+                sink.audio_last_100ns = None;
+                if !sink.video {
+                    self.audio_out.end_pcm(id);
+                }
+                Ok(0)
+            }
+            "OnProcessSample" if !sink.shutdown => {
+                let len = a[6] as u32 as usize;
+                let (x, y) = sink.format;
+                if len == 0 || len > 128 * 1024 * 1024 || x == 0 || y == 0 {
+                    return Ok(UNSUPPORTED);
+                }
+                if sink.video {
+                    if x.checked_mul(4).and_then(|pitch| pitch.checked_mul(y)) != Some(len as u32) {
+                        return Ok(UNSUPPORTED);
+                    }
+                } else if x > 8 || !len.is_multiple_of(2 * x as usize) {
+                    return Ok(UNSUPPORTED);
+                }
+                let mut buf = vec![0; len];
+                if m.read(a[5], &mut buf).is_err() {
+                    return Ok(POINTER);
+                }
+                if sink.video {
+                    let pitch = x * 4;
+                    let (w, h) = self
+                        .windows
+                        .get(&sink.owner)
+                        .map(|window| {
+                            let (_, _, w, h) = window.client_rect_screen();
+                            (w, h)
+                        })
+                        .unwrap_or((x, y));
+                    let frame = adv_device::surface::VideoFrame::from_bgra(x, y, pitch, buf.into());
+                    let layer = VideoLayer {
+                        frame,
+                        source: Rect {
+                            x: 0,
+                            y: 0,
+                            w: x,
+                            h: y,
+                        },
+                        canvas: (w, h),
+                        clip: Rect { x: 0, y: 0, w, h },
+                        destination: sink.destination.unwrap_or(BlitRect { x: 0, y: 0, w, h }),
+                        visible: true,
+                        background: None,
+                        hide_cursor: false,
+                    };
+                    self.presented =
+                        self.store
+                            .set_video_layer(id, Some(layer), &guest_memory(m))?;
+                } else {
+                    let channels = x as usize;
+                    let frames = (len / (2 * channels)) as u64;
+                    let master = if sink.muted { 0.0 } else { sink.master_volume };
+                    let samples = buf
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let ch_gain = sink
+                                .channel_volumes
+                                .get(i % channels)
+                                .copied()
+                                .unwrap_or(1.0);
+                            (f32::from(i16::from_le_bytes(*v)) / 32768.) * master * ch_gain
+                        })
+                        .collect();
+                    self.audio_out.sync_clock(now);
+                    let sample_time_100ns = a[3] as i64;
+                    let jumped = sink.audio_last_100ns.is_some_and(|prev| {
+                        sample_time_100ns < prev
+                            || sample_time_100ns.saturating_sub(prev) > 5_000_000
+                    });
+                    let anchor = match sink.audio_anchor_us {
+                        Some(anchor) if !jumped => {
+                            let expected = anchor + (sink.audio_frames * 1_000_000) / u64::from(y);
+                            if expected.saturating_add(250_000) < now {
+                                let fresh = now.saturating_add(40_000);
+                                sink.audio_anchor_us = Some(fresh);
+                                sink.audio_frames = 0;
+                                fresh
+                            } else {
+                                anchor
+                            }
+                        }
+                        _ => {
+                            let fresh = now.saturating_add(40_000);
+                            sink.audio_anchor_us = Some(fresh);
+                            sink.audio_frames = 0;
+                            fresh
+                        }
+                    };
+                    let pts_us = anchor + (sink.audio_frames * 1_000_000) / u64::from(y);
+                    sink.audio_frames = sink.audio_frames.saturating_add(frames);
+                    sink.audio_last_100ns = Some(sample_time_100ns);
+                    let _ = self.audio_out.push_pcm(PcmBlock {
+                        stream_id: id,
+                        guest_pts_us: pts_us,
+                        sample_rate: y,
+                        channels: x as u16,
+                        samples,
+                    });
+                }
+                Ok(0)
+            }
+            _ => Ok(WRONG_STATE),
+        }
+    }
+}
+
 struct Interface {
     ids: &'static [Iid],
     slots: Vec<FrontCall>,
@@ -536,6 +997,111 @@ pub(super) mod tests {
     pub(in crate::win64) const FILTER_GRAPH: [u8; 16] = [
         0xb3, 0xeb, 0x36, 0xe4, 0x4f, 0x52, 0xce, 0x11, 0x9f, 0x53, 0, 0x20, 0xaf, 0xb, 0xa7, 0x70,
     ];
+
+    // spec: EXEC-AMD64-61 DEV-FRAME-15
+    #[test]
+    fn sample_sinks_present_only_complete_frames_and_release_their_layer() {
+        let (mut m, mut f) = fronts();
+        let p = 0x20000;
+        map_write(&mut m, p, PAGE).unwrap();
+        m.write(p, &[10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
+        let video = f.sample_sink(&mut m, true, 0, (2, 1)).unwrap();
+        let audio = f.sample_sink(&mut m, false, 0, (2, 44100)).unwrap();
+        for (id, n, hr) in [
+            (video, 4, UNSUPPORTED),
+            (video, 8, 0),
+            (audio, 3, UNSUPPORTED),
+            (audio, 8, 0),
+        ] {
+            assert_eq!(
+                f.sample_callback(&mut m, "OnProcessSample", &args(&[id, 0, 0, 0, 0, p, n]), 0)
+                    .unwrap(),
+                hr
+            );
+        }
+        let (w, h, frame) = f.read_primary_bgra(&m).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&frame[..3], &[10, 20, 30]);
+        for id in [video, audio] {
+            assert_eq!(
+                f.sample_callback(&mut m, "OnShutdown", &args(&[id]), 0)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                f.sample_callback(&mut m, "OnProcessSample", &args(&[id, 0, 0, 0, 0, p, 8]), 0)
+                    .unwrap(),
+                WRONG_STATE
+            );
+            assert_eq!(
+                f.sample_callback(&mut m, "Release", &args(&[id]), 0)
+                    .unwrap(),
+                0
+            );
+        }
+        assert!(f.sinks.is_empty());
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn sample_sink_audio_advances_pts_continuously_and_applies_volume() {
+        let (mut m, mut f) = fronts();
+        let p = 0x20000;
+        map_write(&mut m, p, PAGE).unwrap();
+        let pcm = [1000i16, 2000, 3000, 4000];
+        let mut raw = Vec::new();
+        for s in pcm {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        m.write(p, &raw).unwrap();
+        let audio = f.sample_sink(&mut m, false, 0, (2, 48000)).unwrap();
+        let vol = f.create_audio_volume(&mut m, audio, false).unwrap();
+        let simple = f.create_audio_volume(&mut m, audio, true).unwrap();
+        // Query channel count and adjust volumes.
+        assert_eq!(
+            f.audio_volume_call(&mut m, "GetChannelCount", &args(&[vol, p + 64]), 0.0, 0.0)
+                .unwrap(),
+            0
+        );
+        assert_eq!(read_i32(&m, p + 64).unwrap(), 2);
+        assert_eq!(
+            f.audio_volume_call(&mut m, "SetChannelVolume", &args(&[vol, 0]), 0.0, 0.5)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.audio_volume_call(&mut m, "SetMasterVolume", &args(&[simple]), 0.75, 0.0)
+                .unwrap(),
+            0
+        );
+        // Back-to-back burst packets at the same wall-clock `now` advance frame count monotonically.
+        for i in 0..3u64 {
+            assert_eq!(
+                f.sample_callback(
+                    &mut m,
+                    "OnProcessSample",
+                    &args(&[audio, 0, 0, i * 416, 416, p, raw.len() as u64]),
+                    100_000,
+                )
+                .unwrap(),
+                0
+            );
+        }
+        assert_eq!(f.sinks[&audio].audio_frames, 6);
+        assert_eq!(f.sinks[&audio].master_volume, 0.75);
+        assert_eq!(f.sinks[&audio].channel_volumes[0], 0.5);
+        assert_eq!(
+            f.audio_volume_call(&mut m, "Release", &args(&[vol]), 0.0, 0.0)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.audio_volume_call(&mut m, "Release", &args(&[simple]), 0.0, 0.0)
+                .unwrap(),
+            0
+        );
+        assert!(f.mf_audio_vols.is_empty());
+    }
 
     // spec: EXEC-AMD64-61
     #[test]

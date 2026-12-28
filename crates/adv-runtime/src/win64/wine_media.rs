@@ -26,10 +26,10 @@ const NOT_FOUND: u32 = 0xc000_0225;
 const NEED_INPUT: u32 = 0xc00d_6d72;
 const NOT_ACCEPTING: u32 = 0xc00d_36b0;
 
-const AUDIO_MAJOR: [u8; 16] = [
+pub(super) const AUDIO_MAJOR: [u8; 16] = [
     0x61, 0x75, 0x64, 0x73, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
 ];
-const VIDEO_MAJOR: [u8; 16] = [
+pub(super) const VIDEO_MAJOR: [u8; 16] = [
     0x76, 0x69, 0x64, 0x73, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
 ];
 
@@ -122,6 +122,25 @@ impl WineMedia {
             streams: HashMap::new(),
             cache: HashMap::new(),
         }
+    }
+
+    // The sample grabber callback has no format argument beyond the major
+    // type. Only infer dimensions for an unambiguous connected parser.
+    pub(super) fn renderer_format(&self, video: bool) -> Option<(u32, u32)> {
+        let mut formats = self
+            .sources
+            .values()
+            .filter(|s| s.connected)
+            .flat_map(|s| &s.tracks)
+            .filter_map(|t| match t.output {
+                Output::Video { width, height, .. } if video => {
+                    Some((width, height.unsigned_abs()))
+                }
+                Output::Audio { channels, rate, .. } if !video => Some((channels, rate)),
+                _ => None,
+            });
+        let format = formats.next()?;
+        formats.all(|other| other == format).then_some(format)
     }
 
     pub(super) fn has_active(&self) -> bool {

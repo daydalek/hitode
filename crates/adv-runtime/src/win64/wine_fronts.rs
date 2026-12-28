@@ -163,6 +163,7 @@ pub enum FrontCall {
     D3dQuery,
     D3dAddRef,
     D3dRelease,
+    D3dAdapterMonitor,
     D3dAdapterCount,
     D3dAdapterModeCount,
     D3dEnumAdapterModes,
@@ -324,6 +325,13 @@ pub enum FrontCall {
     CoInitialize,
     CoUninitialize,
     CoCreateInstance,
+    MfRenderer(bool),
+    MfVideo(&'static str),
+    MfGetService,
+    MfCreateMediaSession,
+    MfSessionGetService,
+    MfAudioVol(&'static str),
+    MfCallback(&'static str),
     Graph(&'static str),
     Dxgi(&'static str),
     #[cfg(feature = "gpu")]
@@ -569,6 +577,64 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::CoInitialize,
     FrontCall::CoUninitialize,
     FrontCall::CoCreateInstance,
+    FrontCall::D3dAdapterMonitor,
+    FrontCall::MfVideo("Create"),
+    FrontCall::MfVideo("QueryInterface"),
+    FrontCall::MfVideo("AddRef"),
+    FrontCall::MfVideo("Release"),
+    FrontCall::MfVideo("InitializeRenderer"),
+    FrontCall::MfVideo("SinkGetCharacteristics"),
+    FrontCall::MfVideo("SinkAddStreamSink"),
+    FrontCall::MfVideo("SinkRemoveStreamSink"),
+    FrontCall::MfVideo("SinkGetStreamSinkCount"),
+    FrontCall::MfVideo("SinkGetStreamSinkByIndex"),
+    FrontCall::MfVideo("SinkGetStreamSinkById"),
+    FrontCall::MfVideo("SinkSetPresentationClock"),
+    FrontCall::MfVideo("SinkGetPresentationClock"),
+    FrontCall::MfVideo("SinkShutdown"),
+    FrontCall::MfVideo("GetService"),
+    FrontCall::MfVideo("GetNativeVideoSize"),
+    FrontCall::MfVideo("GetIdealVideoSize"),
+    FrontCall::MfVideo("SetVideoPosition"),
+    FrontCall::MfVideo("GetVideoPosition"),
+    FrontCall::MfVideo("SetAspectRatioMode"),
+    FrontCall::MfVideo("GetAspectRatioMode"),
+    FrontCall::MfVideo("SetVideoWindow"),
+    FrontCall::MfVideo("GetVideoWindow"),
+    FrontCall::MfVideo("RepaintVideo"),
+    FrontCall::MfVideo("GetCurrentImage"),
+    FrontCall::MfVideo("SetBorderColor"),
+    FrontCall::MfVideo("GetBorderColor"),
+    FrontCall::MfVideo("SetRenderingPrefs"),
+    FrontCall::MfVideo("GetRenderingPrefs"),
+    FrontCall::MfVideo("SetFullscreen"),
+    FrontCall::MfVideo("GetFullscreen"),
+    FrontCall::MfGetService,
+    FrontCall::MfCreateMediaSession,
+    FrontCall::MfSessionGetService,
+    FrontCall::MfAudioVol("QueryInterface"),
+    FrontCall::MfAudioVol("AddRef"),
+    FrontCall::MfAudioVol("Release"),
+    FrontCall::MfAudioVol("GetChannelCount"),
+    FrontCall::MfAudioVol("SetChannelVolume"),
+    FrontCall::MfAudioVol("GetChannelVolume"),
+    FrontCall::MfAudioVol("SetAllVolumes"),
+    FrontCall::MfAudioVol("GetAllVolumes"),
+    FrontCall::MfAudioVol("SetMasterVolume"),
+    FrontCall::MfAudioVol("GetMasterVolume"),
+    FrontCall::MfAudioVol("SetMute"),
+    FrontCall::MfAudioVol("GetMute"),
+    FrontCall::MfRenderer(true),
+    FrontCall::MfRenderer(false),
+    FrontCall::MfCallback("QueryInterface"),
+    FrontCall::MfCallback("AddRef"),
+    FrontCall::MfCallback("Release"),
+    FrontCall::MfCallback("OnClockStart"),
+    FrontCall::MfCallback("OnClockStop"),
+    FrontCall::MfCallback("OnClockPause"),
+    FrontCall::MfCallback("OnClockRestart"),
+    FrontCall::MfCallback("OnProcessSample"),
+    FrontCall::MfCallback("OnShutdown"),
     FrontCall::ReturnZero,
 ];
 
@@ -614,6 +680,8 @@ pub struct Fronts {
     pending_audio_notices: Vec<(u64, u64, u64, u64, bool)>,
     pending_event_signals: Vec<u64>,
     graphs: HashMap<u64, dshow::Graph>,
+    sinks: HashMap<u64, dshow::SampleSink>,
+    mf_audio_vols: HashMap<u64, dshow::AudioVolumeObj>,
     dxgi: HashMap<u64, dxgi::Object>,
     #[cfg(feature = "gpu")]
     modern: Option<Box<modern::Runtime>>,
@@ -888,6 +956,8 @@ impl Fronts {
             pending_audio_notices: Vec::new(),
             pending_event_signals: Vec::new(),
             graphs: HashMap::new(),
+            sinks: HashMap::new(),
+            mf_audio_vols: HashMap::new(),
             dxgi: HashMap::new(),
             #[cfg(feature = "gpu")]
             modern: None,
@@ -1977,6 +2047,7 @@ impl Fronts {
             FrontCall::D3dQuery
             | FrontCall::D3dAddRef
             | FrontCall::D3dRelease
+            | FrontCall::D3dAdapterMonitor
             | FrontCall::D3dAdapterCount
             | FrontCall::D3dAdapterModeCount
             | FrontCall::D3dEnumAdapterModes
@@ -2194,7 +2265,16 @@ impl Fronts {
             #[cfg(feature = "gpu")]
             FrontCall::Modern(_, _) => unreachable!("D3D11 entries require stack arguments"),
             FrontCall::Dxgi(method) => self.dxgi_call(memory, method, args),
-            FrontCall::Graph(_) => unreachable!("graph methods require the NT session"),
+            FrontCall::MfVideo(_)
+            | FrontCall::MfGetService
+            | FrontCall::MfCreateMediaSession
+            | FrontCall::MfSessionGetService
+            | FrontCall::MfAudioVol(_)
+            | FrontCall::MfRenderer(_)
+            | FrontCall::MfCallback(_)
+            | FrontCall::Graph(_) => {
+                unreachable!("graph methods require the NT session")
+            }
             FrontCall::ReturnZero => Ok(0),
         }
     }
@@ -3507,22 +3587,41 @@ impl Fronts {
         Ok(0)
     }
 
-    fn create_object(
+    pub(super) fn create_vtbl(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        slots: &[FrontCall],
+    ) -> Result<u64, String> {
+        let vtbl = self.alloc_front_page(memory)?;
+        for (index, call) in slots.iter().enumerate() {
+            write_u64(memory, vtbl + index as u64 * 8, self.thunk(*call))?;
+        }
+        Ok(vtbl)
+    }
+
+    pub(super) fn create_object(
         &mut self,
         memory: &mut GuestAddressSpace,
         tag: u64,
         slots: &[FrontCall],
     ) -> Result<u64, String> {
-        let vtbl = self.page_handle() | 0x7f00_0000_0000;
-        let object = self.page_handle() | 0x7f00_0000_0000;
-        map_write(memory, vtbl, PAGE)?;
-        map_write(memory, object, PAGE)?;
-        for (index, call) in slots.iter().enumerate() {
-            write_u64(memory, vtbl + index as u64 * 8, self.thunk(*call))?;
-        }
+        let vtbl = self.create_vtbl(memory, slots)?;
+        let object = self.alloc_front_page(memory)?;
         write_u64(memory, object, vtbl)?;
         write_u64(memory, object + 8, tag)?;
         Ok(object)
+    }
+
+    // Keep front COM objects and vtables in their own 0x7d00_0000_0000 region,
+    // separate from Wine's Unix ELF mappings at 0x7f00_0000_0000.
+    fn alloc_front_page(&mut self, memory: &mut GuestAddressSpace) -> Result<u64, String> {
+        loop {
+            let page = self.page_handle() | 0x7d00_0000_0000;
+            if memory.page_permissions(page).is_none() {
+                map_write(memory, page, PAGE)?;
+                return Ok(page);
+            }
+        }
     }
 
     fn query(&mut self, memory: &mut GuestAddressSpace, args: &[u64; 8]) -> Result<u64, String> {
@@ -3778,6 +3877,7 @@ impl Fronts {
         let live = self.d3d_factories.contains_key(&a[0]);
         match call {
             D3dAdapterCount => Ok(u64::from(live)),
+            D3dAdapterMonitor => Ok(if live && a[1] as u32 == 0 { 0x10001 } else { 0 }),
             // The software frontend exposes only its existing virtual desktop mode;
             // do not advertise fullscreen display modes or unavailable formats.
             D3dAdapterModeCount => Ok(u64::from(live && a[1] == 0 && a[2] == 22)),
@@ -4701,7 +4801,7 @@ const D3D_VTBL: &[FrontCall] = &[
     FrontCall::D3dCheckDepthStencilMatch,
     FrontCall::D3dCheckDeviceFormatConversion,
     FrontCall::D3dGetDeviceCaps,
-    FrontCall::ReturnZero,
+    FrontCall::D3dAdapterMonitor,
     FrontCall::D3dCreateDevice,
 ];
 const D3D9EX_VTBL: &[FrontCall] = &[
@@ -4720,7 +4820,7 @@ const D3D9EX_VTBL: &[FrontCall] = &[
     FrontCall::D3dCheckDepthStencilMatch,
     FrontCall::D3dCheckDeviceFormatConversion,
     FrontCall::D3dGetDeviceCaps,
-    FrontCall::ReturnZero,
+    FrontCall::D3dAdapterMonitor,
     FrontCall::D3dCreateDevice,
     FrontCall::D3dAdapterModeCount,
     FrontCall::D3dEnumAdapterModes,
@@ -5987,6 +6087,16 @@ mod tests {
                 .unwrap(),
             0
         );
+        for slots in [D3D_VTBL, D3D9EX_VTBL] {
+            assert_eq!(
+                f.dispatch(slots[15], &mut m, &args(&[factory, 0])).unwrap(),
+                0x10001
+            );
+            assert_eq!(
+                f.dispatch(slots[15], &mut m, &args(&[factory, 1])).unwrap(),
+                0
+            );
+        }
         let mode = 0x2100;
         assert_eq!(
             f.dispatch(D3D_VTBL[4], &mut m, &args(&[factory])).unwrap(),

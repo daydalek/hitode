@@ -299,6 +299,11 @@ fn run_wine_inner(
         fronts: None,
         front_thunks: HashMap::new(),
         co_create_trampoline: None,
+        mf_session_trampoline: None,
+        mf_session_get_service_vtbl: None,
+        mf_session_get_service_orig: None,
+        active_video_renderer: None,
+        mf_scratch: None,
         syscall_thunk: 0,
         unix_thunk: 0,
         callback_return_thunk: 0,
@@ -407,6 +412,11 @@ struct Session {
     fronts: Option<Fronts>,
     front_thunks: HashMap<FrontCall, u64>,
     co_create_trampoline: Option<u64>,
+    mf_session_trampoline: Option<u64>,
+    mf_session_get_service_vtbl: Option<u64>,
+    mf_session_get_service_orig: Option<u64>,
+    active_video_renderer: Option<u64>,
+    mf_scratch: Option<u64>,
     syscall_thunk: u64,
     unix_thunk: u64,
     callback_return_thunk: u64,
@@ -1219,6 +1229,11 @@ impl Session {
             fronts: None,
             front_thunks: HashMap::new(),
             co_create_trampoline: None,
+            mf_session_trampoline: None,
+            mf_session_get_service_vtbl: None,
+            mf_session_get_service_orig: None,
+            active_video_renderer: None,
+            mf_scratch: None,
             syscall_thunk: 0,
             unix_thunk: 0,
             callback_return_thunk: 0,
@@ -2053,6 +2068,909 @@ impl Session {
         Ok(false)
     }
 
+    // Direct EVR creation exposes IMFMediaSink, IMFVideoRenderer, IMFGetService
+    // and IMFVideoDisplayControl over one shared Wine sample-grabber sink.
+    // All four tear-off interface pointers live on the same guest page:
+    //   +0   IMFMediaSink           (+8 = root)
+    //   +16  IMFVideoRenderer       (+24 = root)
+    //   +32  IMFGetService          (+40 = root)
+    //   +48  IMFVideoDisplayControl (+56 = root)
+    //   +64  refcount (u64)
+    //   +72  inner Wine IMFMediaSink (u64, lazily activated)
+    //   +80  host SampleSink callback id (u64)
+    //   +88  video HWND (u64)
+    //   +96  aspect_mode (u32), +100 border_color (u32), +104 prefs (u32), +108 fullscreen (u32)
+    //   +112 dest RECT [i32; 4], +128 has_dest (u32)
+    //   +136 scratch out-ptr for ActivateObject / IID
+    fn ensure_evr_inner_sink(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        root: u64,
+    ) -> io::Result<Result<u64, u64>> {
+        const SINK_IID: [u8; 16] = [
+            0x60, 0xa6, 0xf2, 0x6e, 0xc0, 0x47, 0x66, 0x46, 0xb1, 0x3d, 0xcb, 0xb7, 0x17, 0xf2,
+            0xfa, 0x2c,
+        ];
+        let ptr = |m: &GuestAddressSpace, at| {
+            read_u64(m, at).map_err(|_| io::Error::other("invalid renderer interface"))
+        };
+        let slot =
+            |m: &GuestAddressSpace, obj, index: u64| ptr(m, ptr(m, obj)?.wrapping_add(index * 8));
+        let existing = ptr(&self.memory, root + 72)?;
+        if existing != 0 {
+            return Ok(Ok(existing));
+        }
+        let stored_hwnd = ptr(&self.memory, root + 88)?;
+        let hwnd = if stored_hwnd != 0 {
+            stored_hwnd
+        } else {
+            self.fronts.as_ref().unwrap().active_window()
+        };
+        let (hr, cb) =
+            self.activate_renderer_with_cb(threads, true, [hwnd, root + 136, 0, 0, 0, 0, 0, 0])?;
+        if hr != 0 {
+            return Ok(Err(hr));
+        }
+        let act = ptr(&self.memory, root + 136)?;
+        self.memory
+            .write(root + 144, &SINK_IID)
+            .map_err(map_error)?;
+        let hr = self.invoke_guest_callback(
+            threads,
+            slot(&self.memory, act, 33)?,
+            [act, root + 144, root + 72, 0],
+        )? as u32;
+        self.invoke_guest_callback(threads, slot(&self.memory, act, 2)?, [act, 0, 0, 0])?;
+        if hr != 0 {
+            return Ok(Err(hr.into()));
+        }
+        write_u64(&mut self.memory, root + 80, cb)?;
+        Ok(Ok(ptr(&self.memory, root + 72)?))
+    }
+
+    fn video_renderer(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        method: &str,
+        a: [u64; 8],
+    ) -> io::Result<u64> {
+        use FrontCall::MfVideo;
+        const SINK: [u8; 16] = [
+            0x60, 0xa6, 0xf2, 0x6e, 0xc0, 0x47, 0x66, 0x46, 0xb1, 0x3d, 0xcb, 0xb7, 0x17, 0xf2,
+            0xfa, 0x2c,
+        ];
+        const RENDERER: [u8; 16] = [
+            0x97, 0xd1, 0xdf, 0xdf, 0xca, 0xa9, 0xd8, 0x43, 0xb3, 0x41, 0x6a, 0xf3, 0x50, 0x37,
+            0x92, 0xcd,
+        ];
+        const GET_SERVICE: [u8; 16] = [
+            0x88, 0x38, 0x99, 0xfa, 0x83, 0x43, 0x5a, 0x41, 0xa9, 0x30, 0xdd, 0x47, 0x2a, 0x8c,
+            0xf6, 0xf7,
+        ];
+        const RENDER_SERVICE: [u8; 16] = [
+            0x6c, 0xa8, 0x92, 0x10, 0x1a, 0xab, 0x9a, 0x45, 0xa3, 0x36, 0x83, 0x1f, 0xbc, 0x4d,
+            0x11, 0xff,
+        ];
+        const DISPLAY_CTRL: [u8; 16] = [
+            0xe4, 0xb1, 0x90, 0xa4, 0x84, 0xab, 0x31, 0x4d, 0xa1, 0xb2, 0x18, 0x1e, 0x03, 0xb1,
+            0x07, 0x7a,
+        ];
+        let ptr = |m: &GuestAddressSpace, at| {
+            read_u64(m, at).map_err(|_| io::Error::other("invalid renderer interface"))
+        };
+        let slot =
+            |m: &GuestAddressSpace, obj, index: u64| ptr(m, ptr(m, obj)?.wrapping_add(index * 8));
+
+        if method == "Create" {
+            let (iid, out) = (a[0], a[1]);
+            let mut guid = [0; 16];
+            if self.memory.read(iid, &mut guid).is_err() || self.memory.write(out, &[0; 8]).is_err()
+            {
+                return Ok(0x8000_4003);
+            }
+            let fronts = self.fronts.as_mut().unwrap();
+            let root = fronts
+                .create_object(
+                    &mut self.memory,
+                    0,
+                    &[
+                        MfVideo("QueryInterface"),
+                        MfVideo("AddRef"),
+                        MfVideo("Release"),
+                        MfVideo("SinkGetCharacteristics"),
+                        MfVideo("SinkAddStreamSink"),
+                        MfVideo("SinkRemoveStreamSink"),
+                        MfVideo("SinkGetStreamSinkCount"),
+                        MfVideo("SinkGetStreamSinkByIndex"),
+                        MfVideo("SinkGetStreamSinkById"),
+                        MfVideo("SinkSetPresentationClock"),
+                        MfVideo("SinkGetPresentationClock"),
+                        MfVideo("SinkShutdown"),
+                    ],
+                )
+                .map_err(io::Error::other)?;
+            let vr_vtbl = fronts
+                .create_vtbl(
+                    &mut self.memory,
+                    &[
+                        MfVideo("QueryInterface"),
+                        MfVideo("AddRef"),
+                        MfVideo("Release"),
+                        MfVideo("InitializeRenderer"),
+                    ],
+                )
+                .map_err(io::Error::other)?;
+            let gs_vtbl = fronts
+                .create_vtbl(
+                    &mut self.memory,
+                    &[
+                        MfVideo("QueryInterface"),
+                        MfVideo("AddRef"),
+                        MfVideo("Release"),
+                        MfVideo("GetService"),
+                    ],
+                )
+                .map_err(io::Error::other)?;
+            let dc_vtbl = fronts
+                .create_vtbl(
+                    &mut self.memory,
+                    &[
+                        MfVideo("QueryInterface"),
+                        MfVideo("AddRef"),
+                        MfVideo("Release"),
+                        MfVideo("GetNativeVideoSize"),
+                        MfVideo("GetIdealVideoSize"),
+                        MfVideo("SetVideoPosition"),
+                        MfVideo("GetVideoPosition"),
+                        MfVideo("SetAspectRatioMode"),
+                        MfVideo("GetAspectRatioMode"),
+                        MfVideo("SetVideoWindow"),
+                        MfVideo("GetVideoWindow"),
+                        MfVideo("RepaintVideo"),
+                        MfVideo("GetCurrentImage"),
+                        MfVideo("SetBorderColor"),
+                        MfVideo("GetBorderColor"),
+                        MfVideo("SetRenderingPrefs"),
+                        MfVideo("GetRenderingPrefs"),
+                        MfVideo("SetFullscreen"),
+                        MfVideo("GetFullscreen"),
+                    ],
+                )
+                .map_err(io::Error::other)?;
+            let hwnd = fronts.active_window();
+            write_u64(&mut self.memory, root + 8, root)?;
+            write_u64(&mut self.memory, root + 16, vr_vtbl)?;
+            write_u64(&mut self.memory, root + 24, root)?;
+            write_u64(&mut self.memory, root + 32, gs_vtbl)?;
+            write_u64(&mut self.memory, root + 40, root)?;
+            write_u64(&mut self.memory, root + 48, dc_vtbl)?;
+            write_u64(&mut self.memory, root + 56, root)?;
+            write_u64(&mut self.memory, root + 64, 1)?;
+            write_u64(&mut self.memory, root + 88, hwnd)?;
+            let iface = if guid == SINK || guid == adv_os::com::IUNKNOWN {
+                root
+            } else if guid == RENDERER {
+                root + 16
+            } else if guid == GET_SERVICE {
+                root + 32
+            } else if guid == DISPLAY_CTRL {
+                root + 48
+            } else {
+                return Ok(0x8000_4002);
+            };
+            self.active_video_renderer = Some(root);
+            write_u64(&mut self.memory, out, iface)?;
+            return Ok(0);
+        }
+
+        let root = ptr(&self.memory, a[0].wrapping_add(8))?;
+        match method {
+            "InitializeRenderer" | "RepaintVideo" => Ok(0),
+            "AddRef" | "Release" => {
+                let refs = ptr(&self.memory, root + 64)?;
+                let count = if method == "Release" {
+                    refs.saturating_sub(1)
+                } else {
+                    refs.saturating_add(1)
+                };
+                write_u64(&mut self.memory, root + 64, count)?;
+                if count == 0 {
+                    if self.active_video_renderer == Some(root) {
+                        self.active_video_renderer = None;
+                    }
+                    let inner = ptr(&self.memory, root + 72)?;
+                    if inner != 0 {
+                        write_u64(&mut self.memory, root + 72, 0)?;
+                        self.invoke_guest_callback(
+                            threads,
+                            slot(&self.memory, inner, 2)?,
+                            [inner, 0, 0, 0],
+                        )?;
+                    }
+                }
+                Ok(count)
+            }
+            "QueryInterface" => {
+                let (iid, out) = (a[1], a[2]);
+                let mut guid = [0; 16];
+                if self.memory.read(iid, &mut guid).is_err()
+                    || self.memory.write(out, &[0; 8]).is_err()
+                {
+                    return Ok(0x8000_4003);
+                }
+                let iface = if guid == SINK || guid == adv_os::com::IUNKNOWN {
+                    Some(root)
+                } else if guid == RENDERER {
+                    Some(root + 16)
+                } else if guid == GET_SERVICE {
+                    Some(root + 32)
+                } else if guid == DISPLAY_CTRL {
+                    Some(root + 48)
+                } else {
+                    None
+                };
+                if let Some(iface) = iface {
+                    let refs = ptr(&self.memory, root + 64)?;
+                    write_u64(&mut self.memory, root + 64, refs.saturating_add(1))?;
+                    write_u64(&mut self.memory, out, iface)?;
+                    return Ok(0);
+                }
+                if let Ok(inner) = self.ensure_evr_inner_sink(threads, root)? {
+                    let hr = self.invoke_guest_callback(
+                        threads,
+                        slot(&self.memory, inner, 0)?,
+                        [inner, iid, out, 0],
+                    )? as u32;
+                    return Ok(hr.into());
+                }
+                Ok(0x8000_4002)
+            }
+            "GetService" => {
+                let (svc_ptr, iid_ptr, out) = (a[1], a[2], a[3]);
+                let (mut svc, mut iid) = ([0; 16], [0; 16]);
+                if self.memory.read(svc_ptr, &mut svc).is_err()
+                    || self.memory.read(iid_ptr, &mut iid).is_err()
+                    || self.memory.write(out, &[0; 8]).is_err()
+                {
+                    return Ok(0x8000_4003);
+                }
+                let iface = if svc == RENDER_SERVICE
+                    && (iid == DISPLAY_CTRL || iid == adv_os::com::IUNKNOWN)
+                {
+                    Some(root + 48)
+                } else if iid == RENDERER {
+                    Some(root + 16)
+                } else if iid == SINK {
+                    Some(root)
+                } else {
+                    None
+                };
+                if let Some(iface) = iface {
+                    let refs = ptr(&self.memory, root + 64)?;
+                    write_u64(&mut self.memory, root + 64, refs.saturating_add(1))?;
+                    write_u64(&mut self.memory, out, iface)?;
+                    return Ok(0);
+                }
+                Ok(0xc00d_36ba) // MF_E_UNSUPPORTED_SERVICE
+            }
+            "SinkGetCharacteristics"
+            | "SinkAddStreamSink"
+            | "SinkRemoveStreamSink"
+            | "SinkGetStreamSinkCount"
+            | "SinkGetStreamSinkByIndex"
+            | "SinkGetStreamSinkById"
+            | "SinkSetPresentationClock"
+            | "SinkGetPresentationClock"
+            | "SinkShutdown" => {
+                let idx = match method {
+                    "SinkGetCharacteristics" => 3,
+                    "SinkAddStreamSink" => 4,
+                    "SinkRemoveStreamSink" => 5,
+                    "SinkGetStreamSinkCount" => 6,
+                    "SinkGetStreamSinkByIndex" => 7,
+                    "SinkGetStreamSinkById" => 8,
+                    "SinkSetPresentationClock" => 9,
+                    "SinkGetPresentationClock" => 10,
+                    _ => 11,
+                };
+                if method == "SinkShutdown" && ptr(&self.memory, root + 72)? == 0 {
+                    return Ok(0);
+                }
+                let inner = match self.ensure_evr_inner_sink(threads, root)? {
+                    Ok(s) => s,
+                    Err(hr) => return Ok(hr),
+                };
+                let hr = self.invoke_guest_callback(
+                    threads,
+                    slot(&self.memory, inner, idx)?,
+                    [inner, a[1], a[2], a[3]],
+                )? as u32;
+                Ok(hr.into())
+            }
+            "GetNativeVideoSize" => {
+                let cb = ptr(&self.memory, root + 80)?;
+                let (w, h) = self
+                    .fronts
+                    .as_ref()
+                    .and_then(|f| f.sample_sink_format(cb))
+                    .or_else(|| self.media.renderer_format(true))
+                    .unwrap_or((0, 0));
+                let mut sz = [0u8; 8];
+                sz[..4].copy_from_slice(&(w as i32).to_le_bytes());
+                sz[4..8].copy_from_slice(&(h as i32).to_le_bytes());
+                if a[1] != 0 && self.memory.write(a[1], &sz).is_err() {
+                    return Ok(0x8000_4003);
+                }
+                if a[2] != 0 && self.memory.write(a[2], &sz).is_err() {
+                    return Ok(0x8000_4003);
+                }
+                Ok(0)
+            }
+            "GetIdealVideoSize" => {
+                let cb = ptr(&self.memory, root + 80)?;
+                let (w, h) = self
+                    .fronts
+                    .as_ref()
+                    .and_then(|f| f.sample_sink_format(cb))
+                    .or_else(|| self.media.renderer_format(true))
+                    .unwrap_or((1, 1));
+                if a[1] != 0 {
+                    let mut min = [0u8; 8];
+                    min[..4].copy_from_slice(&1i32.to_le_bytes());
+                    min[4..8].copy_from_slice(&1i32.to_le_bytes());
+                    let _ = self.memory.write(a[1], &min);
+                }
+                if a[2] != 0 {
+                    let mut max = [0u8; 8];
+                    max[..4].copy_from_slice(&(w as i32).to_le_bytes());
+                    max[4..8].copy_from_slice(&(h as i32).to_le_bytes());
+                    let _ = self.memory.write(a[2], &max);
+                }
+                Ok(0)
+            }
+            "SetVideoPosition" => {
+                if a[2] != 0 {
+                    let mut rect = [0u8; 16];
+                    if self.memory.read(a[2], &mut rect).is_err() {
+                        return Ok(0x8000_4003);
+                    }
+                    let _ = self.memory.write(root + 112, &rect);
+                    let _ = self.memory.write(root + 128, &1u32.to_le_bytes());
+                    let left = i32::from_le_bytes(rect[0..4].try_into().unwrap());
+                    let top = i32::from_le_bytes(rect[4..8].try_into().unwrap());
+                    let right = i32::from_le_bytes(rect[8..12].try_into().unwrap());
+                    let bottom = i32::from_le_bytes(rect[12..16].try_into().unwrap());
+                    let cb = ptr(&self.memory, root + 80)?;
+                    if cb != 0 && right > left && bottom > top {
+                        self.fronts.as_mut().unwrap().set_sample_sink_destination(
+                            cb,
+                            Some(adv_device::surface::BlitRect {
+                                x: i64::from(left),
+                                y: i64::from(top),
+                                w: (right - left) as u32,
+                                h: (bottom - top) as u32,
+                            }),
+                        );
+                    }
+                }
+                Ok(0)
+            }
+            "GetVideoPosition" => {
+                if a[1] != 0 {
+                    let mut src = [0u8; 16];
+                    src[8..12].copy_from_slice(&1.0f32.to_le_bytes());
+                    src[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+                    let _ = self.memory.write(a[1], &src);
+                }
+                if a[2] != 0 {
+                    let mut rect = [0u8; 16];
+                    let _ = self.memory.read(root + 112, &mut rect);
+                    let _ = self.memory.write(a[2], &rect);
+                }
+                Ok(0)
+            }
+            "SetVideoWindow" => {
+                write_u64(&mut self.memory, root + 88, a[1])?;
+                let cb = ptr(&self.memory, root + 80)?;
+                if cb != 0 {
+                    self.fronts
+                        .as_mut()
+                        .unwrap()
+                        .set_sample_sink_window(cb, a[1]);
+                }
+                Ok(0)
+            }
+            "GetVideoWindow" => {
+                if a[1] == 0 {
+                    return Ok(0x8000_4003);
+                }
+                let hwnd = ptr(&self.memory, root + 88)?;
+                write_u64(&mut self.memory, a[1], hwnd)?;
+                Ok(0)
+            }
+            "SetAspectRatioMode" | "SetBorderColor" | "SetRenderingPrefs" | "SetFullscreen" => {
+                let off = match method {
+                    "SetAspectRatioMode" => 96,
+                    "SetBorderColor" => 100,
+                    "SetRenderingPrefs" => 104,
+                    _ => 108,
+                };
+                let _ = self.memory.write(root + off, &(a[1] as u32).to_le_bytes());
+                Ok(0)
+            }
+            "GetAspectRatioMode" | "GetBorderColor" | "GetRenderingPrefs" | "GetFullscreen" => {
+                if a[1] == 0 {
+                    return Ok(0x8000_4003);
+                }
+                let off = match method {
+                    "GetAspectRatioMode" => 96,
+                    "GetBorderColor" => 100,
+                    "GetRenderingPrefs" => 104,
+                    _ => 108,
+                };
+                let mut val = [0u8; 4];
+                let _ = self.memory.read(root + off, &mut val);
+                let _ = self.memory.write(a[1], &val);
+                Ok(0)
+            }
+            "GetCurrentImage" => Ok(0x8000_4001),
+            _ => Ok(0x8000_4001),
+        }
+    }
+
+    fn ensure_mf_scratch(&mut self) -> io::Result<u64> {
+        if let Some(p) = self.mf_scratch {
+            return Ok(p);
+        }
+        let p = self.nt.next_alloc;
+        self.nt.next_alloc = p.saturating_add(PAGE);
+        self.memory
+            .map_zeroed(
+                p,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .map_err(map_error)?;
+        self.mf_scratch = Some(p);
+        Ok(p)
+    }
+
+    fn create_display_control_for_sink(&mut self, cb: u64, hwnd: u64) -> io::Result<u64> {
+        use FrontCall::MfVideo;
+        let fronts = self.fronts.as_mut().unwrap();
+        let root = fronts
+            .create_object(
+                &mut self.memory,
+                0,
+                &[
+                    MfVideo("QueryInterface"),
+                    MfVideo("AddRef"),
+                    MfVideo("Release"),
+                    MfVideo("SinkGetCharacteristics"),
+                    MfVideo("SinkAddStreamSink"),
+                    MfVideo("SinkRemoveStreamSink"),
+                    MfVideo("SinkGetStreamSinkCount"),
+                    MfVideo("SinkGetStreamSinkByIndex"),
+                    MfVideo("SinkGetStreamSinkById"),
+                    MfVideo("SinkSetPresentationClock"),
+                    MfVideo("SinkGetPresentationClock"),
+                    MfVideo("SinkShutdown"),
+                ],
+            )
+            .map_err(io::Error::other)?;
+        let vr_vtbl = fronts
+            .create_vtbl(
+                &mut self.memory,
+                &[
+                    MfVideo("QueryInterface"),
+                    MfVideo("AddRef"),
+                    MfVideo("Release"),
+                    MfVideo("InitializeRenderer"),
+                ],
+            )
+            .map_err(io::Error::other)?;
+        let gs_vtbl = fronts
+            .create_vtbl(
+                &mut self.memory,
+                &[
+                    MfVideo("QueryInterface"),
+                    MfVideo("AddRef"),
+                    MfVideo("Release"),
+                    MfVideo("GetService"),
+                ],
+            )
+            .map_err(io::Error::other)?;
+        let dc_vtbl = fronts
+            .create_vtbl(
+                &mut self.memory,
+                &[
+                    MfVideo("QueryInterface"),
+                    MfVideo("AddRef"),
+                    MfVideo("Release"),
+                    MfVideo("GetNativeVideoSize"),
+                    MfVideo("GetIdealVideoSize"),
+                    MfVideo("SetVideoPosition"),
+                    MfVideo("GetVideoPosition"),
+                    MfVideo("SetAspectRatioMode"),
+                    MfVideo("GetAspectRatioMode"),
+                    MfVideo("SetVideoWindow"),
+                    MfVideo("GetVideoWindow"),
+                    MfVideo("RepaintVideo"),
+                    MfVideo("GetCurrentImage"),
+                    MfVideo("SetBorderColor"),
+                    MfVideo("GetBorderColor"),
+                    MfVideo("SetRenderingPrefs"),
+                    MfVideo("GetRenderingPrefs"),
+                    MfVideo("SetFullscreen"),
+                    MfVideo("GetFullscreen"),
+                ],
+            )
+            .map_err(io::Error::other)?;
+        write_u64(&mut self.memory, root + 8, root)?;
+        write_u64(&mut self.memory, root + 16, vr_vtbl)?;
+        write_u64(&mut self.memory, root + 24, root)?;
+        write_u64(&mut self.memory, root + 32, gs_vtbl)?;
+        write_u64(&mut self.memory, root + 40, root)?;
+        write_u64(&mut self.memory, root + 48, dc_vtbl)?;
+        write_u64(&mut self.memory, root + 56, root)?;
+        write_u64(&mut self.memory, root + 64, 1)?;
+        write_u64(&mut self.memory, root + 80, cb)?;
+        write_u64(&mut self.memory, root + 88, hwnd)?;
+        Ok(root + 48)
+    }
+
+    fn try_renderer_service(
+        &mut self,
+        svc: [u8; 16],
+        iid: [u8; 16],
+        out: u64,
+    ) -> io::Result<Option<u64>> {
+        const RENDER_SERVICE: [u8; 16] = [
+            0x6c, 0xa8, 0x92, 0x10, 0x1a, 0xab, 0x9a, 0x45, 0xa3, 0x36, 0x83, 0x1f, 0xbc, 0x4d,
+            0x11, 0xff,
+        ];
+        const DISPLAY_CTRL: [u8; 16] = [
+            0xe4, 0xb1, 0x90, 0xa4, 0x84, 0xab, 0x31, 0x4d, 0xa1, 0xb2, 0x18, 0x1e, 0x03, 0xb1,
+            0x07, 0x7a,
+        ];
+        const STREAM_VOLUME_SERVICE: [u8; 16] = [
+            0x2f, 0xfa, 0xb5, 0xf8, 0xef, 0x32, 0xf5, 0x46, 0xb1, 0x72, 0x13, 0x21, 0x21, 0x2f,
+            0xb2, 0xc4,
+        ];
+        const AUDIO_STREAM_VOL: [u8; 16] = [
+            0xdb, 0xbb, 0xb1, 0x76, 0xc8, 0x4e, 0x36, 0x4f, 0xb1, 0x06, 0x70, 0xa9, 0x31, 0x6d,
+            0xf5, 0x93,
+        ];
+        const POLICY_VOLUME_SERVICE: [u8; 16] = [
+            0xac, 0xa2, 0xba, 0x1a, 0x3b, 0x9d, 0xc6, 0x47, 0xab, 0x48, 0xc5, 0x95, 0x06, 0xde,
+            0x78, 0x4d,
+        ];
+        const SIMPLE_AUDIO_VOL: [u8; 16] = [
+            0x13, 0xdf, 0x9e, 0x08, 0x71, 0xcf, 0x38, 0x43, 0x8d, 0x13, 0x9e, 0x56, 0x9d, 0xbd,
+            0xc3, 0x19,
+        ];
+        if svc == RENDER_SERVICE && (iid == DISPLAY_CTRL || iid == adv_os::com::IUNKNOWN) {
+            if let Some(root) = self.active_video_renderer {
+                let refs = read_u64(&self.memory, root + 64).unwrap_or(1);
+                write_u64(&mut self.memory, root + 64, refs.saturating_add(1))?;
+                write_u64(&mut self.memory, out, root + 48)?;
+                return Ok(Some(0));
+            }
+            if let Some((cb, owner, _)) = self
+                .fronts
+                .as_ref()
+                .and_then(|f| f.active_sample_sink(true))
+            {
+                let dc = self.create_display_control_for_sink(cb, owner)?;
+                write_u64(&mut self.memory, out, dc)?;
+                return Ok(Some(0));
+            }
+        }
+        if svc == STREAM_VOLUME_SERVICE
+            && (iid == AUDIO_STREAM_VOL || iid == adv_os::com::IUNKNOWN)
+            && let Some((cb, _, _)) = self
+                .fronts
+                .as_ref()
+                .and_then(|f| f.active_sample_sink(false))
+        {
+            let vol = self
+                .fronts
+                .as_mut()
+                .unwrap()
+                .create_audio_volume(&mut self.memory, cb, false)
+                .map_err(io::Error::other)?;
+            write_u64(&mut self.memory, out, vol)?;
+            return Ok(Some(0));
+        }
+        if svc == POLICY_VOLUME_SERVICE
+            && (iid == SIMPLE_AUDIO_VOL || iid == adv_os::com::IUNKNOWN)
+            && let Some((cb, _, _)) = self
+                .fronts
+                .as_ref()
+                .and_then(|f| f.active_sample_sink(false))
+        {
+            let vol = self
+                .fronts
+                .as_mut()
+                .unwrap()
+                .create_audio_volume(&mut self.memory, cb, true)
+                .map_err(io::Error::other)?;
+            write_u64(&mut self.memory, out, vol)?;
+            return Ok(Some(0));
+        }
+        Ok(None)
+    }
+
+    fn mf_create_media_session(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        a: [u64; 8],
+    ) -> io::Result<u64> {
+        const GET_SERVICE: [u8; 16] = [
+            0x88, 0x38, 0x99, 0xfa, 0x83, 0x43, 0x5a, 0x41, 0xa9, 0x30, 0xdd, 0x47, 0x2a, 0x8c,
+            0xf6, 0xf7,
+        ];
+        let Some(trampoline) = self.mf_session_trampoline else {
+            return Ok(0x8000_4001);
+        };
+        let hr = self.invoke_guest_callback(threads, trampoline, [a[0], a[1], 0, 0])? as u32;
+        if hr != 0 || a[1] == 0 {
+            return Ok(hr.into());
+        }
+        let Ok(session) = read_u64(&self.memory, a[1]) else {
+            return Ok(0);
+        };
+        if session == 0 {
+            return Ok(0);
+        }
+        let scratch = self.ensure_mf_scratch()?;
+        let ptr = |m: &GuestAddressSpace, at| {
+            read_u64(m, at).map_err(|_| io::Error::other("invalid COM interface"))
+        };
+        let slot =
+            |m: &GuestAddressSpace, o, index: u64| ptr(m, ptr(m, o)?.wrapping_add(index * 8));
+        self.memory
+            .write(scratch + 64, &GET_SERVICE)
+            .map_err(map_error)?;
+        write_u64(&mut self.memory, scratch + 80, 0)?;
+        let qi_hr = self.invoke_guest_callback(
+            threads,
+            slot(&self.memory, session, 0)?,
+            [session, scratch + 64, scratch + 80, 0],
+        )? as u32;
+        if qi_hr != 0 {
+            return Ok(0);
+        }
+        let gs = ptr(&self.memory, scratch + 80)?;
+        if gs == 0 {
+            return Ok(0);
+        }
+        let orig_vtbl = ptr(&self.memory, gs)?;
+        let patched_vtbl = if let Some(vtbl) = self.mf_session_get_service_vtbl {
+            vtbl
+        } else {
+            let vtbl = scratch + 256;
+            let s0 = ptr(&self.memory, orig_vtbl)?;
+            let s1 = ptr(&self.memory, orig_vtbl + 8)?;
+            let s2 = ptr(&self.memory, orig_vtbl + 16)?;
+            let s3 = ptr(&self.memory, orig_vtbl + 24)?;
+            let hook = *self
+                .front_thunks
+                .get(&FrontCall::MfSessionGetService)
+                .ok_or_else(|| unsupported("MfSessionGetService thunk missing"))?;
+            write_u64(&mut self.memory, vtbl, s0)?;
+            write_u64(&mut self.memory, vtbl + 8, s1)?;
+            write_u64(&mut self.memory, vtbl + 16, s2)?;
+            write_u64(&mut self.memory, vtbl + 24, hook)?;
+            self.mf_session_get_service_orig = Some(s3);
+            self.mf_session_get_service_vtbl = Some(vtbl);
+            vtbl
+        };
+        if orig_vtbl != patched_vtbl {
+            write_u64(&mut self.memory, gs, patched_vtbl)?;
+        }
+        let release = ptr(&self.memory, patched_vtbl + 16)?;
+        self.invoke_guest_callback(threads, release, [gs, 0, 0, 0])?;
+        Ok(0)
+    }
+
+    fn mf_session_get_service(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        a: [u64; 8],
+    ) -> io::Result<u64> {
+        let Some(orig) = self.mf_session_get_service_orig else {
+            return Ok(0x8000_4001);
+        };
+        let hr = self.invoke_guest_callback(threads, orig, [a[0], a[1], a[2], a[3]])? as u32;
+        if hr == 0 {
+            return Ok(0);
+        }
+        let (svc_ptr, iid_ptr, out) = (a[1], a[2], a[3]);
+        let (mut svc, mut iid) = ([0; 16], [0; 16]);
+        if svc_ptr != 0
+            && iid_ptr != 0
+            && out != 0
+            && self.memory.read(svc_ptr, &mut svc).is_ok()
+            && self.memory.read(iid_ptr, &mut iid).is_ok()
+            && let Some(handled) = self.try_renderer_service(svc, iid, out)?
+        {
+            return Ok(handled);
+        }
+        Ok(hr.into())
+    }
+
+    fn mf_get_service(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        a: [u64; 8],
+    ) -> io::Result<u64> {
+        const GET_SERVICE: [u8; 16] = [
+            0x88, 0x38, 0x99, 0xfa, 0x83, 0x43, 0x5a, 0x41, 0xa9, 0x30, 0xdd, 0x47, 0x2a, 0x8c,
+            0xf6, 0xf7,
+        ];
+        let (obj, svc_ptr, iid_ptr, out) = (a[0], a[1], a[2], a[3]);
+        if obj == 0 || svc_ptr == 0 || iid_ptr == 0 || out == 0 {
+            return Ok(0x8000_4003);
+        }
+        let (mut svc, mut iid) = ([0; 16], [0; 16]);
+        if self.memory.read(svc_ptr, &mut svc).is_err()
+            || self.memory.read(iid_ptr, &mut iid).is_err()
+            || self.memory.write(out, &[0; 8]).is_err()
+        {
+            return Ok(0x8000_4003);
+        }
+        let scratch = self.ensure_mf_scratch()?;
+        let ptr = |m: &GuestAddressSpace, at| {
+            read_u64(m, at).map_err(|_| io::Error::other("invalid COM interface"))
+        };
+        let slot =
+            |m: &GuestAddressSpace, o, index: u64| ptr(m, ptr(m, o)?.wrapping_add(index * 8));
+        self.memory
+            .write(scratch, &GET_SERVICE)
+            .map_err(map_error)?;
+        write_u64(&mut self.memory, scratch + 16, 0)?;
+        let hr = self.invoke_guest_callback(
+            threads,
+            slot(&self.memory, obj, 0)?,
+            [obj, scratch, scratch + 16, 0],
+        )? as u32;
+        if hr == 0 {
+            let gs = ptr(&self.memory, scratch + 16)?;
+            let gs_hr = self.invoke_guest_callback(
+                threads,
+                slot(&self.memory, gs, 3)?,
+                [gs, svc_ptr, iid_ptr, out],
+            )? as u32;
+            self.invoke_guest_callback(threads, slot(&self.memory, gs, 2)?, [gs, 0, 0, 0])?;
+            if gs_hr == 0 {
+                return Ok(0);
+            }
+            if let Some(handled) = self.try_renderer_service(svc, iid, out)? {
+                return Ok(handled);
+            }
+            return Ok(gs_hr.into());
+        }
+        if let Some(handled) = self.try_renderer_service(svc, iid, out)? {
+            return Ok(handled);
+        }
+        Ok(hr.into())
+    }
+
+    // Let Wine own the topology, clock and completion events. Its sample
+    // grabber substitutes for native display and audio devices unavailable
+    // inside the virtual desktop.
+    fn activate_renderer(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        video: bool,
+        args: [u64; 8],
+    ) -> io::Result<u64> {
+        let (hr, _) = self.activate_renderer_with_cb(threads, video, args)?;
+        Ok(hr)
+    }
+
+    fn activate_renderer_with_cb(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        video: bool,
+        args: [u64; 8],
+    ) -> io::Result<(u64, u64)> {
+        let out = args[usize::from(video)];
+        if out == 0 || self.memory.write(out, &[0; 8]).is_err() {
+            return Ok((0x8000_4003, 0));
+        }
+        let Some(create) = self
+            .modules
+            .get("mfplat.dll")
+            .and_then(|m| m.exports.get("MFCreateMediaType"))
+            .copied()
+        else {
+            return Ok((0x8000_4001, 0));
+        };
+        let Some(grab) = self
+            .modules
+            .get("mf.dll")
+            .and_then(|m| m.exports.get("MFCreateSampleGrabberSinkActivate"))
+            .copied()
+        else {
+            return Ok((0x8000_4001, 0));
+        };
+        let Some(format) = self.media.renderer_format(video) else {
+            return Ok((0xc00d_36b4, 0));
+        };
+        let cb = self
+            .fronts
+            .as_mut()
+            .unwrap()
+            .sample_sink(&mut self.memory, video, args[0], format)
+            .map_err(io::Error::other)?;
+        let result = self.create_grabber(threads, cb, video, out, create, grab)?;
+        self.fronts
+            .as_mut()
+            .unwrap()
+            .sample_callback(&mut self.memory, "Release", &[cb, 0, 0, 0, 0, 0, 0, 0], 0)
+            .map_err(io::Error::other)?;
+        Ok((result, if result == 0 { cb } else { 0 }))
+    }
+
+    fn create_grabber(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        cb: u64,
+        video: bool,
+        out: u64,
+        create: u64,
+        grab: u64,
+    ) -> io::Result<u64> {
+        // IMFAttributes::SetGUID (slot 24) sets the partial sink type.
+        // Scratch space belongs to this callback, even on reentrant calls.
+        const MAJOR: [u8; 16] = [
+            0x8e, 0xa1, 0xeb, 0x48, 0xc9, 0xf8, 0x87, 0x46, 0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9,
+            0x6a, 0x8f,
+        ];
+        const SUB: [u8; 16] = [
+            0x9a, 0x4c, 0xe3, 0xf7, 0xe8, 0x42, 0x14, 0x47, 0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c,
+            0x35, 0xe5,
+        ];
+        let major = if video {
+            super::wine_media::VIDEO_MAJOR
+        } else {
+            super::wine_media::AUDIO_MAJOR
+        };
+        let mut sub = major;
+        sub[..4].copy_from_slice(&if video { 22u32 } else { 1u32 }.to_le_bytes());
+        let hr = self.invoke_guest_callback(threads, create, [cb + 16, 0, 0, 0])? as u32;
+        if hr != 0 {
+            return Ok(hr.into());
+        }
+        let ptr = |m: &GuestAddressSpace, at| {
+            read_u64(m, at).map_err(|_| io::Error::other("invalid media type"))
+        };
+        let mt = ptr(&self.memory, cb + 16)?;
+        let vt = ptr(&self.memory, mt)?;
+        let set = ptr(&self.memory, vt + 24 * 8)?;
+        let release = ptr(&self.memory, vt + 2 * 8)?;
+        let mut result = 0;
+        for (key, val) in [(MAJOR, major), (SUB, sub)] {
+            self.memory.write(cb + 32, &key).map_err(map_error)?;
+            self.memory.write(cb + 48, &val).map_err(map_error)?;
+            result = self.invoke_guest_callback(threads, set, [mt, cb + 32, cb + 48, 0])? as u32;
+            if result != 0 {
+                break;
+            }
+        }
+        if result == 0 {
+            result = self.invoke_guest_callback(threads, grab, [mt, cb, out, 0])? as u32;
+        }
+        self.invoke_guest_callback(threads, release, [mt, 0, 0, 0])?;
+        Ok(result.into())
+    }
+
     fn invoke_guest_callback(
         &mut self,
         threads: &mut threads::ThreadTable,
@@ -2295,13 +3213,56 @@ impl Session {
             }
             Thunk::Front(call) => {
                 let args = win64_args(&self.memory, &threads.current().state);
+                if let FrontCall::MfVideo(method) = call {
+                    let result = self.video_renderer(threads, method, args)?;
+                    threads.current_mut().state.regs[0] = result;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                if call == FrontCall::MfGetService {
+                    let result = self.mf_get_service(threads, args)?;
+                    threads.current_mut().state.regs[0] = result;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                if call == FrontCall::MfCreateMediaSession {
+                    let result = self.mf_create_media_session(threads, args)?;
+                    threads.current_mut().state.regs[0] = result;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                if call == FrontCall::MfSessionGetService {
+                    let result = self.mf_session_get_service(threads, args)?;
+                    threads.current_mut().state.regs[0] = result;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                if let FrontCall::MfRenderer(video) = call {
+                    let result = self.activate_renderer(threads, video, args)?;
+                    threads.current_mut().state.regs[0] = result;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
                 if call == FrontCall::CoCreateInstance
                     && let Some(trampoline) = self.co_create_trampoline
                 {
+                    const EVR_CLSID: [u8; 16] = [
+                        0x6c, 0x74, 0x10, 0xfa, 0x63, 0x9b, 0x6c, 0x4b, 0xbc, 0x49, 0xfc, 0x30,
+                        0x0e, 0xa5, 0xf2, 0x56,
+                    ];
                     let mut cls = [0u8; 16];
-                    let is_graph = args[0] != 0
-                        && self.memory.read(args[0], &mut cls).is_ok()
-                        && adv_dx::dshow::is_filter_graph(&cls);
+                    let read_cls = args[0] != 0 && self.memory.read(args[0], &mut cls).is_ok();
+                    if read_cls && cls == EVR_CLSID {
+                        let result = self.video_renderer(
+                            threads,
+                            "Create",
+                            [args[3], args[4], 0, 0, 0, 0, 0, 0],
+                        )?;
+                        threads.current_mut().state.regs[0] = result;
+                        ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                        return Ok(DispatchStep::Continue);
+                    }
+                    let is_graph = read_cls && adv_dx::dshow::is_filter_graph(&cls);
                     if !is_graph {
                         threads.current_mut().state.rip = trampoline;
                         return Ok(DispatchStep::Continue);
@@ -2428,6 +3389,21 @@ impl Session {
                             threads.current_mut().state.xmm[0] = reg;
                         }
                         res
+                    }
+                    FrontCall::MfCallback(method) => fronts.sample_callback(
+                        &mut self.memory,
+                        method,
+                        &args,
+                        self.nt.started.elapsed().as_micros() as u64,
+                    ),
+                    FrontCall::MfAudioVol(method) => {
+                        let xmm1 = f32::from_le_bytes(
+                            threads.current().state.xmm[1][..4].try_into().unwrap(),
+                        );
+                        let xmm2 = f32::from_le_bytes(
+                            threads.current().state.xmm[2][..4].try_into().unwrap(),
+                        );
+                        fronts.audio_volume_call(&mut self.memory, method, &args, xmm1, xmm2)
                     }
                     FrontCall::Graph(method) => {
                         fronts.graph_call(&mut self.memory, &mut self.nt, method, &args)
@@ -3818,6 +4794,8 @@ impl Session {
             "ole32.dll",
             "combase.dll",
             "quartz.dll",
+            "mf.dll",
+            "mfplat.dll",
         ] {
             if self.modules.contains_key(name) {
                 continue;
@@ -3898,33 +4876,107 @@ impl Session {
                 .get(&call)
                 .ok_or_else(|| unsupported("front thunk missing"))?;
             if call == FrontCall::CoCreateInstance && self.co_create_trampoline.is_none() {
-                let mut orig = [0u8; 14];
-                if self.memory.read(target, &mut orig).is_ok() && orig[0..2] != [0xff, 0x25] {
-                    let slot = self.nt.next_alloc;
-                    self.nt.next_alloc = slot.saturating_add(PAGE);
-                    self.memory
-                        .map_zeroed(
-                            slot,
-                            PAGE,
-                            Permissions {
-                                read: true,
-                                write: true,
-                                execute: true,
-                            },
-                        )
-                        .map_err(map_error)?;
-                    let mut trampoline = [0u8; 28];
-                    trampoline[..14].copy_from_slice(&orig);
-                    trampoline[14] = 0xff;
-                    trampoline[15] = 0x25;
-                    trampoline[20..28].copy_from_slice(&(target + 14).to_le_bytes());
-                    self.memory.write(slot, &trampoline).map_err(map_error)?;
-                    self.co_create_trampoline = Some(slot);
+                self.co_create_trampoline = self.build_export_trampoline(target)?;
+            }
+            if call == FrontCall::MfCreateMediaSession && self.mf_session_trampoline.is_none() {
+                self.mf_session_trampoline = self.build_export_trampoline(target)?;
+                if self.mf_session_trampoline.is_none() {
+                    continue;
                 }
             }
             hook_export(&mut self.memory, target, thunk)?;
         }
         Ok(())
+    }
+
+    fn build_export_trampoline(&mut self, target: u64) -> io::Result<Option<u64>> {
+        let mut orig = [0u8; 32];
+        if self.memory.read(target, &mut orig).is_err() || orig[0..2] == [0xff, 0x25] {
+            return Ok(None);
+        }
+        let mut decoder =
+            iced_x86::Decoder::with_ip(64, &orig, target, iced_x86::DecoderOptions::NONE);
+        let mut insns = Vec::new();
+        let mut copied = 0usize;
+        let mut needs_near = false;
+        while copied < 14 {
+            let insn = decoder.decode();
+            if insn.is_invalid() || copied + insn.len() > orig.len() {
+                return Ok(None);
+            }
+            if insn.is_ip_rel_memory_operand() {
+                needs_near = true;
+            } else if !matches!(insn.flow_control(), iced_x86::FlowControl::Next) {
+                return Ok(None);
+            }
+            let offsets = decoder.get_constant_offsets(&insn);
+            insns.push((copied, insn, offsets));
+            copied += insn.len();
+        }
+        let fits_at = |candidate: u64| {
+            !needs_near
+                || insns.iter().all(|(_, insn, _)| {
+                    !insn.is_ip_rel_memory_operand()
+                        || i32::try_from(
+                            insn.ip_rel_memory_address() as i64
+                                - (candidate + copied as u64) as i64,
+                        )
+                        .is_ok()
+                })
+        };
+        let slot = if fits_at(self.nt.next_alloc) {
+            let slot = self.nt.next_alloc;
+            self.nt.next_alloc = slot.saturating_add(PAGE);
+            slot
+        } else {
+            // Stay well outside Wine's tightly-packed DLL base range while
+            // remaining within +/-2 GiB for RIP-relative displacements.
+            let base = (target & !0xffff).saturating_add(0x2000_0000);
+            let mut found = None;
+            for step in 0..8192u64 {
+                let candidate = base.saturating_add(step * 0x1_0000);
+                if self.memory.page_permissions(candidate).is_none() && fits_at(candidate) {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            let Some(slot) = found else {
+                return Ok(None);
+            };
+            slot
+        };
+        let mut trampoline = Vec::with_capacity(copied + 14);
+        for (start, insn, offsets) in insns {
+            let dst_start = trampoline.len();
+            trampoline.extend_from_slice(&orig[start..start + insn.len()]);
+            if insn.is_ip_rel_memory_operand() {
+                if !offsets.has_displacement() || offsets.displacement_size() != 4 {
+                    return Ok(None);
+                }
+                let abs = insn.ip_rel_memory_address();
+                let new_next_ip = slot + trampoline.len() as u64;
+                let Ok(new_disp) = i32::try_from(abs as i64 - new_next_ip as i64) else {
+                    return Ok(None);
+                };
+                let disp_pos = dst_start + offsets.displacement_offset();
+                trampoline[disp_pos..disp_pos + 4].copy_from_slice(&new_disp.to_le_bytes());
+            }
+        }
+        trampoline.extend_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+        trampoline.extend_from_slice(&(target + copied as u64).to_le_bytes());
+        self.memory
+            .map_zeroed(
+                slot,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            )
+            .map_err(map_error)?;
+        self.memory.write(slot, &trampoline).map_err(map_error)?;
+        Ok(Some(slot))
     }
 }
 
@@ -4025,6 +5077,11 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("dsound.dll", "DirectSoundEnumerateA") => FrontCall::DsEnumerateA,
         ("dsound.dll", "DirectSoundEnumerateW") => FrontCall::DsEnumerateW,
         ("dsound.dll", "GetDeviceID") => FrontCall::DsGetDeviceId,
+        ("mf.dll", "MFCreateVideoRenderer") => FrontCall::MfVideo("Create"),
+        ("mf.dll", "MFCreateVideoRendererActivate") => FrontCall::MfRenderer(true),
+        ("mf.dll", "MFCreateAudioRendererActivate") => FrontCall::MfRenderer(false),
+        ("mf.dll", "MFCreateMediaSession") => FrontCall::MfCreateMediaSession,
+        ("mf.dll", "MFGetService") => FrontCall::MfGetService,
         ("combase.dll", "CoCreateInstance") => FrontCall::CoCreateInstance,
         _ => return None,
     })
@@ -4158,6 +5215,21 @@ fn seed_prefix_registry(prefix: &Path) -> io::Result<()> {
     if !sys_out.contains("Windows Media Foundation\\\\ByteStreamHandlers") {
         sys_out.push_str(&media_foundation_registry_keys());
         sys_changed = true;
+    }
+    // Existing prefixes may already have the byte-stream handlers.
+    let registry = sys_out.to_ascii_lowercase();
+    for clsid in [
+        "{e474e05a-ab65-4f6a-827c-218b1baaf31f}", // MFVideoMixer9
+        "{98455561-5136-4d28-ab08-4cee40ea2781}", // MFVideoPresenter9
+        "{fa10746c-9b63-4b6c-bc49-fc300ea5f256}", // EnhancedVideoRenderer
+    ] {
+        let key = format!("Software\\\\Classes\\\\CLSID\\\\{clsid}\\\\InprocServer32");
+        if !registry.contains(&key.to_ascii_lowercase()) {
+            sys_out.push_str(&format!(
+                "\n[{key}] 1700000000\n@=\"C:\\\\windows\\\\system32\\\\evr.dll\"\n\"ThreadingModel\"=\"Both\"\n"
+            ));
+            sys_changed = true;
+        }
     }
     if sys_changed {
         fs::write(&sys_path, sys_out)?;
@@ -5328,6 +6400,23 @@ fn unsupported(message: &str) -> io::Error {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn existing_media_prefix_gets_renderer_classes_once() {
+        let dir = std::env::temp_dir().join(format!("hitode-evr-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("system.reg");
+        let original = media_foundation_registry_keys();
+        fs::write(&path, &original).unwrap();
+        seed_prefix_registry(&dir).unwrap();
+        let first = fs::read_to_string(&path).unwrap();
+        assert!(first.starts_with(&original));
+        assert_eq!(first.matches("evr.dll").count(), 3);
+        seed_prefix_registry(&dir).unwrap();
+        assert_eq!(first, fs::read_to_string(path).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn wine64_dist() -> Option<PathBuf> {
         let dist = std::env::var_os("ADV_WINE64_DIST").map(PathBuf::from)?;
