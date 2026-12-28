@@ -1597,10 +1597,8 @@ impl Amd64SsaEmitter<'_> {
         None
     }
 
-    /// Emit a page-stripped 2x-unrolled unchecked inner loop for `b`.
-    /// Branches to `single` whenever fewer than two safe same-page iterations remain,
-    /// leaving page crossings, permission faults, SMC, budget exits, and the final
-    /// loop-exiting iteration to the ordinary checked body.
+    /// Run an unrolled prefix with prevalidated memory accesses. Leave the
+    /// exit iteration and any unvalidated access to the checked body.
     fn emit_strip_loop(&mut self, b: usize, plan: &StripPlan, single: Label) {
         let (limit_reg, perms_reg) = self.window_bounds.expect("strip requires window_bounds");
         let ctr = plan.ctr;
@@ -2168,42 +2166,43 @@ impl Amd64SsaEmitter<'_> {
             self.a.bind(skip_bulk);
         }
 
-        // 4. Convert safe iterations into 4x (compact) or 2x unrolled chunks and charge once.
+        // Side exits refund by group and half, so keep their two-wide
+        // accounting. Otherwise charge the exact number of safe iterations.
         let unroll: u32 = if self.unit.inst_count <= 20 && !plan.has_side_exit {
             4
         } else {
             2
         };
         let unroll_shift = unroll.trailing_zeros();
-        self.a
-            .emit(encode::lsr_imm(Size::X, ctr, ctr, unroll_shift));
-        self.a.cbz(Size::X, false, ctr, single);
-
+        let charge_shift = if plan.has_side_exit { unroll_shift } else { 0 };
+        if plan.has_side_exit {
+            self.a
+                .emit(encode::lsr_imm(Size::X, ctr, ctr, unroll_shift));
+            self.a.cbz(Size::X, false, ctr, single);
+        }
+        let scale = 1u64 << charge_shift;
         emit_mov_imm64(
             &mut self.a,
             Reg::new(0),
-            u64::from(self.unit.inst_count) * u64::from(unroll),
+            u64::from(self.unit.inst_count) * scale,
         );
-        self.a
-            .emit(encode::mul(Size::X, Reg::new(0), ctr, Reg::new(0)));
-        self.a.emit(encode::sub(
+        self.a.emit(encode::msub(
             Size::X,
             COUNTDOWN_REG,
-            COUNTDOWN_REG,
+            ctr,
             Reg::new(0),
-            Shift::Lsl,
-            0,
+            COUNTDOWN_REG,
         ));
         if self.detailed_counters {
             let counts = self.total_counts();
-            emit_add_counter_scaled(&mut self.a, RT_OFF_EXECUTED_BLOCKS, ctr, u64::from(unroll));
-            emit_add_counter_scaled(&mut self.a, RT_OFF_SELF_LOOP_ITERS, ctr, u64::from(unroll));
+            emit_add_counter_scaled(&mut self.a, RT_OFF_EXECUTED_BLOCKS, ctr, scale);
+            emit_add_counter_scaled(&mut self.a, RT_OFF_SELF_LOOP_ITERS, ctr, scale);
             if counts.native > 0 {
                 emit_add_counter_scaled(
                     &mut self.a,
                     RT_OFF_PURE_NATIVE,
                     ctr,
-                    u64::from(counts.native) * u64::from(unroll),
+                    u64::from(counts.native) * scale,
                 );
             }
             if counts.checked_read > 0 {
@@ -2211,7 +2210,7 @@ impl Amd64SsaEmitter<'_> {
                     &mut self.a,
                     RT_OFF_CHECKED_READS,
                     ctr,
-                    u64::from(counts.checked_read) * u64::from(unroll),
+                    u64::from(counts.checked_read) * scale,
                 );
             }
             if counts.checked_write > 0 {
@@ -2219,12 +2218,12 @@ impl Amd64SsaEmitter<'_> {
                     &mut self.a,
                     RT_OFF_CHECKED_WRITES,
                     ctr,
-                    u64::from(counts.checked_write) * u64::from(unroll),
+                    u64::from(counts.checked_write) * scale,
                 );
             }
         }
         if self.profile {
-            abi::emit_profile_visit_scaled(&mut self.a, self.block_id, ctr, unroll_shift);
+            abi::emit_profile_visit_scaled(&mut self.a, self.block_id, ctr, charge_shift);
         }
 
         // 5. Emit the unrolled unchecked strip body.
@@ -2285,9 +2284,35 @@ impl Amd64SsaEmitter<'_> {
         }
 
         let strip_top = self.a.label();
-        self.a.bind(strip_top);
+        let mut entries = [strip_top; 4];
+        if !plan.has_side_exit {
+            // Enter partway through the first group instead of reproving
+            // permissions for up to three leftover iterations. The final
+            // lane always runs, including its deferred flag tag.
+            for label in &mut entries[1..unroll as usize] {
+                *label = self.a.label();
+            }
+            let rem = Reg::new(0);
+            self.a
+                .emit(encode::and_imm(Size::X, rem, ctr, u64::from(unroll - 1)));
+            self.a
+                .emit(encode::add_imm(Size::X, ctr, ctr, unroll - 1, false));
+            self.a
+                .emit(encode::lsr_imm(Size::X, ctr, ctr, unroll_shift));
+            if unroll == 4 {
+                self.a.emit(encode::cmp_imm(Size::X, rem, 2, false));
+                self.a.b_cond(Cond::Eq, entries[2]);
+                self.a.b_cond(Cond::Hi, entries[1]);
+                self.a.cbz(Size::X, true, rem, entries[3]);
+            } else {
+                self.a.cbz(Size::X, true, rem, entries[1]);
+            }
+        }
         self.unchecked_strip = true;
         for half in 0..unroll as u8 {
+            if half == 0 || !plan.has_side_exit {
+                self.a.bind(entries[half as usize]);
+            }
             self.skip_deferred_tag = (u32::from(half) + 1 < unroll) && !plan.has_side_exit;
             self.strip_half = plan.has_side_exit.then_some((ctr, half));
             let mut aligned_addrs: Vec<Value> = Vec::new();
@@ -2314,7 +2339,9 @@ impl Amd64SsaEmitter<'_> {
             self.a.emit(encode::movz(Size::W, SCRATCH, 1, 0));
             self.a.emit(encode::str(Size::W, SCRATCH, SP, off));
         }
-        self.a.b(self.block_labels[b]);
+        // The checked body immediately follows. It handles the last
+        // iteration, a page boundary or a budget boundary, then re-enters
+        // the strip header if the loop continues.
     }
 
     /// Returns true if a shared conditional epilogue consumed both successor blocks.

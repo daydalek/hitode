@@ -2462,18 +2462,31 @@ fn strip_loop_add_neg_swapped_cmp_neg_disp_and_faults() {
         s.regs[6] = SRC_ADDR;
         s.regs[7] = SRC_ADDR + 8;
     }));
-    // RO second page fault mid-loop after strip iterations complete on page 0.
-    assert_4way(
-        &Scenario::simple("strip_ro_fault", code_neg_step.clone(), 10_000)
-            .with_data(SRC_ADDR, RW, vec![9; PAGE_SIZE])
-            .with_data(DST_ADDR, RW, vec![3; PAGE_SIZE])
-            .with_data(DST_ADDR + PAGE_SIZE as u64, RO, vec![4; PAGE_SIZE])
-            .with_init(|s| {
-                s.regs[1] = 12;
-                s.regs[6] = SRC_ADDR;
-                s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 48;
-            }),
-    );
+    // Each partial first group must publish the last completed iteration's
+    // flags and vector registers before a write faults on the next page.
+    fn before_fault<const SAFE: u64>(s: &mut ScalarState) {
+        s.regs[1] = 12;
+        s.regs[6] = SRC_ADDR;
+        s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 8 * SAFE;
+    }
+    for init in [
+        before_fault::<1>,
+        before_fault::<2>,
+        before_fault::<3>,
+        before_fault::<4>,
+        before_fault::<5>,
+        before_fault::<6>,
+        before_fault::<7>,
+        before_fault::<8>,
+    ] {
+        assert_4way(
+            &Scenario::simple("strip_ro_fault", code_neg_step.clone(), 10_000)
+                .with_data(SRC_ADDR, RW, src_bytes.clone())
+                .with_data(DST_ADDR, RW, vec![3; PAGE_SIZE])
+                .with_data(DST_ADDR + PAGE_SIZE as u64, RO, vec![4; PAGE_SIZE])
+                .with_init(init),
+        );
+    }
     // Exact mid-strip budget cutoffs.
     for budget in 1..=65 {
         assert_4way(
