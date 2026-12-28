@@ -2786,13 +2786,20 @@ mod tests {
                 0x75, 0xa8, // jne header
                 0xc3, // exit: ret
             ]);
-            for (stride, extra, rows, fault) in [
-                (640, 1, 2, false),
-                (640, 75, 2, false),
-                (648, 3, 2, false),
-                (1024, 3, 2, false),
-                (632, 3, 0, false),
-                (640, 1, 0, true),
+            // Resume inside a row, including its very last iteration.
+            // A cursor skew must disqualify that row but not the next one.
+            for (stride, skipped, skew, extra, rows, fault) in [
+                (640, 0, 0, 1, 2, false),
+                (640, 0, 0, 75, 2, false),
+                (648, 0, 0, 3, 2, false),
+                (1024, 0, 0, 3, 2, false),
+                (632, 0, 0, 3, 0, false),
+                (640, 0, 0, 1, 0, true),
+                (640, 79, 0, 1, 2, false),
+                (640, 37, 0, 75, 2, false),
+                (1024, 31, 0, 3, 2, false),
+                (648, 23, 8, 3, 1, false),
+                (640, 17, 0, 1, 0, true),
             ] {
                 // In the fault case only the first two rows are mapped.
                 let dst = if fault {
@@ -2820,9 +2827,9 @@ mod tests {
                 let mut reference = setup();
                 let mut state = ScalarState::new(entry);
                 for (index, value) in [
-                    (0, dst),
-                    (1, 80),
-                    (2, src),
+                    (0, dst + skipped * 8),
+                    (1, 80 - skipped),
+                    (2, src + skipped * 8 + skew),
                     (8, dst),
                     (9, src),
                     (10, stride),
@@ -2834,7 +2841,7 @@ mod tests {
                 }
                 state.xmm[3] = [64, 0].repeat(8).try_into().unwrap();
                 let mut expected = state.clone();
-                let budget = 2 * (80 * 14 + 12) + extra * 14;
+                let budget = 2 * (80 * 14 + 12) + extra * 14 - skipped * 14;
                 let error = (0..budget).find_map(|_| expected.step(&mut reference).err());
                 assert_eq!(error.is_some(), fault);
                 let before = engine.stats.batched_rows;

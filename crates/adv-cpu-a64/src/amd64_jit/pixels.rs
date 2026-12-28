@@ -318,12 +318,16 @@ impl Blend {
         let valid_stride = pitch..=pitch * 2;
         let src = reg(rows.src);
         let dst = reg(rows.dst);
-        if width == 0
+        // A quantum can end partway through a row. Both cursors must
+        // agree with the counter before using the outer loop's bases.
+        let current = reg(self.count) as u32 as u64;
+        let skipped = width.checked_sub(current)?;
+        let offset = skipped * 8;
+        if current == 0
             || left == 0
             || reg(rows.tail) as u32 != 0
-            || reg(self.count) as u32 as u64 != width
-            || reg(self.src) != src
-            || reg(self.dst) != dst
+            || reg(self.src) != src.checked_add(offset)?
+            || reg(self.dst) != dst.checked_add(offset)?
             || !valid_stride.contains(&ss)
             || !valid_stride.contains(&ds)
         {
@@ -331,14 +335,18 @@ impl Blend {
         }
         // Always execute an inner iteration after the batch. Its loads
         // overwrite both XMM temporaries and its ALU reconstructs all flags.
-        let count = left.min(budget.saturating_sub(cost) / (width * cost + ROW_CONTROL));
+        // Calculate the end relative to the row origin. Only charge for
+        // the part after the current cursors.
+        let from_origin = budget.checked_add(skipped.checked_mul(cost)?)?;
+        let row_cost = width * cost + ROW_CONTROL;
+        let count = left.min(from_origin.saturating_sub(cost) / row_cost);
         if count == 0 {
             return None;
         }
-        let remaining = budget - count * (width * cost + ROW_CONTROL);
+        let remaining = from_origin - count * row_cost;
         let extra = width.min(remaining / cost) - 1;
-        let iterations = width * count + extra;
-        let bytes = usize::try_from(iterations.checked_mul(8)?).ok()?;
+        let end = width * count + extra;
+        let bytes = usize::try_from(end.checked_mul(8)?).ok()?;
         // Include the first native iteration in the proof so a fault cannot
         // expose the skipped instructions' stale XMM or flag state.
         let span = |stride: u64| {
@@ -353,17 +361,17 @@ impl Blend {
         layout.run(
             input,
             output,
-            bytes,
+            offset as usize..bytes,
             state.xmm[self.weight as usize],
             self.shift,
         );
         state.regs[rows.src as usize] += ss * count;
         state.regs[rows.dst as usize] += ds * count;
-        state.regs[self.src as usize] += ss * count + extra * 8;
-        state.regs[self.dst as usize] += ds * count + extra * 8;
+        state.regs[self.src as usize] = src + ss * count + extra * 8;
+        state.regs[self.dst as usize] = dst + ds * count + extra * 8;
         state.regs[rows.remaining as usize] = left - count;
         state.regs[self.count as usize] = width - extra;
-        Some((iterations, count))
+        Some((end - skipped, count))
     }
 
     pub fn run(
@@ -417,7 +425,7 @@ fn blend(src: &[u8], dst: &mut [u8], weight: [u8; 16], shift: u8) {
         src_stride: src.len(),
         dst_stride: src.len(),
     }
-    .run(src, dst, src.len(), weight, shift);
+    .run(src, dst, 0..src.len(), weight, shift);
 }
 
 #[derive(Clone, Copy)]
@@ -428,15 +436,25 @@ struct Layout {
 }
 
 impl Layout {
-    fn run(self, src: &[u8], dst: &mut [u8], len: usize, weight: [u8; 16], shift: u8) {
-        if len == 0 {
+    fn run(
+        self,
+        src: &[u8],
+        dst: &mut [u8],
+        active: std::ops::Range<usize>,
+        weight: [u8; 16],
+        shift: u8,
+    ) {
+        if active.is_empty() {
             return;
         }
+        // Logical offsets exclude row padding.
+        let end = active.end;
+        assert!(active.start < self.width);
         let layout = if self.width == self.src_stride && self.width == self.dst_stride {
             Self {
-                width: len,
-                src_stride: len,
-                dst_stride: len,
+                width: end,
+                src_stride: end,
+                dst_stride: end,
             }
         } else {
             self
@@ -446,8 +464,8 @@ impl Layout {
                 && layout.width <= layout.src_stride
                 && layout.width <= layout.dst_stride
         );
-        let last = (len - 1) / layout.width;
-        let tail = (len - 1) % layout.width + 1;
+        let last = (end - 1) / layout.width;
+        let tail = (end - 1) % layout.width + 1;
         assert!(
             src.len() >= tail
                 && dst.len() >= tail
@@ -455,13 +473,13 @@ impl Layout {
                 && last <= (dst.len() - tail) / layout.dst_stride
         );
         #[cfg(target_vendor = "apple")]
-        if len >= PARALLEL_BYTES {
+        if active.len() >= PARALLEL_BYTES {
             const CHUNK: usize = 32 * 1024;
             use std::ffi::c_void;
             struct Work {
                 src: *const u8,
                 dst: *mut u8,
-                len: usize,
+                active: std::ops::Range<usize>,
                 layout: Layout,
                 weight: [u8; 16],
                 shift: u8,
@@ -473,8 +491,8 @@ impl Layout {
                     let w = &*ctx.cast::<Work>();
                     // Split logical chunks at row boundaries. Only the active
                     // bytes of each row are borrowed, never its padding.
-                    let mut pos = i * CHUNK;
-                    let end = (pos + CHUNK).min(w.len);
+                    let mut pos = w.active.start + i * CHUNK;
+                    let end = (pos + CHUNK).min(w.active.end);
                     while pos < end {
                         let row = pos / w.layout.width;
                         let x = pos % w.layout.width;
@@ -498,7 +516,7 @@ impl Layout {
             let mut work = Work {
                 src: src.as_ptr(),
                 dst: dst.as_mut_ptr(),
-                len,
+                active,
                 layout,
                 weight,
                 shift,
@@ -507,7 +525,7 @@ impl Layout {
             // disjoint chunks and finish before the guest thread resumes.
             unsafe {
                 dispatch2::DispatchQueue::apply_f(
-                    work.len.div_ceil(CHUNK),
+                    work.active.len().div_ceil(CHUNK),
                     None,
                     (&raw mut work).cast(),
                     apply,
@@ -522,7 +540,8 @@ impl Layout {
             .enumerate()
         {
             let size = if row == last { tail } else { layout.width };
-            lanes(&input[..size], &mut output[..size], weight, shift);
+            let start = if row == 0 { active.start } else { 0 };
+            lanes(&input[start..size], &mut output[start..size], weight, shift);
         }
     }
 }
@@ -648,7 +667,8 @@ mod tests {
             src_stride: 4096,
             dst_stride: 4224,
         };
-        let len = PARALLEL_BYTES + 24;
+        let start = 104;
+        let len = PARALLEL_BYTES + start + 24;
         let rows = len.div_ceil(layout.width);
         let src: Vec<_> = (0..rows * layout.src_stride)
             .map(|i| ((i * 13) ^ (i >> 9)) as u8)
@@ -660,9 +680,15 @@ mod tests {
             let n = layout.width.min(len - row * layout.width);
             let from = row * layout.src_stride;
             let to = row * layout.dst_stride;
-            lanes(&src[from..from + n], &mut expected[to..to + n], weight, 7);
+            let x = if row == 0 { start } else { 0 };
+            lanes(
+                &src[from + x..from + n],
+                &mut expected[to + x..to + n],
+                weight,
+                7,
+            );
         }
-        layout.run(&src, &mut dst, len, weight, 7);
+        layout.run(&src, &mut dst, start..len, weight, 7);
         assert!(dst == expected);
     }
 

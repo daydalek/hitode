@@ -144,7 +144,10 @@ wrapping word arithmetic. For independent rows with no scalar
 tail, the dispatcher also validates the row advances, loop test and register
 resets, and watches those code spans for invalidation. Source and destination
 strides may differ. Each stream is checked to its own last byte, and
-workers skip all row padding. Bulk window checks intersect the native
+workers skip all row padding. After a budget exit inside a row, batching
+can resume when both stream cursors match the remaining iteration count.
+The next batch excludes the completed prefix from both writes and
+instruction charges. Bulk window checks intersect the native
 permission bits in groups of up to 256 guest pages, testing read and
 unwatched write access together for in-place updates. Each complete row
 charges twelve control instructions. The span check includes the next native
