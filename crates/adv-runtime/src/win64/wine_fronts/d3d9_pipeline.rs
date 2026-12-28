@@ -1720,53 +1720,86 @@ pub(super) fn upload_surface_rect_at_to_gpu(
     let dst_bpp = texel.bytes();
     let row_bytes = src_rect.w * dst_bpp;
     let expand_1555 = d3d_fmt == 25 && dst_bpp == 4;
+    let mut filled = Ok(());
     let staged = gpu
         .stage_image_bytes(row_bytes, row_bytes, src_rect.h, |buf| {
-            if !expand_1555
-                && !s.bottom_up
-                && src_rect.x == 0
-                && src_rect.w == s.width
-                && s.pitch == row_bytes
-            {
-                let _ = m.read(s.row(0, src_rect.y), buf);
-            } else if expand_1555 {
-                let mut raw = vec![0u8; (src_rect.w as usize) * 2];
-                for y in 0..src_rect.h {
-                    let _ = m.read(s.row(src_rect.x, src_rect.y + y), &mut raw);
-                    let dst_row = &mut buf[(y as usize) * (row_bytes as usize)
-                        ..((y as usize) + 1) * (row_bytes as usize)];
-                    for (px, dst) in raw
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<4>().0)
-                    {
-                        let v = u16::from_le_bytes(*px);
-                        let b5 = (v & 0x1f) as u8;
-                        let g5 = ((v >> 5) & 0x1f) as u8;
-                        let r5 = ((v >> 10) & 0x1f) as u8;
-                        let a = if v & 0x8000 != 0 { 0xff } else { 0 };
-                        *dst = [
-                            (b5 << 3) | (b5 >> 2),
-                            (g5 << 3) | (g5 >> 2),
-                            (r5 << 3) | (r5 >> 2),
-                            a,
-                        ];
-                    }
-                }
-            } else {
-                for y in 0..src_rect.h {
-                    let off = (y as usize) * (row_bytes as usize);
-                    let _ = m.read(
-                        s.row(src_rect.x, src_rect.y + y),
-                        &mut buf[off..off + row_bytes as usize],
-                    );
-                }
-            }
+            filled = fill_texture_rows(s, src_rect, m, buf, expand_1555);
         })
         .map_err(|e| e.to_string())?;
+    // The pooled buffer may contain an earlier upload. Never submit it on
+    // a guest read failure, so callers can retry with the dirty mark intact.
+    filled?;
     gpu.upload_staged(image, dst_rect, &staged)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "gpu")]
+fn fill_texture_rows(
+    surface: &adv_device::surface::Surface,
+    rect: Rect,
+    memory: &GuestAddressSpace,
+    buf: &mut [u8],
+    expand_1555: bool,
+) -> Result<(), String> {
+    let height = rect.h as usize;
+    let row = buf.len() / height;
+    let source_row = if expand_1555 { row / 2 } else { row };
+    let pitch = surface.pitch as usize;
+    let first_y = if surface.bottom_up {
+        rect.y + rect.h - 1
+    } else {
+        rect.y
+    };
+    let first = surface.row(rect.x, first_y);
+    if !expand_1555 && !surface.bottom_up && pitch == row {
+        return memory.read(first, buf).map_err(|e| format!("{e:?}"));
+    }
+
+    // Check the complete pitched range once. A gap may be unmapped even
+    // when every active row is readable, so keep the per-row fallback.
+    let span = pitch * (height - 1) + source_row;
+    let window = memory.window_bytes(first, span);
+    let mut scratch = Vec::new();
+    for (y, output) in buf.chunks_exact_mut(row).enumerate() {
+        let offset = if surface.bottom_up { height - 1 - y } else { y } * pitch;
+        let input = if let Some(bytes) = window {
+            &bytes[offset..offset + source_row]
+        } else {
+            let address = first + offset as u64;
+            if !expand_1555 {
+                memory.read(address, output).map_err(|e| format!("{e:?}"))?;
+                continue;
+            }
+            scratch.resize(source_row, 0);
+            memory
+                .read(address, &mut scratch)
+                .map_err(|e| format!("{e:?}"))?;
+            &scratch
+        };
+        if !expand_1555 {
+            output.copy_from_slice(input);
+            continue;
+        }
+        for (px, dst) in input
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(output.as_chunks_mut::<4>().0)
+        {
+            let v = u16::from_le_bytes(*px);
+            let b5 = (v & 0x1f) as u8;
+            let g5 = ((v >> 5) & 0x1f) as u8;
+            let r5 = ((v >> 10) & 0x1f) as u8;
+            let a = if v & 0x8000 != 0 { 0xff } else { 0 };
+            *dst = [
+                (b5 << 3) | (b5 >> 2),
+                (g5 << 3) | (g5 >> 2),
+                (r5 << 3) | (r5 >> 2),
+                a,
+            ];
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "gpu")]
@@ -2588,6 +2621,70 @@ mod tests {
         );
         let dev = read_u64(&m, out).unwrap();
         (m, f, dev)
+    }
+
+    // spec: DEV-FRAME-17 DEV-UPDATE-1
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn staged_subrects_skip_padding_and_reject_unreadable_rows() {
+        const BASE: u64 = 0x1_2000_0000;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut surface = adv_device::surface::Surface {
+            pixels: BASE,
+            width: 3,
+            height: 3,
+            pitch: 8,
+            bottom_up: false,
+            locked: None,
+            version: 0,
+            format: PixelFormat::Rgb555,
+            palette: None,
+        };
+        let rect = Rect {
+            x: 1,
+            y: 0,
+            w: 2,
+            h: 2,
+        };
+        for mut memory in [
+            GuestAddressSpace::new_windowed(8),
+            GuestAddressSpace::new(8),
+        ] {
+            memory.map_zeroed(BASE, PAGE_SIZE as u64, rw).unwrap();
+            for pitch in [8, 2 * PAGE_SIZE as u32] {
+                surface.pitch = pitch;
+                if pitch > 8 {
+                    memory
+                        .map_zeroed(BASE + u64::from(pitch), PAGE_SIZE as u64, rw)
+                        .unwrap();
+                }
+                surface.bottom_up = false;
+                memory.write(surface.row(1, 0), &[31, 0, 0, 252]).unwrap();
+                memory
+                    .write(surface.row(1, 1), &[224, 3, 255, 255])
+                    .unwrap();
+                let mut raw = [0; 8];
+                fill_texture_rows(&surface, rect, &memory, &mut raw, false).unwrap();
+                assert_eq!(raw, [31, 0, 0, 252, 224, 3, 255, 255]);
+                let mut color = [0; 16];
+                let inverted = Rect { y: 1, ..rect };
+                surface.bottom_up = true;
+                fill_texture_rows(&surface, inverted, &memory, &mut color, true).unwrap();
+                assert_eq!(
+                    color,
+                    [
+                        0, 255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 255
+                    ]
+                );
+            }
+            surface.bottom_up = false;
+            let rect = Rect { y: 1, ..rect };
+            assert!(fill_texture_rows(&surface, rect, &memory, &mut [0; 8], false).is_err());
+        }
     }
 
     // spec: DEV-FRAME-17 DEV-UPDATE-1

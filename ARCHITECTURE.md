@@ -105,7 +105,10 @@ CPU frame submission. When built with `gpu`, Win64 D3D9 allocates non-lockable
 backbuffers and render targets as native `SurfaceStore` GPU targets, uploads
 dirty texture rectangles directly into GPU images, and executes `Clear`,
 `DrawPrimitive*`, `ColorFill`, `StretchRect`, and `Present` on the shared GPU
-owner (falling back to software surfaces for lockable backbuffers or `--no-default-features`). Win64 places D3D11 resource mirrors in the direct
+owner. Lockable backbuffers and `--no-default-features` use software
+surfaces. D3D9 checks pitched texture rectangles once when the guest
+window covers the source. Sparse rows are read separately and a failed read prevents
+submission of a partial upload. Win64 places D3D11 resource mirrors in the direct
 memory window when possible. Map and Unmap copy directly between the device
 and a checked guest slice, skipping redundant Staging mirror reloads when the
 32-bit shadow revision is unchanged since Unmap. Sparse or watched ranges retain
