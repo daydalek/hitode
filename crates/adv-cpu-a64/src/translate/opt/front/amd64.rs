@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 use adv_cpu_core::{GuestMode, OperandWidth};
 
 use crate::translate::front::amd64::block::{
-    ARITH_FLAGS, Amd64Addr, Amd64Alu, Amd64Block, Amd64Cond, Amd64FlagOp, Amd64Inst, Amd64Op,
-    Amd64Reg, Amd64Shift, Amd64SignExtend, Amd64SseArithKind, Amd64SseCmpKind, Amd64SseCvtKind,
-    Amd64SseIntKind, Amd64SseLogicKind, Amd64SseMoveKind, Amd64SseOperand, Amd64Terminator,
-    BlockPrefixCounts,
+    ARITH_FLAGS, Amd64Addr, Amd64Alu, Amd64Block, Amd64CfgLoop, Amd64Cond, Amd64FlagOp, Amd64Inst,
+    Amd64Op, Amd64Reg, Amd64Shift, Amd64SignExtend, Amd64SseArithKind, Amd64SseCmpKind,
+    Amd64SseCvtKind, Amd64SseIntKind, Amd64SseLogicKind, Amd64SseMoveKind, Amd64SseOperand,
+    Amd64Terminator, BlockPrefixCounts,
 };
 use crate::translate::front::tags::ConditionCode;
 use crate::translate::lower::amd64::Amd64LinkKind;
@@ -87,11 +87,19 @@ pub(crate) struct Amd64SsaUnit {
     pub end_rip: u64,
     pub inst_count: u32,
     pub is_self_loop: bool,
+    /// True when this unit is a multi-block CFG loop (`lower_amd64_cfg_loop`).
+    pub is_cfg_loop: bool,
     pub uses_mem: bool,
     pub uses_xmm: bool,
     pub uses_gs: bool,
     pub needs_default_mxcsr: bool,
     pub prefix_counts: Vec<BlockPrefixCounts>,
+    /// Per-SSA-block total instruction counts for multi-block CFG loops.
+    pub block_total_counts: Vec<BlockPrefixCounts>,
+    /// Per-edge countdown refunds `(src_ssa_block, is_taken_or_jump) -> refund` for CFG loops.
+    pub edge_refunds: BTreeMap<(u32, bool), u32>,
+    /// Exact partial prefix counts per fault/SMC record for multi-block CFG loops.
+    pub record_prefix_counts: BTreeMap<RecordId, BlockPrefixCounts>,
     pub exits: BTreeMap<RecordId, Amd64SsaExit>,
     /// Exact state at `entry_rip` after completing one self-loop iteration
     /// (used when the backedge countdown check runs out of budget).
@@ -565,6 +573,10 @@ struct Lowerer<'a> {
     gs_base: Option<Value>,
     kept_gpr: u16,
     kept_xmm: u16,
+    refund_base: u32,
+    fault_key_base: u32,
+    record_counts_enabled: bool,
+    record_prefix_counts: BTreeMap<RecordId, BlockPrefixCounts>,
     store_inst_indices: BTreeMap<RecordId, u32>,
 }
 
@@ -735,7 +747,7 @@ impl<'a> Lowerer<'a> {
             width: width_bytes(w),
             addr,
             checked: true,
-            pc: inst_idx,
+            pc: self.fault_key_base + inst_idx,
             scope: None,
             clock: false,
         })
@@ -804,8 +816,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn store_value(&mut self, addr: Value, value: Value, width: u8, inst_idx: u32, next_rip: u64) {
-        let n = self.block.insts.len() as u32;
-        let after = self.snapshot_record(next_rip, inst_idx + 1, n - (inst_idx + 1));
+        let after = self.snapshot_record(next_rip, inst_idx + 1, self.refund_base - (inst_idx + 1));
+        if self.record_counts_enabled {
+            self.record_prefix_counts
+                .insert(after, self.block.prefix_counts[inst_idx as usize + 1]);
+        }
         self.store_inst_indices.insert(after, inst_idx + 1);
         self.emit_effect(Op::Store {
             width,
@@ -813,7 +828,7 @@ impl<'a> Lowerer<'a> {
             value,
             after,
             checked: true,
-            pc: inst_idx,
+            pc: self.fault_key_base + inst_idx,
             scope: None,
         });
     }
@@ -969,7 +984,7 @@ impl<'a> Lowerer<'a> {
                 if aligned && width == 16 {
                     self.emit_effect(Op::Aligned {
                         addr: a,
-                        pc: inst_idx,
+                        pc: self.fault_key_base + inst_idx,
                     });
                 }
                 self.push(Op::Load {
@@ -977,7 +992,7 @@ impl<'a> Lowerer<'a> {
                     width,
                     addr: a,
                     checked: true,
-                    pc: inst_idx,
+                    pc: self.fault_key_base + inst_idx,
                     scope: None,
                     clock: false,
                 })
@@ -1019,9 +1034,14 @@ impl<'a> Lowerer<'a> {
             (inst.rip, inst.next_rip, inst_can_fault_t2(inst), inst.op)
         };
         if can_fault {
-            let n = self.block.insts.len() as u32;
-            let f_rec = self.snapshot_record(rip, inst_idx, n - inst_idx);
-            self.func.amd64_fault_records.insert(inst_idx, f_rec);
+            let f_rec = self.snapshot_record(rip, inst_idx, self.refund_base - inst_idx);
+            if self.record_counts_enabled {
+                self.record_prefix_counts
+                    .insert(f_rec, self.block.prefix_counts[idx]);
+            }
+            self.func
+                .amd64_fault_records
+                .insert(self.fault_key_base + inst_idx, f_rec);
         }
         match op {
             Amd64Op::MovRR { dst, src } => {
@@ -1471,7 +1491,7 @@ impl<'a> Lowerer<'a> {
                         if aligned && width == 16 {
                             self.emit_effect(Op::Aligned {
                                 addr: a,
-                                pc: inst_idx,
+                                pc: self.fault_key_base + inst_idx,
                             });
                         }
                         let loaded = self.push(Op::Load {
@@ -1479,7 +1499,7 @@ impl<'a> Lowerer<'a> {
                             width,
                             addr: a,
                             checked: true,
-                            pc: inst_idx,
+                            pc: self.fault_key_base + inst_idx,
                             scope: None,
                             clock: false,
                         });
@@ -1490,7 +1510,7 @@ impl<'a> Lowerer<'a> {
                         if aligned && width == 16 {
                             self.emit_effect(Op::Aligned {
                                 addr: a,
-                                pc: inst_idx,
+                                pc: self.fault_key_base + inst_idx,
                             });
                         }
                         let vs = self.xmm[s as usize].expect("XMM src");
@@ -1978,6 +1998,10 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             gs_base,
             kept_gpr,
             kept_xmm,
+            refund_base: n,
+            fault_key_base: 0,
+            record_counts_enabled: false,
+            record_prefix_counts: BTreeMap::new(),
             store_inst_indices: BTreeMap::new(),
         };
         let last_idx = block.insts.len() - 1;
@@ -2142,6 +2166,10 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             gs_base,
             kept_gpr,
             kept_xmm,
+            refund_base: n,
+            fault_key_base: 0,
+            record_counts_enabled: false,
+            record_prefix_counts: BTreeMap::new(),
             store_inst_indices: BTreeMap::new(),
         };
         let is_inst_term = matches!(
@@ -2331,15 +2359,608 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
         end_rip: block.end_rip,
         inst_count: n,
         is_self_loop: block.is_self_loop,
+        is_cfg_loop: false,
         uses_mem: block.uses_mem,
         uses_xmm: block.uses_xmm,
         uses_gs: block.uses_gs,
         needs_default_mxcsr: usage.needs_default_mxcsr,
         prefix_counts: block.prefix_counts.clone(),
+        block_total_counts: Vec::new(),
+        edge_refunds: BTreeMap::new(),
+        record_prefix_counts: BTreeMap::new(),
         exits,
         backedge_record,
         backedge_flag_fixup,
         fixup_fault_before_idx,
+        loop_rflags_param,
+        store_inst_indices,
+    })
+}
+
+fn cfg_block_flag_summary(block: &Amd64Block) -> (bool, bool, bool) {
+    let mut written = 0u8;
+    let mut reads_before_write = false;
+    let mut faults_before_write = false;
+    for inst in &block.insts {
+        let preserves_cf = matches!(
+            inst.op,
+            Amd64Op::IncR(_) | Amd64Op::DecR(_) | Amd64Op::IncM { .. } | Amd64Op::DecM { .. }
+        );
+        if (written & ARITH_FLAGS) != ARITH_FLAGS {
+            if (inst.reads_flags & !written) != 0 || (preserves_cf && (written & 1) == 0) {
+                reads_before_write = true;
+            }
+            if inst_can_fault_t2(inst) {
+                faults_before_write = true;
+            }
+        }
+        written |= inst.writes_flags;
+    }
+    (
+        reads_before_write,
+        faults_before_write,
+        (written & ARITH_FLAGS) == ARITH_FLAGS,
+    )
+}
+
+/// Lower a discovered multi-block natural CFG loop (`Amd64CfgLoop`) into a
+/// single `Amd64SsaUnit` with internal branches and conservative per-iteration
+/// budget accounting (edge refunds telescope to exact executed counts).
+pub(crate) fn lower_amd64_cfg_loop(cfg: &Amd64CfgLoop) -> Option<Amd64SsaUnit> {
+    let k = cfg.blocks.len();
+    if k < 2 {
+        return None;
+    }
+    let head = &cfg.blocks[0];
+    let head_rip = head.entry_rip;
+
+    let mut rip_to_idx: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut read_gpr = 0u16;
+    let mut write_gpr = 0u16;
+    let mut read_xmm = 0u16;
+    let mut write_xmm = 0u16;
+    let mut total_writes_flags = 0u8;
+    let mut uses_mem = false;
+    let mut uses_xmm = false;
+    let mut uses_gs = false;
+    let mut needs_default_mxcsr = false;
+
+    for (i, blk) in cfg.blocks.iter().enumerate() {
+        if !can_lower(blk) {
+            return None;
+        }
+        let body_len = match blk.terminator {
+            Amd64Terminator::Branch { .. } | Amd64Terminator::Jump { .. } => blk.insts.len() - 1,
+            Amd64Terminator::Fallthrough { .. } => blk.insts.len(),
+            _ => return None,
+        };
+        if blk.insts[..body_len]
+            .iter()
+            .any(|inst| matches!(inst.op, Amd64Op::Jcc { .. }))
+        {
+            return None;
+        }
+        rip_to_idx.insert(blk.entry_rip, i);
+        let u = scan_usage(blk);
+        read_gpr |= u.read_gpr;
+        write_gpr |= u.write_gpr;
+        read_xmm |= u.read_xmm;
+        write_xmm |= u.write_xmm;
+        total_writes_flags |= u.total_writes_flags;
+        uses_mem |= blk.uses_mem;
+        uses_xmm |= blk.uses_xmm;
+        uses_gs |= blk.uses_gs;
+        needs_default_mxcsr |= u.needs_default_mxcsr;
+    }
+
+    let succs_of = |blk: &Amd64Block| -> [Option<u64>; 2] {
+        match blk.terminator {
+            Amd64Terminator::Branch {
+                taken, fallthrough, ..
+            } => [Some(taken), Some(fallthrough)],
+            Amd64Terminator::Jump { target } => [Some(target), None],
+            Amd64Terminator::Fallthrough { next_rip } => [Some(next_rip), None],
+            _ => [None, None],
+        }
+    };
+
+    // Reverse-topological max instruction count from start of block i to iteration end.
+    let mut max_to_end = vec![0u32; k];
+    for i in (0..k).rev() {
+        let mut succ_m = 0u32;
+        for succ in succs_of(&cfg.blocks[i]).into_iter().flatten() {
+            if let Some(&j) = rip_to_idx.get(&succ)
+                && j > 0
+            {
+                debug_assert!(j > i, "CFG loop blocks must be topologically sorted");
+                succ_m = succ_m.max(max_to_end[j]);
+            }
+        }
+        max_to_end[i] = cfg.blocks[i].insts.len() as u32 + succ_m;
+    }
+
+    // Count internal predecessors (excluding backedges to head) for blocks 1..k.
+    let mut preds = vec![0usize; k];
+    for blk in &cfg.blocks {
+        for succ in succs_of(blk).into_iter().flatten() {
+            if let Some(&j) = rip_to_idx.get(&succ)
+                && j > 0
+            {
+                preds[j] += 1;
+            }
+        }
+    }
+
+    // Flag liveness per block: whether incoming flags may be read or snapshotted
+    // before all 6 ARITH_FLAGS are overwritten.
+    let summaries: Vec<(bool, bool, bool)> =
+        cfg.blocks.iter().map(cfg_block_flag_summary).collect();
+    let mut needs_flags_in = vec![false; k];
+    let mut reads_flags_in = vec![false; k];
+    for i in (0..k).rev() {
+        let (reads, faults, writes_all) = summaries[i];
+        let mut succ_needs = false;
+        let mut succ_reads = false;
+        for succ in succs_of(&cfg.blocks[i]).into_iter().flatten() {
+            if let Some(&j) = rip_to_idx.get(&succ)
+                && j > 0
+            {
+                succ_needs |= needs_flags_in[j];
+                succ_reads |= reads_flags_in[j];
+            } else {
+                // Exit or backedge needs valid RFLAGS.
+                succ_needs = true;
+            }
+        }
+        needs_flags_in[i] = reads || faults || (!writes_all && succ_needs);
+        reads_flags_in[i] = reads || (!writes_all && succ_reads);
+    }
+
+    let touched_gpr = read_gpr | write_gpr;
+    let touched_xmm = read_xmm | write_xmm;
+    let kept_gpr = !write_gpr;
+    let kept_xmm = !write_xmm;
+    let carried_gprs: Vec<u8> = (0..16u8).filter(|&i| (write_gpr >> i) & 1 != 0).collect();
+    let carried_xmms: Vec<u8> = (0..16u8).filter(|&i| (write_xmm >> i) & 1 != 0).collect();
+    let need_loop_rflags = total_writes_flags != 0;
+
+    let mut func = Func {
+        guest_mode: GuestMode::Amd64,
+        kept_gpr,
+        kept_xmm,
+        ..Func::default()
+    };
+
+    let entry_rec = func.amd64_record(Amd64IrRecord {
+        rip: head_rip,
+        inst_idx: 0,
+        refund: max_to_end[0],
+        regs: [None; 16],
+        rflags: None,
+        xmm: [None; 16],
+    });
+    let b0 = func.block(Some(Head { record: entry_rec }));
+
+    let mut regs = [None; 16];
+    let mut xmm = [None; 16];
+    for i in 0..16u8 {
+        if (touched_gpr >> i) & 1 != 0 {
+            let v = func.param(b0, Type::I64);
+            func.entry.push(Source::Reg64(i));
+            regs[i as usize] = Some(v);
+        }
+    }
+    for i in 0..16u8 {
+        if (touched_xmm >> i) & 1 != 0 {
+            let v = func.param(b0, Type::V128);
+            func.entry.push(Source::Xmm(i));
+            xmm[i as usize] = Some(v);
+        }
+    }
+    let entry_flags = func.param(b0, Type::Flags);
+    func.entry.push(Source::Eflags);
+    let gs_base = if uses_gs {
+        let v = func.param(b0, Type::I64);
+        func.entry.push(Source::GsBase);
+        Some(v)
+    } else {
+        None
+    };
+
+    {
+        let rec = &mut func.amd64_records[entry_rec.0 as usize];
+        for i in 0..16 {
+            if (kept_gpr >> i) & 1 == 0 {
+                rec.regs[i] = regs[i].map(Location::At);
+            }
+            if (kept_xmm >> i) & 1 == 0 {
+                rec.xmm[i] = xmm[i].map(Location::At);
+            }
+        }
+        rec.rflags = Some(Location::Recipe(Recipe::Eflags(entry_flags)));
+    }
+
+    let init_rflags = need_loop_rflags.then(|| {
+        func.push(
+            b0,
+            Op::Bits {
+                to: Type::I64,
+                value: entry_flags,
+            },
+        )
+        .expect("entry rflags bits")
+    });
+
+    let mut pre_args =
+        Vec::with_capacity(carried_gprs.len() + carried_xmms.len() + usize::from(need_loop_rflags));
+    for &g in &carried_gprs {
+        pre_args.push(regs[g as usize].expect("written GPR loaded"));
+    }
+    for &x in &carried_xmms {
+        pre_args.push(xmm[x as usize].expect("written XMM loaded"));
+    }
+    if let Some(rf) = init_rflags {
+        pre_args.push(rf);
+    }
+
+    // Create SSA blocks 1..=k corresponding to cfg.blocks[0..k].
+    let head_rec = func.amd64_record(Amd64IrRecord {
+        rip: head_rip,
+        inst_idx: 0,
+        refund: max_to_end[0],
+        regs: [None; 16],
+        rflags: None,
+        xmm: [None; 16],
+    });
+    let mut ssa_blocks = Vec::with_capacity(k);
+    let mut block_params_regs: Vec<[Option<Value>; 16]> = Vec::with_capacity(k);
+    let mut block_params_xmm: Vec<[Option<Value>; 16]> = Vec::with_capacity(k);
+    let mut block_params_rf: Vec<Option<Value>> = Vec::with_capacity(k);
+
+    let b1 = func.block(Some(Head { record: head_rec }));
+    let mut head_regs = regs;
+    let mut head_xmm = xmm;
+    for &g in &carried_gprs {
+        head_regs[g as usize] = Some(func.param(b1, Type::I64));
+    }
+    for &x in &carried_xmms {
+        head_xmm[x as usize] = Some(func.param(b1, Type::V128));
+    }
+    let loop_rflags_param = if need_loop_rflags {
+        let idx = func.blocks[b1.0 as usize].params.len();
+        block_params_rf.push(Some(func.param(b1, Type::I64)));
+        Some(idx)
+    } else {
+        block_params_rf.push(None);
+        None
+    };
+    {
+        let rec = &mut func.amd64_records[head_rec.0 as usize];
+        for i in 0..16 {
+            if (kept_gpr >> i) & 1 == 0 {
+                rec.regs[i] = head_regs[i].map(Location::At);
+            }
+            if (kept_xmm >> i) & 1 == 0 {
+                rec.xmm[i] = head_xmm[i].map(Location::At);
+            }
+        }
+        rec.rflags = Some(match block_params_rf[0] {
+            Some(rf) => Location::At(rf),
+            None => Location::Recipe(Recipe::Eflags(entry_flags)),
+        });
+    }
+    ssa_blocks.push(b1);
+    block_params_regs.push(head_regs);
+    block_params_xmm.push(head_xmm);
+
+    func.end(
+        b0,
+        End::Jump(Target {
+            block: b1,
+            args: pre_args,
+            charge: 0,
+        }),
+    );
+
+    for i in 1..k {
+        if preds[i] >= 2 {
+            // Join block gets a fresh Head record so verify::effects permits
+            // differing prior Store regions on incoming arms.
+            let join_rec = func.amd64_record(Amd64IrRecord {
+                rip: cfg.blocks[i].entry_rip,
+                inst_idx: 0,
+                refund: max_to_end[i],
+                regs: [None; 16],
+                rflags: None,
+                xmm: [None; 16],
+            });
+            let bi = func.block(Some(Head { record: join_rec }));
+            let mut jregs = regs;
+            let mut jxmm = xmm;
+            for &g in &carried_gprs {
+                jregs[g as usize] = Some(func.param(bi, Type::I64));
+            }
+            for &x in &carried_xmms {
+                jxmm[x as usize] = Some(func.param(bi, Type::V128));
+            }
+            let jrf = (need_loop_rflags && needs_flags_in[i]).then(|| func.param(bi, Type::I64));
+            ssa_blocks.push(bi);
+            block_params_regs.push(jregs);
+            block_params_xmm.push(jxmm);
+            block_params_rf.push(jrf);
+        } else {
+            let bi = func.block(None);
+            ssa_blocks.push(bi);
+            block_params_regs.push([None; 16]);
+            block_params_xmm.push([None; 16]);
+            block_params_rf.push(None);
+        }
+    }
+
+    let mut fault_key_bases = Vec::with_capacity(k);
+    let mut key_acc = 0u32;
+    for blk in &cfg.blocks {
+        fault_key_bases.push(key_acc);
+        key_acc += blk.insts.len() as u32;
+    }
+
+    type SingleInState = (
+        [Option<Value>; 16],
+        [Option<Value>; 16],
+        Value,
+        bool,
+        Option<Value>,
+    );
+    let mut single_in: Vec<Option<SingleInState>> = vec![None; k];
+    let mut exits = BTreeMap::new();
+    let mut edge_refunds: BTreeMap<(u32, bool), u32> = BTreeMap::new();
+
+    let mut low = Lowerer {
+        block: head,
+        func,
+        cur_block: b1,
+        regs: head_regs,
+        xmm: head_xmm,
+        cur_flags: entry_flags,
+        entry_flags,
+        loop_rflags: block_params_rf[0],
+        flags_written_in_block: false,
+        elide_flags: false,
+        gs_base,
+        kept_gpr,
+        kept_xmm,
+        refund_base: max_to_end[0],
+        fault_key_base: fault_key_bases[0],
+        record_counts_enabled: true,
+        record_prefix_counts: BTreeMap::new(),
+        store_inst_indices: BTreeMap::new(),
+    };
+
+    for i in 0..k {
+        let blk = &cfg.blocks[i];
+        let sb = ssa_blocks[i];
+        low.block = blk;
+        low.cur_block = sb;
+        low.refund_base = max_to_end[i];
+        low.fault_key_base = fault_key_bases[i];
+
+        if i == 0 {
+            low.regs = block_params_regs[0];
+            low.xmm = block_params_xmm[0];
+            low.loop_rflags = block_params_rf[0];
+            low.flags_written_in_block = false;
+            low.cur_flags = if reads_flags_in[0]
+                && let Some(rf) = low.loop_rflags
+            {
+                low.push(Op::Bits {
+                    to: Type::Flags,
+                    value: rf,
+                })
+            } else {
+                entry_flags
+            };
+        } else if preds[i] >= 2 {
+            low.regs = block_params_regs[i];
+            low.xmm = block_params_xmm[i];
+            low.loop_rflags = block_params_rf[i];
+            low.flags_written_in_block = false;
+            low.cur_flags = if reads_flags_in[i]
+                && let Some(rf) = low.loop_rflags
+            {
+                low.push(Op::Bits {
+                    to: Type::Flags,
+                    value: rf,
+                })
+            } else {
+                entry_flags
+            };
+        } else {
+            let (in_regs, in_xmm, in_flags, in_written, in_loop_rf) = single_in[i]?;
+            low.regs = in_regs;
+            low.xmm = in_xmm;
+            low.cur_flags = in_flags;
+            low.flags_written_in_block = in_written;
+            low.loop_rflags = in_loop_rf;
+        }
+
+        let n_i = blk.insts.len() as u32;
+        let body_len = match blk.terminator {
+            Amd64Terminator::Branch { .. } | Amd64Terminator::Jump { .. } => blk.insts.len() - 1,
+            Amd64Terminator::Fallthrough { .. } => blk.insts.len(),
+            _ => return None,
+        };
+        for idx in 0..body_len {
+            low.lower_inst(idx);
+        }
+
+        let build_args = |low: &mut Lowerer<'_>, want_rf: bool| -> Vec<Value> {
+            let mut args =
+                Vec::with_capacity(carried_gprs.len() + carried_xmms.len() + usize::from(want_rf));
+            for &g in &carried_gprs {
+                args.push(low.regs[g as usize].expect("carried GPR"));
+            }
+            for &x in &carried_xmms {
+                args.push(low.xmm[x as usize].expect("carried XMM"));
+            }
+            if want_rf {
+                let rf = if !low.flags_written_in_block
+                    && let Some(existing) = low.loop_rflags
+                {
+                    existing
+                } else {
+                    low.push(Op::Bits {
+                        to: Type::I64,
+                        value: low.cur_flags,
+                    })
+                };
+                args.push(rf);
+            }
+            args
+        };
+
+        let mut lower_target = |low: &mut Lowerer<'_>,
+                                edge_flag: bool,
+                                target_rip: u64,
+                                link_kind: Amd64LinkKind|
+         -> Target {
+            let target_m = rip_to_idx
+                .get(&target_rip)
+                .filter(|&&j| j > 0)
+                .map_or(0, |&j| max_to_end[j]);
+            let refund = (max_to_end[i] - n_i) - target_m;
+            if refund > 0 {
+                edge_refunds.insert((sb.0, edge_flag), refund);
+            }
+            if target_rip == head_rip {
+                let args = build_args(low, need_loop_rflags);
+                Target {
+                    block: b1,
+                    args,
+                    charge: 0,
+                }
+            } else if let Some(&j) = rip_to_idx.get(&target_rip) {
+                if preds[j] >= 2 {
+                    let args = build_args(low, block_params_rf[j].is_some());
+                    Target {
+                        block: ssa_blocks[j],
+                        args,
+                        charge: 0,
+                    }
+                } else {
+                    single_in[j] = Some((
+                        low.regs,
+                        low.xmm,
+                        low.cur_flags,
+                        low.flags_written_in_block,
+                        low.loop_rflags,
+                    ));
+                    Target {
+                        block: ssa_blocks[j],
+                        args: Vec::new(),
+                        charge: 0,
+                    }
+                }
+            } else {
+                let rec = low.snapshot_record(target_rip, n_i, 0);
+                let b_exit = low.func.block(None);
+                low.func.end(b_exit, End::Exit(rec));
+                exits.insert(
+                    rec,
+                    Amd64SsaExit::Direct {
+                        record: rec,
+                        target_rip,
+                        link_kind,
+                    },
+                );
+                Target {
+                    block: b_exit,
+                    args: Vec::new(),
+                    charge: 0,
+                }
+            }
+        };
+
+        match blk.terminator {
+            Amd64Terminator::Branch {
+                cc,
+                taken,
+                fallthrough,
+            } => {
+                let cond = low.push(Op::Test {
+                    flags: low.cur_flags,
+                    cond: cond_to_cc(cc),
+                });
+                let t_target = lower_target(&mut low, true, taken, Amd64LinkKind::BranchTaken);
+                let f_target = lower_target(
+                    &mut low,
+                    false,
+                    fallthrough,
+                    Amd64LinkKind::BranchFallthrough,
+                );
+                low.func.end(
+                    sb,
+                    End::Branch {
+                        cond,
+                        taken: t_target,
+                        fall: f_target,
+                    },
+                );
+            }
+            Amd64Terminator::Jump { target } => {
+                let j_target = lower_target(&mut low, true, target, Amd64LinkKind::Jump);
+                low.func.end(sb, End::Jump(j_target));
+            }
+            Amd64Terminator::Fallthrough { next_rip } => {
+                let f_target = lower_target(&mut low, true, next_rip, Amd64LinkKind::Fallthrough);
+                low.func.end(sb, End::Jump(f_target));
+            }
+            _ => return None,
+        }
+    }
+
+    let mut func = low.func;
+    let store_inst_indices = low.store_inst_indices;
+    let record_prefix_counts = low.record_prefix_counts;
+    let expected_blocks = func.blocks.len();
+
+    func.amd64_backedge_record = Some(head_rec);
+    verify::verify(&func).ok()?;
+    passes::run_amd64(&mut func);
+    if func.blocks.len() != expected_blocks {
+        return None;
+    }
+    verify::verify(&func).ok()?;
+
+    let mut block_total_counts = vec![BlockPrefixCounts::default(); expected_blocks];
+    for (i, blk) in cfg.blocks.iter().enumerate() {
+        block_total_counts[i + 1] = blk.total_counts();
+    }
+
+    let end_rip = cfg
+        .blocks
+        .iter()
+        .map(|b| b.end_rip)
+        .max()
+        .unwrap_or(head.end_rip);
+    Some(Amd64SsaUnit {
+        func,
+        entry_rip: head_rip,
+        end_rip,
+        inst_count: max_to_end[0],
+        is_self_loop: true,
+        is_cfg_loop: true,
+        uses_mem,
+        uses_xmm,
+        uses_gs,
+        needs_default_mxcsr,
+        prefix_counts: head.prefix_counts.clone(),
+        block_total_counts,
+        edge_refunds,
+        record_prefix_counts,
+        exits,
+        backedge_record: Some(head_rec),
+        backedge_flag_fixup: None,
+        fixup_fault_before_idx: None,
         loop_rflags_param,
         store_inst_indices,
     })

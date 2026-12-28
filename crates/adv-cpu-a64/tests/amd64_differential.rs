@@ -2424,3 +2424,275 @@ fn loops_read_previous_carry_and_auxiliary_flags() {
             }),
     );
 }
+
+#[test]
+fn strip_loop_add_neg_swapped_cmp_neg_disp_and_faults() {
+    // Negative-step `add rcx, -1; jnz` with negative displacement `[rsi - 8]`
+    // and in-place read-modify-write on `[rdi]`.
+    let code_neg_step = assemble(CODE_BASE, |a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.add(rsi, 8).unwrap();
+        a.movq(xmm0, qword_ptr(rsi - 8)).unwrap();
+        a.movq(xmm1, qword_ptr(rdi)).unwrap();
+        a.paddb(xmm0, xmm1).unwrap();
+        a.movq(qword_ptr(rdi), xmm0).unwrap();
+        a.add(rdi, 8).unwrap();
+        a.add(rcx, -1).unwrap();
+        a.jnz(top).unwrap();
+        a.ret().unwrap();
+    });
+    const SRC_ADDR: u64 = DATA_BASE + 0x1_0000;
+    const DST_ADDR: u64 = DATA_BASE + 0x2_0000;
+    let src_bytes: Vec<u8> = (0..PAGE_SIZE * 2).map(|i| (i * 37 + 5) as u8).collect();
+    let dst_bytes: Vec<u8> = (0..PAGE_SIZE * 2).map(|i| (i * 13 + 3) as u8).collect();
+    let base_s = Scenario::simple("strip_add_neg", code_neg_step.clone(), 10_000)
+        .with_data(SRC_ADDR, RW, src_bytes.clone())
+        .with_data(DST_ADDR, RW, dst_bytes.clone());
+
+    // Cross-page normal completion (starts near end of page 0, crosses into page 1).
+    assert_4way(&base_s.clone().with_init(|s| {
+        s.regs[1] = 16;
+        s.regs[6] = SRC_ADDR + PAGE_SIZE as u64 - 32;
+        s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 40;
+    }));
+    // Overlapping src and dst in the same page.
+    assert_4way(&base_s.clone().with_init(|s| {
+        s.regs[1] = 15;
+        s.regs[6] = SRC_ADDR;
+        s.regs[7] = SRC_ADDR + 8;
+    }));
+    // RO second page fault mid-loop after strip iterations complete on page 0.
+    assert_4way(
+        &Scenario::simple("strip_ro_fault", code_neg_step.clone(), 10_000)
+            .with_data(SRC_ADDR, RW, vec![9; PAGE_SIZE])
+            .with_data(DST_ADDR, RW, vec![3; PAGE_SIZE])
+            .with_data(DST_ADDR + PAGE_SIZE as u64, RO, vec![4; PAGE_SIZE])
+            .with_init(|s| {
+                s.regs[1] = 12;
+                s.regs[6] = SRC_ADDR;
+                s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 48;
+            }),
+    );
+    // Exact mid-strip budget cutoffs.
+    for budget in 1..=65 {
+        assert_4way(
+            &Scenario::simple("strip_budget", code_neg_step.clone(), budget)
+                .with_data(SRC_ADDR, RW, vec![7; PAGE_SIZE])
+                .with_data(DST_ADDR, RW, vec![2; PAGE_SIZE])
+                .with_init(|s| {
+                    s.regs[1] = 10;
+                    s.regs[6] = SRC_ADDR;
+                    s.regs[7] = DST_ADDR;
+                    s.rflags = 0xad7;
+                }),
+        );
+    }
+
+    // Swapped `cmp bound, iv; ja` with indexed addressing `[rsi + rcx*8]`.
+    let code_swapped = assemble(CODE_BASE, |a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.movq(xmm0, qword_ptr(rsi + rcx * 8)).unwrap();
+        a.movq(qword_ptr(rdi + rcx * 8), xmm0).unwrap();
+        a.add(rcx, 1).unwrap();
+        a.cmp(r8, rcx).unwrap();
+        a.ja(top).unwrap();
+        a.ret().unwrap();
+    });
+    let init_fns: [fn(&mut ScalarState); 5] = [
+        |s| {
+            s.regs[1] = 0;
+            s.regs[6] = SRC_ADDR + PAGE_SIZE as u64 - 24;
+            s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 16;
+            s.regs[8] = 1;
+        },
+        |s| {
+            s.regs[1] = 0;
+            s.regs[6] = SRC_ADDR + PAGE_SIZE as u64 - 24;
+            s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 16;
+            s.regs[8] = 2;
+        },
+        |s| {
+            s.regs[1] = 0;
+            s.regs[6] = SRC_ADDR + PAGE_SIZE as u64 - 24;
+            s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 16;
+            s.regs[8] = 3;
+        },
+        |s| {
+            s.regs[1] = 0;
+            s.regs[6] = SRC_ADDR + PAGE_SIZE as u64 - 24;
+            s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 16;
+            s.regs[8] = 7;
+        },
+        |s| {
+            s.regs[1] = 0;
+            s.regs[6] = SRC_ADDR + PAGE_SIZE as u64 - 24;
+            s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 16;
+            s.regs[8] = 16;
+        },
+    ];
+    for init in init_fns {
+        assert_4way(
+            &Scenario::simple("strip_swapped_cmp", code_swapped.clone(), 2000)
+                .with_data(SRC_ADDR, RW, src_bytes.clone())
+                .with_data(DST_ADDR, RW, vec![0; PAGE_SIZE * 2])
+                .with_init(init),
+        );
+    }
+}
+
+#[test]
+fn strip_loop_side_exit_refunds_both_halves_and_first_iteration() {
+    // Guarded SSE2 vector_region loop: exits early when a loaded byte equals 0x55.
+    let code = assemble(CODE_BASE, |a| {
+        let mut top = a.create_label();
+        let mut done = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.movq(xmm0, qword_ptr(rsi)).unwrap();
+        a.movd(eax, xmm0).unwrap();
+        a.and(eax, 0xff).unwrap();
+        a.cmp(eax, 0x55).unwrap();
+        a.je(done).unwrap();
+        a.paddb(xmm0, xmm1).unwrap();
+        a.movq(qword_ptr(rdi), xmm0).unwrap();
+        a.add(rsi, 8).unwrap();
+        a.add(rdi, 8).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(top).unwrap();
+        a.set_label(&mut done).unwrap();
+        a.ret().unwrap();
+    });
+    // Trigger the side exit at iteration 0 (half 0), 1 (half 1), 2 (pair 2 half 0),
+    // 3 (pair 2 half 1), 4, and never (full loop completion).
+    for sentinel_iter in [Some(0usize), Some(1), Some(2), Some(3), Some(4), None] {
+        let mut src = vec![0x11u8; PAGE_SIZE];
+        if let Some(k) = sentinel_iter {
+            src[k * 8] = 0x55;
+        }
+        assert_4way(
+            &Scenario::simple("strip_side_exit", code.clone(), 500)
+                .with_data(DATA_BASE, RW, src)
+                .with_data(DATA_BASE + 0x4000, RW, vec![0; PAGE_SIZE])
+                .with_init(|s| {
+                    s.regs[1] = 8;
+                    s.regs[6] = DATA_BASE;
+                    s.regs[7] = DATA_BASE + 0x4000;
+                    s.xmm[1] = [1; 16];
+                    s.rflags = 0xad7;
+                }),
+        );
+    }
+}
+
+#[test]
+fn cfg_loop_multi_branch_alpha_skip_opaque_blend_faults_smc_and_budgets() {
+    // 3-way per-pixel loop: alpha==0 skips, alpha==255 copies, else blends,
+    // joining at a shared latch with `add rcx, -1; jnz head`.
+    let make_loop = |use_dec: bool| {
+        assemble(CODE_BASE, |a| {
+            let mut head = a.create_label();
+            let mut blend = a.create_label();
+            let mut latch = a.create_label();
+            a.set_label(&mut head).unwrap();
+            a.mov(eax, dword_ptr(rsi)).unwrap();
+            a.mov(edx, eax).unwrap();
+            a.shr(edx, 24).unwrap();
+            a.test(edx, edx).unwrap();
+            a.jz(latch).unwrap();
+            a.cmp(edx, 255).unwrap();
+            a.jne(blend).unwrap();
+            a.mov(dword_ptr(rdi), eax).unwrap();
+            a.jmp(latch).unwrap();
+            a.set_label(&mut blend).unwrap();
+            a.movd(xmm0, eax).unwrap();
+            a.movd(xmm1, dword_ptr(rdi)).unwrap();
+            a.pavgb(xmm0, xmm1).unwrap();
+            a.movd(dword_ptr(rdi), xmm0).unwrap();
+            a.set_label(&mut latch).unwrap();
+            a.add(rsi, 4).unwrap();
+            a.add(rdi, 4).unwrap();
+            if use_dec {
+                a.dec(ecx).unwrap();
+            } else {
+                a.add(rcx, -1).unwrap();
+            }
+            a.jnz(head).unwrap();
+            a.ret().unwrap();
+        })
+    };
+
+    let mut src = vec![0u8; PAGE_SIZE * 2];
+    let mut dst = vec![0u8; PAGE_SIZE * 2];
+    const ALPHAS: [u8; 16] = [
+        0, 255, 128, 0, 64, 255, 1, 200, 0, 255, 17, 99, 0, 255, 42, 180,
+    ];
+    for (i, &alpha) in ALPHAS.iter().enumerate() {
+        let off = PAGE_SIZE - 24 + i * 4;
+        src[off..off + 4].copy_from_slice(&[(i * 11) as u8, (i * 23) as u8, (i * 31) as u8, alpha]);
+        dst[off..off + 4].copy_from_slice(&[(i * 7 + 5) as u8, (i * 13) as u8, 200, 255]);
+    }
+
+    const SRC_ADDR: u64 = DATA_BASE + 0x1_0000;
+    const DST_ADDR: u64 = DATA_BASE + 0x2_0000;
+    for use_dec in [false, true] {
+        let code = make_loop(use_dec);
+        // Full cross-page completion exercising all three arms + joined latch.
+        assert_4way(
+            &Scenario::simple("cfg_loop_full", code.clone(), 10_000)
+                .with_data(SRC_ADDR, RW, src.clone())
+                .with_data(DST_ADDR, RW, dst.clone())
+                .with_init(|s| {
+                    s.regs[1] = ALPHAS.len() as u64;
+                    s.regs[6] = SRC_ADDR + PAGE_SIZE as u64 - 24;
+                    s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 24;
+                    s.rflags = 0xad7;
+                }),
+        );
+        // Read-only second page fault inside the opaque/blend arms.
+        assert_4way(
+            &Scenario::simple("cfg_loop_ro_fault", code.clone(), 10_000)
+                .with_data(SRC_ADDR, RW, src.clone())
+                .with_data(DST_ADDR, RW, dst[..PAGE_SIZE].to_vec())
+                .with_data(DST_ADDR + PAGE_SIZE as u64, RO, dst[PAGE_SIZE..].to_vec())
+                .with_init(|s| {
+                    s.regs[1] = ALPHAS.len() as u64;
+                    s.regs[6] = SRC_ADDR + PAGE_SIZE as u64 - 24;
+                    s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 24;
+                    s.rflags = 0xad7;
+                }),
+        );
+        // Exact mid-loop budget cutoffs across every single instruction boundary.
+        for budget in 1..=70 {
+            assert_4way(
+                &Scenario::simple("cfg_loop_budget", code.clone(), budget)
+                    .with_data(SRC_ADDR, RW, src.clone())
+                    .with_data(DST_ADDR, RW, dst.clone())
+                    .with_init(|s| {
+                        s.regs[1] = 8;
+                        s.regs[6] = SRC_ADDR + PAGE_SIZE as u64 - 24;
+                        s.regs[7] = DST_ADDR + PAGE_SIZE as u64 - 24;
+                        s.rflags = 0xad7;
+                    }),
+            );
+        }
+    }
+
+    // SMC inside a secondary block of a CFG loop: writing into the watched
+    // code page must trigger invalidation and match the interpreter.
+    let smc_code = make_loop(false);
+    let mut smc_s = Scenario::simple("cfg_loop_smc", smc_code, 200)
+        .with_data(SRC_ADDR, RW, src)
+        .with_init(|s| {
+            s.regs[1] = 4;
+            s.regs[6] = SRC_ADDR + PAGE_SIZE as u64 - 24;
+            s.regs[7] = CODE_BASE + 0x100;
+            s.rflags = 0xad7;
+        });
+    smc_s.code_perms = Permissions {
+        read: true,
+        write: true,
+        execute: true,
+    };
+    assert_4way(&smc_s);
+}

@@ -14,7 +14,9 @@ use crate::translate::jit::amd64::{
 #[cfg(test)]
 use crate::translate::opt::back::amd64::compile_amd64_ssa_with_options;
 use crate::translate::opt::back::amd64::compile_amd64_ssa_with_options_profile;
-use crate::translate::opt::front::amd64::{lower_amd64_block, tier2_decline_reason};
+use crate::translate::opt::front::amd64::{
+    lower_amd64_block, lower_amd64_cfg_loop, tier2_decline_reason,
+};
 use adv_cpu_core::GuestMode;
 use adv_cpu_core::amd64::{Access, GuestAddressSpace, MemoryError, ScalarState, ScalarStepError};
 use std::collections::HashMap;
@@ -875,10 +877,41 @@ impl Amd64BlockEngine {
                         .as_ref()
                         .is_some_and(|range| range.contains(&at))
                 };
-                let region = self
-                    .builder
-                    .loop_region(memory, &block, stop)
-                    .or_else(|| self.builder.vector_region(memory, &block, stop))?;
+                if let Some(region) = self.builder.loop_region(memory, &block, stop)
+                    && let Some(unit) = lower_amd64_block(&region)
+                    && let Some(code) = compile_amd64_ssa_with_options_profile(
+                        &unit,
+                        next_id,
+                        self.detailed_counters,
+                        self.profile.is_some(),
+                    )
+                {
+                    return Some((region, code));
+                }
+                let vec_region = self.builder.vector_region(memory, &block, stop);
+                if let Some(region) = vec_region.as_ref().filter(|r| r.is_self_loop)
+                    && let Some(unit) = lower_amd64_block(region)
+                    && let Some(code) = compile_amd64_ssa_with_options_profile(
+                        &unit,
+                        next_id,
+                        self.detailed_counters,
+                        self.profile.is_some(),
+                    )
+                {
+                    return Some((region.clone(), code));
+                }
+                if let Some(cfg) = self.builder.cfg_loop(memory, &block, stop)
+                    && let Some(unit) = lower_amd64_cfg_loop(&cfg)
+                    && let Some(code) = compile_amd64_ssa_with_options_profile(
+                        &unit,
+                        next_id,
+                        self.detailed_counters,
+                        self.profile.is_some(),
+                    )
+                {
+                    return Some((cfg.summary_block(), code));
+                }
+                let region = vec_region?;
                 let unit = lower_amd64_block(&region)?;
                 let code = compile_amd64_ssa_with_options_profile(
                     &unit,

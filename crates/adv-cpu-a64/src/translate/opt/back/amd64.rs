@@ -70,9 +70,67 @@ struct SpanAccess {
     probe: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StripAddr {
+    Direct(Reg),
+    Indexed { base: Reg, index: Reg, shift: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct StripStream {
+    addr: StripAddr,
+    stride: u32,
+    min_disp: i32,
+    span: u32,
+    reads: bool,
+    writes: bool,
+    need_align16: bool,
+}
+
+#[derive(Clone, Copy)]
+enum StripTrip {
+    Countdown {
+        reg: Reg,
+        width: u8,
+        step: u32,
+    },
+    NegCountUp {
+        reg: Reg,
+        width: u8,
+        step: u32,
+    },
+    CountUp {
+        reg: Reg,
+        bound: Host,
+        width: u8,
+        step: u32,
+        signed: bool,
+    },
+    CountDownTo {
+        reg: Reg,
+        bound: Host,
+        width: u8,
+        step: u32,
+        signed: bool,
+    },
+}
+
+#[derive(Clone)]
+struct StripPlan {
+    ctr: Reg,
+    trip: StripTrip,
+    streams: Vec<StripStream>,
+    has_side_exit: bool,
+}
+
 enum ColdStub {
     SideExit {
         rec: RecordId,
+    },
+    StripSideExit {
+        rec: RecordId,
+        ctr: Reg,
+        half: u8,
     },
     Fault {
         rec: RecordId,
@@ -105,11 +163,11 @@ enum ColdStub {
 /// The loop head needs the previous flags only on an early fault. Carry
 /// a tag instead of packing six flags on every backedge. Zero selects the
 /// original architectural x14. Subsequent visits use the saved operands.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DeferredLoopFlags {
     param: Value,
     initial: Value,
-    next: Value,
+    nexts: Vec<(Value, FlagRecipe)>,
     recipe: FlagRecipe,
     offset: u32,
 }
@@ -134,69 +192,96 @@ fn deferred_loop_flags(
     let End::Jump(pre) = &f.blocks[0].end else {
         return None;
     };
-    let End::Branch { taken, .. } = &head.end else {
-        return None;
-    };
     let initial = pre.args[slot];
-    let next = taken.args[slot];
-    // The final conversion must follow every possible fault. Keep ordinary
-    // lowering if propagation shared either conversion with another user.
-    let &(
-        Some(last),
-        Op::Bits {
-            value,
-            to: Type::I64,
-        },
-    ) = head.insts.last()?
-    else {
-        return None;
-    };
-    if next != last
-        || !f.blocks[0]
-            .insts
-            .iter()
-            .any(|&(v, op)| v == Some(initial) && matches!(op, Op::Bits { to: Type::I64, .. }))
+    if !f.blocks[0]
+        .insts
+        .iter()
+        .any(|&(v, op)| v == Some(initial) && matches!(op, Op::Bits { to: Type::I64, .. }))
     {
         return None;
     }
+
+    // Collect every backedge targeting Block(1) from blocks 1..N.
+    let mut nexts: Vec<(Value, FlagRecipe)> = Vec::new();
+    for block in &f.blocks[1..] {
+        for t in block.end.targets() {
+            if t.block.0 != 1 {
+                continue;
+            }
+            let next = t.args[slot];
+            if nexts.iter().any(|&(v, _)| v == next) {
+                continue;
+            }
+            // The final conversion must follow every possible fault in its block.
+            let pos = block.insts.iter().position(|&(v, _)| v == Some(next))?;
+            if block.insts[pos + 1..]
+                .iter()
+                .any(|(_, op)| op.can_fail() || matches!(op, Op::Store { .. }))
+            {
+                return None;
+            }
+            let (
+                _,
+                Op::Bits {
+                    value,
+                    to: Type::I64,
+                },
+            ) = block.insts[pos]
+            else {
+                return None;
+            };
+            let Host::Flags(n) = locations[value.0 as usize] else {
+                return None;
+            };
+            let recipe = flags[n as usize];
+            if !matches!(
+                recipe.kind,
+                FlagKind::Add | FlagKind::Sub | FlagKind::Increment | FlagKind::Decrement
+            ) || !matches!(recipe.width, 4 | 8)
+            {
+                return None;
+            }
+            if let Some(&(_, first)) = nexts.first()
+                && (recipe.kind != first.kind || recipe.width != first.width)
+            {
+                return None;
+            }
+            nexts.push((next, recipe));
+        }
+    }
+    let first_recipe = nexts.first()?.1;
+
+    let is_deferred_val =
+        |v: Value| v == initial || v == param || nexts.iter().any(|&(n, _)| n == v);
     for block in &f.blocks {
         if block
             .insts
             .iter()
-            .any(|(_, op)| op.uses().any(|v| [initial, next, param].contains(&v)))
+            .any(|(_, op)| op.uses().any(is_deferred_val))
         {
             return None;
         }
         for t in block.end.targets() {
-            if t.args.iter().enumerate().any(|(idx, &v)| {
-                [initial, next, param].contains(&v) && (t.block.0 != 1 || idx != slot)
-            }) {
+            if t.args
+                .iter()
+                .enumerate()
+                .any(|(idx, &v)| is_deferred_val(v) && (t.block.0 != 1 || idx != slot))
+            {
                 return None;
             }
         }
     }
-    if f.amd64_records
-        .iter()
-        .any(|r| r.uses().any(|v| v == initial || v == next))
-    {
-        return None;
-    }
-    let Host::Flags(n) = locations[value.0 as usize] else {
-        return None;
-    };
-    let recipe = flags[n as usize];
-    if !matches!(
-        recipe.kind,
-        FlagKind::Add | FlagKind::Sub | FlagKind::Increment | FlagKind::Decrement
-    ) || !matches!(recipe.width, 4 | 8)
-    {
+    if f.amd64_records.iter().any(|r| {
+        r.uses()
+            .any(|v| v == initial || nexts.iter().any(|&(n, _)| n == v))
+    }) {
         return None;
     }
     Some(DeferredLoopFlags {
         param,
         initial,
-        next,
-        recipe,
+        nexts,
+        recipe: first_recipe,
         offset: offset as u32,
     })
 }
@@ -282,29 +367,29 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
     // memory helpers preserve the resident GPRs.
     let window_bounds = if unit.is_self_loop && unit.uses_mem && free.count_ones() >= 2 {
         let limit = free.trailing_zeros() as u8;
-        let permissions = (free & (free - 1)).trailing_zeros() as u8;
+        free &= !(1 << limit);
+        let permissions = free.trailing_zeros() as u8;
+        free &= !(1 << permissions);
         borrowed_gprs.extend([limit, permissions]);
         Some((gpr_reg(limit), gpr_reg(permissions)))
     } else {
         None
     };
     let spill_bytes = alloc.spill_cells * 16;
-    let kept_gpr_bytes = borrowed_gprs.len().div_ceil(2) * 16;
-    let kept_xmm_bytes = borrowed_xmms.len() * 16;
-    let span_base_off = (spill_bytes + kept_gpr_bytes + kept_xmm_bytes) as u32;
     let planned_spans: Vec<(Vec<Option<SpanAccess>>, usize)> = unit
         .func
         .blocks
         .iter()
-        .map(|data| plan_block_spans(&alloc.defs, &data.insts, unit.uses_mem, span_base_off))
+        .map(|data| plan_block_spans(&alloc.defs, &data.insts, unit.uses_mem, 0))
         .collect();
-    let max_stack_spans = planned_spans.iter().map(|&(_, n)| n).max().unwrap_or(0);
-    let span_bytes = max_stack_spans.div_ceil(2) * 16;
+    let use_loop_counter =
+        detailed_counters && unit.is_self_loop && !unit.is_cfg_loop && !unit.uses_mem;
+    let cache_window = unit.uses_mem
+        && !use_loop_counter
+        && planned_spans
+            .iter()
+            .all(|(s, _)| s.iter().all(Option::is_none));
     let need_iter_gt1 = unit.backedge_flag_fixup.is_some() && unit.fixup_fault_before_idx.is_some();
-    let iteration_off = need_iter_gt1
-        .then_some((spill_bytes + kept_gpr_bytes + kept_xmm_bytes + span_bytes) as u32);
-    // The charged countdown identifies the first iteration unless an arm
-    // can refund instructions inside the loop. Keep an explicit tag then.
     let use_iteration_tag = need_iter_gt1
         && unit.func.blocks.iter().any(|block| {
             block
@@ -312,6 +397,46 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
                 .iter()
                 .any(|(_, op)| matches!(op, Op::Amd64RefundIf { .. }))
         });
+    let strip_plan = if unit.is_self_loop
+        && !unit.is_cfg_loop
+        && unit.uses_mem
+        && !use_loop_counter
+        && window_bounds.is_some()
+        && spill_bytes == 0
+        && free != 0
+    {
+        let ctr_idx = free.trailing_zeros() as u8;
+        plan_strip(
+            unit,
+            &alloc.locations,
+            &alloc.defs,
+            gpr_reg(ctr_idx),
+            use_iteration_tag,
+        )
+        .inspect(|_| {
+            borrowed_gprs.push(ctr_idx);
+        })
+    } else {
+        None
+    };
+    let kept_gpr_bytes = borrowed_gprs.len().div_ceil(2) * 16;
+    let kept_xmm_bytes = borrowed_xmms.len() * 16;
+    let span_base_off = (spill_bytes + kept_gpr_bytes + kept_xmm_bytes) as u32;
+    let planned_spans: Vec<(Vec<Option<SpanAccess>>, usize)> = if cache_window {
+        planned_spans
+    } else {
+        unit.func
+            .blocks
+            .iter()
+            .map(|data| plan_block_spans(&alloc.defs, &data.insts, unit.uses_mem, span_base_off))
+            .collect()
+    };
+    let max_stack_spans = planned_spans.iter().map(|&(_, n)| n).max().unwrap_or(0);
+    let span_bytes = max_stack_spans.div_ceil(2) * 16;
+    let iteration_off = need_iter_gt1
+        .then_some((spill_bytes + kept_gpr_bytes + kept_xmm_bytes + span_bytes) as u32);
+    // The charged countdown identifies the first iteration unless an arm
+    // can refund instructions inside the loop. Keep an explicit tag then.
     let iter_bytes = if need_iter_gt1 { 16 } else { 0 };
     let total_frame = spill_bytes + kept_gpr_bytes + kept_xmm_bytes + span_bytes + iter_bytes;
     let deferred = deferred_loop_flags(unit, &alloc.locations, &flags, total_frame);
@@ -322,14 +447,13 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
     let block_spans: Vec<Vec<Option<SpanAccess>>> =
         planned_spans.into_iter().map(|(s, _)| s).collect();
 
-    let use_loop_counter = detailed_counters && unit.is_self_loop && !unit.uses_mem;
-    // In the absence of grouped spans the span register is free for the
-    // whole unit. Like a span pointer it survives slow memory helpers.
-    let cache_window =
-        unit.uses_mem && !use_loop_counter && block_spans.iter().flatten().all(Option::is_none);
     let mut e = Amd64SsaEmitter {
         cache_window,
         window_bounds,
+        strip_plan,
+        unchecked_strip: false,
+        skip_deferred_tag: false,
+        strip_half: None,
         deferred,
         unit,
         block_id,
@@ -389,6 +513,448 @@ fn decompose_ssa_addr(defs: &[Option<Op>], addr: Value) -> (Value, i64) {
         }
     }
     (addr, 0)
+}
+
+fn unwrap_for_width(defs: &[Option<Op>], mut v: Value, width: u8) -> Value {
+    loop {
+        match defs[v.0 as usize] {
+            Some(Op::Bits { value, .. }) => v = value,
+            Some(Op::IntUnary(
+                IntUnary::Low32 | IntUnary::Widen | IntUnary::ZeroExtend32,
+                value,
+            )) if width == 4 => v = value,
+            _ => return v,
+        }
+    }
+}
+
+fn decompose_iv_step_w(defs: &[Option<Op>], val: Value, width: u8) -> Option<(Value, i64)> {
+    let inner = unwrap_for_width(defs, val, width);
+    match defs[inner.0 as usize] {
+        Some(Op::Int(IntOp::Add, lhs, rhs)) => {
+            for (base, off) in [(lhs, rhs), (rhs, lhs)] {
+                match defs[off.0 as usize] {
+                    Some(Op::Constant(Type::I64, c)) => {
+                        return Some((unwrap_for_width(defs, base, width), c as i64));
+                    }
+                    Some(Op::Constant(Type::I32, c)) => {
+                        return Some((unwrap_for_width(defs, base, width), i64::from(c as i32)));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        Some(Op::Int(IntOp::Sub, lhs, rhs)) => match defs[rhs.0 as usize] {
+            Some(Op::Constant(Type::I64, c)) => {
+                Some((unwrap_for_width(defs, lhs, width), -(c as i64)))
+            }
+            Some(Op::Constant(Type::I32, c)) => {
+                Some((unwrap_for_width(defs, lhs, width), -i64::from(c as i32)))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_loop_invariant_w(
+    block: &crate::translate::opt::ir::BlockData,
+    taken_args: &[Value],
+    defs: &[Option<Op>],
+    val: Value,
+    width: u8,
+) -> Option<Value> {
+    let v = unwrap_for_width(defs, val, width);
+    if matches!(defs[v.0 as usize], Some(Op::Constant(..))) {
+        return Some(v);
+    }
+    if let Some(slot) = block.params.iter().position(|&p| p == v) {
+        return (taken_args[slot] == v).then_some(v);
+    }
+    // Defined outside Block(1) (e.g., Block(0) entry param or preheader).
+    (!block.insts.iter().any(|&(r, _)| r == Some(v))).then_some(v)
+}
+
+fn iv_step_of_w(
+    block: &crate::translate::opt::ir::BlockData,
+    taken_args: &[Value],
+    defs: &[Option<Op>],
+    param: Value,
+    width: u8,
+) -> Option<i64> {
+    let slot = block.params.iter().position(|&p| p == param)?;
+    let next = taken_args[slot];
+    if next == param {
+        return Some(0);
+    }
+    let (base, step) = decompose_iv_step_w(defs, next, width)?;
+    (base == param).then_some(step)
+}
+
+fn decompose_indexed_addr(
+    block: &crate::translate::opt::ir::BlockData,
+    taken_args: &[Value],
+    defs: &[Option<Op>],
+    locations: &[Host],
+    addr: Value,
+) -> Option<(StripAddr, i64, i64)> {
+    let (core, disp) = decompose_ssa_addr(defs, addr);
+    // Case 1: direct param + disp (invariant or stepping 64-bit IV).
+    if let Some(step) = iv_step_of_w(block, taken_args, defs, core, 8) {
+        let Host::Register(reg) = locations[core.0 as usize] else {
+            return None;
+        };
+        return Some((StripAddr::Direct(reg), step, disp));
+    }
+    // Case 2: inv_base + (iv << shift) + disp, or inv_base + iv + disp.
+    let Some(Op::Int(IntOp::Add, lhs, rhs)) = defs[core.0 as usize] else {
+        return None;
+    };
+    for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+        let Some(base_val) = is_loop_invariant_w(block, taken_args, defs, a, 8) else {
+            continue;
+        };
+        let Host::Register(base_reg) = locations[base_val.0 as usize] else {
+            continue;
+        };
+        let (idx_val, shift) = match defs[b.0 as usize] {
+            Some(Op::Int(IntOp::Shl, v, s)) => match defs[s.0 as usize] {
+                Some(Op::Constant(_, c)) if c <= 3 => (v, c as u32),
+                _ => continue,
+            },
+            _ => (b, 0),
+        };
+        // Only admit 64-bit stepping indices so shift cannot wrap unexpectedly.
+        if let Some(step) = iv_step_of_w(block, taken_args, defs, idx_val, 8)
+            && let Host::Register(idx_reg) = locations[idx_val.0 as usize]
+        {
+            return Some((
+                StripAddr::Indexed {
+                    base: base_reg,
+                    index: idx_reg,
+                    shift,
+                },
+                step.checked_shl(shift)?,
+                disp,
+            ));
+        }
+    }
+    None
+}
+
+fn plan_strip(
+    unit: &Amd64SsaUnit,
+    locations: &[Host],
+    defs: &[Option<Op>],
+    ctr: Reg,
+    use_iteration_tag: bool,
+) -> Option<StripPlan> {
+    if !unit.is_self_loop
+        || unit.func.blocks.len() != 3
+        || unit.inst_count == 0
+        || unit.inst_count > 32
+    {
+        return None;
+    }
+    let data = &unit.func.blocks[1];
+    let End::Branch { cond, taken, fall } = &data.end else {
+        return None;
+    };
+    if taken.block.0 != 1 || fall.block.0 != 2 {
+        return None;
+    }
+    let Some(Op::Test { flags, cond: cc }) = defs[cond.0 as usize] else {
+        return None;
+    };
+    let Some(Op::Flags {
+        kind, width, a, b, ..
+    }) = defs[flags.0 as usize]
+    else {
+        return None;
+    };
+    if !matches!(width, 4 | 8) {
+        return None;
+    }
+
+    // Identify the loop trip count.
+    let trip = match (kind, cc) {
+        (FlagKind::Decrement, CC::ne) => {
+            let p = unwrap_for_width(defs, a, width);
+            if iv_step_of_w(data, &taken.args, defs, p, width) != Some(-1) {
+                return None;
+            }
+            let Host::Register(reg) = locations[p.0 as usize] else {
+                return None;
+            };
+            StripTrip::Countdown {
+                reg,
+                width,
+                step: 1,
+            }
+        }
+        (FlagKind::Increment, CC::ne) => {
+            let p = unwrap_for_width(defs, a, width);
+            if iv_step_of_w(data, &taken.args, defs, p, width) != Some(1) {
+                return None;
+            }
+            let Host::Register(reg) = locations[p.0 as usize] else {
+                return None;
+            };
+            StripTrip::NegCountUp {
+                reg,
+                width,
+                step: 1,
+            }
+        }
+        (FlagKind::Sub, CC::ne | CC::a | CC::ae)
+            if matches!(defs[b.0 as usize], Some(Op::Constant(..)))
+                && iv_step_of_w(
+                    data,
+                    &taken.args,
+                    defs,
+                    unwrap_for_width(defs, a, width),
+                    width,
+                )
+                .is_some_and(|s| s < 0) =>
+        {
+            let p = unwrap_for_width(defs, a, width);
+            let step_i64 = -iv_step_of_w(data, &taken.args, defs, p, width)?;
+            let step = u32::try_from(step_i64).ok()?;
+            let c = match defs[b.0 as usize] {
+                Some(Op::Constant(Type::I64, c)) => c,
+                Some(Op::Constant(Type::I32, c)) => c & 0xffff_ffff,
+                _ => return None,
+            };
+            if c != u128::from(step) || !step.is_power_of_two() {
+                return None;
+            }
+            let Host::Register(reg) = locations[p.0 as usize] else {
+                return None;
+            };
+            StripTrip::Countdown { reg, width, step }
+        }
+        (FlagKind::Add, CC::ne) if matches!(defs[b.0 as usize], Some(Op::Constant(..))) => {
+            let p = unwrap_for_width(defs, a, width);
+            let step_i64 = iv_step_of_w(data, &taken.args, defs, p, width)?;
+            let c_signed = match (defs[b.0 as usize], width) {
+                (Some(Op::Constant(Type::I64, c)), 8) => c as i64,
+                (Some(Op::Constant(Type::I32 | Type::I64, c)), 4) => i64::from(c as i32),
+                _ => return None,
+            };
+            if step_i64 != c_signed || step_i64 == 0 {
+                return None;
+            }
+            let Host::Register(reg) = locations[p.0 as usize] else {
+                return None;
+            };
+            if step_i64 < 0 {
+                let step = u32::try_from(-step_i64).ok()?;
+                if !step.is_power_of_two() {
+                    return None;
+                }
+                StripTrip::Countdown { reg, width, step }
+            } else {
+                let step = u32::try_from(step_i64).ok()?;
+                if !step.is_power_of_two() {
+                    return None;
+                }
+                StripTrip::NegCountUp { reg, width, step }
+            }
+        }
+        (FlagKind::Logic, CC::ne) if a == b => {
+            let (p, step_i64) = decompose_iv_step_w(defs, a, width)?;
+            if iv_step_of_w(data, &taken.args, defs, p, width) != Some(step_i64) {
+                return None;
+            }
+            let Host::Register(reg) = locations[p.0 as usize] else {
+                return None;
+            };
+            if step_i64 < 0 {
+                let step = u32::try_from(-step_i64).ok()?;
+                if !step.is_power_of_two() {
+                    return None;
+                }
+                StripTrip::Countdown { reg, width, step }
+            } else if step_i64 > 0 {
+                let step = u32::try_from(step_i64).ok()?;
+                if !step.is_power_of_two() {
+                    return None;
+                }
+                StripTrip::NegCountUp { reg, width, step }
+            } else {
+                return None;
+            }
+        }
+        (
+            FlagKind::Sub,
+            CC::b | CC::be | CC::l | CC::le | CC::ne | CC::a | CC::ae | CC::g | CC::ge,
+        ) => {
+            let resolve_iv = |val: Value| -> Option<(Value, i64)> {
+                let direct = unwrap_for_width(defs, val, width);
+                if let Some(s) = iv_step_of_w(data, &taken.args, defs, direct, width)
+                    && s != 0
+                {
+                    return Some((direct, s));
+                }
+                let (base, s) = decompose_iv_step_w(defs, val, width)?;
+                (s != 0 && iv_step_of_w(data, &taken.args, defs, base, width) == Some(s))
+                    .then_some((base, s))
+            };
+            // Either `cmp iv, bound` or swapped `cmp bound, iv`.
+            let (p, step_i64, bound, eff_cc) = if let (Some(b_inv), Some((p, step_i64))) = (
+                is_loop_invariant_w(data, &taken.args, defs, b, width),
+                resolve_iv(a),
+            ) {
+                (p, step_i64, locations[b_inv.0 as usize], cc)
+            } else if let (Some(a_inv), Some((p, step_i64))) = (
+                is_loop_invariant_w(data, &taken.args, defs, a, width),
+                resolve_iv(b),
+            ) {
+                let swapped = match cc {
+                    CC::a => CC::b,
+                    CC::ae => CC::be,
+                    CC::b => CC::a,
+                    CC::be => CC::ae,
+                    CC::g => CC::l,
+                    CC::ge => CC::le,
+                    CC::l => CC::g,
+                    CC::le => CC::ge,
+                    CC::ne => CC::ne,
+                    _ => return None,
+                };
+                (p, step_i64, locations[a_inv.0 as usize], swapped)
+            } else {
+                return None;
+            };
+            if !matches!(bound, Host::Register(_) | Host::Constant(_)) {
+                return None;
+            }
+            let Host::Register(reg) = locations[p.0 as usize] else {
+                return None;
+            };
+            if step_i64 > 0 && matches!(eff_cc, CC::b | CC::be | CC::l | CC::le | CC::ne) {
+                let step = u32::try_from(step_i64).ok()?;
+                if !step.is_power_of_two() {
+                    return None;
+                }
+                StripTrip::CountUp {
+                    reg,
+                    bound,
+                    width,
+                    step,
+                    signed: matches!(eff_cc, CC::l | CC::le),
+                }
+            } else if step_i64 < 0 && matches!(eff_cc, CC::a | CC::ae | CC::g | CC::ge | CC::ne) {
+                let step = u32::try_from(-step_i64).ok()?;
+                if !step.is_power_of_two() {
+                    return None;
+                }
+                StripTrip::CountDownTo {
+                    reg,
+                    bound,
+                    width,
+                    step,
+                    signed: matches!(eff_cc, CC::g | CC::ge),
+                }
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    // Validate all ops and collect affine memory streams.
+    let mut aligned_vals: Vec<Value> = Vec::new();
+    let mut has_side_exit = false;
+    let mut raw_streams: Vec<(StripAddr, u32, i64, i64, bool, bool, bool)> = Vec::new();
+    for &(_, op) in &data.insts {
+        match op {
+            Op::Aligned { addr, .. } => {
+                aligned_vals.push(addr);
+            }
+            Op::Amd64ExitIf { .. } => {
+                if use_iteration_tag {
+                    return None;
+                }
+                has_side_exit = true;
+            }
+            Op::Amd64RefundIf { .. } => {}
+            Op::Load { addr, width, .. } | Op::Store { addr, width, .. } => {
+                let write = matches!(op, Op::Store { .. });
+                let (saddr, stride_i64, disp) =
+                    decompose_indexed_addr(data, &taken.args, defs, locations, addr)?;
+                if stride_i64 < 0 || !(-2048..4096).contains(&disp) {
+                    return None;
+                }
+                let stride = u32::try_from(stride_i64).ok()?;
+                if stride != 0 && (!stride.is_power_of_two() || stride > 256) {
+                    return None;
+                }
+                let need_align16 = usize::from(width) == 16 && aligned_vals.contains(&addr);
+                if need_align16 && (stride % 16 != 0 || disp.rem_euclid(16) != 0) {
+                    return None;
+                }
+                let end = disp + i64::from(width);
+                if let Some(entry) = raw_streams
+                    .iter_mut()
+                    .find(|e| e.0 == saddr && e.1 == stride)
+                {
+                    entry.2 = entry.2.min(disp);
+                    entry.3 = entry.3.max(end);
+                    entry.4 |= !write;
+                    entry.5 |= write;
+                    entry.6 |= need_align16;
+                } else {
+                    raw_streams.push((saddr, stride, disp, end, !write, write, need_align16));
+                }
+            }
+            Op::Int(..)
+            | Op::IntUnary(..)
+            | Op::Vec(..)
+            | Op::VecUnary(..)
+            | Op::VecToInt(..)
+            | Op::VecFp { .. }
+            | Op::Fp(..)
+            | Op::Fp32(..)
+            | Op::SseFp64(..)
+            | Op::FpUnary(..)
+            | Op::SseConvert { .. }
+            | Op::SseMinMax { .. }
+            | Op::SseSqrt { .. }
+            | Op::Select { .. }
+            | Op::Bits { .. }
+            | Op::Test { .. }
+            | Op::Flags { .. }
+            | Op::Constant(..) => {}
+            _ => return None,
+        }
+    }
+    if raw_streams.is_empty() || raw_streams.len() > 6 {
+        return None;
+    }
+    let mut streams = Vec::with_capacity(raw_streams.len());
+    for (addr, stride, min_disp, max_end, reads, writes, need_align16) in raw_streams {
+        let span = u32::try_from(max_end - min_disp).ok()?;
+        if span == 0 || span > 2048 || (need_align16 && min_disp.rem_euclid(16) != 0) {
+            return None;
+        }
+        streams.push(StripStream {
+            addr,
+            stride,
+            min_disp: min_disp as i32,
+            span,
+            reads,
+            writes,
+            need_align16,
+        });
+    }
+    Some(StripPlan {
+        ctr,
+        trip,
+        streams,
+        has_side_exit,
+    })
 }
 
 // Group memory operations across up to MAX_MULTI_SPANS independent (base, write)
@@ -518,6 +1084,10 @@ struct Amd64SsaEmitter<'a> {
     deferred: Option<DeferredLoopFlags>,
     cache_window: bool,
     window_bounds: Option<(Reg, Reg)>,
+    strip_plan: Option<StripPlan>,
+    unchecked_strip: bool,
+    skip_deferred_tag: bool,
+    strip_half: Option<(Reg, u8)>,
     block_spans: Vec<Vec<Option<SpanAccess>>>,
     block_labels: Vec<Label>,
     links: Vec<Amd64LinkSite>,
@@ -874,9 +1444,345 @@ impl Amd64SsaEmitter<'_> {
         None
     }
 
+    /// Emit a page-stripped 2x-unrolled unchecked inner loop for `b`.
+    /// Branches to `single` whenever fewer than two safe same-page iterations remain,
+    /// leaving page crossings, permission faults, SMC, budget exits, and the final
+    /// loop-exiting iteration to the ordinary checked body.
+    fn emit_strip_loop(&mut self, b: usize, plan: &StripPlan, single: Label) {
+        let (limit_reg, perms_reg) = self.window_bounds.expect("strip requires window_bounds");
+        let ctr = plan.ctr;
+
+        // 1. Remaining iterations strictly before loop exit (leaves >= 1 for `single`).
+        match plan.trip {
+            StripTrip::Countdown { reg, width, step } => {
+                let sz = if width == 4 { Size::W } else { Size::X };
+                self.a.emit(encode::mov(sz, ctr, reg));
+                if step == 1 {
+                    self.a.cbz(sz, false, ctr, single);
+                    self.a.emit(encode::sub_imm(Size::X, ctr, ctr, 1, false));
+                } else {
+                    self.a.emit(encode::cmp_imm(Size::X, ctr, step, false));
+                    self.a.b_cond(Cond::Ls, single);
+                    self.a.emit(encode::sub_imm(Size::X, ctr, ctr, 1, false));
+                    self.a
+                        .emit(encode::lsr_imm(Size::X, ctr, ctr, step.trailing_zeros()));
+                }
+            }
+            StripTrip::NegCountUp { reg, width, step } => {
+                let sz = if width == 4 { Size::W } else { Size::X };
+                self.a.cbz(sz, false, reg, single);
+                self.a
+                    .emit(encode::sub(sz, ctr, Reg::ZR, reg, Shift::Lsl, 0));
+                if step == 1 {
+                    self.a.emit(encode::sub_imm(Size::X, ctr, ctr, 1, false));
+                } else {
+                    self.a.emit(encode::cmp_imm(Size::X, ctr, step, false));
+                    self.a.b_cond(Cond::Ls, single);
+                    self.a.emit(encode::sub_imm(Size::X, ctr, ctr, 1, false));
+                    self.a
+                        .emit(encode::lsr_imm(Size::X, ctr, ctr, step.trailing_zeros()));
+                }
+            }
+            StripTrip::CountUp {
+                reg,
+                bound,
+                width,
+                step,
+                signed,
+            } => {
+                let sz = if width == 4 { Size::W } else { Size::X };
+                let br = self.gp_at(bound, Reg::new(1));
+                self.a.emit(encode::cmp(sz, reg, br, Shift::Lsl, 0));
+                self.a
+                    .b_cond(if signed { Cond::Ge } else { Cond::Hs }, single);
+                self.a.emit(encode::sub(sz, ctr, br, reg, Shift::Lsl, 0));
+                self.a.emit(encode::sub_imm(Size::X, ctr, ctr, 1, false));
+                if step > 1 {
+                    self.a
+                        .emit(encode::lsr_imm(Size::X, ctr, ctr, step.trailing_zeros()));
+                }
+            }
+            StripTrip::CountDownTo {
+                reg,
+                bound,
+                width,
+                step,
+                signed,
+            } => {
+                let sz = if width == 4 { Size::W } else { Size::X };
+                let br = self.gp_at(bound, Reg::new(1));
+                self.a.emit(encode::cmp(sz, reg, br, Shift::Lsl, 0));
+                self.a
+                    .b_cond(if signed { Cond::Le } else { Cond::Ls }, single);
+                self.a.emit(encode::sub(sz, ctr, reg, br, Shift::Lsl, 0));
+                self.a.emit(encode::sub_imm(Size::X, ctr, ctr, 1, false));
+                if step > 1 {
+                    self.a
+                        .emit(encode::lsr_imm(Size::X, ctr, ctr, step.trailing_zeros()));
+                }
+            }
+        }
+
+        // 2. Clamp by slice instruction budget (leaving >= inst_count for `single`).
+        let inst_shift = self.unit.inst_count.next_power_of_two().trailing_zeros();
+        self.a.emit(encode::lsr_imm(
+            Size::X,
+            Reg::new(0),
+            COUNTDOWN_REG,
+            inst_shift,
+        ));
+        self.a.emit(encode::subs_imm(
+            Size::X,
+            Reg::new(0),
+            Reg::new(0),
+            1,
+            false,
+        ));
+        self.a.b_cond(Cond::Le, single);
+        self.a
+            .emit(encode::cmp(Size::X, ctr, Reg::new(0), Shift::Lsl, 0));
+        self.a
+            .emit(encode::csel(Size::X, ctr, Reg::new(0), ctr, Cond::Hi));
+
+        // 3. Check window bounds, alignment, permissions, and same-page iteration budget per stream.
+        for stream in &plan.streams {
+            match stream.addr {
+                StripAddr::Direct(r) => {
+                    if stream.min_disp == 0 {
+                        self.a.emit(encode::mov(Size::X, Reg::new(0), r));
+                    } else if stream.min_disp > 0 {
+                        self.a
+                            .emit(encode::cmp(Size::X, r, limit_reg, Shift::Lsl, 0));
+                        self.a.b_cond(Cond::Hs, single);
+                        self.a.emit(encode::add_imm(
+                            Size::X,
+                            Reg::new(0),
+                            r,
+                            stream.min_disp as u32,
+                            false,
+                        ));
+                    } else {
+                        let neg = (-stream.min_disp) as u32;
+                        self.a.emit(encode::cmp_imm(Size::X, r, neg, false));
+                        self.a.b_cond(Cond::Lo, single);
+                        self.a
+                            .emit(encode::sub_imm(Size::X, Reg::new(0), r, neg, false));
+                    }
+                }
+                StripAddr::Indexed { base, index, shift } => {
+                    self.a.emit(encode::add(
+                        Size::X,
+                        Reg::new(0),
+                        base,
+                        index,
+                        Shift::Lsl,
+                        shift,
+                    ));
+                    if stream.min_disp > 0 {
+                        self.a
+                            .emit(encode::cmp(Size::X, Reg::new(0), limit_reg, Shift::Lsl, 0));
+                        self.a.b_cond(Cond::Hs, single);
+                        self.a.emit(encode::add_imm(
+                            Size::X,
+                            Reg::new(0),
+                            Reg::new(0),
+                            stream.min_disp as u32,
+                            false,
+                        ));
+                    } else if stream.min_disp < 0 {
+                        let neg = (-stream.min_disp) as u32;
+                        self.a
+                            .emit(encode::cmp_imm(Size::X, Reg::new(0), neg, false));
+                        self.a.b_cond(Cond::Lo, single);
+                        self.a.emit(encode::sub_imm(
+                            Size::X,
+                            Reg::new(0),
+                            Reg::new(0),
+                            neg,
+                            false,
+                        ));
+                    }
+                }
+            }
+            self.a
+                .emit(encode::cmp(Size::X, Reg::new(0), limit_reg, Shift::Lsl, 0));
+            self.a.b_cond(Cond::Hs, single);
+            if stream.need_align16 {
+                self.a.emit(encode::tst_imm(Size::X, Reg::new(0), 15));
+                self.a.b_cond(Cond::Ne, single);
+            }
+            self.a.emit(encode::add(
+                Size::X,
+                Reg::new(2),
+                perms_reg,
+                Reg::new(0),
+                Shift::Lsr,
+                12,
+            ));
+            self.a.emit(encode::ldrb(Reg::new(3), Reg::new(2), 0));
+            if stream.reads && stream.writes {
+                self.a
+                    .emit(encode::and_imm(Size::W, Reg::new(3), Reg::new(3), 3));
+                self.a.emit(encode::cmp_imm(Size::W, Reg::new(3), 3, false));
+                self.a.b_cond(Cond::Ne, single);
+            } else if stream.writes {
+                self.a.tbz(false, Reg::new(3), 1, single);
+            } else {
+                self.a.tbz(false, Reg::new(3), 0, single);
+            }
+            self.a
+                .emit(encode::and_imm(Size::X, Reg::new(1), Reg::new(0), 0xfff));
+            if stream.stride == 0 {
+                self.a.emit(encode::cmp_imm(
+                    Size::X,
+                    Reg::new(1),
+                    4096 - stream.span,
+                    false,
+                ));
+                self.a.b_cond(Cond::Hi, single);
+            } else {
+                let limit_off = 4096 - stream.span.saturating_sub(stream.stride);
+                self.a
+                    .emit(encode::movz(Size::X, Reg::new(2), limit_off as u16, 0));
+                self.a.emit(encode::subs(
+                    Size::X,
+                    Reg::new(1),
+                    Reg::new(2),
+                    Reg::new(1),
+                    Shift::Lsl,
+                    0,
+                ));
+                self.a.b_cond(Cond::Le, single);
+                let shift = stream.stride.trailing_zeros();
+                if shift > 0 {
+                    self.a
+                        .emit(encode::lsr_imm(Size::X, Reg::new(1), Reg::new(1), shift));
+                }
+                self.a
+                    .emit(encode::cmp(Size::X, ctr, Reg::new(1), Shift::Lsl, 0));
+                self.a
+                    .emit(encode::csel(Size::X, ctr, Reg::new(1), ctr, Cond::Hi));
+            }
+        }
+
+        // 4. Convert safe iterations into 2x pairs and charge budget/counters once.
+        self.a.emit(encode::lsr_imm(Size::X, ctr, ctr, 1));
+        self.a.cbz(Size::X, false, ctr, single);
+
+        emit_mov_imm64(
+            &mut self.a,
+            Reg::new(0),
+            u64::from(self.unit.inst_count) * 2,
+        );
+        self.a
+            .emit(encode::mul(Size::X, Reg::new(0), ctr, Reg::new(0)));
+        self.a.emit(encode::sub(
+            Size::X,
+            COUNTDOWN_REG,
+            COUNTDOWN_REG,
+            Reg::new(0),
+            Shift::Lsl,
+            0,
+        ));
+        if self.detailed_counters {
+            let counts = self.total_counts();
+            emit_add_counter_scaled(&mut self.a, RT_OFF_EXECUTED_BLOCKS, ctr, 2);
+            emit_add_counter_scaled(&mut self.a, RT_OFF_SELF_LOOP_ITERS, ctr, 2);
+            if counts.native > 0 {
+                emit_add_counter_scaled(
+                    &mut self.a,
+                    RT_OFF_PURE_NATIVE,
+                    ctr,
+                    u64::from(counts.native) * 2,
+                );
+            }
+            if counts.checked_read > 0 {
+                emit_add_counter_scaled(
+                    &mut self.a,
+                    RT_OFF_CHECKED_READS,
+                    ctr,
+                    u64::from(counts.checked_read) * 2,
+                );
+            }
+            if counts.checked_write > 0 {
+                emit_add_counter_scaled(
+                    &mut self.a,
+                    RT_OFF_CHECKED_WRITES,
+                    ctr,
+                    u64::from(counts.checked_write) * 2,
+                );
+            }
+        }
+        if self.profile {
+            abi::emit_profile_visit_scaled(&mut self.a, self.block_id, ctr, 1);
+        }
+
+        // 5. Emit the 2x-unrolled unchecked strip body.
+        let data = &self.unit.func.blocks[b];
+        let fused_cond = match data.end {
+            End::Branch { cond, .. } => match self.defs[cond.0 as usize] {
+                Some(Op::Test { flags, cond: cc }) => Some((cond, flags, cc)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let End::Branch { taken, .. } = data.end.clone() else {
+            unreachable!();
+        };
+        let dst_params = self.unit.func.blocks[taken.block.0 as usize].params.clone();
+        let insts = data.insts.clone();
+
+        if !self.cache_window {
+            self.a.emit(encode::ldr(
+                Size::X,
+                SPAN_PTR,
+                RT_REG,
+                abi::RT_OFF_WINDOW_BASE,
+            ));
+        }
+
+        let strip_top = self.a.label();
+        self.a.bind(strip_top);
+        self.unchecked_strip = true;
+        for half in 0..2u8 {
+            self.skip_deferred_tag = half == 0 && !plan.has_side_exit;
+            self.strip_half = plan.has_side_exit.then_some((ctr, half));
+            let mut aligned_addrs: Vec<Value> = Vec::new();
+            for &(result, op) in &insts {
+                if let (Some(r), Some((fc, ..))) = (result, fused_cond)
+                    && r == fc
+                    && self.count_uses(r) == 1
+                {
+                    continue;
+                }
+                self.emit_op(result, op, None, &mut aligned_addrs, false);
+            }
+            self.emit_edge_moves(&taken.args, &dst_params);
+        }
+        self.unchecked_strip = false;
+        self.skip_deferred_tag = false;
+        self.strip_half = None;
+        self.a.emit(encode::subs_imm(Size::X, ctr, ctr, 1, false));
+        self.a.b_cond(Cond::Ne, strip_top);
+        if self.use_iteration_tag
+            && let Some(off) = self.iteration_off
+        {
+            self.a.emit(encode::movz(Size::W, SCRATCH, 1, 0));
+            self.a.emit(encode::str(Size::W, SCRATCH, SP, off));
+        }
+        self.a.b(self.block_labels[b]);
+    }
+
     /// Returns true if a shared conditional epilogue consumed both successor blocks.
     fn emit_block(&mut self, b: usize) -> bool {
         self.a.bind(self.block_labels[b]);
+        if b == 1
+            && let Some(plan) = self.strip_plan.clone()
+        {
+            let single = self.a.label();
+            self.emit_strip_loop(b, &plan, single);
+            self.a.bind(single);
+        }
         // Loop units have an entry shim before the charged loop body.
         if self.profile && b == usize::from(self.unit.is_self_loop) {
             abi::emit_profile_visit(&mut self.a, self.block_id);
@@ -917,15 +1823,24 @@ impl Amd64SsaEmitter<'_> {
 
         match data.end.clone() {
             End::Jump(target) => {
-                let dst_params = self.unit.func.blocks[target.block.0 as usize]
-                    .params
-                    .clone();
-                self.emit_edge_moves(&target.args, &dst_params);
-                if target.block.0 as usize != b + 1 {
-                    self.a.b(self.block_labels[target.block.0 as usize]);
+                if self.unit.is_cfg_loop && b > 0 {
+                    self.emit_inc_counts(self.unit.block_total_counts[b], 1);
+                    self.emit_cfg_edge(b, &target, true, target.block.0 as usize == b + 1);
+                } else {
+                    let dst_params = self.unit.func.blocks[target.block.0 as usize]
+                        .params
+                        .clone();
+                    self.emit_edge_moves(&target.args, &dst_params);
+                    if target.block.0 as usize != b + 1 {
+                        self.a.b(self.block_labels[target.block.0 as usize]);
+                    }
                 }
             }
             End::Branch { cond, taken, fall } => {
+                if self.unit.is_cfg_loop && b > 0 {
+                    self.emit_cfg_branch(b, fused_cond, cond, &taken, &fall);
+                    return false;
+                }
                 if b == 0
                     && taken.block.0 == 1
                     && fall.block.0 == 2
@@ -1044,6 +1959,144 @@ impl Amd64SsaEmitter<'_> {
             End::Unset => unreachable!("verified"),
         }
         false
+    }
+
+    /// Emit one outgoing edge of a multi-block CFG loop (refund + moves + backedge budget).
+    fn emit_cfg_edge(
+        &mut self,
+        b: usize,
+        target: &crate::translate::opt::ir::Target,
+        edge_flag: bool,
+        fallthrough_next: bool,
+    ) {
+        if let Some(&refund) = self.unit.edge_refunds.get(&(b as u32, edge_flag)) {
+            emit_add_countdown(&mut self.a, refund);
+        }
+        let dst_params = self.unit.func.blocks[target.block.0 as usize]
+            .params
+            .clone();
+        if target.block.0 == 1 {
+            if self.detailed_counters {
+                emit_inc_counter(&mut self.a, RT_OFF_SELF_LOOP_ITERS, 1);
+            }
+            self.emit_edge_moves(&target.args, &dst_params);
+            let rec = self
+                .unit
+                .func
+                .amd64_backedge_record
+                .expect("cfg-loop backedge record");
+            let budget_cold = self.new_cold(ColdStub::BackedgeBudget { rec });
+            emit_subs_countdown(&mut self.a, self.unit.inst_count);
+            self.a.b_cond(Cond::Pl, self.block_labels[1]);
+            self.a.b(budget_cold);
+        } else {
+            self.emit_edge_moves(&target.args, &dst_params);
+            if !fallthrough_next {
+                self.a.b(self.block_labels[target.block.0 as usize]);
+            }
+        }
+    }
+
+    fn emit_cfg_branch(
+        &mut self,
+        b: usize,
+        fused_cond: Option<(Value, Value, CC)>,
+        cond: Value,
+        taken: &crate::translate::opt::ir::Target,
+        fall: &crate::translate::opt::ir::Target,
+    ) {
+        self.emit_inc_counts(self.unit.block_total_counts[b], 1);
+        let cbz_fusion = fused_cond.and_then(|(_, flags_val, cc)| {
+            if !matches!(cc, CC::e | CC::ne) {
+                return None;
+            }
+            let Some(Op::Flags {
+                kind: FlagKind::Logic,
+                width,
+                a,
+                b,
+                ..
+            }) = self.defs[flags_val.0 as usize]
+            else {
+                return None;
+            };
+            if a == b && matches!(width, 4 | 8) {
+                Some((a, width, cc == CC::ne))
+            } else {
+                None
+            }
+        });
+        let is_trivial = |t: &crate::translate::opt::ir::Target, edge_flag: bool| -> bool {
+            if t.block.0 == 1 || self.unit.edge_refunds.contains_key(&(b as u32, edge_flag)) {
+                return false;
+            }
+            let dst_params = &self.unit.func.blocks[t.block.0 as usize].params;
+            t.args
+                .iter()
+                .zip(dst_params)
+                .all(|(&a, &p)| self.locations[a.0 as usize] == self.locations[p.0 as usize])
+        };
+
+        // Keep hot loop backedges falling straight into the countdown check.
+        if taken.block.0 == 1 && fall.block.0 != 1 {
+            let fall_trivial = is_trivial(fall, false);
+            let fall_lbl = if fall_trivial {
+                self.block_labels[fall.block.0 as usize]
+            } else {
+                self.a.label()
+            };
+            if let Some((val, width, taken_when_nz)) = cbz_fusion {
+                let r = self.gp_at(self.locations[val.0 as usize], T);
+                let size = if width == 8 { Size::X } else { Size::W };
+                self.a.cbz(size, !taken_when_nz, r, fall_lbl);
+            } else {
+                let arm_cc = if let Some((_, flags_val, cc)) = fused_cond {
+                    flags::condition(self, self.locations[flags_val.0 as usize], cc)
+                } else {
+                    let cr = self.gp_at(self.locations[cond.0 as usize], T);
+                    self.a.emit(encode::cmp_imm(Size::W, cr, 0, false));
+                    Cond::Ne
+                };
+                self.a.b_cond(arm_cc.invert(), fall_lbl);
+            }
+            self.emit_cfg_edge(b, taken, true, false);
+            if !fall_trivial {
+                self.a.bind(fall_lbl);
+                self.emit_cfg_edge(b, fall, false, fall.block.0 as usize == b + 1);
+            }
+            return;
+        }
+
+        let taken_trivial = is_trivial(taken, true);
+        let taken_lbl = if taken_trivial {
+            self.block_labels[taken.block.0 as usize]
+        } else {
+            self.a.label()
+        };
+        if let Some((val, width, taken_when_nz)) = cbz_fusion {
+            let r = self.gp_at(self.locations[val.0 as usize], T);
+            let size = if width == 8 { Size::X } else { Size::W };
+            self.a.cbz(size, taken_when_nz, r, taken_lbl);
+        } else {
+            let arm_cc = if let Some((_, flags_val, cc)) = fused_cond {
+                flags::condition(self, self.locations[flags_val.0 as usize], cc)
+            } else {
+                let cr = self.gp_at(self.locations[cond.0 as usize], T);
+                self.a.emit(encode::cmp_imm(Size::W, cr, 0, false));
+                Cond::Ne
+            };
+            self.a.b_cond(arm_cc, taken_lbl);
+        }
+        self.emit_cfg_edge(
+            b,
+            fall,
+            false,
+            taken_trivial && fall.block.0 as usize == b + 1,
+        );
+        if !taken_trivial {
+            self.a.bind(taken_lbl);
+            self.emit_cfg_edge(b, taken, true, taken.block.0 as usize == b + 1);
+        }
     }
 
     /// A direct Jcc has two independent link sites but identical architectural
@@ -1284,7 +2337,12 @@ impl Amd64SsaEmitter<'_> {
             }
             Op::Amd64ExitIf { flags, cond, pc } => {
                 let rec = self.unit.func.amd64_fault_records[&pc];
-                let cold = self.new_cold(ColdStub::SideExit { rec });
+                let stub = if let Some((ctr, half)) = self.strip_half {
+                    ColdStub::StripSideExit { rec, ctr, half }
+                } else {
+                    ColdStub::SideExit { rec }
+                };
+                let cold = self.new_cold(stub);
                 let cc = flags::condition(self, self.locations[flags.0 as usize], cond);
                 self.a.b_cond(cc, cold);
             }
@@ -1341,14 +2399,19 @@ impl Amd64SsaEmitter<'_> {
                             Some(Host::Register(r)) => r,
                             _ => Reg::new(4),
                         };
-                        if let Some(plan) = self.deferred
-                            && result == Some(plan.initial)
-                        {
+                        let def_initial = self.deferred.as_ref().map(|p| p.initial);
+                        let def_next = self.deferred.as_ref().and_then(|p| {
+                            p.nexts
+                                .iter()
+                                .find(|&&(v, _)| Some(v) == result)
+                                .map(|&(_, r)| (r, p.offset))
+                        });
+                        if def_initial.is_some() && result == def_initial {
                             self.a.emit(encode::movz(Size::W, d, 0, 0));
-                        } else if let Some(plan) = self.deferred
-                            && result == Some(plan.next)
-                        {
-                            self.emit_deferred_tag(plan, d);
+                        } else if let Some((recipe, offset)) = def_next {
+                            if !self.skip_deferred_tag {
+                                self.emit_deferred_tag(recipe, offset, d);
+                            }
                         } else {
                             self.emit_materialize_flags(src_loc, d);
                         }
@@ -1413,12 +2476,16 @@ impl Amd64SsaEmitter<'_> {
                 }
             }
             Op::Aligned { addr, pc } => {
-                let rec = self.unit.func.amd64_fault_records[&pc];
-                let ar = self.gp_at(self.locations[addr.0 as usize], ADDR_REG);
-                let cold = self.new_cold(ColdStub::Misaligned { rec, addr_reg: ar });
-                self.a.emit(encode::tst_imm(Size::X, ar, 15));
-                self.a.b_cond(Cond::Ne, cold);
-                aligned_addrs.push(addr);
+                if self.unchecked_strip {
+                    aligned_addrs.push(addr);
+                } else {
+                    let rec = self.unit.func.amd64_fault_records[&pc];
+                    let ar = self.gp_at(self.locations[addr.0 as usize], ADDR_REG);
+                    let cold = self.new_cold(ColdStub::Misaligned { rec, addr_reg: ar });
+                    self.a.emit(encode::tst_imm(Size::X, ar, 15));
+                    self.a.b_cond(Cond::Ne, cold);
+                    aligned_addrs.push(addr);
+                }
             }
             Op::Load {
                 ty,
@@ -1427,44 +2494,78 @@ impl Amd64SsaEmitter<'_> {
                 pc,
                 ..
             } => {
-                let rec = self.unit.func.amd64_fault_records[&pc];
-                let fault_cold = self.new_cold(ColdStub::Fault { rec });
                 let ar = self.gp_at(self.locations[addr.0 as usize], ADDR_REG);
-                let aligned_16 = usize::from(width) == 16 && aligned_addrs.contains(&addr);
-                if ty == Type::V128 {
-                    let vd = match dst {
-                        Some(Host::Vector(v)) => v,
-                        _ => VTMP0,
-                    };
-                    self.emit_memory(
-                        ar,
-                        span,
-                        usize::from(width),
-                        None,
-                        Some(vd),
-                        fault_cold,
-                        None,
-                        aligned_16,
-                        paired,
-                    );
-                    self.store_vec_dst(dst, vd);
+                if self.unchecked_strip {
+                    if ty == Type::V128 {
+                        let vd = match dst {
+                            Some(Host::Vector(v)) => v,
+                            _ => VTMP0,
+                        };
+                        emit_window_access(
+                            &mut self.a,
+                            SPAN_PTR,
+                            ar,
+                            usize::from(width),
+                            None,
+                            Some(vd),
+                            false,
+                        );
+                        self.store_vec_dst(dst, vd);
+                    } else {
+                        let rd = match dst {
+                            Some(Host::Register(r)) => r,
+                            _ => VAL_REG,
+                        };
+                        emit_window_access(
+                            &mut self.a,
+                            SPAN_PTR,
+                            ar,
+                            usize::from(width),
+                            Some(rd),
+                            None,
+                            false,
+                        );
+                        self.store_gp_dst(dst, rd, ty);
+                    }
                 } else {
-                    let rd = match dst {
-                        Some(Host::Register(r)) => r,
-                        _ => VAL_REG,
-                    };
-                    self.emit_memory(
-                        ar,
-                        span,
-                        usize::from(width),
-                        Some(rd),
-                        None,
-                        fault_cold,
-                        None,
-                        aligned_16,
-                        paired,
-                    );
-                    self.store_gp_dst(dst, rd, ty);
+                    let rec = self.unit.func.amd64_fault_records[&pc];
+                    let fault_cold = self.new_cold(ColdStub::Fault { rec });
+                    let aligned_16 = usize::from(width) == 16 && aligned_addrs.contains(&addr);
+                    if ty == Type::V128 {
+                        let vd = match dst {
+                            Some(Host::Vector(v)) => v,
+                            _ => VTMP0,
+                        };
+                        self.emit_memory(
+                            ar,
+                            span,
+                            usize::from(width),
+                            None,
+                            Some(vd),
+                            fault_cold,
+                            None,
+                            aligned_16,
+                            paired,
+                        );
+                        self.store_vec_dst(dst, vd);
+                    } else {
+                        let rd = match dst {
+                            Some(Host::Register(r)) => r,
+                            _ => VAL_REG,
+                        };
+                        self.emit_memory(
+                            ar,
+                            span,
+                            usize::from(width),
+                            Some(rd),
+                            None,
+                            fault_cold,
+                            None,
+                            aligned_16,
+                            paired,
+                        );
+                        self.store_gp_dst(dst, rd, ty);
+                    }
                 }
             }
             Op::Store {
@@ -1475,39 +2576,65 @@ impl Amd64SsaEmitter<'_> {
                 pc,
                 ..
             } => {
-                let fault_rec = self.unit.func.amd64_fault_records[&pc];
-                let fault_cold = self.new_cold(ColdStub::Fault { rec: fault_rec });
-                let smc_cold = self.new_cold(ColdStub::Smc { after_rec: after });
                 let ar = self.gp_at(self.locations[addr.0 as usize], ADDR_REG);
-                let aligned_16 = usize::from(width) == 16 && aligned_addrs.contains(&addr);
                 let val_loc = self.locations[value.0 as usize];
                 let val_ty = self.unit.func.ty(value);
-                if val_ty == Type::V128 {
-                    let vs = self.v_at(val_loc, VTMP0);
-                    self.emit_memory(
-                        ar,
-                        span,
-                        usize::from(width),
-                        None,
-                        Some(vs),
-                        fault_cold,
-                        Some(smc_cold),
-                        aligned_16,
-                        paired,
-                    );
+                if self.unchecked_strip {
+                    if val_ty == Type::V128 {
+                        let vs = self.v_at(val_loc, VTMP0);
+                        emit_window_access(
+                            &mut self.a,
+                            SPAN_PTR,
+                            ar,
+                            usize::from(width),
+                            None,
+                            Some(vs),
+                            true,
+                        );
+                    } else {
+                        let rs = self.gp_at(val_loc, VAL_REG);
+                        emit_window_access(
+                            &mut self.a,
+                            SPAN_PTR,
+                            ar,
+                            usize::from(width),
+                            Some(rs),
+                            None,
+                            true,
+                        );
+                    }
                 } else {
-                    let rs = self.gp_at(val_loc, VAL_REG);
-                    self.emit_memory(
-                        ar,
-                        span,
-                        usize::from(width),
-                        Some(rs),
-                        None,
-                        fault_cold,
-                        Some(smc_cold),
-                        aligned_16,
-                        paired,
-                    );
+                    let fault_rec = self.unit.func.amd64_fault_records[&pc];
+                    let fault_cold = self.new_cold(ColdStub::Fault { rec: fault_rec });
+                    let smc_cold = self.new_cold(ColdStub::Smc { after_rec: after });
+                    let aligned_16 = usize::from(width) == 16 && aligned_addrs.contains(&addr);
+                    if val_ty == Type::V128 {
+                        let vs = self.v_at(val_loc, VTMP0);
+                        self.emit_memory(
+                            ar,
+                            span,
+                            usize::from(width),
+                            None,
+                            Some(vs),
+                            fault_cold,
+                            Some(smc_cold),
+                            aligned_16,
+                            paired,
+                        );
+                    } else {
+                        let rs = self.gp_at(val_loc, VAL_REG);
+                        self.emit_memory(
+                            ar,
+                            span,
+                            usize::from(width),
+                            Some(rs),
+                            None,
+                            fault_cold,
+                            Some(smc_cold),
+                            aligned_16,
+                            paired,
+                        );
+                    }
                 }
             }
             Op::Vec(vop, a, b) => {
@@ -1950,18 +3077,11 @@ impl Amd64SsaEmitter<'_> {
         }
     }
 
-    fn emit_deferred_tag(&mut self, plan: DeferredLoopFlags, dst: Reg) {
-        let r = plan.recipe;
+    fn emit_deferred_tag(&mut self, r: FlagRecipe, offset: u32, dst: Reg) {
         let a = self.gp_at(r.a, Reg::new(0));
         let b = self.gp_at(r.b, Reg::new(1));
-        self.a.emit(encode::stp(
-            Size::X,
-            Index::Offset,
-            a,
-            b,
-            SP,
-            plan.offset as i32,
-        ));
+        self.a
+            .emit(encode::stp(Size::X, Index::Offset, a, b, SP, offset as i32));
         if matches!(r.kind, FlagKind::Increment | FlagKind::Decrement) {
             // INC/DEC preserve the carry from the preceding recipe.
             flags::recipe_bit(self, r, 0);
@@ -1971,30 +3091,24 @@ impl Amd64SsaEmitter<'_> {
         }
     }
 
-    fn emit_deferred_recovery(&mut self, plan: DeferredLoopFlags) {
-        let tag = self.gp_at(self.locations[plan.param.0 as usize], T);
+    fn emit_deferred_recovery(&mut self, param: Value, recipe: FlagRecipe, offset: u32) {
+        let tag = self.gp_at(self.locations[param.0 as usize], T);
         let done = self.a.label();
         self.a.cbz(Size::X, false, tag, done);
         let a = Reg::new(0);
         let b = Reg::new(1);
-        if matches!(plan.recipe.kind, FlagKind::Increment | FlagKind::Decrement) {
+        if matches!(recipe.kind, FlagKind::Increment | FlagKind::Decrement) {
             self.a.emit(encode::bfi(Size::X, RFLAGS_REG, tag, 0, 1));
         }
-        self.a.emit(encode::ldp(
-            Size::X,
-            Index::Offset,
-            a,
-            b,
-            SP,
-            plan.offset as i32,
-        ));
+        self.a
+            .emit(encode::ldp(Size::X, Index::Offset, a, b, SP, offset as i32));
         self.a.emit(encode::mov(Size::X, FLAG_BASE_TMP, RFLAGS_REG));
         let recipe = FlagRecipe {
             a: Host::Register(a),
             b: Host::Register(b),
             prior: Some(Host::Register(RFLAGS_REG)),
             immediate: None,
-            ..plan.recipe
+            ..recipe
         };
         assert!(flags::materialize_arith(self, recipe, FLAG_BASE_TMP));
         self.a.emit(encode::mov(Size::X, RFLAGS_REG, FLAG_BASE_TMP));
@@ -2004,11 +3118,16 @@ impl Amd64SsaEmitter<'_> {
     fn emit_publish_record(&mut self, rec_id: RecordId) {
         let rec = self.records[rec_id.0 as usize].clone();
         // 1. Materialize RFLAGS into x14 before overwriting any GPR or spill slot.
-        if let Some(plan) = self.deferred
-            && self.unit.func.amd64_records[rec_id.0 as usize].rflags
-                == Some(Location::At(plan.param))
+        if let Some((param, recipe, offset)) = self
+            .deferred
+            .as_ref()
+            .filter(|p| {
+                self.unit.func.amd64_records[rec_id.0 as usize].rflags
+                    == Some(Location::At(p.param))
+            })
+            .map(|p| (p.param, p.recipe, p.offset))
         {
-            self.emit_deferred_recovery(plan);
+            self.emit_deferred_recovery(param, recipe, offset);
         } else if let Some(rf_loc) = rec.rflags {
             match rf_loc {
                 Location::At(h) | Location::Recipe(Recipe::Eflags(h)) => {
@@ -2672,7 +3791,12 @@ impl Amd64SsaEmitter<'_> {
     fn emit_memory_exit(&mut self, rec: RecordId, reason: Amd64Exit) {
         let meta = &self.unit.func.amd64_records[rec.0 as usize];
         let (rip, inst_idx, refund) = (meta.rip, meta.inst_idx, meta.refund);
-        let counts = self.unit.prefix_counts[inst_idx as usize];
+        let counts = self
+            .unit
+            .record_prefix_counts
+            .get(&rec)
+            .copied()
+            .unwrap_or_else(|| self.unit.prefix_counts[inst_idx as usize]);
         // SMC records point just past the store, faults at the instruction.
         let fixup = match (
             self.unit.backedge_flag_fixup,
@@ -2784,6 +3908,78 @@ impl Amd64SsaEmitter<'_> {
                     self.a.b(resume);
                 }
                 ColdStub::SideExit { rec } => {
+                    let meta = &self.unit.func.amd64_records[rec.0 as usize];
+                    let counts = self.unit.prefix_counts[meta.inst_idx as usize];
+                    emit_add_countdown(&mut self.a, meta.refund);
+                    self.emit_inc_counts(counts, 1);
+                    self.emit_publish_record(rec);
+                    self.emit_restore_borrowed();
+                    self.emit_teardown_frame();
+                    self.emit_exit_target(self.unit.exits[&rec]);
+                }
+                ColdStub::StripSideExit { rec, ctr, half } => {
+                    // Refund the (2 * ctr - half) uncompleted strip iterations so
+                    // countdown and detailed counters match the single-step path.
+                    self.a.emit(encode::lsl_imm(Size::X, Reg::new(0), ctr, 1));
+                    if half != 0 {
+                        self.a.emit(encode::sub_imm(
+                            Size::X,
+                            Reg::new(0),
+                            Reg::new(0),
+                            u32::from(half),
+                            false,
+                        ));
+                    }
+                    emit_mov_imm64(&mut self.a, Reg::new(1), u64::from(self.unit.inst_count));
+                    self.a
+                        .emit(encode::mul(Size::X, Reg::new(1), Reg::new(0), Reg::new(1)));
+                    self.a.emit(encode::add(
+                        Size::X,
+                        COUNTDOWN_REG,
+                        COUNTDOWN_REG,
+                        Reg::new(1),
+                        Shift::Lsl,
+                        0,
+                    ));
+                    if self.detailed_counters {
+                        let total = self.total_counts();
+                        emit_sub_counter_scaled(
+                            &mut self.a,
+                            RT_OFF_EXECUTED_BLOCKS,
+                            Reg::new(0),
+                            1,
+                        );
+                        emit_sub_counter_scaled(
+                            &mut self.a,
+                            RT_OFF_SELF_LOOP_ITERS,
+                            Reg::new(0),
+                            1,
+                        );
+                        if total.native > 0 {
+                            emit_sub_counter_scaled(
+                                &mut self.a,
+                                RT_OFF_PURE_NATIVE,
+                                Reg::new(0),
+                                u64::from(total.native),
+                            );
+                        }
+                        if total.checked_read > 0 {
+                            emit_sub_counter_scaled(
+                                &mut self.a,
+                                RT_OFF_CHECKED_READS,
+                                Reg::new(0),
+                                u64::from(total.checked_read),
+                            );
+                        }
+                        if total.checked_write > 0 {
+                            emit_sub_counter_scaled(
+                                &mut self.a,
+                                RT_OFF_CHECKED_WRITES,
+                                Reg::new(0),
+                                u64::from(total.checked_write),
+                            );
+                        }
+                    }
                     let meta = &self.unit.func.amd64_records[rec.0 as usize];
                     let counts = self.unit.prefix_counts[meta.inst_idx as usize];
                     emit_add_countdown(&mut self.a, meta.refund);
@@ -2962,6 +4158,32 @@ fn emit_inc_counter(a: &mut Asm, offset: u32, amount: u64) {
             SCRATCH,
             SCRATCH,
             Reg::new(0),
+            Shift::Lsl,
+            0,
+        ));
+    }
+    emit_str_x(a, SCRATCH, RT_REG, offset);
+}
+
+fn emit_sub_counter_scaled(a: &mut Asm, offset: u32, count_reg: Reg, factor: u64) {
+    emit_ldr_x(a, SCRATCH, RT_REG, offset);
+    if factor == 1 {
+        a.emit(encode::sub(
+            Size::X,
+            SCRATCH,
+            SCRATCH,
+            count_reg,
+            Shift::Lsl,
+            0,
+        ));
+    } else {
+        emit_mov_imm64(a, Reg::new(1), factor);
+        a.emit(encode::mul(Size::X, Reg::new(1), count_reg, Reg::new(1)));
+        a.emit(encode::sub(
+            Size::X,
+            SCRATCH,
+            SCRATCH,
+            Reg::new(1),
             Shift::Lsl,
             0,
         ));

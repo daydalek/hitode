@@ -723,6 +723,45 @@ impl Amd64Block {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct Amd64CfgLoop {
+    /// Topological order of loop blocks (`blocks[0]` is the loop header).
+    pub blocks: Vec<Amd64Block>,
+    /// Deduplicated watched code spans across all blocks in the loop.
+    pub spans: Vec<(u64, usize)>,
+}
+
+impl Amd64CfgLoop {
+    /// Synthetic summary block carrying watched spans and profile metadata.
+    pub(crate) fn summary_block(&self) -> Amd64Block {
+        let head = &self.blocks[0];
+        let mut insts = Vec::new();
+        let mut uses_xmm = false;
+        let mut uses_mem = false;
+        let mut uses_gs = false;
+        let mut end_rip = head.end_rip;
+        for blk in &self.blocks {
+            insts.extend_from_slice(&blk.insts);
+            uses_xmm |= blk.uses_xmm;
+            uses_mem |= blk.uses_mem;
+            uses_gs |= blk.uses_gs;
+            end_rip = end_rip.max(blk.end_rip);
+        }
+        Amd64Block {
+            entry_rip: head.entry_rip,
+            end_rip,
+            insts,
+            terminator: head.terminator,
+            spans: self.spans.clone(),
+            prefix_counts: head.prefix_counts.clone(),
+            is_self_loop: true,
+            uses_xmm,
+            uses_mem,
+            uses_gs,
+        }
+    }
+}
+
 pub(crate) struct Amd64BlockBuilder {
     config: Amd64BlockConfig,
 }
@@ -828,6 +867,176 @@ impl Amd64BlockBuilder {
             }
         }
         region
+    }
+
+    /// Discover a small single-header natural loop (2..=6 basic blocks, DAG body
+    /// with backedges to `head.entry_rip`). Handles per-pixel alpha-skip,
+    /// opaque/translucent diamonds, and multi-latch loops without merging arms
+    /// into a single linear block.
+    pub(crate) fn cfg_loop(
+        &self,
+        memory: &GuestAddressSpace,
+        head: &Amd64Block,
+        stop_at: impl Fn(u64) -> bool,
+    ) -> Option<Amd64CfgLoop> {
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+        const MAX_DISCOVER: usize = 10;
+        const MAX_LOOP_BLOCKS: usize = 6;
+        const MAX_LOOP_INSTS: usize = 96;
+        const MAX_LOOP_FAULTS: usize = 24;
+
+        if head.is_self_loop || head.insts.is_empty() {
+            return None;
+        }
+        let head_rip = head.entry_rip;
+        let win_lo = head_rip.saturating_sub(256);
+        let win_hi = head_rip.saturating_add(512);
+        let succs_of = |term: Amd64Terminator| -> [Option<u64>; 2] {
+            match term {
+                Amd64Terminator::Branch {
+                    taken, fallthrough, ..
+                } => [Some(taken), Some(fallthrough)],
+                Amd64Terminator::Jump { target } => [Some(target), None],
+                Amd64Terminator::Fallthrough { next_rip } => [Some(next_rip), None],
+                _ => [None, None],
+            }
+        };
+        let initial_succs = succs_of(head.terminator);
+        if !initial_succs
+            .into_iter()
+            .flatten()
+            .any(|s| s != head_rip && s >= win_lo && s < win_hi)
+        {
+            return None;
+        }
+
+        let mut discovered: BTreeMap<u64, Amd64Block> = BTreeMap::new();
+        discovered.insert(head_rip, head.clone());
+        let mut queue = VecDeque::new();
+        queue.push_back(head_rip);
+
+        while let Some(rip) = queue.pop_front() {
+            let term = discovered[&rip].terminator;
+            for succ in succs_of(term).into_iter().flatten() {
+                if succ == head_rip || discovered.contains_key(&succ) {
+                    continue;
+                }
+                if succ < win_lo
+                    || succ >= win_hi
+                    || stop_at(succ)
+                    || discovered.len() >= MAX_DISCOVER
+                {
+                    continue;
+                }
+                let Ok(blk) = self.build(memory, succ, &stop_at) else {
+                    continue;
+                };
+                if blk.insts.is_empty() || blk.is_self_loop {
+                    continue;
+                }
+                discovered.insert(succ, blk);
+                queue.push_back(succ);
+            }
+        }
+
+        // Reverse reachability from blocks that have a direct edge back to head_rip.
+        let mut rev_preds: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut back_sources = Vec::new();
+        for (&rip, blk) in &discovered {
+            for succ in succs_of(blk.terminator).into_iter().flatten() {
+                if succ == head_rip {
+                    back_sources.push(rip);
+                } else if discovered.contains_key(&succ) {
+                    rev_preds.entry(succ).or_default().push(rip);
+                }
+            }
+        }
+        if back_sources.is_empty() {
+            return None;
+        }
+        let mut in_loop: BTreeSet<u64> = BTreeSet::new();
+        in_loop.insert(head_rip);
+        let mut rwork: Vec<u64> = back_sources;
+        while let Some(node) = rwork.pop() {
+            if !in_loop.insert(node) {
+                continue;
+            }
+            if let Some(ps) = rev_preds.get(&node) {
+                for &p in ps {
+                    if !in_loop.contains(&p) {
+                        rwork.push(p);
+                    }
+                }
+            }
+        }
+        if !(2..=MAX_LOOP_BLOCKS).contains(&in_loop.len()) {
+            return None;
+        }
+
+        // Topological sort of the loop body (ignoring backedges to head_rip).
+        // Failing to visit all nodes means there is a nested/irreducible cycle.
+        let mut indeg: BTreeMap<u64, usize> = in_loop.iter().map(|&r| (r, 0)).collect();
+        for &rip in &in_loop {
+            let blk = &discovered[&rip];
+            let mut seen_succ = [None; 2];
+            for (slot, succ) in succs_of(blk.terminator).into_iter().enumerate() {
+                if let Some(s) = succ
+                    && s != head_rip
+                    && in_loop.contains(&s)
+                    && !seen_succ[..slot].contains(&Some(s))
+                {
+                    seen_succ[slot] = Some(s);
+                    *indeg.get_mut(&s).unwrap() += 1;
+                }
+            }
+        }
+        if indeg[&head_rip] != 0 {
+            return None;
+        }
+        let mut ready = VecDeque::new();
+        ready.push_back(head_rip);
+        let mut order = Vec::with_capacity(in_loop.len());
+        while let Some(rip) = ready.pop_front() {
+            order.push(rip);
+            let blk = &discovered[&rip];
+            let mut seen_succ = [None; 2];
+            for (slot, succ) in succs_of(blk.terminator).into_iter().enumerate() {
+                if let Some(s) = succ
+                    && s != head_rip
+                    && in_loop.contains(&s)
+                    && !seen_succ[..slot].contains(&Some(s))
+                {
+                    seen_succ[slot] = Some(s);
+                    let d = indeg.get_mut(&s).unwrap();
+                    *d -= 1;
+                    if *d == 0 {
+                        ready.push_back(s);
+                    }
+                }
+            }
+        }
+        if order.len() != in_loop.len() || order[0] != head_rip {
+            return None;
+        }
+
+        let mut blocks = Vec::with_capacity(order.len());
+        let mut total_insts = 0usize;
+        let mut total_faults = 0usize;
+        let mut spans = Vec::new();
+        for rip in order {
+            let blk = discovered.remove(&rip).expect("in discovered");
+            total_insts += blk.insts.len();
+            total_faults += blk.insts.iter().filter(|i| i.can_fault).count();
+            if total_insts > MAX_LOOP_INSTS || total_faults > MAX_LOOP_FAULTS {
+                return None;
+            }
+            for &(at, len) in &blk.spans {
+                push_span(&mut spans, at, len);
+            }
+            blocks.push(blk);
+        }
+        Some(Amd64CfgLoop { blocks, spans })
     }
 
     fn join(head: &Amd64Block, tail: Amd64Block, is_loop: bool) -> Amd64Block {

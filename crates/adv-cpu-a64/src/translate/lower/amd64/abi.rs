@@ -244,6 +244,31 @@ pub(crate) fn emit_profile_visit(a: &mut Asm, block_id: u32) {
     a.emit(encode::str(Size::X, value, ptr, 0));
 }
 
+/// Add `count_reg << shift` visits to `profile_entries[block_id]`.
+/// Clobbers `x0` and `x1`.
+pub(crate) fn emit_profile_visit_scaled(a: &mut Asm, block_id: u32, count_reg: Reg, shift: u32) {
+    let ptr = Reg::new(0);
+    let value = Reg::new(1);
+    a.emit(encode::ldr(
+        Size::X,
+        ptr,
+        RT_REG,
+        offset_of!(Amd64Runtime, profile_entries) as u32,
+    ));
+    emit_mov_imm64(a, value, u64::from(block_id));
+    a.emit(encode::add(Size::X, ptr, ptr, value, encode::Shift::Lsl, 3));
+    a.emit(encode::ldr(Size::X, value, ptr, 0));
+    a.emit(encode::add(
+        Size::X,
+        value,
+        value,
+        count_reg,
+        encode::Shift::Lsl,
+        shift,
+    ));
+    a.emit(encode::str(Size::X, value, ptr, 0));
+}
+
 impl Default for Amd64Runtime {
     fn default() -> Self {
         Self::new()
