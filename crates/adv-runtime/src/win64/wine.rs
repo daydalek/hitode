@@ -302,6 +302,7 @@ fn run_wine_inner(
         front_thunks: HashMap::new(),
         co_create_trampoline: None,
         mf_session_trampoline: None,
+        crt_stub_cursor: None,
         mf_session_get_service_vtbl: None,
         mf_session_get_service_orig: None,
         active_video_renderer: None,
@@ -370,6 +371,7 @@ fn run_wine_inner(
         session.install_api_set_map(&bytes)?;
     }
     session.install_fronts()?;
+    session.hook_front_exports("ntdll.dll", ntdll_base, &ntdll_image)?;
     #[cfg(feature = "gpu")]
     let native_present = session
         .host
@@ -422,6 +424,7 @@ struct Session {
     front_thunks: HashMap<FrontCall, u64>,
     co_create_trampoline: Option<u64>,
     mf_session_trampoline: Option<u64>,
+    crt_stub_cursor: Option<(u64, u64)>,
     mf_session_get_service_vtbl: Option<u64>,
     mf_session_get_service_orig: Option<u64>,
     active_video_renderer: Option<u64>,
@@ -810,6 +813,9 @@ enum Thunk {
     Syscall,
     UnixCall,
     Front(FrontCall),
+    CrtMemmove { fallback: u64 },
+    CrtMemset { fallback: u64 },
+    MfCopyImage { fallback: u64 },
     ReturnZero,
     CallbackReturn,
 }
@@ -1245,6 +1251,7 @@ impl Session {
             front_thunks: HashMap::new(),
             co_create_trampoline: None,
             mf_session_trampoline: None,
+            crt_stub_cursor: None,
             mf_session_get_service_vtbl: None,
             mf_session_get_service_orig: None,
             active_video_renderer: None,
@@ -3227,6 +3234,58 @@ impl Session {
                     }
                 }
             }
+            Thunk::CrtMemmove { fallback } => {
+                let dst = threads.current().state.regs[RCX];
+                let src = threads.current().state.regs[RDX];
+                let len = threads.current().state.regs[R8];
+                if let Ok(n) = usize::try_from(len)
+                    && n <= 256 * 1024 * 1024
+                    && self.memory.try_window_copy(src, dst, n)
+                {
+                    threads.current_mut().state.regs[0] = dst;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                threads.current_mut().state.rip = fallback;
+                return Ok(DispatchStep::Continue);
+            }
+            Thunk::CrtMemset { fallback } => {
+                let dst = threads.current().state.regs[RCX];
+                let val = threads.current().state.regs[RDX] as u8;
+                let len = threads.current().state.regs[R8];
+                if let Ok(n) = usize::try_from(len)
+                    && n <= 256 * 1024 * 1024
+                    && self.memory.try_window_fill(dst, val, n)
+                {
+                    threads.current_mut().state.regs[0] = dst;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                threads.current_mut().state.rip = fallback;
+                return Ok(DispatchStep::Continue);
+            }
+            Thunk::MfCopyImage { fallback } => {
+                let a = win64_args(&self.memory, &threads.current().state);
+                let dst = a[0];
+                let dst_stride = i64::from(a[1] as i32);
+                let src = a[2];
+                let src_stride = i64::from(a[3] as i32);
+                let width = a[4] as u32 as usize;
+                let lines = a[5] as u32 as usize;
+                if dst != 0
+                    && src != 0
+                    && width.saturating_mul(lines) <= 256 * 1024 * 1024
+                    && self
+                        .memory
+                        .try_window_copy_2d(dst, dst_stride, src, src_stride, width, lines)
+                {
+                    threads.current_mut().state.regs[0] = 0;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                threads.current_mut().state.rip = fallback;
+                return Ok(DispatchStep::Continue);
+            }
             Thunk::Front(call) => {
                 let args = win64_args(&self.memory, &threads.current().state);
                 if let FrontCall::MfVideo(method) = call {
@@ -4836,6 +4895,9 @@ impl Session {
             "quartz.dll",
             "mf.dll",
             "mfplat.dll",
+            "ucrtbase.dll",
+            "msvcrt.dll",
+            "vcruntime140.dll",
         ] {
             if self.modules.contains_key(name) {
                 continue;
@@ -4904,13 +4966,21 @@ impl Session {
             let Some(export_name) = export.name.as_deref() else {
                 continue;
             };
-            let Some(call) = front_export(dll, export_name) else {
-                continue;
-            };
             let ExportTarget::Rva(rva) = export.target else {
                 continue;
             };
             let target = base + u64::from(rva);
+            if dll == "mfplat.dll" && export_name == "MFCopyImage" {
+                self.install_mf_copy_image_hook(target)?;
+                continue;
+            }
+            if let Some(is_memset) = crt_bulk_export(dll, export_name) {
+                self.install_crt_fast_hook(target, is_memset)?;
+                continue;
+            }
+            let Some(call) = front_export(dll, export_name) else {
+                continue;
+            };
             let thunk = *self
                 .front_thunks
                 .get(&call)
@@ -4929,10 +4999,75 @@ impl Session {
         Ok(())
     }
 
+    fn alloc_crt_stub_slot(&mut self) -> io::Result<u64> {
+        const SLOT_STRIDE: u64 = 64;
+        if let Some((next, end)) = self.crt_stub_cursor
+            && next + SLOT_STRIDE <= end
+        {
+            self.crt_stub_cursor = Some((next + SLOT_STRIDE, end));
+            return Ok(next);
+        }
+        let page = self.nt.next_alloc;
+        self.nt.next_alloc = page.saturating_add(PAGE);
+        self.memory
+            .map_zeroed(
+                page,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            )
+            .map_err(map_error)?;
+        self.crt_stub_cursor = Some((page + SLOT_STRIDE, page + PAGE));
+        Ok(page)
+    }
+
+    fn install_mf_copy_image_hook(&mut self, target: u64) -> io::Result<()> {
+        let Some(fallback) = self.build_export_trampoline(target)? else {
+            return Ok(());
+        };
+        let thunk = self.thunks.alloc(Thunk::MfCopyImage { fallback })?;
+        hook_export(&mut self.memory, target, thunk)
+    }
+
+    fn install_crt_fast_hook(&mut self, target: u64, is_memset: bool) -> io::Result<()> {
+        let Some(fallback) = self.build_export_trampoline(target)? else {
+            return Ok(());
+        };
+        let thunk = self.thunks.alloc(if is_memset {
+            Thunk::CrtMemset { fallback }
+        } else {
+            Thunk::CrtMemmove { fallback }
+        })?;
+        // Keep small/medium calls (< 4 KiB) purely in guest JIT with zero thunk exits;
+        // route large transfers to the host LowWindow bulk copy/fill path.
+        const CRT_BULK_THRESHOLD: u32 = 4096;
+        let mut stub = [0u8; 37];
+        stub[0..3].copy_from_slice(&[0x49, 0x81, 0xf8]); // cmp r8, imm32
+        stub[3..7].copy_from_slice(&CRT_BULK_THRESHOLD.to_le_bytes());
+        stub[7..9].copy_from_slice(&[0x72, 0x0e]); // jb +14 (to fallback jmp)
+        stub[9..15].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+        stub[15..23].copy_from_slice(&thunk.to_le_bytes());
+        stub[23..29].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+        stub[29..37].copy_from_slice(&fallback.to_le_bytes());
+        let stub_va = self.alloc_crt_stub_slot()?;
+        self.memory.write(stub_va, &stub).map_err(map_error)?;
+        hook_export(&mut self.memory, target, stub_va)
+    }
+
     fn build_export_trampoline(&mut self, target: u64) -> io::Result<Option<u64>> {
         let mut orig = [0u8; 32];
         if self.memory.read(target, &mut orig).is_err() || orig[0..2] == [0xff, 0x25] {
             return Ok(None);
+        }
+        // Wine CRT exports frequently start with a 5-byte `jmp rel32` tail-jump
+        // padded with NOP/INT3 bytes to a 16-byte boundary. Resolve the direct
+        // target without allocating a separate trampoline page.
+        if orig[0] == 0xe9 && orig[5..14].iter().all(|&b| b == 0x90 || b == 0xcc) {
+            let rel = i32::from_le_bytes(orig[1..5].try_into().unwrap());
+            return Ok(Some((target + 5).wrapping_add(rel as i64 as u64)));
         }
         let mut decoder =
             iced_x86::Decoder::with_ip(64, &orig, target, iced_x86::DecoderOptions::NONE);
@@ -5017,6 +5152,15 @@ impl Session {
             .map_err(map_error)?;
         self.memory.write(slot, &trampoline).map_err(map_error)?;
         Ok(Some(slot))
+    }
+}
+
+fn crt_bulk_export(dll: &str, name: &str) -> Option<bool> {
+    match (dll, name) {
+        ("ucrtbase.dll" | "msvcrt.dll" | "vcruntime140.dll", "memcpy" | "memmove")
+        | ("ntdll.dll", "memmove" | "RtlMoveMemory" | "RtlCopyMemory") => Some(false),
+        ("ucrtbase.dll" | "msvcrt.dll" | "vcruntime140.dll" | "ntdll.dll", "memset") => Some(true),
+        _ => None,
     }
 }
 
@@ -8013,6 +8157,147 @@ mod tests {
             frames_rx.try_recv().is_err(),
             "native display sessions must not emit duplicate CPU frames over SurfaceStore"
         );
+    }
+
+    #[test]
+    fn crt_fast_hook_accelerates_large_window_copies_and_falls_back_for_small_or_watched() {
+        let (mut session, entry, _data, stack) = m2_fixture();
+        // Replace sparse memory with a windowed address space so `try_window_copy`
+        // and `try_window_fill` exercise the real LowWindow fast path.
+        session.memory = GuestAddressSpace::new_windowed(1024);
+        let rwx = Permissions {
+            read: true,
+            write: true,
+            execute: true,
+        };
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let code_base = 0x20_0000u64;
+        let data_base = 0x30_0000u64;
+        session.memory.map_zeroed(code_base, 2 * PAGE, rwx).unwrap();
+        session.memory.map_zeroed(data_base, 4 * PAGE, rw).unwrap();
+        session.memory.map_zeroed(stack - PAGE, PAGE, rw).unwrap();
+
+        // 1. Tail-jump `memmove` export (`e9 rel32` + 11 NOPs) -> body at +0x100
+        //    which sets rax = 0xdead and returns so we can tell when guest fallback ran.
+        let memmove_va = code_base;
+        let memmove_body = code_base + 0x100;
+        let rel = (memmove_body as i64 - (memmove_va + 5) as i64) as i32;
+        let mut tail_jump = [0x90u8; 16];
+        tail_jump[0] = 0xe9;
+        tail_jump[1..5].copy_from_slice(&rel.to_le_bytes());
+        session.memory.write(memmove_va, &tail_jump).unwrap();
+        // mov eax, 0xdead; ret
+        session
+            .memory
+            .write(memmove_body, &[0xb8, 0xad, 0xde, 0x00, 0x00, 0xc3])
+            .unwrap();
+        session.install_crt_fast_hook(memmove_va, false).unwrap();
+
+        // 2. Straight-line `memset` export (>= 14 bytes of FlowControl::Next)
+        //    returning rax = 0xbeef when guest fallback runs.
+        let memset_va = code_base + 0x200;
+        let mut memset_orig = [0x90u8; 24];
+        memset_orig[16..22].copy_from_slice(&[0xb8, 0xef, 0xbe, 0x00, 0x00, 0xc3]);
+        session.memory.write(memset_va, &memset_orig).unwrap();
+        session.install_crt_fast_hook(memset_va, true).unwrap();
+
+        // Helper: run one call to `fn_va(rcx, rdx, r8)` until it returns to `stop_rip`.
+        let stop_rip = entry;
+        let run_call = |session: &mut Session, fn_va: u64, rcx: u64, rdx: u64, r8: u64| -> u64 {
+            let sp = stack - 8;
+            session.memory.write(sp, &stop_rip.to_le_bytes()).unwrap();
+            let mut state = ScalarState::new(fn_va);
+            state.regs[RSP] = sp;
+            state.regs[RCX] = rcx;
+            state.regs[RDX] = rdx;
+            state.regs[R8] = r8;
+            let mut threads = threads::ThreadTable::new(
+                state,
+                session.teb,
+                stack,
+                stack - PAGE,
+                fn_va,
+                None,
+                1,
+                session.peb,
+                session.teb - 0x10_0000,
+                0,
+                0,
+            );
+            for _ in 0..32 {
+                let rip = threads.current().state.rip;
+                if rip == stop_rip {
+                    return threads.current().state.regs[0];
+                }
+                if let Some(thunk) = session.thunks.lookup(rip) {
+                    session.dispatch(thunk, &mut threads).unwrap();
+                    continue;
+                }
+                threads
+                    .current_mut()
+                    .state
+                    .step(&mut session.memory)
+                    .unwrap();
+            }
+            panic!("CRT call did not return");
+        };
+
+        // Small copy (< 4096) must bypass host thunk and run guest fallback (`0xdead`).
+        assert_eq!(
+            run_call(&mut session, memmove_va, data_base, data_base + 64, 1024),
+            0xdead
+        );
+        // Small memset (< 4096) must bypass host thunk and run guest fallback (`0xbeef`).
+        assert_eq!(
+            run_call(&mut session, memset_va, data_base, 0x55, 1024),
+            0xbeef
+        );
+
+        // Large memset (>= 4096) runs host fast path and truncates fill value to u8.
+        assert_eq!(
+            run_call(&mut session, memset_va, data_base, 0x1234_56ab, 4096),
+            data_base
+        );
+        let mut check = vec![0u8; 4096];
+        session.memory.read(data_base, &mut check).unwrap();
+        assert!(check.iter().all(|&b| b == 0xab));
+
+        // Large overlapping memmove (>= 4096) runs host fast path accurately.
+        let mut pattern = vec![0u8; 4096];
+        for (i, b) in pattern.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        session.memory.write(data_base, &pattern).unwrap();
+        assert_eq!(
+            run_call(&mut session, memmove_va, data_base + 128, data_base, 4096),
+            data_base + 128
+        );
+        session.memory.read(data_base + 128, &mut check).unwrap();
+        assert_eq!(check.as_slice(), pattern.as_slice());
+
+        // Watching destination page forces host thunk to redirect to guest fallback (`0xdead`)
+        // without modifying destination bytes.
+        let _ = session.memory.watch_code(data_base + 2 * PAGE, 16);
+        assert_eq!(
+            run_call(
+                &mut session,
+                memmove_va,
+                data_base + 2 * PAGE,
+                data_base,
+                4096
+            ),
+            0xdead
+        );
+        let mut untouched = [0xffu8; 16];
+        session
+            .memory
+            .read(data_base + 2 * PAGE, &mut untouched)
+            .unwrap();
+        assert_eq!(untouched, [0u8; 16]);
     }
 
     // spec: EXEC-AMD64-65, EXEC-AMD64-76

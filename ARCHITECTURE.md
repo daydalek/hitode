@@ -107,7 +107,9 @@ and a checked guest slice, skipping redundant Staging mirror reloads when the
 32-bit shadow revision is unchanged since Unmap. Sparse or watched ranges retain
 the buffered path. Win64 media workers pre-convert configured output formats
 into a small recycled buffer pool off the execution thread and prefetch one
-parser sample ahead.
+parser sample ahead. Win64 CRT `memcpy`, `memmove`, `memset`, and `mfplat` `MFCopyImage` exports
+route bulk transfers through checked low-window host copies and fills while
+keeping small calls and fault/watched-page fallbacks in guest code.
 
 For the Wine stack, `adv-abi::dll` writes host-module PE images through `adv-pe` and calls their imports through the machine. `adv-unix::builtin` installs those images in the prefix before process startup. `adv-runtime::wine` assembles the graphics fronts on that stack: our DirectDraw as such an image, with memory DCs from Wine's GDI. `adv-drv` holds the driver modules win32u loads, such as the user driver whose window reports give the fronts their geometry.
 
@@ -194,7 +196,7 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`backend`](crates/adv-cpu-core/src/backend/mod.rs) | The guest CPU interface the machine drives: `Backend::run`, `TrapHandler` and its body and service hooks | Scheduling; anything about Win32 |
 | [`quick`](crates/adv-cpu-core/src/quick.rs) | Common instruction decoding and the fetch window used by first visits and the AArch64 front end | Executing decoded instructions |
 | [`interpreter`](crates/adv-cpu-core/src/interpreter.rs) | Tier 0: predecoded integer execution with restartable faults, also the oracle for differential tests | x87 and SSE arithmetic |
-| [`amd64`](crates/adv-cpu-core/src/amd64.rs) | Separate AMD64 register state, sparse guest pages with optional contiguous backing for the low 16 GiB (with a bounded warm pool of unmapped host granules gated by page flags), and checked scalar integer, SSE, x87 control, `FXSAVE`, segment selectors, `CPUID`, `RDTSC` and near transfer steps used as the reference interpreter, fallback target, and differential oracle | Scheduling or executable loading |
+| [`amd64`](crates/adv-cpu-core/src/amd64.rs) | Separate AMD64 register state, sparse guest pages with optional contiguous backing for the low 16 GiB (backed by a two-level chunked page table and a bounded warm pool of unmapped host granules gated by page flags), and checked scalar integer, SSE, x87 control, `FXSAVE`, segment selectors, `CPUID`, `RDTSC` and near transfer steps used as the reference interpreter, fallback target, and differential oracle | Scheduling or executable loading |
 | [`spin`](crates/adv-cpu-core/src/spin.rs) | Proof of spin backedges shared by Tier 0 and a64 | Scheduling |
 | [`floating`](crates/adv-cpu-core/src/floating.rs), [`state`](crates/adv-cpu-core/src/state.rs) | Exact, transactional x87, SSE and packed-integer execution; executor-independent floating state |  |
 | [`integer`](crates/adv-cpu-core/src/integer.rs), [`strings`](crates/adv-cpu-core/src/strings.rs) | Integer operand and flag semantics shared by execution and preparation-time analysis; guarded REP copies, fills, comparisons and scans |  |
