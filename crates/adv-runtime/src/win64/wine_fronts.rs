@@ -2651,7 +2651,10 @@ impl Fronts {
             return Ok(0);
         };
         let old_surface = window.surface;
-        let (_, _, old_cw, old_ch) = window.client_rect_screen();
+        // SetWindowLongPtr may already have changed the frame insets.
+        // Only the backing surface describes the pixels available to copy.
+        let old = self.store[old_surface].rect();
+        let (old_cw, old_ch) = (old.w, old.h);
         let style = window.style();
         let ex_style = window.ex_style();
         let mut new_x = window.x;
@@ -5161,6 +5164,36 @@ mod tests {
         put(&mut m, 0x2ffc, &[0x1234_5678]);
         assert_eq!(slot(&mut f, &mut m, 76, &[0x2ffc]), D3DERR_INVALIDCALL);
         assert_eq!(read_i32(&m, 0x2ffc).unwrap() as u32, 0x1234_5678);
+    }
+
+    // spec: EXEC-AMD64-61 DEV-FRAME-20
+    #[test]
+    fn style_changes_resize_from_the_existing_window_surface() {
+        let (mut m, mut f) = fronts();
+        let framed = 0x10cf_0000;
+        let popup = 0x9000_0000;
+        let hwnd = f
+            .create_window(&mut m, &args(&[0, 0, 0, framed, 0, 0, 80, 60]))
+            .unwrap();
+        let dc = f.get_window_dc(&mut m, hwnd).unwrap();
+        let initial = f.store[f.windows[&hwnd].surface].rect();
+        assert!(initial.w < 80 && initial.h < 60);
+        for (style, w, h, flags) in [
+            (popup, 120, 90, 0),
+            (framed, 80, 60, 0),
+            (popup, 0, 0, 0x21),
+        ] {
+            f.set_window_long_ptr(hwnd, -16, style);
+            assert_eq!(
+                f.set_window_pos(&mut m, hwnd, 0, 0, w, h, flags).unwrap(),
+                1
+            );
+            let window = &f.windows[&hwnd];
+            let (_, _, cw, ch) = window.client_rect_screen();
+            let actual = f.store[window.surface].rect();
+            assert_eq!((actual.w, actual.h), (cw, ch));
+            assert_eq!(f.dcs[&dc].surface, window.surface);
+        }
     }
 
     // spec: DEV-FRAME-20

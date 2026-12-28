@@ -74,7 +74,7 @@ For single-level software textures, `UpdateTexture` MUST copy dirty pixels from 
 
 ### DEV-FRAME-20 Win64 virtual window drawing contexts
 
-**Rule**: A virtual window MUST keep its surface while ordinary drawing contexts are released. An active paint context MUST be released by the matching paint completion. Destruction MUST retire the window surface, its drawing contexts and its queued messages without retiring other windows.
+**Rule**: Ordinary context release MUST preserve the window surface, and paint contexts MUST remain until matching paint completion. Resizing after style changes MUST copy only the overlap of actual surfaces and rebind active window contexts. Destruction MUST retire the window surface, its drawing contexts and its queued messages without retiring other windows.
 **Verification**: Test
 
 ### DEV-FRAME-19 Win64 stock brush drawing
