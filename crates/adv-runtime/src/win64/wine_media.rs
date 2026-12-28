@@ -47,12 +47,15 @@ struct CachedConversion {
     valid: bool,
 }
 
+const PARSER_PREFETCH: usize = 2;
+
 struct Track {
     handle: u64,
     format: [u8; 120],
     output: Output,
     enabled: bool,
-    pending: bool,
+    pending: usize,
+    discard: usize,
     eof: bool,
     samples: VecDeque<Sample>,
     offset: usize,
@@ -175,14 +178,24 @@ impl WineMedia {
                     },
                     Event::Sample(index, result) => {
                         if let Some(track) = source.tracks.get_mut(index) {
-                            track.pending = false;
-                            match result {
-                                Ok(Some(sample)) if track.enabled && source.waiting != Some(19) => {
-                                    track.samples.push_back(sample);
+                            track.pending = track.pending.saturating_sub(1);
+                            if track.discard > 0 {
+                                track.discard -= 1;
+                            } else {
+                                match result {
+                                    Ok(Some(sample))
+                                        if track.enabled && source.waiting != Some(19) =>
+                                    {
+                                        track.samples.push_back(sample);
+                                    }
+                                    Ok(Some(_)) => {}
+                                    Ok(None) if source.waiting != Some(19) => track.eof = true,
+                                    Ok(None) => {}
+                                    Err(error) if source.waiting != Some(19) => {
+                                        source.error = Some(error.to_string());
+                                    }
+                                    Err(_) => {}
                                 }
-                                Ok(Some(_)) => {}
-                                Ok(None) => track.eof = true,
-                                Err(error) => source.error = Some(error.to_string()),
                             }
                         }
                     }
@@ -241,12 +254,15 @@ impl WineMedia {
             let handle = self.alloc_id();
             self.streams.insert(handle, (source_id, index));
             let format = wg_format(&track.codec, source.compressed);
+            let output = wg_output(&format, 0);
+            let _ = source.send(Command::SetOutput(index, output));
             source.tracks.push(Track {
                 handle,
                 format,
-                output: wg_output(&format, 0),
+                output,
                 enabled: true,
-                pending: false,
+                pending: 0,
+                discard: 0,
                 eof: false,
                 samples: VecDeque::new(),
                 offset: 0,
@@ -390,18 +406,21 @@ impl WineMedia {
             // wg_parser_stream_enable: +0 stream, +8 format ptr
             11 => {
                 let format = read_bytes(memory, read_u64(memory, args + 8)?, 120)?;
+                let output = wg_output(&format, 0);
                 let Some(track) = source.tracks.get_mut(index) else {
                     return Ok(MediaCall::Ready(WRONG_STATE));
                 };
-                track.output = wg_output(&format, 0);
+                track.output = output;
                 track.enabled = true;
                 track.format.copy_from_slice(&format);
+                let _ = source.send(Command::SetOutput(index, output));
             }
             // wg_parser_stream_disable: +0 stream
             12 => {
                 if let Some(track) = source.tracks.get_mut(index) {
                     track.enabled = false;
                     track.samples.clear();
+                    track.discard = track.pending;
                 }
             }
             // wg_parser_stream_get_buffer: +0 parser, +8 stream, +16 buffer ptr
@@ -413,43 +432,44 @@ impl WineMedia {
                     return Ok(MediaCall::Ready(FAIL));
                 }
                 let stream_handle = read_u64(memory, args + 8)?;
-                let selected = if stream_handle != 0 {
-                    let Some(&(_, stream_idx)) = self.streams.get(&stream_handle) else {
-                        return Ok(MediaCall::Ready(WRONG_STATE));
+                let selected =
+                    if stream_handle != 0 {
+                        let Some(&(_, stream_idx)) = self.streams.get(&stream_handle) else {
+                            return Ok(MediaCall::Ready(WRONG_STATE));
+                        };
+                        request_sample(source, stream_idx)?;
+                        if source.tracks[stream_idx].samples.is_empty()
+                            && source.tracks[stream_idx].pending > 0
+                        {
+                            return Ok(MediaCall::Pending);
+                        }
+                        source.tracks[stream_idx]
+                            .enabled
+                            .then(|| {
+                                source.tracks[stream_idx]
+                                    .samples
+                                    .front()
+                                    .map(|_| stream_idx)
+                            })
+                            .flatten()
+                    } else {
+                        for i in 0..source.tracks.len() {
+                            request_sample(source, i)?;
+                        }
+                        if source.tracks.iter().any(|track| {
+                            track.enabled && track.samples.is_empty() && track.pending > 0
+                        }) {
+                            return Ok(MediaCall::Pending);
+                        }
+                        source
+                            .tracks
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, track)| track.enabled)
+                            .filter_map(|(i, track)| track.samples.front().map(|s| (i, s.pts)))
+                            .min_by_key(|(_, pts)| *pts)
+                            .map(|(i, _)| i)
                     };
-                    request_sample(source, stream_idx)?;
-                    if source.tracks[stream_idx].pending {
-                        return Ok(MediaCall::Pending);
-                    }
-                    source.tracks[stream_idx]
-                        .enabled
-                        .then(|| {
-                            source.tracks[stream_idx]
-                                .samples
-                                .front()
-                                .map(|_| stream_idx)
-                        })
-                        .flatten()
-                } else {
-                    for i in 0..source.tracks.len() {
-                        request_sample(source, i)?;
-                    }
-                    if source
-                        .tracks
-                        .iter()
-                        .any(|track| track.enabled && track.pending)
-                    {
-                        return Ok(MediaCall::Pending);
-                    }
-                    source
-                        .tracks
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, track)| track.enabled)
-                        .filter_map(|(i, track)| track.samples.front().map(|s| (i, s.pts)))
-                        .min_by_key(|(_, pts)| *pts)
-                        .map(|(i, _)| i)
-                };
                 if let Some(stream_idx) = selected {
                     if source.stop.is_some_and(|stop| {
                         source.tracks[stream_idx].samples.front().unwrap().pts >= stop as i64
@@ -498,18 +518,38 @@ impl WineMedia {
                     return Ok(MediaCall::Ready(WRONG_STATE));
                 };
                 if let Some(sample) = track.samples.front() {
-                    let full_size = sample.size(track.output).map_err(|e| e.to_string())?;
-                    let mut data = vec![0u8; full_size];
-                    sample
-                        .copy(track.output, &mut data)
-                        .map_err(|e| e.to_string())?;
                     let dst = read_u64(memory, args + 8)?;
                     let offset = read_u32(memory, args + 16)? as usize;
                     let size = read_u32(memory, args + 20)? as usize;
-                    if offset.saturating_add(size) > data.len() {
-                        status = INVALID_PARAMETER;
+                    if let Some(bytes) = sample.bytes(track.output) {
+                        if offset.saturating_add(size) > bytes.len() {
+                            status = INVALID_PARAMETER;
+                        } else {
+                            write_bytes(memory, dst, &bytes[offset..offset + size])?;
+                        }
                     } else {
-                        write_bytes(memory, dst, &data[offset..offset + size])?;
+                        let full_size = sample.size(track.output).map_err(|e| e.to_string())?;
+                        if offset.saturating_add(size) > full_size {
+                            status = INVALID_PARAMETER;
+                        } else if offset == 0 && size == full_size {
+                            if let Some(window) = memory.window_bytes_mut(dst, size) {
+                                sample
+                                    .copy(track.output, window)
+                                    .map_err(|e| e.to_string())?;
+                            } else {
+                                let mut data = vec![0u8; full_size];
+                                sample
+                                    .copy(track.output, &mut data)
+                                    .map_err(|e| e.to_string())?;
+                                write_bytes(memory, dst, &data)?;
+                            }
+                        } else {
+                            let mut data = vec![0u8; full_size];
+                            sample
+                                .copy(track.output, &mut data)
+                                .map_err(|e| e.to_string())?;
+                            write_bytes(memory, dst, &data[offset..offset + size])?;
+                        }
                     }
                 } else {
                     status = WRONG_STATE;
@@ -520,6 +560,9 @@ impl WineMedia {
                 if let Some(track) = source.tracks.get_mut(index) {
                     track.samples.pop_front();
                     track.discontinuity = false;
+                }
+                if index < source.tracks.len() && source.waiting != Some(19) {
+                    let _ = request_sample(source, index);
                 }
             }
             // wg_parser_stream_notify_qos
@@ -577,7 +620,7 @@ impl WineMedia {
                     source.waiting = Some(code);
                     for track in &mut source.tracks {
                         track.samples.clear();
-                        track.pending = false;
+                        track.discard = track.pending;
                         track.eof = false;
                         track.discontinuity = true;
                     }
@@ -644,6 +687,7 @@ impl WineMedia {
             Ok(worker) => worker,
             Err(_) => return Ok(MediaCall::Ready(UNSUCCESSFUL)),
         };
+        let _ = worker.send(Command::SetOutput(0, output));
         let mut source = Source::new(false);
         source.worker = Some(worker);
         source.tracks.push(Track {
@@ -651,7 +695,8 @@ impl WineMedia {
             format: [0; 120],
             output,
             enabled: true,
-            pending: false,
+            pending: 0,
+            discard: 0,
             eof: false,
             samples: VecDeque::new(),
             offset: 0,
@@ -695,6 +740,7 @@ impl WineMedia {
                 source.tracks[0].output = output;
                 source.output_major = major;
                 source.output_type = data;
+                let _ = source.send(Command::SetOutput(0, output));
                 if let Some(entry) = self.cache.get_mut(&handle) {
                     entry.valid = false;
                 }
@@ -744,42 +790,51 @@ impl WineMedia {
                     let key = sample.key;
                     let max = read_u32(memory, at + 24)? as usize;
                     let dest = read_u64(memory, at + 32)?;
-                    let mut cached =
-                        self.cache
-                            .remove(&handle)
-                            .unwrap_or_else(|| CachedConversion {
-                                output,
-                                bytes: Vec::new(),
-                                len: 0,
-                                valid: false,
-                            });
-                    if !cached.valid || cached.output != output || track.offset == 0 {
-                        let needed = sample.size(output).map_err(|e| e.to_string())?;
-                        cached.bytes.resize(needed, 0);
-                        cached.len = sample
-                            .copy(output, &mut cached.bytes[..needed])
-                            .map_err(|e| e.to_string())?;
-                        cached.output = output;
-                        cached.valid = true;
-                    }
-                    let size = cached.len;
-                    let count = max.min(size.saturating_sub(track.offset));
-                    let write_res = write_bytes(
-                        memory,
-                        dest,
-                        &cached.bytes[track.offset..track.offset + count],
-                    );
-                    let incomplete = if write_res.is_ok() {
+                    let (count, incomplete) = if let Some(bytes) = sample.bytes(output) {
+                        let size = bytes.len();
+                        let count = max.min(size.saturating_sub(track.offset));
+                        write_bytes(memory, dest, &bytes[track.offset..track.offset + count])?;
                         track.offset += count;
-                        track.offset != size
+                        (count, track.offset != size)
                     } else {
-                        true
+                        let mut cached =
+                            self.cache
+                                .remove(&handle)
+                                .unwrap_or_else(|| CachedConversion {
+                                    output,
+                                    bytes: Vec::new(),
+                                    len: 0,
+                                    valid: false,
+                                });
+                        if !cached.valid || cached.output != output || track.offset == 0 {
+                            let needed = sample.size(output).map_err(|e| e.to_string())?;
+                            cached.bytes.resize(needed, 0);
+                            cached.len = sample
+                                .copy(output, &mut cached.bytes[..needed])
+                                .map_err(|e| e.to_string())?;
+                            cached.output = output;
+                            cached.valid = true;
+                        }
+                        let size = cached.len;
+                        let count = max.min(size.saturating_sub(track.offset));
+                        let write_res = write_bytes(
+                            memory,
+                            dest,
+                            &cached.bytes[track.offset..track.offset + count],
+                        );
+                        let incomplete = if write_res.is_ok() {
+                            track.offset += count;
+                            track.offset != size
+                        } else {
+                            true
+                        };
+                        if !incomplete {
+                            cached.valid = false;
+                        }
+                        self.cache.insert(handle, cached);
+                        write_res?;
+                        (count, incomplete)
                     };
-                    if !incomplete {
-                        cached.valid = false;
-                    }
-                    self.cache.insert(handle, cached);
-                    write_res?;
                     write_u64(memory, at, pts)?;
                     write_u64(memory, at + 8, duration)?;
                     write_u32(
@@ -840,8 +895,9 @@ impl WineMedia {
 
 fn request_sample(source: &mut Source, index: usize) -> Result<(), String> {
     let track = &mut source.tracks[index];
-    if track.enabled && !track.pending && !track.eof && track.samples.is_empty() {
-        track.pending = true;
+    let live_pending = track.pending.saturating_sub(track.discard);
+    if track.enabled && !track.eof && live_pending == 0 && track.samples.len() < PARSER_PREFETCH {
+        track.pending += 1;
         let compressed = matches!(track.output, Output::Compressed);
         source.send(Command::Next(index, compressed))?;
     }

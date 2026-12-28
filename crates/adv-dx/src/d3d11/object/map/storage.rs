@@ -117,6 +117,7 @@ impl Layouts {
             .map(|layout| Subresource {
                 layout,
                 dynamic: DynamicResidency::Current,
+                shadow_write_seq: 1,
                 #[cfg(feature = "gpu")]
                 shadow_revision: 0,
                 #[cfg(feature = "gpu")]
@@ -139,6 +140,7 @@ impl Layouts {
 struct Subresource {
     layout: Layout,
     dynamic: DynamicResidency,
+    shadow_write_seq: u64,
     #[cfg(feature = "gpu")]
     shadow_revision: u64,
     #[cfg(feature = "gpu")]
@@ -164,8 +166,14 @@ impl Storage {
         self.pointer
     }
 
+    pub fn shadow_write_seq(&self, subresource: u32) -> Option<u64> {
+        self.subresources
+            .get(subresource as usize)
+            .map(|entry| entry.shadow_write_seq)
+    }
+
     pub(in crate::d3d11) fn initialize<E>(
-        &self,
+        &mut self,
         subresource: u32,
         bytes: &[u8],
         mut write: impl FnMut(u32, &[u8]) -> Result<(), E>,
@@ -177,6 +185,8 @@ impl Storage {
             let z = i as u32 / layout.rows();
             write(layout.slice(self.pointer, z) + y * layout.row_pitch, row)?;
         }
+        let entry = &mut self.subresources[subresource as usize];
+        entry.shadow_write_seq = entry.shadow_write_seq.wrapping_add(1);
         Ok(())
     }
 
@@ -208,6 +218,7 @@ impl Storage {
             for slice in 0..layout.depth {
                 download(layout, slice, &[layout.full()])?;
             }
+            entry.shadow_write_seq = entry.shadow_write_seq.wrapping_add(1);
         }
         entry.dynamic = DynamicResidency::CpuNewer;
         #[cfg(feature = "gpu")]
@@ -231,7 +242,9 @@ impl Storage {
 
     #[cfg(feature = "gpu")]
     pub(in crate::d3d11) fn shadow_written(&mut self, subresource: u32) {
-        self.subresources[subresource as usize].shadow_revision += 1;
+        let entry = &mut self.subresources[subresource as usize];
+        entry.shadow_revision += 1;
+        entry.shadow_write_seq = entry.shadow_write_seq.wrapping_add(1);
     }
 
     #[cfg(feature = "gpu")]
@@ -288,10 +301,15 @@ impl Storage {
     ) -> Result<D3D11_MAPPED_SUBRESOURCE, E> {
         let subresource = &mut self.subresources[index as usize];
         let layout = subresource.layout;
+        let mut downloaded = false;
         for slice in &mut subresource.staging {
             slice.cpu_access(layout.full(), access, |&slice, parts| {
+                downloaded = true;
                 download(layout, slice, parts)
             })?;
+        }
+        if downloaded {
+            subresource.shadow_write_seq = subresource.shadow_write_seq.wrapping_add(1);
         }
         Ok(self.mapped(index))
     }

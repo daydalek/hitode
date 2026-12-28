@@ -931,12 +931,19 @@ impl Nt {
                     return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
                 }
             }
-            for page in (base..base.saturating_add(size)).step_by(PAGE as usize) {
-                if memory.page_permissions(page).is_none() {
+            let end = base.saturating_add(size);
+            let mut cur = base;
+            while cur < end {
+                let next_mapped = memory
+                    .next_mapped_page(cur)
+                    .filter(|&p| p < end)
+                    .unwrap_or(end);
+                if cur < next_mapped {
                     memory
-                        .map_zeroed(page, PAGE, perms)
+                        .map_zeroed(cur, next_mapped - cur, perms)
                         .map_err(|error| format!("NtAllocateVirtualMemory: {error:?}"))?;
                 }
+                cur = next_mapped.saturating_add(PAGE);
             }
             if requested == 0 {
                 self.vm_allocs.insert(base, size);
@@ -976,10 +983,14 @@ impl Nt {
                         .min(alloc_base.saturating_add(alloc_size));
                     (s, e)
                 };
-                for page in (start..end).step_by(PAGE as usize) {
-                    if memory.page_permissions(page).is_some() {
-                        let _ = memory.unmap(page, PAGE);
+                let mut cur = start;
+                while let Some(page) = memory.next_mapped_page(cur).filter(|&p| p < end) {
+                    let mut run_end = page.saturating_add(PAGE);
+                    while run_end < end && memory.page_permissions(run_end).is_some() {
+                        run_end = run_end.saturating_add(PAGE);
                     }
+                    let _ = memory.unmap(page, run_end - page);
+                    cur = run_end;
                 }
                 write_u64(memory, args[1], start)?;
                 write_u64(memory, args[2], end.saturating_sub(start))?;
@@ -992,12 +1003,15 @@ impl Nt {
             if free_type == data_reservations::MEM_RELEASE
                 && let Some((alloc_base, alloc_size)) = self.vm_alloc_at(base)
             {
-                for page in
-                    (alloc_base..alloc_base.saturating_add(alloc_size)).step_by(PAGE as usize)
-                {
-                    if memory.page_permissions(page).is_some() {
-                        let _ = memory.unmap(page, PAGE);
+                let end = alloc_base.saturating_add(alloc_size);
+                let mut cur = alloc_base;
+                while let Some(page) = memory.next_mapped_page(cur).filter(|&p| p < end) {
+                    let mut run_end = page.saturating_add(PAGE);
+                    while run_end < end && memory.page_permissions(run_end).is_some() {
+                        run_end = run_end.saturating_add(PAGE);
                     }
+                    let _ = memory.unmap(page, run_end - page);
+                    cur = run_end;
                 }
                 self.vm_allocs.remove(&alloc_base);
             }

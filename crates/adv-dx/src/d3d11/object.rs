@@ -304,6 +304,13 @@ impl Object {
         }
     }
 
+    pub fn mapping_ref(&self) -> Option<&map::Storage> {
+        match &self.kind {
+            Kind::Resource { mapping, .. } => mapping.as_ref(),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "gpu")]
     pub(super) fn shadow(&self) -> &map::Storage {
         let Kind::Resource { mapping, .. } = &self.kind else {

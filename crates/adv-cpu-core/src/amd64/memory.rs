@@ -53,6 +53,10 @@ const WINDOW_LEN: u64 = 1 << 34;
 // Unmapped, both native access bits clear. The old backing may still
 // contain data even after MADV_DONTNEED, especially on a shared host page.
 const NEEDS_ZERO: u8 = 1 << 7;
+// Keep a bounded pool of recently-unmapped host granules RW (still gated by
+// `NEEDS_ZERO` in `flags`) so rapid reuse avoids repeated mprotect/madvise
+// kernel page faults while capping resident memory.
+const WARM_UNMAPPED_BYTES: usize = 64 << 20;
 
 // The JIT reads one byte per guest page. A host page can contain multiple
 // guest pages with independent permissions, mappings and code watches.
@@ -60,6 +64,10 @@ struct LowWindow {
     base: usize,
     flags: Box<[u8]>,
     granule: usize,
+    committed: Box<[u64]>,
+    warm_queued: Box<[u64]>,
+    warm: std::collections::VecDeque<(usize, usize)>,
+    warm_bytes: usize,
 }
 
 impl LowWindow {
@@ -92,10 +100,15 @@ impl LowWindow {
             }
             return None;
         }
+        let granule_count = WINDOW_LEN as usize / granule;
         Some(Self {
             base: ptr as usize,
             flags: vec![0; WINDOW_LEN as usize / PAGE_SIZE].into_boxed_slice(),
             granule,
+            committed: vec![0; granule_count.div_ceil(64)].into_boxed_slice(),
+            warm_queued: vec![0; granule_count.div_ceil(64)].into_boxed_slice(),
+            warm: std::collections::VecDeque::new(),
+            warm_bytes: 0,
         })
     }
 
@@ -104,27 +117,108 @@ impl LowWindow {
         None
     }
 
-    fn commit(&self, address: u64, len: u64) -> bool {
+    fn is_granule_committed(&self, idx: usize) -> bool {
+        (self.committed[idx / 64] >> (idx % 64)) & 1 != 0
+    }
+
+    fn set_granule_committed(&mut self, idx: usize, value: bool) {
+        let mask = 1u64 << (idx % 64);
+        if value {
+            self.committed[idx / 64] |= mask;
+        } else {
+            self.committed[idx / 64] &= !mask;
+        }
+    }
+
+    fn is_granule_warm(&self, idx: usize) -> bool {
+        (self.warm_queued[idx / 64] >> (idx % 64)) & 1 != 0
+    }
+
+    fn set_granule_warm(&mut self, idx: usize, value: bool) {
+        let mask = 1u64 << (idx % 64);
+        if value {
+            self.warm_queued[idx / 64] |= mask;
+        } else {
+            self.warm_queued[idx / 64] &= !mask;
+        }
+    }
+
+    fn commit(&mut self, address: u64, len: u64) -> bool {
         if address >= WINDOW_LEN {
             return false;
         }
         let start = address as usize & !(self.granule - 1);
         let end =
             (address.saturating_add(len).min(WINDOW_LEN) as usize).next_multiple_of(self.granule);
+        let first = start / self.granule;
+        let last = end / self.granule;
+        if (first..last).all(|idx| self.is_granule_committed(idx)) {
+            return true;
+        }
         #[cfg(unix)]
         // SAFETY: the aligned range lies wholly within our reservation.
         // Existing neighbors already have RW host backing.
-        unsafe {
+        let ok = unsafe {
             libc::mprotect(
                 (self.base + start) as *mut _,
                 end - start,
                 libc::PROT_READ | libc::PROT_WRITE,
             ) == 0
-        }
+        };
         #[cfg(not(unix))]
-        {
-            let _ = (start, end);
-            false
+        let ok = false;
+        if ok {
+            for idx in first..last {
+                self.set_granule_committed(idx, true);
+            }
+        }
+        ok
+    }
+
+    fn evict_granule_range(&mut self, start: usize, end: usize) {
+        let pages_per_granule = self.granule / PAGE_SIZE;
+        let mut cursor = start;
+        while cursor < end {
+            let mut run_start = cursor;
+            while run_start < end {
+                let idx = run_start / self.granule;
+                let p0 = run_start / PAGE_SIZE;
+                if self.is_granule_committed(idx)
+                    && self.flags[p0..p0 + pages_per_granule]
+                        .iter()
+                        .all(|&f| f == NEEDS_ZERO)
+                {
+                    break;
+                }
+                run_start += self.granule;
+            }
+            if run_start >= end {
+                break;
+            }
+            let mut run_end = run_start + self.granule;
+            while run_end < end {
+                let idx = run_end / self.granule;
+                let p0 = run_end / PAGE_SIZE;
+                if !self.is_granule_committed(idx)
+                    || !self.flags[p0..p0 + pages_per_granule]
+                        .iter()
+                        .all(|&f| f == NEEDS_ZERO)
+                {
+                    break;
+                }
+                run_end += self.granule;
+            }
+            #[cfg(unix)]
+            // SAFETY: every guest page in `[run_start..run_end]` is unmapped (`NEEDS_ZERO`).
+            unsafe {
+                let ptr = (self.base + run_start) as *mut libc::c_void;
+                libc::madvise(ptr, run_end - run_start, libc::MADV_DONTNEED);
+                libc::mprotect(ptr, run_end - run_start, libc::PROT_NONE);
+            }
+            for idx in (run_start / self.granule)..(run_end / self.granule) {
+                self.set_granule_committed(idx, false);
+            }
+            cursor = run_end;
         }
     }
 
@@ -138,13 +232,38 @@ impl LowWindow {
         let start = (address as usize).next_multiple_of(self.granule);
         let end = end & !(self.granule - 1);
         if start < end {
-            #[cfg(unix)]
-            // SAFETY: all pages in the interval were removed. Reclamation
-            // is optional, reused pages are explicitly zeroed on remap.
-            unsafe {
-                let ptr = (self.base + start) as *mut libc::c_void;
-                libc::madvise(ptr, end - start, libc::MADV_DONTNEED);
-                libc::mprotect(ptr, end - start, libc::PROT_NONE);
+            let span = end - start;
+            if span > WARM_UNMAPPED_BYTES {
+                self.evict_granule_range(start, end);
+            } else {
+                let mut cursor = start;
+                while cursor < end {
+                    while cursor < end && self.is_granule_warm(cursor / self.granule) {
+                        cursor += self.granule;
+                    }
+                    if cursor >= end {
+                        break;
+                    }
+                    let run_start = cursor;
+                    while cursor < end && !self.is_granule_warm(cursor / self.granule) {
+                        self.set_granule_warm(cursor / self.granule, true);
+                        cursor += self.granule;
+                    }
+                    let run_end = cursor;
+                    self.warm.push_back((run_start, run_end));
+                    self.warm_bytes += run_end - run_start;
+                }
+                while self.warm_bytes > WARM_UNMAPPED_BYTES {
+                    let Some((ws, we)) = self.warm.pop_front() else {
+                        self.warm_bytes = 0;
+                        break;
+                    };
+                    for idx in (ws / self.granule)..(we / self.granule) {
+                        self.set_granule_warm(idx, false);
+                    }
+                    self.warm_bytes = self.warm_bytes.saturating_sub(we - ws);
+                    self.evict_granule_range(ws, we);
+                }
             }
         }
     }
@@ -418,25 +537,37 @@ impl GuestAddressSpace {
         if count > self.max_pages - self.pages.len() {
             return Err(MemoryError::PageLimit);
         }
-        for base in pages.clone() {
-            if self.pages.contains_key(&base) {
-                return Err(MemoryError::AlreadyMapped(base));
+        let end = address.saturating_add(len);
+        if let Some((&base, _)) = self.pages.range(address..end).next() {
+            return Err(MemoryError::AlreadyMapped(base));
+        }
+        let mut window = self
+            .window
+            .as_mut()
+            .and_then(|w| w.commit(address, len).then_some(w));
+        if let Some(w) = window.as_deref_mut() {
+            let win_end = end.min(WINDOW_LEN) as usize;
+            let mut cur = address as usize;
+            while cur < win_end {
+                if w.flags[cur / PAGE_SIZE] != NEEDS_ZERO {
+                    cur += PAGE_SIZE;
+                    continue;
+                }
+                let run_start = cur;
+                cur += PAGE_SIZE;
+                while cur < win_end && w.flags[cur / PAGE_SIZE] == NEEDS_ZERO {
+                    cur += PAGE_SIZE;
+                }
+                // SAFETY: committed above. Overlap was rejected before
+                // touching these pages, including host-page siblings.
+                unsafe {
+                    std::ptr::write_bytes((w.base + run_start) as *mut u8, 0, cur - run_start);
+                }
             }
         }
-        let mut window = self.window.as_mut().filter(|w| w.commit(address, len));
         for base in pages {
             let bytes = if let Some(w) = window.as_deref_mut().filter(|_| base < WINDOW_LEN) {
-                let at = w.base + base as usize;
-                // Anonymous pages are initially zero. Leave large fresh arenas
-                // demand-paged instead of faulting in every page at startup.
-                if w.flags[base as usize / PAGE_SIZE] == NEEDS_ZERO {
-                    // SAFETY: committed above. Overlap was rejected before
-                    // touching this page, including its host-page siblings.
-                    unsafe {
-                        std::ptr::write_bytes(at as *mut u8, 0, PAGE_SIZE);
-                    }
-                }
-                PageBytes::Window(at)
+                PageBytes::Window(w.base + base as usize)
             } else {
                 PageBytes::Sparse(Box::new([0; PAGE_SIZE]))
             };
@@ -924,5 +1055,64 @@ mod tests {
         assert_eq!(m1.take_dirty_code_pages(), vec![BASE]);
         assert!(m1.translate_fast(BASE, false).is_none());
         m2.clear_code_watches();
+    }
+
+    // spec: EXEC-AMD64-3
+    #[test]
+    fn low_window_warm_pool_reuses_zeroed_pages_and_evicts_past_cap() {
+        let mut m = GuestAddressSpace::new(32 * 1024);
+        let Some(granule) = m.window.as_ref().map(|w| w.granule) else {
+            return;
+        };
+        let chunk = (8usize << 20).next_multiple_of(granule) as u64;
+        let hot_base = 0x3_04f0_0000u64 & !(granule as u64 - 1);
+
+        // Repeatedly map, dirty, and unmap the exact same 8 MiB range more than
+        // enough times to overflow WARM_UNMAPPED_BYTES if duplicates were queued.
+        for iter in 0..12u8 {
+            m.map_zeroed(hot_base, chunk, RW).unwrap();
+            let mut probe = [0xaa; 64];
+            m.read(hot_base, &mut probe).unwrap();
+            assert_eq!(probe, [0; 64], "remap {iter} must observe zeroes");
+            m.read(hot_base + chunk - 64, &mut probe).unwrap();
+            assert_eq!(probe, [0; 64], "tail of remap {iter} must observe zeroes");
+
+            m.write(hot_base, &[iter + 1; 64]).unwrap();
+            m.write(hot_base + chunk - 64, &[iter + 2; 64]).unwrap();
+            m.unmap(hot_base, chunk).unwrap();
+            assert_eq!(
+                m.read(hot_base, &mut probe),
+                Err(MemoryError::Unmapped(hot_base))
+            );
+            let w = m.window.as_ref().unwrap();
+            assert_eq!(w.flags[hot_base as usize / PAGE_SIZE], NEEDS_ZERO);
+            assert!(
+                w.is_granule_committed(hot_base as usize / granule),
+                "hot range must stay warm across repeated reuse without self-eviction"
+            );
+            assert_eq!(w.warm_bytes, chunk as usize);
+        }
+
+        // Now allocate and release > WARM_UNMAPPED_BYTES of distinct ranges so the
+        // older hot range gets evicted back to PROT_NONE.
+        let mut cursor = hot_base + chunk;
+        let mut released = chunk as usize;
+        while released <= WARM_UNMAPPED_BYTES {
+            m.map_zeroed(cursor, chunk, RW).unwrap();
+            m.unmap(cursor, chunk).unwrap();
+            cursor += chunk;
+            released += chunk as usize;
+        }
+        let w = m.window.as_ref().unwrap();
+        assert!(w.warm_bytes <= WARM_UNMAPPED_BYTES);
+        assert!(
+            !w.is_granule_committed(hot_base as usize / granule),
+            "oldest warm range must be evicted once cap is exceeded"
+        );
+        // Remapping after eviction re-commits cleanly and stays zeroed.
+        m.map_zeroed(hot_base, chunk, RW).unwrap();
+        let mut probe = [0xff; 16];
+        m.read(hot_base, &mut probe).unwrap();
+        assert_eq!(probe, [0; 16]);
     }
 }

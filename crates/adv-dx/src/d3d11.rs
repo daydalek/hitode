@@ -14,7 +14,7 @@ pub mod state;
 
 pub use glue::{
     attach_pipeline, attach_resource, attach_view, configure_devices, inspect_resource,
-    install_children, register_children,
+    install_children, register_children, shadow_write_seq,
 };
 
 #[cfg(feature = "gpu")]

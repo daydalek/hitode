@@ -87,12 +87,16 @@ struct ActiveMap {
     p32: u32,
     size: usize,
     mode: u32,
+    staging: bool,
 }
 
 struct MappedSlot {
     guest64: u64,
     mapped_len: u64,
     active: Option<ActiveMap>,
+    /// Last `(p32, size, shadow_write_seq)` where `guest64` is known to match
+    /// the 32-bit Staging shadow verbatim.
+    synced: Option<(u32, usize, u64)>,
 }
 
 struct StagedBuf {
@@ -435,6 +439,13 @@ impl Runtime {
     fn resource_desc(&mut self, id: u32) -> Option<Resource> {
         self.machine
             .visit_context(None, |env| d3d11::inspect_resource(env, id))
+            .ok()
+            .flatten()
+    }
+
+    fn shadow_write_seq(&mut self, id: u32, subresource: u32) -> Option<u64> {
+        self.machine
+            .visit_context(None, |env| d3d11::shadow_write_seq(env, id, subresource))
             .ok()
             .flatten()
     }
@@ -783,11 +794,25 @@ impl Runtime {
         let Some(size) = subresource_geometry(desc, subresource, row_pitch, depth_pitch) else {
             return Ok(INVALID);
         };
+        let is_staging = desc.usage() == d3d11::desc::Usage::Staging;
+        let current_seq = is_staging
+            .then(|| self.shadow_write_seq(res_id, subresource))
+            .flatten();
         let needed_pages = (size.max(1) as u64).next_multiple_of(PAGE);
-        let guest64 = match self.mappings.get_mut(&(res_id, subresource)) {
+        let (guest64, skip_copy) = match self.mappings.get_mut(&(res_id, subresource)) {
             Some(slot) if slot.mapped_len >= needed_pages => {
-                slot.active = Some(ActiveMap { p32, size, mode });
-                slot.guest64
+                let skip = is_staging
+                    && current_seq.is_some_and(|seq| slot.synced == Some((p32, size, seq)));
+                if !is_staging || mode != 1 {
+                    slot.synced = None;
+                }
+                slot.active = Some(ActiveMap {
+                    p32,
+                    size,
+                    mode,
+                    staging: is_staging,
+                });
+                (slot.guest64, skip)
             }
             _ => {
                 if let Some(old) = self.mappings.remove(&(res_id, subresource)) {
@@ -838,14 +863,21 @@ impl Runtime {
                     MappedSlot {
                         guest64: va,
                         mapped_len: needed_pages,
-                        active: Some(ActiveMap { p32, size, mode }),
+                        active: Some(ActiveMap {
+                            p32,
+                            size,
+                            mode,
+                            staging: is_staging,
+                        }),
+                        synced: None,
                     },
                 );
-                va
+                (va, false)
             }
         };
-        // Copy existing bytes into the 64-bit mirror unless the caller discards previous contents.
-        if mode != 4 && size > 0 {
+        // Copy existing bytes into the 64-bit mirror unless the caller discards
+        // previous contents or this Staging mirror already matches `p32`.
+        if mode != 4 && size > 0 && !skip_copy {
             if let Some(dst) = m.window_bytes_mut(guest64, size) {
                 self.machine.cpu.read(p32, dst).map_err(err)?;
             } else {
@@ -857,6 +889,13 @@ impl Runtime {
                 m.write(guest64, &self.copy_buf)
                     .map_err(|e| format!("{e:?}"))?;
             }
+        }
+        if is_staging
+            && mode == 1
+            && let Some(seq) = current_seq
+            && let Some(slot) = self.mappings.get_mut(&(res_id, subresource))
+        {
+            slot.synced = Some((p32, size, seq));
         }
         let mut out = [0u8; 16];
         out[0..8].copy_from_slice(&guest64.to_le_bytes());
@@ -879,13 +918,15 @@ impl Runtime {
             return Ok(0);
         }
         let subresource = a[2] as u32;
+        let mut synced_staging = None;
         if let Some(slot) = self.mappings.get_mut(&(res_id, subresource))
             && let Some(active) = slot.active.take()
             && active.mode != 1
             && active.size > 0
         {
-            if let Some(src) = m.window_bytes(slot.guest64, active.size) {
+            let wrote = if let Some(src) = m.window_bytes(slot.guest64, active.size) {
                 self.machine.cpu.write(active.p32, src).map_err(err)?;
+                true
             } else {
                 self.copy_buf.resize(active.size, 0);
                 if m.read(slot.guest64, &mut self.copy_buf).is_ok() {
@@ -893,10 +934,24 @@ impl Runtime {
                         .cpu
                         .write(active.p32, &self.copy_buf)
                         .map_err(err)?;
+                    true
+                } else {
+                    false
                 }
+            };
+            if wrote && active.staging {
+                synced_staging = Some((active.p32, active.size));
             }
         }
-        self.invoke(CONTEXT, "Unmap", vec![ctx_id, res_id, subresource])
+        let hr = self.invoke(CONTEXT, "Unmap", vec![ctx_id, res_id, subresource])?;
+        if hr == 0
+            && let Some((p32, size)) = synced_staging
+            && let Some(seq) = self.shadow_write_seq(res_id, subresource)
+            && let Some(slot) = self.mappings.get_mut(&(res_id, subresource))
+        {
+            slot.synced = Some((p32, size, seq));
+        }
+        Ok(hr)
     }
 
     fn release_mappings(&mut self, m: &mut GuestAddressSpace, res_id: u32) {
@@ -2936,5 +2991,228 @@ mod tests {
         assert_eq!((w, h), (16, 12));
         // Cleared to solid red (R=255, G=0, B=0, A=255) -> BGRA [0, 0, 255, 255].
         assert_eq!(&pixels[0..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn staging_map_skips_unchanged_mirror_copy_and_reloads_after_gpu_copy() {
+        let (mut m, mut f) = fronts_with_memory(GuestAddressSpace::new_windowed(8192));
+        m.map_zeroed(
+            0x2_0000,
+            16 * PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let mut dev_args = [0u64; 12];
+        dev_args[1] = 1; // D3D_DRIVER_TYPE_HARDWARE
+        dev_args[6] = 7; // D3D11_SDK_VERSION
+        dev_args[7] = 0x2_0000; // ppDevice
+        dev_args[8] = 0x2_0008; // pFeatureLevel
+        dev_args[9] = 0x2_0010; // ppImmediateContext
+        assert_eq!(
+            f.modern_call(&mut m, "", "D3D11CreateDevice", &dev_args, &[0; 4], None)
+                .unwrap(),
+            0
+        );
+        let device = read_u64(&m, 0x2_0000).unwrap();
+        let context = read_u64(&m, 0x2_0010).unwrap();
+
+        // Create a Default render-target texture and a matching Staging texture.
+        let make_tex_desc =
+            |m: &mut GuestAddressSpace, addr: u64, usage: u32, bind: u32, cpu: u32| {
+                let mut raw = [0u8; 44];
+                raw[0..4].copy_from_slice(&4u32.to_le_bytes()); // Width
+                raw[4..8].copy_from_slice(&4u32.to_le_bytes()); // Height
+                raw[8..12].copy_from_slice(&1u32.to_le_bytes()); // MipLevels
+                raw[12..16].copy_from_slice(&1u32.to_le_bytes()); // ArraySize
+                raw[16..20].copy_from_slice(&87u32.to_le_bytes()); // B8G8R8A8_UNORM
+                raw[20..24].copy_from_slice(&1u32.to_le_bytes()); // SampleDesc.Count
+                raw[28..32].copy_from_slice(&usage.to_le_bytes());
+                raw[32..36].copy_from_slice(&bind.to_le_bytes());
+                raw[36..40].copy_from_slice(&cpu.to_le_bytes());
+                m.write(addr, &raw).unwrap();
+            };
+        let def_desc = 0x2_0400;
+        let stg_desc = 0x2_0440;
+        make_tex_desc(&mut m, def_desc, 0, 0x28, 0); // Usage::Default, SHADER_RESOURCE|RENDER_TARGET
+        make_tex_desc(&mut m, stg_desc, 3, 0, 0x30000); // Usage::Staging, READ|WRITE
+
+        let def_out = 0x2_0480;
+        let stg_out = 0x2_0488;
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                device,
+                slot_index(DEVICE, "CreateTexture2D"),
+                &[def_desc, 0, def_out],
+            ),
+            0
+        );
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                device,
+                slot_index(DEVICE, "CreateTexture2D"),
+                &[stg_desc, 0, stg_out],
+            ),
+            0
+        );
+        let default_tex = read_u64(&m, def_out).unwrap();
+        let staging_tex = read_u64(&m, stg_out).unwrap();
+        let mapped_out = 0x2_04a0;
+
+        // 1. First Map(READ_WRITE) -> write pattern -> Unmap populates synced state.
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "Map"),
+                &[staging_tex, 0, 3, 0, mapped_out],
+            ),
+            0
+        );
+        let ptr1 = read_u64(&m, mapped_out).unwrap();
+        m.write(ptr1, &[0x11, 0x22, 0x33, 0xff]).unwrap();
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "Unmap"),
+                &[staging_tex, 0],
+            ),
+            0
+        );
+        let stg_id = f.modern.as_ref().unwrap().handle(staging_tex).unwrap();
+        assert!(
+            f.modern.as_ref().unwrap().mappings[&(stg_id, 0)]
+                .synced
+                .is_some()
+        );
+
+        // 2. Round-trip Staging -> Default -> Staging (unmodified Default hits
+        // Fast Path 1), and mutate guest64 while unmapped: if Map skips the
+        // redundant p32 -> guest64 copy, our sentinel stays intact.
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "CopyResource"),
+                &[default_tex, staging_tex],
+            ),
+            0
+        );
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "CopyResource"),
+                &[staging_tex, default_tex],
+            ),
+            0
+        );
+        m.write(ptr1, &[0xaa, 0xbb, 0xcc, 0xdd]).unwrap();
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "Map"),
+                &[staging_tex, 0, 3, 0, mapped_out],
+            ),
+            0
+        );
+        assert_eq!(read_u64(&m, mapped_out).unwrap(), ptr1);
+        let mut probe = [0u8; 4];
+        m.read(ptr1, &mut probe).unwrap();
+        assert_eq!(
+            probe,
+            [0xaa, 0xbb, 0xcc, 0xdd],
+            "unchanged Staging shadow must skip redundant p32 -> guest64 copy"
+        );
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "Unmap"),
+                &[staging_tex, 0],
+            ),
+            0
+        );
+
+        // 3. GPU writes to Default (ClearRenderTargetView), then copies Default ->
+        // Staging: shadow_write_seq advances on download, so Map MUST reload.
+        let rtv_out = 0x2_04c0;
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                device,
+                slot_index(DEVICE, "CreateRenderTargetView"),
+                &[default_tex, 0, rtv_out],
+            ),
+            0
+        );
+        let rtv = read_u64(&m, rtv_out).unwrap();
+        let color = 0x2_04e0;
+        for (i, c) in [0.0f32, 0.0, 1.0, 1.0].into_iter().enumerate() {
+            m.write(color + i as u64 * 4, &c.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "ClearRenderTargetView"),
+                &[rtv, color],
+            ),
+            0
+        );
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "CopyResource"),
+                &[staging_tex, default_tex],
+            ),
+            0
+        );
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "Map"),
+                &[staging_tex, 0, 1, 0, mapped_out],
+            ),
+            0
+        );
+        m.read(ptr1, &mut probe).unwrap();
+        // Solid blue (R=0, G=0, B=255, A=255) in B8G8R8A8 -> [255, 0, 0, 255].
+        assert_eq!(
+            probe,
+            [255, 0, 0, 255],
+            "GPU write to Staging must advance shadow_write_seq and reload guest64"
+        );
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "Unmap"),
+                &[staging_tex, 0],
+            ),
+            0
+        );
     }
 }

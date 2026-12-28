@@ -6,7 +6,7 @@ use adv_nt::status::{
     ACCESS_VIOLATION, CONFLICTING_ADDRESSES, FREE_VM_NOT_AT_BASE, INVALID_HANDLE,
     INVALID_PARAMETER, MEMORY_NOT_ALLOCATED, NO_MEMORY, SUCCESS, UNABLE_TO_FREE_VM,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const PAGE: u64 = 4096;
 const GRANULARITY: u64 = 65536;
@@ -40,13 +40,6 @@ fn page_span(address: u64, bytes: u64) -> Result<(u64, u64), u32> {
         .ok_or(INVALID_PARAMETER)?;
     Ok((base, end))
 }
-fn push_page_run(runs: &mut Vec<(u64, u64)>, page: u64) {
-    if let Some((_, len)) = runs.last_mut().filter(|(base, len)| *base + *len == page) {
-        *len += PAGE;
-    } else {
-        runs.push((page, PAGE));
-    }
-}
 
 fn permission(protection: u32) -> Option<Permissions> {
     match protection {
@@ -73,9 +66,95 @@ fn protection(p: Permissions) -> Option<u32> {
     })
 }
 
+/// Coalesced half-open committed page intervals `[start, end)`, disjoint and non-adjacent.
+#[derive(Default)]
+struct CommittedRuns(BTreeMap<u64, u64>);
+
+impl CommittedRuns {
+    fn contains(&self, page: u64) -> bool {
+        self.0
+            .range(..=page)
+            .next_back()
+            .is_some_and(|(_, &end)| page < end)
+    }
+
+    fn next_committed(&self, page: u64) -> Option<u64> {
+        if self.contains(page) {
+            return Some(page);
+        }
+        self.0.range(page..).next().map(|(&start, _)| start)
+    }
+
+    fn insert(&mut self, mut start: u64, mut end: u64) {
+        if start >= end {
+            return;
+        }
+        if let Some((&prev_s, &prev_e)) = self.0.range(..=start).next_back()
+            && prev_e >= start
+        {
+            start = prev_s;
+            end = end.max(prev_e);
+            self.0.remove(&prev_s);
+        }
+        let mut to_remove = Vec::new();
+        for (&s, &e) in self.0.range(start..=end) {
+            end = end.max(e);
+            to_remove.push(s);
+        }
+        for s in to_remove {
+            self.0.remove(&s);
+        }
+        self.0.insert(start, end);
+    }
+
+    fn remove(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut overlaps = Vec::new();
+        if let Some((&prev_s, &prev_e)) = self.0.range(..start).next_back()
+            && prev_e > start
+        {
+            overlaps.push((prev_s, prev_e));
+        }
+        for (&s, &e) in self.0.range(start..end) {
+            overlaps.push((s, e));
+        }
+        for (s, e) in overlaps {
+            self.0.remove(&s);
+            if s < start {
+                self.0.insert(s, start);
+            }
+            if e > end {
+                self.0.insert(end, e);
+            }
+        }
+    }
+
+    fn runs_in(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        if start >= end {
+            return out;
+        }
+        if let Some((_, &prev_e)) = self.0.range(..start).next_back()
+            && prev_e > start
+        {
+            out.push((start, prev_e.min(end)));
+        }
+        for (&s, &e) in self.0.range(start..end) {
+            out.push((s, e.min(end)));
+        }
+        out
+    }
+
+    fn all_runs(&self) -> Vec<(u64, u64)> {
+        self.0.iter().map(|(&s, &e)| (s, e)).collect()
+    }
+}
+
 struct Reservation {
     end: u64,
-    committed: BTreeSet<u64>,
+    committed: CommittedRuns,
 }
 
 #[derive(Default)]
@@ -137,7 +216,7 @@ impl DataReservations {
                 base,
                 Reservation {
                     end,
-                    committed: BTreeSet::new(),
+                    committed: CommittedRuns::default(),
                 },
             );
             return Ok((base, len));
@@ -174,18 +253,34 @@ impl DataReservations {
         if end > reservation.end {
             return Err(CONFLICTING_ADDRESSES);
         }
+        let owned_runs = reservation.committed.runs_in(start, end);
         let mut pending = Vec::<(u64, u64)>::new();
         let mut cursor = start;
-        while cursor < end {
-            let owned = reservation.committed.contains(&cursor);
-            let mapped = memory.page_permissions(cursor);
-            if owned != mapped.is_some() || mapped.is_some_and(|p| p.execute) {
+        for (rs, re) in owned_runs {
+            if cursor < rs {
+                if memory
+                    .next_mapped_page(cursor)
+                    .is_some_and(|page| page < rs)
+                {
+                    return Err(CONFLICTING_ADDRESSES);
+                }
+                pending.push((cursor, rs - cursor));
+            }
+            for page in (rs..re).step_by(PAGE as usize) {
+                if memory.page_permissions(page).is_none_or(|p| p.execute) {
+                    return Err(CONFLICTING_ADDRESSES);
+                }
+            }
+            cursor = re;
+        }
+        if cursor < end {
+            if memory
+                .next_mapped_page(cursor)
+                .is_some_and(|page| page < end)
+            {
                 return Err(CONFLICTING_ADDRESSES);
             }
-            if !owned {
-                push_page_run(&mut pending, cursor);
-            }
-            cursor += PAGE;
+            pending.push((cursor, end - cursor));
         }
         for (i, &(base, len)) in pending.iter().enumerate() {
             if let Err(e) = memory.map_zeroed(base, len, RW) {
@@ -204,9 +299,7 @@ impl DataReservations {
         }
         let reservation = self.0.get_mut(&allocation).unwrap();
         for (base, len) in pending {
-            reservation
-                .committed
-                .extend((base..base + len).step_by(PAGE as usize));
+            reservation.committed.insert(base, base + len);
         }
         Ok((start, end - start))
     }
@@ -222,16 +315,18 @@ impl DataReservations {
             return Err(INVALID_PARAMETER);
         }
         let reservation = self.0.get(&base).ok_or(MEMORY_NOT_ALLOCATED)?;
+        let runs = reservation.committed.all_runs();
         // Preflight every page so failure does not discard part of a reservation.
-        if reservation
-            .committed
-            .iter()
-            .any(|&page| memory.page_permissions(page).is_none_or(|p| p.execute))
-        {
-            return Err(CONFLICTING_ADDRESSES);
+        for &(rs, re) in &runs {
+            if (rs..re)
+                .step_by(PAGE as usize)
+                .any(|page| memory.page_permissions(page).is_none_or(|p| p.execute))
+            {
+                return Err(CONFLICTING_ADDRESSES);
+            }
         }
-        for &page in &reservation.committed {
-            memory.unmap(page, PAGE).expect("preflighted data page");
+        for (rs, re) in runs {
+            memory.unmap(rs, re - rs).expect("preflighted data run");
         }
         self.0.remove(&base);
         Ok(())
@@ -266,16 +361,22 @@ impl DataReservations {
 
         // Compare the owned and actual sparse runs before touching anything:
         // holes in the reservation are fine, missing or foreign pages are not.
+        let runs = reservation.committed.runs_in(start, end);
         let mut cursor = start;
-        let mut runs = Vec::new();
-        for &page in reservation.committed.range(start..end) {
-            if memory.next_mapped_page(cursor) != Some(page)
-                || memory.page_permissions(page).is_none_or(|p| p.execute)
+        for &(rs, re) in &runs {
+            if cursor < rs
+                && memory
+                    .next_mapped_page(cursor)
+                    .is_some_and(|page| page < rs)
             {
                 return Err(CONFLICTING_ADDRESSES);
             }
-            push_page_run(&mut runs, page);
-            cursor = page + PAGE;
+            for page in (rs..re).step_by(PAGE as usize) {
+                if memory.page_permissions(page).is_none_or(|p| p.execute) {
+                    return Err(CONFLICTING_ADDRESSES);
+                }
+            }
+            cursor = re;
         }
         if memory
             .next_mapped_page(cursor)
@@ -285,11 +386,11 @@ impl DataReservations {
         }
 
         let reservation = self.0.get_mut(&allocation).unwrap();
-        for (base, len) in runs {
-            memory.unmap(base, len).expect("preflighted owned data run");
-            for page in (base..base + len).step_by(PAGE as usize) {
-                reservation.committed.remove(&page);
-            }
+        for (rs, re) in runs {
+            memory
+                .unmap(rs, re - rs)
+                .expect("preflighted owned data run");
+            reservation.committed.remove(rs, re);
         }
         Ok((start, if bytes == 0 { 0 } else { end - start }))
     }
@@ -306,7 +407,7 @@ impl DataReservations {
         let (_, r) = self.at(base).ok_or(MEMORY_NOT_ALLOCATED)?;
         if end > r.end
             || (base..end).step_by(PAGE as usize).any(|page| {
-                !r.committed.contains(&page)
+                !r.committed.contains(page)
                     || memory.page_permissions(page).is_none_or(|p| p.execute)
             })
         {
@@ -322,11 +423,11 @@ impl DataReservations {
     pub(super) fn info(&self, memory: &GuestAddressSpace, address: u64) -> Option<Info> {
         let page = address & !(PAGE - 1);
         let (allocation, r) = self.at(page)?;
-        if !r.committed.contains(&page) {
+        if !r.committed.contains(page) {
             if memory.page_permissions(page).is_some() {
                 return None;
             }
-            let next_owned = r.committed.range(page..).next().copied().unwrap_or(r.end);
+            let next_owned = r.committed.next_committed(page).unwrap_or(r.end);
             let end = memory
                 .next_mapped_page(page)
                 .unwrap_or(r.end)
@@ -343,7 +444,7 @@ impl DataReservations {
         let protect = protection(memory.page_permissions(page)?)?;
         let mut end = page + PAGE;
         while end < r.end
-            && r.committed.contains(&end)
+            && r.committed.contains(end)
             && memory.page_permissions(end).and_then(protection) == Some(protect)
         {
             end += PAGE;
@@ -694,8 +795,8 @@ mod tests {
         let owned = &nt.private_data.0[&base];
         assert_eq!(owned.end, base + 3 * PAGE);
         assert_eq!(
-            owned.committed.iter().copied().collect::<Vec<_>>(),
-            [base, base + 2 * PAGE]
+            owned.committed.all_runs(),
+            [(base, base + PAGE), (base + 2 * PAGE, base + 3 * PAGE)]
         );
     }
 

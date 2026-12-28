@@ -833,6 +833,14 @@ pub fn inspect_resource(env: &Env<'_>, pointer: u32) -> Option<Resource> {
     table(env).get(&env.sys.objects, pointer)?.resource()
 }
 
+/// Monotonic revision of host writes into a resource subresource's CPU shadow.
+pub fn shadow_write_seq(env: &Env<'_>, pointer: u32, subresource: u32) -> Option<u64> {
+    table(env)
+        .get(&env.sys.objects, pointer)?
+        .mapping_ref()?
+        .shadow_write_seq(subresource)
+}
+
 /// Extent of the most recent D3D11 swap-chain presentation target, without reading pixels back.
 #[cfg(feature = "gpu")]
 pub fn present_extent(ext: &adv_machine::Ext) -> Option<(u32, u32)> {
