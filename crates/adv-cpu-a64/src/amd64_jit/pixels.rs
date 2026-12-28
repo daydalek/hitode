@@ -17,6 +17,43 @@ pub(super) struct Blend {
     zero: u8,
     weight: u8,
     shift: u8,
+    rows: Option<Rows>,
+}
+
+// Tail test and branch, two advances and a loop test, then six header operations.
+pub(super) const ROW_CONTROL: u64 = 2 + 4 + 6;
+
+#[derive(Clone, Copy, Debug)]
+struct Rows {
+    src: u8,
+    dst: u8,
+    src_step: u8,
+    dst_step: u8,
+    width: u8,
+    remaining: u8,
+    tail: u8,
+}
+
+fn tested(op: Amd64Op) -> Option<Amd64Reg> {
+    match op {
+        Amd64Op::TestRR { lhs, rhs } if lhs == rhs && lhs.width == OperandWidth::Bits32 => {
+            Some(lhs)
+        }
+        _ => None,
+    }
+}
+
+fn advance(op: Amd64Op) -> Option<(Amd64Reg, Amd64Reg)> {
+    match op {
+        Amd64Op::AluRR {
+            op: Amd64Alu::Add,
+            dst,
+            src,
+        } if dst.width == OperandWidth::Bits64 && src.width == OperandWidth::Bits64 => {
+            Some((dst, src))
+        }
+        _ => None,
+    }
 }
 
 fn stream(op: Amd64Op, store: bool) -> Option<(u8, u8)> {
@@ -111,6 +148,7 @@ impl Blend {
             zero,
             weight,
             shift: 7,
+            rows: None,
         })
     }
 
@@ -161,7 +199,169 @@ impl Blend {
             zero,
             weight,
             shift: 8,
+            rows: None,
         })
+    }
+
+    // Prove the taken path from one completed row to the next. Only the
+    // zero-tail edge is admitted. Neither a call nor a memory access may
+    // intervene. Watch all three auxiliary blocks with the inner loop.
+    pub fn find_rows(
+        &mut self,
+        inner: &Amd64Block,
+        decode: impl Fn(u64) -> Option<Amd64Block>,
+        spans: &mut Vec<(u64, usize)>,
+    ) -> Option<()> {
+        use Amd64Op::{DecR, Jcc, MovRR};
+        let tail = decode(inner.end_rip)?;
+        let [test, branch] = tail.insts.as_slice() else {
+            return None;
+        };
+        let odd = tested(test.op)?;
+        let Jcc {
+            cc: Amd64Cond::E,
+            target,
+        } = branch.op
+        else {
+            return None;
+        };
+        let step = decode(target)?;
+        let [d, s, test, branch] = step.insts.as_slice() else {
+            return None;
+        };
+        let (dst, ds) = advance(d.op)?;
+        let (src, ss) = advance(s.op)?;
+        let left = tested(test.op)?;
+        let Jcc {
+            cc: Amd64Cond::NE,
+            target,
+        } = branch.op
+        else {
+            return None;
+        };
+        let head = decode(target)?;
+        let [dec, d, s, c, test, branch] = head.insts.as_slice() else {
+            return None;
+        };
+        let width = tested(test.op)?;
+        let counter = Amd64Reg {
+            index: self.count,
+            width: OperandWidth::Bits32,
+            high_byte: false,
+        };
+        if head.end_rip != inner.entry_rip
+            || dec.op != DecR(left)
+            || d.op
+                != (MovRR {
+                    dst: Amd64Reg::gpr64(self.dst),
+                    src: dst,
+                })
+            || s.op
+                != (MovRR {
+                    dst: Amd64Reg::gpr64(self.src),
+                    src,
+                })
+            || c.op
+                != (MovRR {
+                    dst: counter,
+                    src: width,
+                })
+            || !matches!(
+                branch.op,
+                Jcc {
+                    cc: Amd64Cond::E,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        let written = [
+            self.dst, self.src, self.count, dst.index, src.index, left.index,
+        ];
+        let invariant = [width.index, odd.index, ss.index, ds.index];
+        for (i, r) in written.iter().enumerate() {
+            if *r == 4 || written[..i].contains(r) || invariant.contains(r) {
+                return None;
+            }
+        }
+        self.rows = Some(Rows {
+            src: src.index,
+            dst: dst.index,
+            src_step: ss.index,
+            dst_step: ds.index,
+            width: width.index,
+            remaining: left.index,
+            tail: odd.index,
+        });
+        spans.extend(tail.spans);
+        spans.extend(step.spans);
+        spans.extend(head.spans);
+        Some(())
+    }
+
+    fn run_rows(
+        self,
+        rows: Rows,
+        state: &mut ScalarState,
+        memory: &mut GuestAddressSpace,
+        budget: u64,
+        cost: u64,
+    ) -> Option<(u64, u64)> {
+        let reg = |r: u8| state.regs[r as usize];
+        let width = reg(rows.width) as u32 as u64;
+        let left = reg(rows.remaining) as u32 as u64;
+        let pitch = width * 8;
+        let ss = reg(rows.src_step);
+        let ds = reg(rows.dst_step);
+        // Limit speculative page checks on widely spaced or descending rows.
+        let valid_stride = pitch..=pitch * 2;
+        let src = reg(rows.src);
+        let dst = reg(rows.dst);
+        if width == 0
+            || left == 0
+            || reg(rows.tail) as u32 != 0
+            || reg(self.count) as u32 as u64 != width
+            || reg(self.src) != src
+            || reg(self.dst) != dst
+            || !valid_stride.contains(&ss)
+            || !valid_stride.contains(&ds)
+        {
+            return None;
+        }
+        // Always execute an inner iteration after the batch. Its loads
+        // overwrite both XMM temporaries and its ALU reconstructs all flags.
+        let count = left.min(budget.saturating_sub(cost) / (width * cost + ROW_CONTROL));
+        if count == 0 {
+            return None;
+        }
+        let remaining = budget - count * (width * cost + ROW_CONTROL);
+        let extra = width.min(remaining / cost) - 1;
+        let iterations = width * count + extra;
+        let bytes = usize::try_from(iterations.checked_mul(8)?).ok()?;
+        // Include the first native iteration in the proof so a fault cannot
+        // expose the skipped instructions' stale XMM or flag state.
+        let span = ss.max(ds).checked_mul(count)?.checked_add(extra * 8 + 8)?;
+        let (input, output) = memory.window_streams(src, dst, usize::try_from(span).ok()?)?;
+        let layout = Layout {
+            width: pitch as usize,
+            src_stride: ss as usize,
+            dst_stride: ds as usize,
+        };
+        layout.run(
+            input,
+            output,
+            bytes,
+            state.xmm[self.weight as usize],
+            self.shift,
+        );
+        state.regs[rows.src as usize] += ss * count;
+        state.regs[rows.dst as usize] += ds * count;
+        state.regs[self.src as usize] += ss * count + extra * 8;
+        state.regs[self.dst as usize] += ds * count + extra * 8;
+        state.regs[rows.remaining as usize] = left - count;
+        state.regs[self.count as usize] = width - extra;
+        Some((iterations, count))
     }
 
     pub fn run(
@@ -170,79 +370,159 @@ impl Blend {
         memory: &mut GuestAddressSpace,
         budget: u64,
         cost: u32,
-    ) -> u64 {
+    ) -> (u64, u64) {
+        if state.xmm[self.zero as usize][..8] != [0; 8] {
+            return (0, 0);
+        }
+        if let Some(rows) = self.rows
+            && let Some(done) = self.run_rows(rows, state, memory, budget, cost.into())
+        {
+            return done;
+        }
         let count = state.regs[self.count as usize] as u32 as u64;
         // The ordinary final iteration reconstructs both XMM temporaries,
         // flags and the branch outcome, including a partial-budget exit.
         let n = count.min(budget / u64::from(cost)).saturating_sub(1);
-        if n < 64 || state.xmm[self.zero as usize][..8] != [0; 8] {
-            return 0;
+        if n < 64 {
+            return (0, 0);
         }
         let bytes = n as usize * 8;
         let Some((src, dst)) = memory.window_streams(
             state.regs[self.src as usize],
             state.regs[self.dst as usize],
-            bytes,
+            bytes + 8,
         ) else {
-            return 0;
+            return (0, 0);
         };
-        blend(src, dst, state.xmm[self.weight as usize], self.shift);
+        blend(
+            &src[..bytes],
+            &mut dst[..bytes],
+            state.xmm[self.weight as usize],
+            self.shift,
+        );
         state.regs[self.src as usize] += bytes as u64;
         state.regs[self.dst as usize] += bytes as u64;
         state.regs[self.count as usize] = count - n;
-        n
+        (n, 0)
     }
 }
 
 pub(super) const PARALLEL_BYTES: usize = 1024 * 1024;
 fn blend(src: &[u8], dst: &mut [u8], weight: [u8; 16], shift: u8) {
     assert_eq!(src.len(), dst.len());
-    #[cfg(target_vendor = "apple")]
-    if dst.len() >= PARALLEL_BYTES {
-        const CHUNK: usize = 32 * 1024;
-        use std::ffi::c_void;
-        struct Work {
-            src: *const u8,
-            dst: *mut u8,
-            len: usize,
-            weight: [u8; 16],
-            shift: u8,
+    Layout {
+        width: src.len(),
+        src_stride: src.len(),
+        dst_stride: src.len(),
+    }
+    .run(src, dst, src.len(), weight, shift);
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    width: usize,
+    src_stride: usize,
+    dst_stride: usize,
+}
+
+impl Layout {
+    fn run(self, src: &[u8], dst: &mut [u8], len: usize, weight: [u8; 16], shift: u8) {
+        if len == 0 {
+            return;
         }
-        unsafe extern "C-unwind" fn apply(ctx: *mut c_void, i: usize) {
-            // SAFETY: dispatch_apply_f visits each index exactly once. The
-            // caller pins two disjoint spans for this synchronous operation.
+        let layout = if self.width == self.src_stride && self.width == self.dst_stride {
+            Self {
+                width: len,
+                src_stride: len,
+                dst_stride: len,
+            }
+        } else {
+            self
+        };
+        assert!(
+            layout.width > 0
+                && layout.width <= layout.src_stride
+                && layout.width <= layout.dst_stride
+        );
+        let last = (len - 1) / layout.width;
+        let tail = (len - 1) % layout.width + 1;
+        assert!(
+            src.len() >= tail
+                && dst.len() >= tail
+                && last <= (src.len() - tail) / layout.src_stride
+                && last <= (dst.len() - tail) / layout.dst_stride
+        );
+        #[cfg(target_vendor = "apple")]
+        if len >= PARALLEL_BYTES {
+            const CHUNK: usize = 32 * 1024;
+            use std::ffi::c_void;
+            struct Work {
+                src: *const u8,
+                dst: *mut u8,
+                len: usize,
+                layout: Layout,
+                weight: [u8; 16],
+                shift: u8,
+            }
+            unsafe extern "C-unwind" fn apply(ctx: *mut c_void, i: usize) {
+                // SAFETY: dispatch_apply_f visits each index exactly once. The
+                // caller pins two disjoint spans for this synchronous operation.
+                unsafe {
+                    let w = &*ctx.cast::<Work>();
+                    // Split logical chunks at row boundaries. Only the active
+                    // bytes of each row are borrowed, never its padding.
+                    let mut pos = i * CHUNK;
+                    let end = (pos + CHUNK).min(w.len);
+                    while pos < end {
+                        let row = pos / w.layout.width;
+                        let x = pos % w.layout.width;
+                        let size = (end - pos).min(w.layout.width - x);
+                        lanes(
+                            std::slice::from_raw_parts(
+                                w.src.add(row * w.layout.src_stride + x),
+                                size,
+                            ),
+                            std::slice::from_raw_parts_mut(
+                                w.dst.add(row * w.layout.dst_stride + x),
+                                size,
+                            ),
+                            w.weight,
+                            w.shift,
+                        );
+                        pos += size;
+                    }
+                }
+            }
+            let mut work = Work {
+                src: src.as_ptr(),
+                dst: dst.as_mut_ptr(),
+                len,
+                layout,
+                weight,
+                shift,
+            };
+            // SAFETY: the stack context outlives all callbacks, which write
+            // disjoint chunks and finish before the guest thread resumes.
             unsafe {
-                let w = &*ctx.cast::<Work>();
-                let offset = i * CHUNK;
-                let len = (w.len - offset).min(CHUNK);
-                lanes(
-                    std::slice::from_raw_parts(w.src.add(offset), len),
-                    std::slice::from_raw_parts_mut(w.dst.add(offset), len),
-                    w.weight,
-                    w.shift,
+                dispatch2::DispatchQueue::apply_f(
+                    work.len.div_ceil(CHUNK),
+                    None,
+                    (&raw mut work).cast(),
+                    apply,
                 );
             }
+            return;
         }
-        let mut work = Work {
-            src: src.as_ptr(),
-            dst: dst.as_mut_ptr(),
-            len: dst.len(),
-            weight,
-            shift,
-        };
-        // SAFETY: the stack context outlives all callbacks, which write
-        // disjoint chunks and finish before the guest thread resumes.
-        unsafe {
-            dispatch2::DispatchQueue::apply_f(
-                work.len.div_ceil(CHUNK),
-                None,
-                (&raw mut work).cast(),
-                apply,
-            );
+        for (row, (input, output)) in src
+            .chunks(layout.src_stride)
+            .zip(dst.chunks_mut(layout.dst_stride))
+            .take(last + 1)
+            .enumerate()
+        {
+            let size = if row == last { tail } else { layout.width };
+            lanes(&input[..size], &mut output[..size], weight, shift);
         }
-        return;
     }
-    lanes(src, dst, weight, shift);
 }
 
 fn lanes(src: &[u8], dst: &mut [u8], weight: [u8; 16], shift: u8) {
@@ -275,6 +555,32 @@ fn lanes(src: &[u8], dst: &mut [u8], weight: [u8; 16], shift: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: EXEC-AMD64-72
+    #[test]
+    fn padded_parallel_rows_preserve_gaps_and_partial_last_row() {
+        let layout = Layout {
+            width: 4088,
+            src_stride: 4096,
+            dst_stride: 4224,
+        };
+        let len = PARALLEL_BYTES + 24;
+        let rows = len.div_ceil(layout.width);
+        let src: Vec<_> = (0..rows * layout.src_stride)
+            .map(|i| ((i * 13) ^ (i >> 9)) as u8)
+            .collect();
+        let mut dst = vec![47; rows * layout.dst_stride];
+        let mut expected = dst.clone();
+        let weight = [0, 0, 64, 0, 128, 0, 32, 0, 17, 0, 42, 0, 100, 0, 10, 0];
+        for row in 0..rows {
+            let n = layout.width.min(len - row * layout.width);
+            let from = row * layout.src_stride;
+            let to = row * layout.dst_stride;
+            lanes(&src[from..from + n], &mut expected[to..to + n], weight, 7);
+        }
+        layout.run(&src, &mut dst, len, weight, 7);
+        assert!(dst == expected);
+    }
 
     // spec: EXEC-AMD64-72
     #[test]

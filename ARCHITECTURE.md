@@ -122,10 +122,16 @@ inline 64-byte NEON `ldp`/`stp` fast-path.
 The AMD64 dispatcher recognizes two packed byte interpolation loops by their
 decoded operations and register dependencies. It checks disjoint source and
 destination spans, invariant widening bytes, permissions and the instruction
-budget before running a NEON prefix. Apple hosts divide prefixes of at least
-1 MiB into 32 KiB chunks with synchronous dispatch. The final iteration runs
-in translated code to produce exact registers and flags. A failed check leaves
-the entire loop to the JIT. Wine64 allows two million instructions per slice
+budget before running a NEON prefix. For independent rows with no scalar
+tail, the dispatcher also validates the row advances, loop test and register
+resets, and watches those code spans for invalidation. Source and destination
+strides may differ. Workers skip all row padding. Each complete row
+charges twelve control instructions. The span check includes the next native
+iteration so faults cannot expose stale temporaries. Apple hosts divide
+prefixes of at least 1 MiB into 32 KiB chunks with synchronous dispatch.
+The final iteration runs in translated code to produce exact registers and
+flags. When row checks fail, the dispatcher can still try one row. A failed
+single-row check leaves the loop to the JIT. Wine64 allows two million instructions per slice
 when only one thread is runnable. Contended slices retain the shorter budget.
 
 Wine64 queues sampled Tier-1

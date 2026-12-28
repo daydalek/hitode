@@ -367,12 +367,13 @@ impl Amd64BlockEngine {
             .map(|(k, v)| format!("{k}:{v}"))
             .collect();
         Some(format!(
-            "[win64-jit-profile] compile={:.1}ms blocks={} opt={} blend_iters={} parallel_blend_iters={} inv={} dispatches={} link_miss={} | weighted_visits T1={:.1}% T2={:.1}% | joined_regions={joined_regions} joined_visits={joined_visits} | exits(budget={} link={} ind={} thunk={} fb={} other={}) | t2_rej=[{}] | top_hot={}",
+            "[win64-jit-profile] compile={:.1}ms blocks={} opt={} blend_iters={} parallel_blend_iters={} batched_rows={} inv={} dispatches={} link_miss={} | weighted_visits T1={:.1}% T2={:.1}% | joined_regions={joined_regions} joined_visits={joined_visits} | exits(budget={} link={} ind={} thunk={} fb={} other={}) | t2_rej=[{}] | top_hot={}",
             self.stats.jit_compile_time.as_secs_f64() * 1000.0,
             self.stats.compiled_blocks,
             self.stats.optimized_blocks,
             self.stats.blend_iterations,
             self.stats.parallel_blend_iterations,
+            self.stats.batched_rows,
             self.stats.code_invalidations,
             self.stats.dispatches,
             self.stats.block_link_misses,
@@ -604,8 +605,9 @@ impl Amd64BlockEngine {
                 self.runtime.profile_entries = self.profile_entries.as_mut_ptr();
             }
             if let Some(plan) = blend {
-                let n = plan.run(state, memory, remaining as u64, inst_count);
-                let retired = n * u64::from(inst_count);
+                let (n, rows) = plan.run(state, memory, remaining as u64, inst_count);
+                self.stats.batched_rows += rows;
+                let retired = n * u64::from(inst_count) + rows * super::pixels::ROW_CONTROL;
                 remaining -= retired as i64;
                 total_retired += retired;
                 self.stats.guest_instructions += retired;
@@ -614,7 +616,7 @@ impl Amd64BlockEngine {
                     self.stats.parallel_blend_iterations += n;
                 }
                 if self.detailed_counters {
-                    self.stats.executed_blocks += n;
+                    self.stats.executed_blocks += n + 3 * rows;
                     self.stats.native_instructions += retired - 3 * n;
                     self.stats.checked_read_instructions += 2 * n;
                     self.stats.checked_write_instructions += n;
@@ -1070,9 +1072,31 @@ impl Amd64BlockEngine {
             None => (block, None),
         };
 
+        let mut blend = self
+            .tier2_enabled
+            .then(|| super::pixels::Blend::detect(&block))
+            .flatten();
+        let mut row_spans = Vec::new();
+        if let Some(plan) = &mut blend {
+            plan.find_rows(
+                &block,
+                |at| {
+                    if thunk_range.as_ref().is_some_and(|r| r.contains(&at)) {
+                        return None;
+                    }
+                    self.builder
+                        .build(memory, at, |pc| {
+                            thunk_range.as_ref().is_some_and(|r| r.contains(&pc))
+                        })
+                        .ok()
+                },
+                &mut row_spans,
+            );
+        }
+
         // Watch every code span for SMC invalidation and collect page versions.
         let mut page_versions = Vec::new();
-        for &(span_addr, span_len) in &block.spans {
+        for &(span_addr, span_len) in block.spans.iter().chain(&row_spans) {
             for dep in memory.watch_code(span_addr, span_len) {
                 if !page_versions.contains(&dep) {
                     page_versions.push(dep);
@@ -1156,7 +1180,7 @@ impl Amd64BlockEngine {
             prof.block_meta.insert(id, meta);
         }
         if is_optimized {
-            if let Some(plan) = super::pixels::Blend::detect(&block) {
+            if let Some(plan) = blend {
                 self.cache.set_blend(id, plan);
             }
             self.stats.optimized_blocks += 1;
@@ -2737,6 +2761,97 @@ mod tests {
                 memory.read(base, &mut got).unwrap();
                 reference.read(base, &mut want).unwrap();
                 assert!(got == want);
+            }
+        }
+
+        // A synthetic outer loop carries the row bases across inner iterations.
+        {
+            let mut code = vec![
+                0x41, 0xff, 0xcc, // dec r12d
+                0x4c, 0x89, 0xc0, // mov rax, r8
+                0x4c, 0x89, 0xca, // mov rdx, r9
+                0x44, 0x89, 0xe9, // mov ecx, r13d
+                0x45, 0x85, 0xed, // test r13d, r13d
+                0x74, 0x47, // je exit
+            ];
+            let entry = BLEND8_CODE + code.len() as u64;
+            code.extend_from_slice(&blend8[..blend8.len() - 1]);
+            code.extend_from_slice(&[
+                0x45, 0x85, 0xf6, // test r14d, r14d
+                0x74, 0x01, // je advance
+                0xc3, // ret
+                0x4d, 0x01, 0xd0, // add r8, r10
+                0x4d, 0x01, 0xd9, // add r9, r11
+                0x45, 0x85, 0xe4, // test r12d, r12d
+                0x75, 0xa8, // jne header
+                0xc3, // exit: ret
+            ]);
+            for (stride, extra, rows, fault) in [
+                (640, 1, 2, false),
+                (640, 75, 2, false),
+                (648, 3, 2, false),
+                (632, 3, 0, false),
+                (640, 1, 0, true),
+            ] {
+                // In the fault case only the first two rows are mapped.
+                let dst = if fault {
+                    DST_BASE + PAGE_SIZE as u64 - 1280
+                } else {
+                    DST_BASE
+                };
+                let setup = || {
+                    let mut mem = GuestAddressSpace::new_windowed(128);
+                    map_rx(&mut mem, BLEND8_CODE, &code);
+                    for base in [SRC_BASE, DST_BASE] {
+                        mem.map_zeroed(base, PAGE_SIZE as u64, RW).unwrap();
+                    }
+                    mem.write(SRC_BASE, &[199; PAGE_SIZE]).unwrap();
+                    mem
+                };
+                let mut memory = setup();
+                let mut reference = setup();
+                let mut state = ScalarState::new(entry);
+                for (index, value) in [
+                    (0, dst),
+                    (1, 80),
+                    (2, SRC_BASE),
+                    (8, dst),
+                    (9, SRC_BASE),
+                    (10, stride),
+                    (11, 640),
+                    (12, 2),
+                    (13, 80),
+                ] {
+                    state.regs[index] = value;
+                }
+                state.xmm[3] = [64, 0].repeat(8).try_into().unwrap();
+                let mut expected = state.clone();
+                let budget = 2 * (80 * 14 + 12) + extra * 14;
+                let error = (0..budget).find_map(|_| expected.step(&mut reference).err());
+                assert_eq!(error.is_some(), fault);
+                let before = engine.stats.batched_rows;
+                let outcome = engine
+                    .run_slice(&mut state, &mut memory, budget, 0, 0, 0, None)
+                    .unwrap();
+                if let Some(expected_error) = error {
+                    assert!(
+                        matches!(outcome, Amd64SliceOutcome::Fault {error,..} if error==expected_error)
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome, Amd64SliceOutcome::BudgetExhausted {retired} if retired==budget)
+                    );
+                }
+                assert_eq!(engine.stats.batched_rows - before, rows);
+                assert_eq!(state.regs, expected.regs);
+                assert_eq!(state.xmm, expected.xmm);
+                assert_eq!(state.rflags, expected.rflags);
+                assert_eq!(state.rip, expected.rip);
+                let mut got = [0; PAGE_SIZE];
+                let mut want = [0; PAGE_SIZE];
+                memory.read(DST_BASE, &mut got).unwrap();
+                reference.read(DST_BASE, &mut want).unwrap();
+                assert_eq!(got, want);
             }
         }
 
