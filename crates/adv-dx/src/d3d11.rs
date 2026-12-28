@@ -20,7 +20,7 @@ pub use glue::{
 #[cfg(feature = "gpu")]
 pub use glue::{
     configure_event_signal, configure_gpu, configure_surface_dc, configure_swap_chains, fork_gpu,
-    pump, readback_present,
+    present_extent, pump, readback_present,
 };
 
 #[cfg(all(feature = "gpu", feature = "d3d9-counters"))]

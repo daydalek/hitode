@@ -262,7 +262,6 @@ fn run_wine_windowed(
     let (startup, mut ui) = window
         .create_display(options.gpu_software, wake.clone())
         .map_err(io::Error::other)?;
-    let gpu = startup.start().map_err(io::Error::other)?;
     window.view.start_frame_clock(Rc::new(ui.refresher()));
     let (frame_tx, frame_rx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
     let (audio_tx, audio_rx) = mpsc::channel();
@@ -292,12 +291,17 @@ fn run_wine_windowed(
         .spawn(move || {
             let wake_cb = completion.1.clone();
             let _completion = completion;
+            let display_gpu = match startup.start() {
+                Ok(gpu) => gpu,
+                Err(error) => return (Err(io::Error::other(error)), None),
+            };
             let bridge = WineHostBridge {
                 dialogs,
                 audio: audio_tx,
                 frames: frame_tx,
                 events: event_rx,
                 wake: Box::new(move || wake_cb.signal()),
+                display_gpu: Some(display_gpu),
             };
             run_wine_with_capture(
                 &exe_owned,
@@ -406,8 +410,6 @@ fn run_wine_windowed(
                     last_size = Some(size);
                 }
             }
-            gpu.present_bgra(frame.0, frame.1, &frame.2, serial)?;
-            serial += 1;
             latest_frame = Some(frame);
         }
         let _ = sequencer.advance(
@@ -434,6 +436,21 @@ fn run_wine_windowed(
             match feedback {
                 Feedback::Attached => window.view.frame_presented(),
                 Feedback::Presented(completed) => {
+                    if trace {
+                        let size = (
+                            completed.canvas,
+                            window.native_client_size()?,
+                            window.view.native_scale(),
+                        );
+                        if last_size != Some(size) {
+                            eprintln!(
+                                "[win64-input] display frame={:?} client={:?} scale={}",
+                                size.0, size.1, size.2
+                            );
+                            last_size = Some(size);
+                        }
+                    }
+                    serial += 1;
                     window.native_canvas(completed.canvas)?;
                     window.view.place(Some(completed.placement));
                 }
@@ -443,7 +460,6 @@ fn run_wine_windowed(
         Ok(finished)
     });
     window.view.stop_frame_clock();
-    drop(gpu);
     if display.is_err() {
         let _ = event_tx.send(WineHostEvent::Close);
     }

@@ -37,8 +37,7 @@ pub(super) fn get(env: &mut Env<'_>) -> Outcome {
                     env.ext,
                     env.cpu,
                     &backing,
-                    resource,
-                    0,
+                    (resource, 0),
                     gpu::Shadow {
                         base,
                         layout,
@@ -46,6 +45,7 @@ pub(super) fn get(env: &mut Env<'_>) -> Outcome {
                         text,
                     },
                     parts,
+                    None,
                 )?;
             }
             Ok::<_, Error>(())

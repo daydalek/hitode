@@ -102,6 +102,7 @@ struct StagedBuf {
 
 pub(super) struct Runtime {
     machine: Machine<JitCpu>,
+    wake: adv_sync::WakeEvent,
     scratch: u32,
     objects: HashMap<u64, (&'static str, u32)>,
     swap_hwnds: HashMap<u32, u64>,
@@ -284,11 +285,12 @@ impl Runtime {
             },
             None,
         );
+        let wake = adv_sync::WakeEvent::new().map_err(err)?;
         d3d11::configure_gpu(
             &mut machine,
             gpu,
             d3d11::caps::Coverage::production(),
-            adv_sync::WakeEvent::new().map_err(err)?,
+            wake.clone(),
         );
         let scratch = machine
             .sys
@@ -297,6 +299,7 @@ impl Runtime {
             .map_err(err)?;
         Ok(Self {
             machine,
+            wake,
             scratch,
             objects: HashMap::new(),
             swap_hwnds: HashMap::new(),
@@ -397,21 +400,31 @@ impl Runtime {
                     outcome = self.machine.visit_context(None, then)?;
                 }
                 Outcome::Block { wait, then, .. } => {
-                    match wait {
+                    let reason = match wait {
                         adv_machine::Wait::Until(deadline) => {
                             let now = self.machine.sys.clock.now_us();
                             if deadline > now {
                                 let wait_us = (deadline - now).min(16_000);
                                 std::thread::sleep(std::time::Duration::from_micros(wait_us));
                             }
+                            WakeReason::Timeout
                         }
                         _ => {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            let woke = self
+                                .wake
+                                .wait(Some(std::time::Duration::from_millis(16)))
+                                .unwrap_or(false);
+                            let _ = d3d11::pump(&mut self.machine);
+                            if woke {
+                                WakeReason::Signaled
+                            } else {
+                                WakeReason::Timeout
+                            }
                         }
-                    }
+                    };
                     outcome = self
                         .machine
-                        .visit_context(None, |env| then(env, Resume::Woke(WakeReason::Timeout)))?;
+                        .visit_context(None, |env| then(env, Resume::Woke(reason)))?;
                 }
                 _ => return Err(format!("unexpected asynchronous result from {name}")),
             }
@@ -2330,22 +2343,34 @@ impl Runtime {
                         vec![id, a[1] as u32, a[2] as u32, p + 64],
                     )?
                 };
-                if hr == 0
-                    && (a[2] as u32 & 1) == 0
-                    && let Some((width, height, bgra)) =
+                if hr == 0 && (a[2] as u32 & 1) == 0 {
+                    if f.native_present {
+                        if let Some((width, height)) = d3d11::present_extent(&self.machine.ext) {
+                            f.presented += 1;
+                            f.presented_native = f.presented;
+                            if hwnd64 != 0 {
+                                f.presented_window = hwnd64;
+                            }
+                            f.store.presenter.width = width;
+                            f.store.presenter.height = height;
+                            f.store.presenter.frames = f.presented;
+                            f.store.presenter.bgra.clear();
+                        }
+                    } else if let Some((width, height, bgra)) =
                         d3d11::readback_present(&mut self.machine.ext)?
-                {
-                    f.presented += 1;
-                    if hwnd64 != 0 {
-                        f.presented_window = hwnd64;
+                    {
+                        f.presented += 1;
+                        if hwnd64 != 0 {
+                            f.presented_window = hwnd64;
+                        }
+                        f.store.presenter = Snapshot {
+                            width,
+                            height,
+                            bgra,
+                            frames: f.presented,
+                            ..Default::default()
+                        };
                     }
-                    f.store.presenter = Snapshot {
-                        width,
-                        height,
-                        bgra,
-                        frames: f.presented,
-                        ..Default::default()
-                    };
                 }
                 Ok(hr)
             }
@@ -2494,6 +2519,10 @@ impl Runtime {
             "IsTemporaryMonoSupported" => Ok(0),
             _ => Ok(NOT_IMPL),
         }
+    }
+
+    pub(super) fn readback_present(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        d3d11::readback_present(&mut self.machine.ext)
     }
 
     fn handle(&self, ptr: u64) -> Option<u32> {
@@ -2869,5 +2898,43 @@ mod tests {
         assert_eq!((w, h), (16, 12));
         // Cleared to solid green (R=0, G=255, B=0, A=255) -> BGRA [0, 255, 0, 255].
         assert_eq!(&pixels[0..4], &[0, 255, 0, 255]);
+
+        // With native GPU presentation enabled, Present skips per-frame readback
+        // while keeping extent metadata current and allowing on-demand capture.
+        f.set_native_present(true);
+        for (i, c) in [1.0f32, 0.0, 0.0, 1.0].into_iter().enumerate() {
+            m.write(color + i as u64 * 4, &c.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                context,
+                slot_index(CONTEXT, "ClearRenderTargetView"),
+                &[rtv, color],
+            ),
+            0
+        );
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                swap_chain,
+                slot_index(SWAP_CHAIN, "Present"),
+                &[0, 0],
+            ),
+            0
+        );
+        assert_eq!(f.presented(), 2);
+        assert_eq!(f.presented_native(), 2);
+        assert_eq!(
+            (f.store.presenter.width, f.store.presenter.height),
+            (16, 12)
+        );
+        assert!(f.store.presenter.bgra.is_empty());
+        let (w, h, pixels) = f.readback_primary_bgra(&m).unwrap();
+        assert_eq!((w, h), (16, 12));
+        // Cleared to solid red (R=255, G=0, B=0, A=255) -> BGRA [0, 0, 255, 255].
+        assert_eq!(&pixels[0..4], &[0, 0, 255, 255]);
     }
 }

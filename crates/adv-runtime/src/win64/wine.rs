@@ -145,6 +145,8 @@ pub struct WineHostBridge {
     pub frames: std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>,
     pub events: std::sync::mpsc::Receiver<WineHostEvent>,
     pub wake: Box<dyn Fn() + Send>,
+    #[cfg(feature = "gpu")]
+    pub display_gpu: Option<adv_device::gpu::Gpu>,
 }
 
 pub fn run_wine(
@@ -368,8 +370,15 @@ fn run_wine_inner(
         session.install_api_set_map(&bytes)?;
     }
     session.install_fronts()?;
+    #[cfg(feature = "gpu")]
+    let native_present = session
+        .host
+        .as_ref()
+        .is_some_and(|host| host.display_gpu.is_some());
     if let Some(fronts) = session.fronts.as_mut() {
         fronts.configure_fonts(exe, dist, prefix);
+        #[cfg(feature = "gpu")]
+        fronts.set_native_present(native_present);
     }
     session.load_unix_libraries()?;
     session
@@ -382,10 +391,10 @@ fn run_wine_inner(
     let rtl = session.export(ntdll_base, &ntdll_image, "RtlUserThreadStart")?;
     let entry = exe_base + u64::from(exe_image.headers().entry_rva);
     let run = session.start_thread(ldr, rtl, entry, Some(client));
-    if let Some(fronts) = session.fronts.as_ref()
+    if let Some(fronts) = session.fronts.as_mut()
         && fronts.presented() > 0
     {
-        *captured = fronts.read_primary_bgra(&session.memory);
+        *captured = fronts.readback_primary_bgra(&session.memory);
     }
     let exit = run?;
     let missing = session.nt.missing.clone();
@@ -4776,10 +4785,25 @@ impl Session {
         if let Some(fronts) = self.fronts.as_ref() {
             let presented = fronts.presented();
             if presented > self.last_sent_present {
+                if fronts.presented_native() == presented {
+                    self.last_sent_present = presented;
+                    return;
+                }
                 let t0 = self.profile.as_ref().map(|_| Instant::now());
                 if let Some(frame) = fronts.read_primary_bgra(&self.memory) {
-                    let _ = host.frames.try_send(frame);
-                    (host.wake)();
+                    #[cfg(feature = "gpu")]
+                    let presented_directly = if let Some(gpu) = host.display_gpu.as_ref() {
+                        let _ = gpu.present_bgra(frame.0, frame.1, &frame.2, presented);
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "gpu"))]
+                    let presented_directly = false;
+                    if !presented_directly {
+                        let _ = host.frames.try_send(frame);
+                        (host.wake)();
+                    }
                 }
                 if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
                     prof.record_present_copy(t0.elapsed());
@@ -7902,6 +7926,8 @@ mod tests {
             frames,
             events,
             wake: Box::new(|| {}),
+            #[cfg(feature = "gpu")]
+            display_gpu: None,
         });
         let mut state = ScalarState::new(entry);
         state.regs[RSP] = stack - 0x28;
@@ -7955,6 +7981,8 @@ mod tests {
             frames,
             events,
             wake: Box::new(|| {}),
+            #[cfg(feature = "gpu")]
+            display_gpu: None,
         });
         let mut state = ScalarState::new(entry);
         state.regs[RSP] = stack - 0x28;

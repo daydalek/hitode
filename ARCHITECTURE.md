@@ -87,7 +87,10 @@ draws and transfers for the GPU worker. Each device reuses translated stages
 and parsed WGSL while the corresponding shader objects live. Draw offsets,
 strides and expansion counts travel through the upload ring. Dynamic vertex and index
 captures use the same ring and reuse their windows within a frame until the
-shadow changes. Dynamic textures use pooled staging uploads in draw order.
+shadow changes. Dynamic textures and CPU-current staging texture copies use pooled staging
+uploads in draw order; unmodified staging-uploaded textures skip redundant
+readbacks, and genuine whole-subresource staging copies prefetch into a cached
+readback buffer in one submission.
 Metal and Vulkan keep views for the life of each texture. Vulkan cached sets
 for compact shaders use dynamic offsets for buffer windows within the device's
 dynamic descriptor limits. Vulkan reuses the queue's packed storage buffer
@@ -95,7 +98,9 @@ when resource bindings exceed the native storage descriptor limit. D3D10 and
 D3D10.1 use the same device core. The Wine session derives feature levels from
 the attached backend and supplies DXGI with window geometry and the shared surface store. DXGI swap
 chains use D3D11 resources for back buffers and publish through the same
-presenter as Direct3D 9. Win64 places D3D11 resource mirrors in the direct
+presenter as Direct3D 9. Windowed Win64 sessions start the display presenter on
+the execution thread so D3D11 swap chains present natively without per-frame
+readback. Win64 places D3D11 resource mirrors in the direct
 memory window when possible. Map and Unmap copy directly between the device
 and a checked guest slice. Sparse or watched ranges retain the buffered path.
 

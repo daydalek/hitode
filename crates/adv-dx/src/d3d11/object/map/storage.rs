@@ -33,7 +33,7 @@ impl Layout {
         storage + self.offset + depth_slice * self.depth_pitch
     }
 
-    fn full(self) -> Rect {
+    pub(in crate::d3d11) fn full(self) -> Rect {
         Rect {
             x: 0,
             y: 0,
@@ -301,6 +301,21 @@ impl Storage {
         for (index, slice) in subresource.staging.iter_mut().enumerate() {
             slice.attach_gpu(subresource.layout.blocks, index as u32);
         }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(in crate::d3d11) fn staging_cpu_current(&self, subresource: u32) -> bool {
+        let slices = &self.subresources[subresource as usize].staging;
+        !slices.is_empty() && slices.iter().all(Residency::cpu_current)
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(in crate::d3d11) fn staging_write_stamp(
+        &self,
+        subresource: u32,
+    ) -> Option<(u64, u64, u64)> {
+        let slices = &self.subresources[subresource as usize].staging;
+        (slices.len() == 1).then(|| slices[0].write_stamp())
     }
 
     #[cfg(feature = "gpu")]

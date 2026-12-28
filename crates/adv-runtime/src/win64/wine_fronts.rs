@@ -686,6 +686,10 @@ pub struct Fronts {
     dxgi: HashMap<u64, dxgi::Object>,
     #[cfg(feature = "gpu")]
     modern: Option<Box<modern::Runtime>>,
+    #[cfg(feature = "gpu")]
+    native_present: bool,
+    #[cfg(feature = "gpu")]
+    presented_native: u64,
     presented: u64,
     thunks: HashMap<FrontCall, u64>,
 }
@@ -964,6 +968,10 @@ impl Fronts {
             dxgi: HashMap::new(),
             #[cfg(feature = "gpu")]
             modern: None,
+            #[cfg(feature = "gpu")]
+            native_present: false,
+            #[cfg(feature = "gpu")]
+            presented_native: 0,
             presented: 0,
             thunks,
         })
@@ -1005,6 +1013,37 @@ impl Fronts {
 
     pub fn presented(&self) -> u64 {
         self.presented
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn set_native_present(&mut self, enabled: bool) {
+        self.native_present = enabled;
+    }
+
+    pub fn presented_native(&self) -> u64 {
+        #[cfg(feature = "gpu")]
+        {
+            self.presented_native
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            0
+        }
+    }
+
+    pub fn readback_primary_bgra(
+        &mut self,
+        memory: &GuestAddressSpace,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        #[cfg(feature = "gpu")]
+        if self.presented != 0
+            && self.presented_native == self.presented
+            && let Some(modern) = self.modern.as_mut()
+            && let Ok(Some(frame)) = modern.readback_present()
+        {
+            return Some(frame);
+        }
+        self.read_primary_bgra(memory)
     }
 
     pub fn read_primary_bgra(&self, memory: &GuestAddressSpace) -> Option<(u32, u32, Vec<u8>)> {
