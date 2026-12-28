@@ -104,6 +104,12 @@ pub const fn cmp(size: Size, rn: Reg, rm: Reg, shift: Shift, amount: u32) -> u32
     shifted(0x6B00_0000, size, Reg::ZR, rn, rm, shift, amount)
 }
 
+/// `ccmp rn, rm, #nzcv, cond` compares on success and installs NZCV otherwise.
+pub const fn ccmp(size: Size, rn: Reg, rm: Reg, nzcv: u32, cond: Cond) -> u32 {
+    assert!(nzcv < 16);
+    0x7A40_0000 | size.sf() | rm.number() << 16 | (cond as u32) << 12 | rn.number() << 5 | nzcv
+}
+
 /// `adds rd, rn, rm, <shift> #amount`, which sets NZCV in addition sense.
 pub const fn adds(size: Size, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u32) -> u32 {
     shifted(0x2B00_0000, size, rd, rn, rm, shift, amount)
@@ -1705,6 +1711,13 @@ mod tests {
     use super::Shift::*;
     use super::Size::*;
     use super::*;
+
+    // spec: EXEC-AMD64-72
+    #[test]
+    fn conditional_compare_register_matches_assembler() {
+        assert_eq!(ccmp(X, r(8), r(1), 2, Cond::Ls), 0xfa41_9102);
+        assert_eq!(ccmp(W, r(7), r(3), 4, Cond::Ne), 0x7a43_10e4);
+    }
 
     const fn r(number: u8) -> Reg {
         Reg::new(number)

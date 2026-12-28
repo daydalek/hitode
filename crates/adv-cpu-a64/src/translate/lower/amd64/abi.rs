@@ -323,17 +323,30 @@ impl Amd64Runtime {
         self.memory_slow_paths = 0;
     }
 
-    pub fn record_indirect(&mut self, guest_rip: u64, host_target: usize) {
+    pub(crate) fn indirect_slot(&mut self, guest_rip: u64) -> Option<&mut IndirectEntry> {
         if self.indirect_table.is_null() {
-            return;
+            return None;
         }
         let idx = ((guest_rip ^ (guest_rip >> 16)) as usize) & INDIRECT_MASK as usize;
-        // SAFETY: `idx < INDIRECT_ENTRIES` and `indirect_table` points to `INDIRECT_ENTRIES` elements.
-        unsafe {
-            *self.indirect_table.add(idx) = IndirectEntry {
+        // SAFETY: the mask bounds the index and native execution is stopped
+        // while the owner holds the exclusive runtime reference.
+        Some(unsafe { &mut *self.indirect_table.add(idx) })
+    }
+
+    pub fn record_indirect(&mut self, guest_rip: u64, host_target: usize) {
+        if let Some(slot) = self.indirect_slot(guest_rip) {
+            *slot = IndirectEntry {
                 guest_rip,
                 host_target,
             };
+        }
+    }
+
+    pub(crate) fn forget_indirect(&mut self, guest_rip: u64) {
+        if let Some(slot) = self.indirect_slot(guest_rip)
+            && slot.guest_rip == guest_rip
+        {
+            *slot = IndirectEntry::default();
         }
     }
 

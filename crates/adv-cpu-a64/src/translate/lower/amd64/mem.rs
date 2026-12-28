@@ -224,7 +224,8 @@ pub fn emit_window_probe(
     slow: Label,
 ) {
     debug_assert!((1..=4096).contains(&width));
-    if width > 1 && !skip_page_check {
+    let check_page = width > 1 && !skip_page_check;
+    if check_page {
         a.emit(encode::and_imm(Size::X, Reg::new(0), addr, 0xfff));
         a.emit(encode::cmp_imm(
             Size::X,
@@ -232,7 +233,6 @@ pub fn emit_window_probe(
             (4096 - width) as u32,
             false,
         ));
-        a.b_cond(Cond::Hi, slow);
     }
     a.emit(encode::ldp(
         Size::X,
@@ -242,7 +242,13 @@ pub fn emit_window_probe(
         RT_REG,
         super::abi::RT_OFF_WINDOW_LIMIT as i32,
     ));
-    a.emit(encode::cmp(Size::X, addr, Reg::new(1), Shift::Lsl, 0));
+    // LDP preserves the page comparison. A crossing sets C directly,
+    // sharing the unsigned out-of-window branch with the limit check.
+    a.emit(if check_page {
+        encode::ccmp(Size::X, addr, Reg::new(1), 0b0010, Cond::Ls)
+    } else {
+        encode::cmp(Size::X, addr, Reg::new(1), Shift::Lsl, 0)
+    });
     a.b_cond(Cond::Hs, slow);
     a.emit(encode::add(
         Size::X,

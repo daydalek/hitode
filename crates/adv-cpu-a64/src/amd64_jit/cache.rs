@@ -434,6 +434,9 @@ impl Amd64BlockCache {
                 }
             }
             if let Some(removed) = self.blocks.remove(&id) {
+                // A block can depend on a dirty page beyond its entry page.
+                // Invalidate by entry RIP, keeping unrelated branch targets hot.
+                rt.forget_indirect(removed.key.rip);
                 let lkey = (
                     removed.key.rip,
                     removed.key.address_space_id,
@@ -458,7 +461,6 @@ impl Amd64BlockCache {
         if patched {
             self.code.sync();
         }
-        rt.flush_indirect();
         rt.flush_tlbs();
         doomed.into_iter().collect()
     }

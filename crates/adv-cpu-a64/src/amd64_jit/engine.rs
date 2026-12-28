@@ -1671,10 +1671,16 @@ mod tests {
         assert!(engine.stats.block_link_hits > 0);
         assert_eq!(engine.live_blocks(), 2);
 
+        // spec: EXEC-AMD64-72
+        engine.runtime.record_indirect(ENTRY, 11);
+        engine.runtime.record_indirect(TARGET, 22);
         // Unmap/patch TARGET page via invalidate_range -> ENTRY link must be unpatched!
         let dropped = engine.invalidate_range(TARGET, PAGE_SIZE as u64);
         assert_eq!(dropped, 1);
         assert_eq!(engine.live_blocks(), 1);
+        assert_eq!(engine.runtime.indirect_slot(TARGET).unwrap().host_target, 0);
+        assert_eq!(engine.runtime.indirect_slot(ENTRY).unwrap().host_target, 11);
+        engine.runtime.flush_indirect();
         mem.protect(TARGET, PAGE_SIZE as u64, RW).unwrap();
         mem.write(TARGET, &[0xb8, 22, 0, 0, 0, 0xc3]).unwrap();
         mem.protect(TARGET, PAGE_SIZE as u64, RX).unwrap();
