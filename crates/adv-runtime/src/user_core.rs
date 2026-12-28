@@ -299,6 +299,9 @@ impl UserCore {
             self.cursor[1].saturating_sub(origin[1]),
         ]);
         for vk in held {
+            if matches!(vk, 0xa0..=0xa5) {
+                continue;
+            }
             let (message, wparam, lparam) = match vk {
                 1 => (0x202, 0, client),
                 2 => (0x205, 0, client),
@@ -311,6 +314,52 @@ impl UserCore {
         self.pressed.fill(false);
         self.raw_cursor = None;
         self.capture_window = 0;
+    }
+
+    fn set_key_transition(&mut self, vk: usize, down: bool) {
+        self.pressed[vk] |= down && self.keys[vk] & 0x80 == 0;
+        self.keys[vk] = if down { 0x80 } else { 0 };
+    }
+
+    fn update_key_state(&mut self, vk: usize, lparam: u32, down: bool) {
+        let scan = (lparam >> 16) & 0xff;
+        let extended = (lparam >> 24) & 1 != 0;
+        match vk {
+            0x10 => {
+                let side = if scan == 0x36 { 0xa1 } else { 0xa0 };
+                self.set_key_transition(side, down);
+                let any = (self.keys[0xa0] | self.keys[0xa1]) & 0x80 != 0;
+                self.set_key_transition(0x10, any);
+            }
+            0x11 => {
+                let side = if extended { 0xa3 } else { 0xa2 };
+                self.set_key_transition(side, down);
+                let any = (self.keys[0xa2] | self.keys[0xa3]) & 0x80 != 0;
+                self.set_key_transition(0x11, any);
+            }
+            0x12 => {
+                let side = if extended { 0xa5 } else { 0xa4 };
+                self.set_key_transition(side, down);
+                let any = (self.keys[0xa4] | self.keys[0xa5]) & 0x80 != 0;
+                self.set_key_transition(0x12, any);
+            }
+            0xa0 | 0xa1 => {
+                self.set_key_transition(vk, down);
+                let any = (self.keys[0xa0] | self.keys[0xa1]) & 0x80 != 0;
+                self.set_key_transition(0x10, any);
+            }
+            0xa2 | 0xa3 => {
+                self.set_key_transition(vk, down);
+                let any = (self.keys[0xa2] | self.keys[0xa3]) & 0x80 != 0;
+                self.set_key_transition(0x11, any);
+            }
+            0xa4 | 0xa5 => {
+                self.set_key_transition(vk, down);
+                let any = (self.keys[0xa4] | self.keys[0xa5]) & 0x80 != 0;
+                self.set_key_transition(0x12, any);
+            }
+            _ => self.set_key_transition(vk, down),
+        }
     }
 
     /// Inject a host keyboard or mouse event into the USER queue and RawInput stream.
@@ -338,8 +387,7 @@ impl UserCore {
             _ => None,
         };
         if let Some((vk, down)) = transition {
-            self.pressed[vk] |= down && self.keys[vk] & 0x80 == 0;
-            self.keys[vk] = if down { 0x80 } else { 0 };
+            self.update_key_state(vk, lparam, down);
         }
         if (0x200..=0x20e).contains(&message) {
             // The host sends canvas pixels. MSG.pt and wheel coordinates are
@@ -952,6 +1000,38 @@ mod tests {
             assert_eq!(&data[RAWINPUT_HEADER_SIZE..][..4], &[0x38, 0, flags, 0]);
         }
         assert_eq!(core.key_state(0x12, false), 0);
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn modifier_keys_sync_generic_and_sided_virtual_key_states() {
+        let mut core = UserCore::new();
+        let win = target(0x100, 1);
+        // Left Ctrl down -> both VK_CONTROL (0x11) and VK_LCONTROL (0xa2) down.
+        core.inject_host_input(Some(win), 0x100, 0x11, 0x001d_0001, |_| 1);
+        assert_ne!(core.key_state(0x11, true) & 0x8000, 0);
+        assert_ne!(core.key_state(0xa2, true) & 0x8000, 0);
+        assert_eq!(core.key_state(0xa3, false), 0);
+        // Right Ctrl down while Left Ctrl held -> all three down; releasing Left keeps generic + Right down.
+        core.inject_host_input(Some(win), 0x100, 0x11, 0x011d_0001, |_| 1);
+        core.inject_host_input(Some(win), 0x101, 0x11, 0xc01d_0001, |_| 1);
+        assert_eq!(core.key_state(0xa2, false), 0);
+        assert_ne!(core.key_state(0xa3, false) & 0x8000, 0);
+        assert_ne!(core.key_state(0x11, false) & 0x8000, 0);
+        // Releasing Right Ctrl clears generic VK_CONTROL.
+        core.inject_host_input(Some(win), 0x101, 0x11, 0xc11d_0001, |_| 1);
+        assert_eq!(core.key_state(0x11, false), 0);
+        assert_eq!(core.key_state(0xa3, false), 0);
+        // Right Shift uses scan code 0x36 -> VK_RSHIFT (0xa1) and VK_SHIFT (0x10).
+        core.inject_host_input(Some(win), 0x100, 0x10, 0x0036_0001, |_| 1);
+        assert_ne!(core.key_state(0x10, false) & 0x8000, 0);
+        assert_ne!(core.key_state(0xa1, false) & 0x8000, 0);
+        assert_eq!(core.key_state(0xa0, false), 0);
+        // Left Alt -> VK_LMENU (0xa4) and VK_MENU (0x12).
+        core.inject_host_input(Some(win), 0x104, 0x12, 0x2038_0001, |_| 1);
+        assert_ne!(core.key_state(0x12, false) & 0x8000, 0);
+        assert_ne!(core.key_state(0xa4, false) & 0x8000, 0);
+        assert_eq!(core.key_state(0xa5, false), 0);
     }
 
     #[test]

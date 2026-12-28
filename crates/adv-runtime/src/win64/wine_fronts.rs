@@ -661,6 +661,7 @@ pub struct Fronts {
     d3d_dummies: HashMap<u64, d3d9_pipeline::DummyObject>,
     d3d_buf_cursor: u64,
     desktop: u64,
+    activated: u64,
     dibs: HashMap<u64, u32>,
     pattern_brushes: HashMap<u64, u32>,
     cursors: HashSet<u64>,
@@ -937,6 +938,7 @@ impl Fronts {
             d3d_dummies: HashMap::new(),
             d3d_buf_cursor: 0x0000_7e00_0000_0000,
             desktop: 0,
+            activated: 0,
             dibs: HashMap::new(),
             pattern_brushes: HashMap::new(),
             cursors: HashSet::new(),
@@ -1167,6 +1169,11 @@ impl Fronts {
         } else {
             self.user.current_tid()
         };
+        if self.activated == hwnd {
+            return;
+        }
+        self.activated = hwnd;
+        self.user.set_focus(hwnd);
         self.user.post_message(tid, hwnd, 0x001c, 1, 0);
         self.user.post_message(tid, hwnd, 0x0006, 1, 0);
         self.user.post_message(tid, hwnd, 0x0007, 0, 0);
@@ -1177,10 +1184,8 @@ impl Fronts {
             return 0;
         }
         if hwnd != self.desktop {
-            let prev = self.user.set_focus(hwnd);
-            if prev != hwnd {
-                self.post_activation_messages(hwnd);
-            }
+            self.user.set_focus(hwnd);
+            self.post_activation_messages(hwnd);
         }
         1
     }
@@ -1792,11 +1797,12 @@ impl Fronts {
                 if now_visible && !was_visible {
                     window.paint_pending = true;
                 }
-                if now_visible && args[0] != self.desktop {
-                    self.user.set_focus_if_unset(args[0]);
-                    if activate && !was_visible {
-                        self.post_activation_messages(args[0]);
-                    }
+                // WS_VISIBLE can be set by a style change or a nonactivating
+                // show. Neither means that the window received WM_ACTIVATE.
+                if activate && window.style() & 0x4000_0000 == 0 {
+                    self.post_activation_messages(args[0]);
+                } else if !now_visible && self.activated == args[0] {
+                    self.activated = 0;
                 }
                 Ok(u64::from(was_visible))
             }
@@ -2702,6 +2708,9 @@ impl Fronts {
         if hwnd == self.desktop {
             return 0;
         }
+        if self.activated == hwnd {
+            self.activated = 0;
+        }
         let Some(window) = self.windows.remove(&hwnd) else {
             return 0;
         };
@@ -2741,7 +2750,8 @@ impl Fronts {
         let mut new_y = window.y;
         let mut new_w = window.width;
         let mut new_h = window.height;
-        let mut visible = window.visible;
+        let was_visible = window.visible;
+        let mut visible = was_visible;
         let mut paint_pending = window.paint_pending;
         if flags & SWP_NOMOVE == 0 {
             new_x = x;
@@ -2823,9 +2833,12 @@ impl Fronts {
         } else {
             *style &= !0x1000_0000;
         }
+        let style_bits = *style as u32;
         window.paint_pending = paint_pending;
-        if visible && hwnd != self.desktop {
-            self.user.set_focus_if_unset(hwnd);
+        if visible && flags & 0x0010 == 0 && style_bits & 0x4000_0000 == 0 {
+            self.post_activation_messages(hwnd);
+        } else if !visible && self.activated == hwnd {
+            self.activated = 0;
         }
         Ok(1)
     }
@@ -3568,8 +3581,11 @@ impl Fronts {
                 longs,
             },
         );
-        if visible {
+        if visible && handle != self.desktop {
             self.user.set_focus_if_unset(handle);
+            if (style & 0x4000_0000) == 0 && wndproc != 0 {
+                self.post_activation_messages(handle);
+            }
         }
         Ok(handle)
     }
@@ -5293,6 +5309,33 @@ mod tests {
             let actual = f.store[window.surface].rect();
             assert_eq!((actual.w, actual.h), (cw, ch));
             assert_eq!(f.dcs[&dc].surface, window.surface);
+        }
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn a_visible_window_can_still_need_its_first_activation() {
+        let (mut m, mut f) = fronts();
+        f.user.set_current_tid(1);
+        let hwnd = f
+            .create_window(&mut m, &args(&[0, 0, 0, 0, 0, 0, 80, 60]))
+            .unwrap();
+        f.set_window_pos(&mut m, hwnd, 0, 0, 0, 0, 0x53).unwrap();
+        assert_eq!(f.user.focus_window(), 0);
+        f.set_window_pos(&mut m, hwnd, 0, 0, 0, 0, 0x93).unwrap();
+        f.set_window_long_ptr(hwnd, -16, 0x1000_0000);
+        assert_eq!(f.activated, 0);
+        for _ in 0..2 {
+            f.dispatch(FrontCall::UserShowWindow, &mut m, &args(&[hwnd, 1]))
+                .unwrap();
+        }
+        assert_eq!(f.user.focus_window(), hwnd);
+        for expected in [Some(28), Some(6), Some(7), None] {
+            let msg = f
+                .user
+                .dequeue_message_with(1, hwnd, 0, 0, true, |_| Ok::<_, ()>(()))
+                .unwrap();
+            assert_eq!(msg.map(|m| m.id), expected);
         }
     }
 

@@ -3815,6 +3815,7 @@ impl Session {
             "NtUserCallHwndParam" => {
                 return win32k_call_hwnd_param(
                     fronts,
+                    state.gs_base,
                     &mut self.memory,
                     args[0],
                     args[1],
@@ -3840,6 +3841,15 @@ impl Session {
             "NtUserModifyUserStartupInfoFlags" => return Ok(0),
             "NtUserRegisterClassExWOW" => {
                 return fronts.register_class_ex(&self.memory, args[0], args[1]);
+            }
+            "NtUserGetKeyboardLayout" => return Ok(0x0411_0411),
+            "NtUserGetKeyNameText" => {
+                return Ok(key_name_text(
+                    &mut self.memory,
+                    args[0] as u32,
+                    args[1],
+                    args[2] as i32,
+                ));
             }
             "NtUserGetForegroundWindow" => return Ok(fronts.active_window()),
             "NtUserSetForegroundWindow" => return Ok(fronts.set_foreground_window(args[0])),
@@ -5765,6 +5775,7 @@ fn win32k_call_hwnd(fronts: &mut Fronts, hwnd: u64, code: u32) -> u64 {
 
 fn win32k_call_hwnd_param(
     fronts: &Fronts,
+    teb: u64,
     memory: &mut adv_cpu::amd64::GuestAddressSpace,
     hwnd: u64,
     param: u64,
@@ -5801,10 +5812,16 @@ fn win32k_call_hwnd_param(
         16 => Ok(0),
         // NtUserCallHwndParam_GetWindowThread
         17 => {
+            let Some(tid) = fronts.window_thread(hwnd) else {
+                return Ok(0);
+            };
             if param != 0 {
-                let _ = memory.write(param, &1u32.to_le_bytes());
+                let pid = read_u64(memory, teb + 0x40).unwrap_or(0) as u32;
+                if memory.write(param, &pid.to_le_bytes()).is_err() {
+                    return Ok(0);
+                }
             }
-            Ok(u64::from(fronts.window_thread(hwnd).unwrap_or(1)))
+            Ok(u64::from(tid))
         }
         // NtUserCallHwndParam_IsChild
         19 => Ok(0),
@@ -5958,6 +5975,142 @@ fn win32k_enum_display_devices(
         )?;
     }
     Ok(0)
+}
+
+// Wine DirectInput enumerates keyboard objects by probing set-1 scan
+// codes. Unknown codes must return zero, including unused extended codes.
+fn key_name_text(memory: &mut GuestAddressSpace, bits: u32, out: u64, size: i32) -> u64 {
+    if out == 0 || size <= 1 {
+        return 0;
+    }
+    let scan = (bits >> 16) & 0x1ff;
+    let name = match scan {
+        1..=83 => [
+            "Esc",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "-",
+            "^",
+            "Backspace",
+            "Tab",
+            "Q",
+            "W",
+            "E",
+            "R",
+            "T",
+            "Y",
+            "U",
+            "I",
+            "O",
+            "P",
+            "@",
+            "[",
+            "Enter",
+            "Ctrl",
+            "A",
+            "S",
+            "D",
+            "F",
+            "G",
+            "H",
+            "J",
+            "K",
+            "L",
+            ";",
+            ":",
+            "Half/Full",
+            "Shift",
+            "]",
+            "Z",
+            "X",
+            "C",
+            "V",
+            "B",
+            "N",
+            "M",
+            ",",
+            ".",
+            "/",
+            "Right Shift",
+            "Num *",
+            "Alt",
+            "Space",
+            "Caps Lock",
+            "F1",
+            "F2",
+            "F3",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "Num Lock",
+            "Scroll Lock",
+            "Num 7",
+            "Num 8",
+            "Num 9",
+            "Num -",
+            "Num 4",
+            "Num 5",
+            "Num 6",
+            "Num +",
+            "Num 1",
+            "Num 2",
+            "Num 3",
+            "Num 0",
+            "Num .",
+        ][scan as usize - 1],
+        0x57 => "F11",
+        0x58 => "F12",
+        0x70 => "Kana",
+        0x73 => "Backslash",
+        0x79 => "Convert",
+        0x7b => "Nonconvert",
+        0x7d => "Yen",
+        0x11c => "Num Enter",
+        0x11d => "Right Ctrl",
+        0x135 => "Num /",
+        0x137 => "Print Screen",
+        0x138 => "Right Alt",
+        0x147 => "Home",
+        0x148 => "Up",
+        0x149 => "Page Up",
+        0x14b => "Left",
+        0x14d => "Right",
+        0x14f => "End",
+        0x150 => "Down",
+        0x151 => "Page Down",
+        0x152 => "Insert",
+        0x153 => "Delete",
+        0x15b => "Left Windows",
+        0x15c => "Right Windows",
+        0x15d => "Menu",
+        _ => return 0,
+    };
+    let name = match (bits & (1 << 25) != 0, scan) {
+        (true, 0x36) => "Shift",
+        (true, 0x11d) => "Ctrl",
+        (true, 0x138) => "Alt",
+        _ => name,
+    };
+    let len = name.len().min(size as usize - 1);
+    let mut buf = [0; 64];
+    write_utf16_fixed(&mut buf[..2 * (len + 1)], name);
+    if memory.write(out, &buf[..2 * (len + 1)]).is_ok() {
+        len as u64
+    } else {
+        0
+    }
 }
 
 fn win32k_query_window(
@@ -6434,6 +6587,25 @@ mod tests {
             .next()
             .unwrap()
             .to_string()
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn keyboard_names_distinguish_extended_keys_and_terminate_short_buffers() {
+        let (mut session, _, dst, _) = m2_fixture();
+        let memory = &mut session.memory;
+        for (scan, size, expected) in [
+            (0x1d, 16, "Ctrl"),
+            (0x11d, 16, "Right Ctrl"),
+            (0x11d, 4, "Rig"),
+            (0x31d, 16, "Ctrl"),
+        ] {
+            let len = key_name_text(memory, scan << 16, dst, size);
+            assert_eq!(len as usize, expected.len());
+            assert_eq!(message_string(memory, dst, true).as_deref(), Some(expected));
+        }
+        assert_eq!(key_name_text(memory, 0x1ff << 16, dst, 16), 0);
+        assert_eq!(key_name_text(memory, 0x1d << 16, dst, 0), 0);
     }
 
     // spec: EXEC-AMD64-60
@@ -8419,6 +8591,22 @@ mod tests {
         write_u64(&mut session.memory, st.regs[RSP] + 0x48, outer_h as u64).unwrap(); // outer height
         let hwnd = session.win32k(tid, &st).unwrap();
         assert_ne!(hwnd, 0);
+
+        // Foreground DirectInput acquisition checks the window's process
+        // against the current TEB, even when the thread ID already matches.
+        let mut owner = ScalarState::new(code_base);
+        owner.gs_base = data_base;
+        owner.regs[0] = u64::from(w32k_nr("NtUserCallHwndParam"));
+        owner.regs[RCX] = hwnd;
+        owner.regs[RDX] = data_base + 0x80;
+        owner.regs[R8] = 17;
+        owner.regs[RSP] = stack - 0x40;
+        write_u64(&mut session.memory, data_base + 0x40, 0x44).unwrap();
+        assert_eq!(session.win32k(tid, &owner).unwrap(), u64::from(tid));
+        assert_eq!(
+            read_u64(&session.memory, data_base + 0x80).unwrap() as u32,
+            0x44
+        );
 
         // Hidden initially -> IsWindowVisible (code 13) == 0, GWL_STYLE (-16) stored.
         let call_hwnd = |session: &mut Session, code: u32| {
