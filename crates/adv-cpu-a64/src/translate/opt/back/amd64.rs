@@ -149,13 +149,14 @@ struct CfgRange {
     permissions: u32,
 }
 
+struct CfgBatch {
+    ranges: Vec<CfgRange>,
+    checked_reads: Vec<Value>,
+}
+
 // Track only 64-bit base + constant addresses. At joins all incoming
 // paths must agree, including paths which skip the actual pixel access.
-fn cfg_ranges(
-    unit: &Amd64SsaUnit,
-    defs: &[Option<Op>],
-    locations: &[Host],
-) -> Option<Vec<CfgRange>> {
+fn cfg_ranges(unit: &Amd64SsaUnit, defs: &[Option<Op>], locations: &[Host]) -> Option<CfgBatch> {
     let f = &unit.func;
     let head = &f.blocks[1];
     let mut bases = vec![None; defs.len()];
@@ -167,6 +168,8 @@ fn cfg_ranges(
     let mut steps = vec![None; head.params.len()];
     let mut spans = vec![(0u32, 0u32); head.params.len()];
     let mut incoming = vec![false; f.blocks.len()];
+    let mut checked_reads = Vec::new();
+    let mut covered = 0;
     for (index, block) in f.blocks.iter().enumerate().skip(1) {
         for &(value, op) in &block.insts {
             if let Some(v) = value
@@ -182,11 +185,22 @@ fn cfg_ranges(
             }
             match op {
                 Op::Load { addr, width, .. } | Op::Store { addr, width, .. } => {
-                    let (slot, disp) = bases[addr.0 as usize]?;
+                    // A data-dependent table lookup need not prevent batching
+                    // the independent pixel streams. Keep the load at its
+                    // original fault site, including any alignment check.
+                    let Some((slot, disp)) = bases[addr.0 as usize] else {
+                        if matches!(op, Op::Store { .. }) {
+                            return None;
+                        }
+                        checked_reads.push(addr);
+                        continue;
+                    };
+                    covered += 1;
                     let (span, permissions) = &mut spans[slot];
                     *span = (*span).max(disp.checked_add(u32::from(width))?);
                     *permissions |= if matches!(op, Op::Store { .. }) { 2 } else { 1 };
                 }
+                Op::Aligned { .. } => {}
                 _ if op.can_fail() => return None,
                 _ => {}
             }
@@ -239,7 +253,15 @@ fn cfg_ranges(
             permissions,
         });
     }
-    (!ranges.is_empty()).then_some(ranges)
+    // Avoid cloning a whole loop just to elide a single probe beside
+    // one or more remaining dynamic loads.
+    if ranges.is_empty() || (covered < 2 && !checked_reads.is_empty()) {
+        return None;
+    }
+    Some(CfgBatch {
+        ranges,
+        checked_reads,
+    })
 }
 
 enum ColdStub {
@@ -1342,7 +1364,7 @@ struct Amd64SsaEmitter<'a> {
     window_bounds: Option<(Reg, Reg)>,
     strip_plan: Option<StripPlan>,
     unchecked_strip: bool,
-    cfg_guard: Option<Label>,
+    cfg_guard: Option<(Label, Vec<Value>)>,
     dead_pack_high: Vec<Value>,
     skip_deferred_tag: bool,
     strip_half: Option<(Reg, u8)>,
@@ -1478,13 +1500,13 @@ impl Amd64SsaEmitter<'_> {
         }
 
         self.emit_entry_moves();
-        let ranges = if self.unit.is_cfg_loop && self.window_bounds.is_some() {
+        let mut batch = if self.unit.is_cfg_loop && self.window_bounds.is_some() {
             cfg_ranges(self.unit, &self.defs, &self.locations)
         } else {
             None
         };
         if let Some(bounds) = self.window_bounds
-            && ranges.is_none()
+            && batch.is_none()
         {
             load_window_bounds(&mut self.a, bounds);
         }
@@ -1499,9 +1521,9 @@ impl Amd64SsaEmitter<'_> {
 
         for b in 0..self.unit.func.blocks.len() {
             if b == 1
-                && let Some(ranges) = ranges.as_ref()
+                && let Some(plan) = batch.take()
             {
-                self.emit_cfg_batch(ranges);
+                self.emit_cfg_batch(plan);
             }
             if self.emit_block(b) {
                 break;
@@ -1716,13 +1738,13 @@ impl Amd64SsaEmitter<'_> {
 
     // A guard miss enters the original checked CFG for the rest of this
     // invocation. Speculatively checking an untaken arm never causes a fault.
-    fn emit_cfg_batch(&mut self, ranges: &[CfgRange]) {
+    fn emit_cfg_batch(&mut self, plan: CfgBatch) {
         let bounds @ (limit, permissions) = self.window_bounds.unwrap();
         let guard = self.a.label();
         let slow = self.block_labels[1];
         self.a.bind(guard);
         load_window_bounds(&mut self.a, bounds);
-        for r in ranges {
+        for r in plan.ranges {
             let end = Reg::new(0);
             let ptr = Reg::new(1);
             let flags = Reg::new(2);
@@ -1744,8 +1766,8 @@ impl Amd64SsaEmitter<'_> {
                 }
             }
         }
-        // Reuse the bounds register until the next guard reloads it. The
-        // unchecked copy cannot call a memory helper or consult the limit.
+        // Dynamic reads fetch fresh bounds instead of using this register.
+        // Like the other resident GPRs it survives slow helper calls.
         self.a
             .emit(encode::movz(Size::W, limit, CFG_BATCH as u16, 0));
         if !self.cache_window {
@@ -1767,8 +1789,7 @@ impl Amd64SsaEmitter<'_> {
         for label in &mut self.block_labels[1..exit] {
             *label = self.a.label();
         }
-        self.unchecked_strip = true;
-        self.cfg_guard = Some(guard);
+        self.cfg_guard = Some((guard, plan.checked_reads));
         for b in 1..exit {
             self.emit_block(b);
         }
@@ -1777,7 +1798,6 @@ impl Amd64SsaEmitter<'_> {
             self.a.b(saved[exit]);
         }
         self.cfg_guard = None;
-        self.unchecked_strip = false;
         self.block_labels = saved;
     }
 
@@ -2561,7 +2581,11 @@ impl Amd64SsaEmitter<'_> {
             {
                 continue;
             }
-            let paired = if self.cache_window && matches!(op, Op::Load { .. }) {
+            // A span or paired write depends on its first probe. That
+            // probe may have been hoisted, and x5 holds the window base.
+            let paired = if self.cfg_guard.is_some() {
+                false
+            } else if self.cache_window && matches!(op, Op::Load { .. }) {
                 paired_store = self.in_place_store(&insts, i);
                 paired_store.is_some()
             } else {
@@ -2570,7 +2594,11 @@ impl Amd64SsaEmitter<'_> {
             self.emit_op(
                 result,
                 op,
-                spans.get(i).copied().flatten(),
+                spans
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .filter(|_| self.cfg_guard.is_none()),
                 &mut aligned_addrs,
                 paired,
             );
@@ -2742,7 +2770,7 @@ impl Amd64SsaEmitter<'_> {
                 .expect("cfg-loop backedge record");
             let budget_cold = self.new_cold(ColdStub::BackedgeBudget { rec });
             emit_subs_countdown(&mut self.a, self.unit.inst_count);
-            if let Some(guard) = self.cfg_guard {
+            if let Some((guard, _)) = self.cfg_guard {
                 let ctr = self.window_bounds.unwrap().0;
                 self.a.b_cond(Cond::Mi, budget_cold);
                 self.a.emit(encode::subs_imm(Size::W, ctr, ctr, 1, false));
@@ -3258,7 +3286,12 @@ impl Amd64SsaEmitter<'_> {
                 ..
             } => {
                 let ar = self.gp_at(self.locations[addr.0 as usize], ADDR_REG);
-                if self.unchecked_strip {
+                if self.unchecked_strip
+                    || self
+                        .cfg_guard
+                        .as_ref()
+                        .is_some_and(|(_, checked)| !checked.contains(&addr))
+                {
                     if ty == Type::V128 {
                         let vd = match dst {
                             Some(Host::Vector(v)) => v,
@@ -3342,7 +3375,7 @@ impl Amd64SsaEmitter<'_> {
                 let ar = self.gp_at(self.locations[addr.0 as usize], ADDR_REG);
                 let val_loc = self.locations[value.0 as usize];
                 let val_ty = self.unit.func.ty(value);
-                if self.unchecked_strip {
+                if self.unchecked_strip || self.cfg_guard.is_some() {
                     if val_ty == Type::V128 {
                         let vs = self.v_at(val_loc, VTMP0);
                         emit_window_access(
@@ -4461,10 +4494,14 @@ impl Amd64SsaEmitter<'_> {
                     smc.is_some(),
                     aligned_16 && width == 16,
                     slow,
-                    self.window_bounds,
+                    if self.cfg_guard.is_none() {
+                        self.window_bounds
+                    } else {
+                        None
+                    },
                 );
             }
-            let base = if self.cache_window {
+            let base = if self.cache_window || self.cfg_guard.is_some() {
                 SPAN_PTR
             } else {
                 self.a.emit(encode::ldr(

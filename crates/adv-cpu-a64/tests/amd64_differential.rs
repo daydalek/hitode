@@ -2598,6 +2598,66 @@ fn strip_loop_side_exit_refunds_both_halves_and_first_iteration() {
     }
 }
 
+// spec: A64A-AMD64-1
+#[test]
+fn cfg_batch_preserves_dynamic_table_alignment_and_faults() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut head = a.create_label();
+        let mut skip = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.mov(eax, dword_ptr(rsi)).unwrap();
+        a.test(eax, eax).unwrap();
+        a.jz(skip).unwrap();
+        a.movd(xmm0, dword_ptr(rdi)).unwrap();
+        a.movaps(xmm1, xmmword_ptr(r8 + rax)).unwrap();
+        a.pavgb(xmm0, xmm1).unwrap();
+        a.movd(dword_ptr(rdi), xmm0).unwrap();
+        a.set_label(&mut skip).unwrap();
+        a.add(rsi, 4).unwrap();
+        a.add(rdi, 4).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(head).unwrap();
+        a.ret().unwrap();
+    });
+    // The second batch either completes, misaligns or indexes an
+    // unmapped page. Include a table outside the contiguous window to
+    // exercise resumable helper calls between prevalidated operations.
+    const HIGH: u64 = 0x7000_0000_0000;
+    for offset in [32u32, 17, PAGE_SIZE as u32] {
+        let mut indices = vec![0; PAGE_SIZE];
+        for (i, bytes) in indices
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .take(135)
+            .enumerate()
+        {
+            let index = if i == 71 { offset } else { (i % 3) as u32 * 16 };
+            bytes.copy_from_slice(&index.to_le_bytes());
+        }
+        let mut scene = Scenario::simple("cfg_table", code.clone(), 5000)
+            .with_data(DATA_BASE, RW, indices)
+            .with_init(|s| {
+                s.regs[1] = 135;
+                s.regs[6] = DATA_BASE;
+                s.regs[7] = DATA_BASE_2;
+                s.regs[8] = RO_BASE;
+            });
+        assert_4way(&scene);
+        scene = scene
+            .with_data(HIGH, RO, vec![0x55; PAGE_SIZE])
+            .with_init(|s| {
+                s.regs[1] = 135;
+                s.regs[6] = DATA_BASE;
+                s.regs[7] = DATA_BASE_2;
+                s.regs[8] = HIGH;
+            });
+        assert_4way(&scene);
+        scene.budget = 790;
+        assert_4way(&scene);
+    }
+}
+
 #[test]
 fn cfg_loop_multi_branch_alpha_skip_opaque_blend_faults_smc_and_budgets() {
     // 3-way per-pixel loop: alpha==0 skips, alpha==255 copies, else blends,

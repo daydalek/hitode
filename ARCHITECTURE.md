@@ -126,11 +126,13 @@ The checked body follows immediately and handles the exit or boundary
 iteration without another permission scan.
 
 For branching AMD64 loops, discovery stops at a latch even when an
-enclosing loop starts nearby. When every path advances each memory base
-by the same constant, the JIT can validate up to 64 iterations together.
-Each range fits within two adjacent pages. A failed guard enters the
-checked loop without touching guest data. The original branch decisions,
-instruction refunds and per-iteration budget checks remain in both paths.
+enclosing loop starts nearby. The JIT can validate up to 64 iterations
+together for streams whose bases advance by the same constant on every
+path. Each range fits within two adjacent pages. Data-dependent table
+reads and alignment checks stay at their original sites. A failed guard
+enters the checked loop without touching guest data. The original branch
+decisions, instruction refunds and per-iteration budget checks remain in
+both paths.
 
 The AMD64 dispatcher recognizes two packed byte interpolation loops by their
 decoded operations and register dependencies. It checks disjoint source and
