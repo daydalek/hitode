@@ -814,6 +814,7 @@ pub(crate) fn input_trace_enabled() -> bool {
 }
 
 struct Window {
+    last_size: Option<(u64, u32, u32)>,
     owner_tid: u32,
     surface: u32,
     visible: bool,
@@ -1155,6 +1156,42 @@ impl Fronts {
             .get(&hwnd)
             .map(|w| w.owner_tid)
             .filter(|&tid| tid != 0)
+    }
+
+    // The Win64 front handles positioning itself, so DefWindowProc never
+    // receives WM_WINDOWPOSCHANGED to generate WM_SIZE. Report the client
+    // extent on first display and on changes, without looping on moves
+    // requested by a window's own size handler.
+    fn post_window_size(&mut self, hwnd: u64) {
+        let Some(window) = self.windows.get_mut(&hwnd) else {
+            return;
+        };
+        if hwnd == self.desktop || window.wndproc == 0 || !window.visible {
+            return;
+        }
+        let (_, _, width, height) = window.client_rect_screen();
+        let size = if window.style() & 0x2000_0000 != 0 {
+            (1, 0, 0) // SIZE_MINIMIZED
+        } else {
+            (
+                if window.style() & 0x0100_0000 != 0 {
+                    2
+                } else {
+                    0
+                },
+                width,
+                height,
+            )
+        };
+        let (kind, w, h) = size;
+        let packed = u32::from(w as u16) | (h << 16);
+        if window.last_size != Some(size)
+            && self
+                .user
+                .post_message(window.owner_tid, hwnd, 0x0005, kind, packed.into())
+        {
+            window.last_size = Some(size);
+        }
     }
 
     fn post_activation_messages(&mut self, hwnd: u64) {
@@ -1804,6 +1841,7 @@ impl Fronts {
                 } else if !now_visible && self.activated == args[0] {
                     self.activated = 0;
                 }
+                self.post_window_size(args[0]);
                 Ok(u64::from(was_visible))
             }
             FrontCall::UserGetDc => self.get_window_dc(memory, args[0]),
@@ -2840,6 +2878,7 @@ impl Fronts {
         } else if !visible && self.activated == hwnd {
             self.activated = 0;
         }
+        self.post_window_size(hwnd);
         Ok(1)
     }
 
@@ -3568,6 +3607,7 @@ impl Fronts {
         self.windows.insert(
             handle,
             Window {
+                last_size: None,
                 owner_tid: self.user.current_tid(),
                 surface,
                 visible,
@@ -3587,6 +3627,7 @@ impl Fronts {
                 self.post_activation_messages(handle);
             }
         }
+        self.post_window_size(handle);
         Ok(handle)
     }
 
@@ -5310,6 +5351,42 @@ mod tests {
             assert_eq!((actual.w, actual.h), (cw, ch));
             assert_eq!(f.dcs[&dc].surface, window.surface);
         }
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn window_size_reports_client_dimensions_once_per_change_to_its_owner() {
+        let (mut m, mut f) = fronts();
+        f.user.set_current_tid(7);
+        let hwnd = f
+            .create_window(&mut m, &args(&[0, 0, 0, 0x00cf_0000, 0, 0, 320, 240]))
+            .unwrap();
+        f.set_window_long_ptr(hwnd, -4, 1234);
+        f.user.set_current_tid(8);
+        // A nonactivating show still establishes the initial size.
+        f.set_window_pos(&mut m, hwnd, 0, 0, 0, 0, 0x53).unwrap();
+        let (_, _, w, h) = f.windows[&hwnd].client_rect_screen();
+        assert!(w < 320 && h < 240);
+        f.dispatch(FrontCall::UserShowWindow, &mut m, &args(&[hwnd, 1]))
+            .unwrap();
+        f.set_window_pos(&mut m, hwnd, 40, 50, 0, 0, 1).unwrap();
+        f.set_window_pos(&mut m, hwnd, 40, 50, 400, 300, 0).unwrap();
+        f.set_window_pos(&mut m, hwnd, 40, 50, 400, 300, 0).unwrap();
+        let sizes: Vec<_> = f
+            .user
+            .posted()
+            .iter()
+            .filter(|msg| msg.id == 5)
+            .map(|msg| (msg.tid, msg.hwnd, msg.wparam, msg.lparam))
+            .collect();
+        let initial = u64::from(w | (h << 16));
+        assert_eq!(
+            sizes,
+            [
+                (7, hwnd, 0, initial),
+                (7, hwnd, 0, initial + 80 + (60 << 16))
+            ]
+        );
     }
 
     // spec: EXEC-AMD64-61
