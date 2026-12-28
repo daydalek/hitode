@@ -139,6 +139,109 @@ struct StripPlan {
     pure_copy: Option<PureCopyPlan>,
 }
 
+// A batch only hoists permission checks. Paths, refunds, and even the
+// countdown check still execute individually on each taken backedge.
+const CFG_BATCH: u32 = 64;
+
+struct CfgRange {
+    base: Reg,
+    bytes: u32,
+    permissions: u32,
+}
+
+// Track only 64-bit base + constant addresses. At joins all incoming
+// paths must agree, including paths which skip the actual pixel access.
+fn cfg_ranges(
+    unit: &Amd64SsaUnit,
+    defs: &[Option<Op>],
+    locations: &[Host],
+) -> Option<Vec<CfgRange>> {
+    let f = &unit.func;
+    let head = &f.blocks[1];
+    let mut bases = vec![None; defs.len()];
+    for (slot, &param) in head.params.iter().enumerate() {
+        if f.ty(param) == Type::I64 {
+            bases[param.0 as usize] = Some((slot, 0u32));
+        }
+    }
+    let mut steps = vec![None; head.params.len()];
+    let mut spans = vec![(0u32, 0u32); head.params.len()];
+    let mut incoming = vec![false; f.blocks.len()];
+    for (index, block) in f.blocks.iter().enumerate().skip(1) {
+        for &(value, op) in &block.insts {
+            if let Some(v) = value
+                && f.ty(v) == Type::I64
+            {
+                let (base, offset) = decompose_ssa_addr(defs, v);
+                if let Some((slot, disp)) = bases[base.0 as usize] {
+                    bases[v.0 as usize] = u32::try_from(offset)
+                        .ok()
+                        .and_then(|off| disp.checked_add(off))
+                        .map(|d| (slot, d));
+                }
+            }
+            match op {
+                Op::Load { addr, width, .. } | Op::Store { addr, width, .. } => {
+                    let (slot, disp) = bases[addr.0 as usize]?;
+                    let (span, permissions) = &mut spans[slot];
+                    *span = (*span).max(disp.checked_add(u32::from(width))?);
+                    *permissions |= if matches!(op, Op::Store { .. }) { 2 } else { 1 };
+                }
+                _ if op.can_fail() => return None,
+                _ => {}
+            }
+        }
+        for target in block.end.targets() {
+            let to = target.block.0 as usize;
+            if to == 1 {
+                for (slot, &arg) in target.args.iter().enumerate() {
+                    let step =
+                        bases[arg.0 as usize].and_then(|(base, d)| (base == slot).then_some(d));
+                    if !incoming[1] {
+                        steps[slot] = step;
+                    } else if steps[slot] != step {
+                        steps[slot] = None;
+                    }
+                }
+            } else {
+                if to <= index {
+                    return None;
+                }
+                for (&param, &arg) in f.blocks[to].params.iter().zip(&target.args) {
+                    let expr = bases[arg.0 as usize];
+                    let dst = &mut bases[param.0 as usize];
+                    if !incoming[to] {
+                        *dst = expr;
+                    } else if *dst != expr {
+                        *dst = None;
+                    }
+                }
+            }
+            incoming[to] = true;
+        }
+    }
+    let mut ranges = Vec::new();
+    for (slot, (span, permissions)) in spans.into_iter().enumerate() {
+        if span == 0 {
+            continue;
+        }
+        let bytes = steps[slot]?.checked_mul(CFG_BATCH - 1)?.checked_add(span)?;
+        // At most two adjacent pages, even for an unaligned start.
+        if bytes > 4096 {
+            return None;
+        }
+        let Host::Register(base) = locations[head.params[slot].0 as usize] else {
+            return None;
+        };
+        ranges.push(CfgRange {
+            base,
+            bytes,
+            permissions,
+        });
+    }
+    (!ranges.is_empty()).then_some(ranges)
+}
+
 enum ColdStub {
     SideExit {
         rec: RecordId,
@@ -468,6 +571,7 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
         window_bounds,
         strip_plan,
         unchecked_strip: false,
+        cfg_guard: None,
         dead_pack_high: Vec::new(),
         skip_deferred_tag: false,
         strip_half: None,
@@ -1238,6 +1342,7 @@ struct Amd64SsaEmitter<'a> {
     window_bounds: Option<(Reg, Reg)>,
     strip_plan: Option<StripPlan>,
     unchecked_strip: bool,
+    cfg_guard: Option<Label>,
     dead_pack_high: Vec<Value>,
     skip_deferred_tag: bool,
     strip_half: Option<(Reg, u8)>,
@@ -1373,7 +1478,14 @@ impl Amd64SsaEmitter<'_> {
         }
 
         self.emit_entry_moves();
-        if let Some(bounds) = self.window_bounds {
+        let ranges = if self.unit.is_cfg_loop && self.window_bounds.is_some() {
+            cfg_ranges(self.unit, &self.defs, &self.locations)
+        } else {
+            None
+        };
+        if let Some(bounds) = self.window_bounds
+            && ranges.is_none()
+        {
             load_window_bounds(&mut self.a, bounds);
         }
         if self.cache_window {
@@ -1386,6 +1498,11 @@ impl Amd64SsaEmitter<'_> {
         }
 
         for b in 0..self.unit.func.blocks.len() {
+            if b == 1
+                && let Some(ranges) = ranges.as_ref()
+            {
+                self.emit_cfg_batch(ranges);
+            }
             if self.emit_block(b) {
                 break;
             }
@@ -1595,6 +1712,73 @@ impl Amd64SsaEmitter<'_> {
             }
         }
         None
+    }
+
+    // A guard miss enters the original checked CFG for the rest of this
+    // invocation. Speculatively checking an untaken arm never causes a fault.
+    fn emit_cfg_batch(&mut self, ranges: &[CfgRange]) {
+        let bounds @ (limit, permissions) = self.window_bounds.unwrap();
+        let guard = self.a.label();
+        let slow = self.block_labels[1];
+        self.a.bind(guard);
+        load_window_bounds(&mut self.a, bounds);
+        for r in ranges {
+            let end = Reg::new(0);
+            let ptr = Reg::new(1);
+            let flags = Reg::new(2);
+            self.a
+                .emit(encode::cmp(Size::X, r.base, limit, Shift::Lsl, 0));
+            self.a.b_cond(Cond::Hs, slow);
+            self.a
+                .emit(encode::add_imm(Size::X, end, r.base, r.bytes - 1, false));
+            self.a.emit(encode::cmp(Size::X, end, limit, Shift::Lsl, 0));
+            self.a.b_cond(Cond::Hs, slow);
+            for addr in [r.base, end] {
+                self.a
+                    .emit(encode::add(Size::X, ptr, permissions, addr, Shift::Lsr, 12));
+                self.a.emit(encode::ldrb(flags, ptr, 0));
+                for bit in 0..2 {
+                    if r.permissions & (1 << bit) != 0 {
+                        self.a.tbz(false, flags, bit, slow);
+                    }
+                }
+            }
+        }
+        // Reuse the bounds register until the next guard reloads it. The
+        // unchecked copy cannot call a memory helper or consult the limit.
+        self.a
+            .emit(encode::movz(Size::W, limit, CFG_BATCH as u16, 0));
+        if !self.cache_window {
+            self.a.emit(encode::ldr(
+                Size::X,
+                SPAN_PTR,
+                RT_REG,
+                abi::RT_OFF_WINDOW_BASE,
+            ));
+        }
+        let saved = self.block_labels.clone();
+        let exit = self
+            .unit
+            .func
+            .blocks
+            .iter()
+            .position(|b| matches!(b.end, End::Exit(_)))
+            .unwrap_or(saved.len());
+        for label in &mut self.block_labels[1..exit] {
+            *label = self.a.label();
+        }
+        self.unchecked_strip = true;
+        self.cfg_guard = Some(guard);
+        for b in 1..exit {
+            self.emit_block(b);
+        }
+        // A fallthrough from the last latch shares the ordinary exit.
+        if exit < saved.len() {
+            self.a.b(saved[exit]);
+        }
+        self.cfg_guard = None;
+        self.unchecked_strip = false;
+        self.block_labels = saved;
     }
 
     /// Run an unrolled prefix with prevalidated memory accesses. Leave the
@@ -2558,8 +2742,16 @@ impl Amd64SsaEmitter<'_> {
                 .expect("cfg-loop backedge record");
             let budget_cold = self.new_cold(ColdStub::BackedgeBudget { rec });
             emit_subs_countdown(&mut self.a, self.unit.inst_count);
-            self.a.b_cond(Cond::Pl, self.block_labels[1]);
-            self.a.b(budget_cold);
+            if let Some(guard) = self.cfg_guard {
+                let ctr = self.window_bounds.unwrap().0;
+                self.a.b_cond(Cond::Mi, budget_cold);
+                self.a.emit(encode::subs_imm(Size::W, ctr, ctr, 1, false));
+                self.a.b_cond(Cond::Ne, self.block_labels[1]);
+                self.a.b(guard);
+            } else {
+                self.a.b_cond(Cond::Pl, self.block_labels[1]);
+                self.a.b(budget_cold);
+            }
         } else {
             self.emit_edge_moves(&target.args, &dst_params);
             if !fallthrough_next {

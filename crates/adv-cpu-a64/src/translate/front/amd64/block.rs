@@ -918,6 +918,13 @@ impl Amd64BlockBuilder {
 
         while let Some(rip) = queue.pop_front() {
             let term = discovered[&rip].terminator;
+            // A latch already closes this loop. Following its other edge
+            // can pull an enclosing row loop into the pixel loop and turn
+            // the candidate into a nested cycle. Other arms can still
+            // discover the same successor independently.
+            if succs_of(term).contains(&Some(head_rip)) {
+                continue;
+            }
             for succ in succs_of(term).into_iter().flatten() {
                 if succ == head_rip || discovered.contains_key(&succ) {
                     continue;
@@ -2981,6 +2988,28 @@ mod tests {
         mem.write(BASE, bytes).unwrap();
         mem.protect(BASE, PAGE_SIZE as u64, RX).unwrap();
         mem
+    }
+
+    // spec: A64A-AMD64-1
+    #[test]
+    fn inner_latch_does_not_capture_the_outer_counter() {
+        let mem = map_code(&[
+            0xb9, 8, 0, 0, 0, // row: mov ecx, 8
+            0x85, 0xc0, 0x74, 5, // inner: test eax, eax; jz latch
+            0x83, 0xc0, 1, 0xeb, 0, // add eax, 1; jmp latch
+            0xff, 0xc9, 0x75, 0xf3, // latch: dec ecx; jnz inner
+            0xff, 0xca, 0x75, 0xea, // dec edx; jnz row
+            0xc3,
+        ]);
+        let builder = Amd64BlockBuilder::new(Amd64BlockConfig::default());
+        let head = builder.build(&mem, BASE + 5, |_| false).unwrap();
+        let cfg = builder.cfg_loop(&mem, &head, |_| false).unwrap();
+        assert_eq!(cfg.blocks.len(), 3);
+        assert!(
+            cfg.blocks
+                .iter()
+                .all(|b| b.entry_rip >= BASE + 5 && b.end_rip <= BASE + 18)
+        );
     }
 
     #[test]

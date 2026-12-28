@@ -125,6 +125,13 @@ the first unrolled group at the lane that consumes the exact validated prefix.
 The checked body follows immediately and handles the exit or boundary
 iteration without another permission scan.
 
+For branching AMD64 loops, discovery stops at a latch even when an
+enclosing loop starts nearby. When every path advances each memory base
+by the same constant, the JIT can validate up to 64 iterations together.
+Each range fits within two adjacent pages. A failed guard enters the
+checked loop without touching guest data. The original branch decisions,
+instruction refunds and per-iteration budget checks remain in both paths.
+
 The AMD64 dispatcher recognizes two packed byte interpolation loops by their
 decoded operations and register dependencies. It checks disjoint source and
 destination spans, invariant widening bytes, permissions and the instruction

@@ -2602,11 +2602,18 @@ fn strip_loop_side_exit_refunds_both_halves_and_first_iteration() {
 fn cfg_loop_multi_branch_alpha_skip_opaque_blend_faults_smc_and_budgets() {
     // 3-way per-pixel loop: alpha==0 skips, alpha==255 copies, else blends,
     // joining at a shared latch with `add rcx, -1; jnz head`.
-    let make_loop = |use_dec: bool| {
+    let make_loop = |use_dec: bool, nested: bool| {
         assemble(CODE_BASE, |a| {
             let mut head = a.create_label();
             let mut blend = a.create_label();
             let mut latch = a.create_label();
+            let mut row = a.create_label();
+            if nested {
+                a.set_label(&mut row).unwrap();
+                a.mov(ecx, 133).unwrap();
+                a.mov(rsi, r8).unwrap();
+                a.mov(rdi, r9).unwrap();
+            }
             a.set_label(&mut head).unwrap();
             a.mov(eax, dword_ptr(rsi)).unwrap();
             a.mov(edx, eax).unwrap();
@@ -2631,6 +2638,10 @@ fn cfg_loop_multi_branch_alpha_skip_opaque_blend_faults_smc_and_budgets() {
                 a.add(rcx, -1).unwrap();
             }
             a.jnz(head).unwrap();
+            if nested {
+                a.dec(r10d).unwrap();
+                a.jnz(row).unwrap();
+            }
             a.ret().unwrap();
         })
     };
@@ -2649,7 +2660,7 @@ fn cfg_loop_multi_branch_alpha_skip_opaque_blend_faults_smc_and_budgets() {
     const SRC_ADDR: u64 = DATA_BASE + 0x1_0000;
     const DST_ADDR: u64 = DATA_BASE + 0x2_0000;
     for use_dec in [false, true] {
-        let code = make_loop(use_dec);
+        let code = make_loop(use_dec, false);
         // Full cross-page completion exercising all three arms + joined latch.
         assert_4way(
             &Scenario::simple("cfg_loop_full", code.clone(), 10_000)
@@ -2691,9 +2702,34 @@ fn cfg_loop_multi_branch_alpha_skip_opaque_blend_faults_smc_and_budgets() {
         }
     }
 
+    // An adjacent outer loop must not hide the inner diamond. Recheck
+    // access at both batch boundaries, even after skipped stores. A
+    // speculative guard must not fault on an arm that never executes.
+    let nested = make_loop(false, true);
+    for (alpha, perms) in [(0, RO), (127, RO), (255, RW)] {
+        let mut data = vec![alpha; PAGE_SIZE];
+        for (i, pixel) in data.as_chunks_mut::<4>().0.iter_mut().take(72).enumerate() {
+            pixel[3] = ALPHAS[i % ALPHAS.len()];
+        }
+        let mut scene = Scenario::simple("nested_pixel_rows", nested.clone(), 10_000)
+            .with_data(SRC_ADDR, RW, data)
+            .with_data(DST_ADDR, RW, vec![1; PAGE_SIZE])
+            .with_data(DST_ADDR + PAGE_SIZE as u64, perms, vec![2; PAGE_SIZE])
+            .with_init(|s| {
+                s.regs[8] = SRC_ADDR;
+                s.regs[9] = DST_ADDR + PAGE_SIZE as u64 - 72 * 4;
+                s.regs[10] = 2;
+            });
+        assert_4way(&scene);
+        for budget in [791, 792, 793, 1627, 2001] {
+            scene.budget = budget;
+            assert_4way(&scene);
+        }
+    }
+
     // SMC inside a secondary block of a CFG loop: writing into the watched
     // code page must trigger invalidation and match the interpreter.
-    let smc_code = make_loop(false);
+    let smc_code = make_loop(false, false);
     let mut smc_s = Scenario::simple("cfg_loop_smc", smc_code, 200)
         .with_data(SRC_ADDR, RW, src)
         .with_init(|s| {
