@@ -19,8 +19,8 @@ use crate::translate::lower::amd64::abi::{
     xmm_reg,
 };
 use crate::translate::lower::amd64::mem::{
-    can_encode_span_off, emit_slow_read, emit_slow_write_smc, emit_span_load, emit_span_store,
-    emit_sparse_tlb_probe, emit_tlb_read, emit_tlb_write_smc, emit_window_access,
+    WINDOW_PERMISSIONS, can_encode_span_off, emit_slow_read, emit_slow_write_smc, emit_span_load,
+    emit_span_store, emit_sparse_tlb_probe, emit_tlb_read, emit_tlb_write_smc, emit_window_access,
     emit_window_probe,
 };
 use crate::translate::lower::amd64::{Amd64LinkKind, Amd64LinkSite, CompiledAmd64Block};
@@ -97,6 +97,7 @@ enum ColdStub {
         smc: Option<Label>,
         span_store_slot: Option<SpanSlot>,
         invalidate_span: Option<SpanSlot>,
+        clear_permissions: bool,
         resume: Label,
     },
 }
@@ -810,6 +811,35 @@ impl Amd64SsaEmitter<'_> {
         }
     }
 
+    /// The window probe leaves the permission byte in x3. Only cross ops
+    /// whose lowering preserves it, within this iteration of the same block.
+    fn in_place_store(&self, insts: &[(Option<Value>, Op)], load: usize) -> Option<usize> {
+        let Op::Load {
+            ty: Type::V128,
+            addr,
+            width,
+            ..
+        } = insts[load].1
+        else {
+            return None;
+        };
+        for (i, &(_, op)) in insts.iter().enumerate().skip(load + 1) {
+            match op {
+                Op::Vec(..) | Op::VecUnary(..) | Op::VecFp { .. } | Op::Aligned { .. } => continue,
+                Op::Store {
+                    addr: dest,
+                    width: bytes,
+                    value,
+                    ..
+                } if dest == addr && bytes <= width && self.unit.func.ty(value) == Type::V128 => {
+                    return Some(i);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Returns true if a shared conditional epilogue consumed both successor blocks.
     fn emit_block(&mut self, b: usize) -> bool {
         self.a.bind(self.block_labels[b]);
@@ -828,18 +858,26 @@ impl Amd64SsaEmitter<'_> {
         let insts = data.insts.clone();
         let spans = self.block_spans[b].clone();
         let mut aligned_addrs: Vec<Value> = Vec::new();
-        for (i, (result, op)) in insts.into_iter().enumerate() {
+        let mut paired_store = None;
+        for (i, &(result, op)) in insts.iter().enumerate() {
             if let (Some(r), Some((fc, ..))) = (result, fused_cond)
                 && r == fc
                 && self.count_uses(r) == 1
             {
                 continue;
             }
+            let paired = if self.cache_window && matches!(op, Op::Load { .. }) {
+                paired_store = self.in_place_store(&insts, i);
+                paired_store.is_some()
+            } else {
+                paired_store == Some(i)
+            };
             self.emit_op(
                 result,
                 op,
                 spans.get(i).copied().flatten(),
                 &mut aligned_addrs,
+                paired,
             );
         }
 
@@ -1065,6 +1103,7 @@ impl Amd64SsaEmitter<'_> {
         op: Op,
         span: Option<SpanAccess>,
         aligned_addrs: &mut Vec<Value>,
+        paired: bool,
     ) {
         let dst = result.map(|r| self.locations[r.0 as usize]);
         let dst_ty = result.map(|r| self.unit.func.ty(r));
@@ -1370,6 +1409,7 @@ impl Amd64SsaEmitter<'_> {
                         fault_cold,
                         None,
                         aligned_16,
+                        paired,
                     );
                     self.store_vec_dst(dst, vd);
                 } else {
@@ -1386,6 +1426,7 @@ impl Amd64SsaEmitter<'_> {
                         fault_cold,
                         None,
                         aligned_16,
+                        paired,
                     );
                     self.store_gp_dst(dst, rd, ty);
                 }
@@ -1416,6 +1457,7 @@ impl Amd64SsaEmitter<'_> {
                         fault_cold,
                         Some(smc_cold),
                         aligned_16,
+                        paired,
                     );
                 } else {
                     let rs = self.gp_at(val_loc, VAL_REG);
@@ -1428,6 +1470,7 @@ impl Amd64SsaEmitter<'_> {
                         fault_cold,
                         Some(smc_cold),
                         aligned_16,
+                        paired,
                     );
                 }
             }
@@ -2458,6 +2501,7 @@ impl Amd64SsaEmitter<'_> {
         fault: Label,
         smc: Option<Label>,
         aligned_16: bool,
+        paired: bool,
     ) {
         let resume = self.a.label();
         let Some(access) = span else {
@@ -2471,16 +2515,22 @@ impl Amd64SsaEmitter<'_> {
                 smc,
                 span_store_slot: None,
                 invalidate_span: None,
+                clear_permissions: paired && smc.is_none(),
                 resume,
             });
-            emit_window_probe(
-                &mut self.a,
-                addr,
-                width,
-                smc.is_some(),
-                aligned_16 && width == 16,
-                slow,
-            );
+            if paired && smc.is_some() {
+                // Bit 1 grants unwatched writes. A read grant alone never suffices.
+                self.a.tbz(false, WINDOW_PERMISSIONS, 1, slow);
+            } else {
+                emit_window_probe(
+                    &mut self.a,
+                    addr,
+                    width,
+                    smc.is_some(),
+                    aligned_16 && width == 16,
+                    slow,
+                );
+            }
             let base = if self.cache_window {
                 SPAN_PTR
             } else {
@@ -2506,6 +2556,7 @@ impl Amd64SsaEmitter<'_> {
             smc,
             span_store_slot: access.probe.map(|_| access.slot),
             invalidate_span: Some(access.slot),
+            clear_permissions: false,
             resume,
         });
         let base_reg = match access.slot {
@@ -2597,6 +2648,7 @@ impl Amd64SsaEmitter<'_> {
                     smc,
                     span_store_slot,
                     invalidate_span,
+                    clear_permissions,
                     resume,
                 } => {
                     if addr != ADDR_REG {
@@ -2619,7 +2671,13 @@ impl Amd64SsaEmitter<'_> {
                     } else {
                         emit_span_load(&mut self.a, Reg::new(0), 0, width, gp, vec);
                     }
-                    self.a.b(resume);
+                    // Both sparse hits and helper reads bypass the window probe.
+                    let done = if clear_permissions {
+                        self.a.label()
+                    } else {
+                        resume
+                    };
+                    self.a.b(done);
 
                     self.a.bind(slow_helper);
                     if smc.is_some() {
@@ -2637,6 +2695,10 @@ impl Amd64SsaEmitter<'_> {
                                 self.a.emit(encode::str(Size::X, Reg::new(0), SP, off));
                             }
                         }
+                    }
+                    if clear_permissions {
+                        self.a.bind(done);
+                        self.a.emit(encode::movz(Size::W, WINDOW_PERMISSIONS, 0, 0));
                     }
                     self.a.b(resume);
                 }

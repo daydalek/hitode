@@ -213,7 +213,10 @@ pub fn emit_tlb_probe(a: &mut Asm, width: usize, write: bool, slow: Label) {
     a.bind(hit);
 }
 
-/// Fast-path-only flat window check (`x1..=x4` clobbered).
+/// The permission byte remains live here on a successful window probe.
+pub const WINDOW_PERMISSIONS: Reg = Reg::new(3);
+
+/// Fast-path-only flat window check (`x0..=x3` clobbered).
 /// Branches to `slow` on page crossing, address >= window_limit, or permission miss.
 pub fn emit_window_probe(
     a: &mut Asm,
@@ -258,8 +261,8 @@ pub fn emit_window_probe(
         Shift::Lsr,
         12,
     ));
-    a.emit(encode::ldrb(Reg::new(3), Reg::new(2), 0));
-    a.tbz(false, Reg::new(3), u32::from(write), slow);
+    a.emit(encode::ldrb(WINDOW_PERMISSIONS, Reg::new(2), 0));
+    a.tbz(false, WINDOW_PERMISSIONS, u32::from(write), slow);
 }
 
 /// Use the checked guest address as the index directly. The window can

@@ -1901,6 +1901,38 @@ fn same_base_tlb_spans_match_interpreter_and_preserve_fault_order() {
     );
 }
 
+// spec: EXEC-AMD64-72
+#[test]
+fn in_place_simd_rechecks_write_permission_and_recovers_cross_page_faults() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.movdqu(xmm0, xmmword_ptr(rdi)).unwrap();
+        a.paddw(xmm0, xmm1).unwrap();
+        a.psrlw(xmm0, 1).unwrap();
+        a.movdqu(xmmword_ptr(rdi), xmm0).unwrap();
+        a.add(rdi, 16).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(top).unwrap();
+        a.ret().unwrap();
+    });
+    for budget in [10, 17, 18, 64] {
+        for perms in [RW, RO] {
+            let s = Scenario::simple("in_place_simd", code.clone(), budget)
+                .with_data(DATA_BASE, RW, vec![0x51; PAGE_SIZE])
+                .with_data(DATA_BASE_2, perms, vec![0x99; PAGE_SIZE]);
+            assert_4way(&s.clone().with_init(|s| {
+                s.regs[1] = 5;
+                s.regs[7] = DATA_BASE_2 - 32;
+            }));
+            assert_4way(&s.with_init(|s| {
+                s.regs[1] = 5;
+                s.regs[7] = DATA_BASE_2 - 40;
+            }));
+        }
+    }
+}
+
 #[test]
 fn warm_spans_preserve_aliases_and_partial_budgets() {
     let code = assemble(CODE_BASE, |a| {
