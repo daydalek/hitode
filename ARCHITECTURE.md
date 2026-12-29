@@ -128,7 +128,9 @@ iteration without another permission scan.
 The AMD64 backend can reuse a register after a narrow load, a SIMD word
 extraction or a byte mask when the producer already cleared the high bits
 required by the next extension. Signed extensions still test the source
-width, and an arbitrary low word can retain stale upper bits.
+width, and an arbitrary low word can retain stale upper bits. A loop
+branch testing for zero can use a live 32- or 64-bit counter result
+directly. Exit records still recover flags from the arithmetic operands.
 
 For branching AMD64 loops, discovery stops at a latch even when an
 enclosing loop starts nearby. The JIT can validate up to 64 iterations

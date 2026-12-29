@@ -2638,6 +2638,43 @@ fn strip_loop_side_exit_refunds_both_halves_and_first_iteration() {
 
 // spec: A64A-AMD64-1
 #[test]
+fn loop_zero_branches_use_live_counters_and_preserve_flags_on_exit() {
+    for kind in 0..4 {
+        let code = assemble(CODE_BASE, |a| {
+            let mut head = a.create_label();
+            let mut skip = a.create_label();
+            a.set_label(&mut head).unwrap();
+            a.cmp(edx, 0).unwrap();
+            a.je(skip).unwrap();
+            a.add(r8, 3).unwrap();
+            a.set_label(&mut skip).unwrap();
+            a.xor(edx, 1).unwrap();
+            a.add(r9, -1).unwrap();
+            match kind {
+                0 => a.inc(ecx).unwrap(),
+                1 => a.dec(rcx).unwrap(),
+                2 => a.add(ecx, 2).unwrap(),
+                _ => a.sub(rcx, 2).unwrap(),
+            }
+            a.jnz(head).unwrap();
+            a.ret().unwrap();
+        });
+        let mut scene = Scenario::simple("zero_branch", code, 2000);
+        scene.init_fn = match kind {
+            0 => |s| s.regs[1] = u64::MAX - 129,
+            1 => |s| s.regs[1] = 130,
+            2 => |s| s.regs[1] = u64::MAX - 259,
+            _ => |s| s.regs[1] = 260,
+        };
+        for budget in [7, 13, 415, 832, 2000] {
+            scene.budget = budget;
+            assert_4way(&scene);
+        }
+    }
+}
+
+// spec: A64A-AMD64-1
+#[test]
 fn cfg_batch_preserves_dynamic_table_alignment_and_faults() {
     let code = assemble(CODE_BASE, |a| {
         let mut head = a.create_label();

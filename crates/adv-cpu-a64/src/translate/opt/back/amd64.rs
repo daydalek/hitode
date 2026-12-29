@@ -2785,26 +2785,8 @@ impl Amd64SsaEmitter<'_> {
                         self.emit_inc_counts(self.total_counts(), 1);
                     }
                 }
-                let cbz_fusion = fused_cond.and_then(|(_, flags_val, cc)| {
-                    if !matches!(cc, CC::e | CC::ne) {
-                        return None;
-                    }
-                    let Some(Op::Flags {
-                        kind: FlagKind::Logic,
-                        width,
-                        a,
-                        b,
-                        ..
-                    }) = self.defs[flags_val.0 as usize]
-                    else {
-                        return None;
-                    };
-                    if a == b && matches!(width, 4 | 8) {
-                        Some((a, width, cc == CC::ne))
-                    } else {
-                        None
-                    }
-                });
+                let cbz_fusion =
+                    self.zero_branch(fused_cond, taken.args.iter().chain(&fall.args).copied());
                 if is_backedge {
                     let fall_lbl = self.block_labels[fall.block.0 as usize];
                     if let Some((val, width, loop_when_nz)) = cbz_fusion {
@@ -2888,6 +2870,61 @@ impl Amd64SsaEmitter<'_> {
         false
     }
 
+    fn zero_branch(
+        &self,
+        fused: Option<(Value, Value, CC)>,
+        mut args: impl Iterator<Item = Value>,
+    ) -> Option<(Value, u8, bool)> {
+        let (_, flags, cc @ (CC::e | CC::ne)) = fused? else {
+            return None;
+        };
+        let Op::Flags {
+            kind,
+            width: width @ (4 | 8),
+            a,
+            b,
+            ..
+        } = self.defs[flags.0 as usize]?
+        else {
+            return None;
+        };
+        if (kind == FlagKind::Logic && a == b)
+            || (kind == FlagKind::Sub
+                && matches!(self.defs[b.0 as usize], Some(Op::Constant(_, 0))))
+        {
+            return Some((a, width, cc == CC::ne));
+        }
+
+        // Edge arguments remain live here. Test the updated counter
+        // directly and retain the original flag recipe for exits.
+        let op = match kind {
+            FlagKind::Add | FlagKind::Increment => IntOp::Add,
+            FlagKind::Sub | FlagKind::Decrement => IntOp::Sub,
+            _ => return None,
+        };
+        let arg = args.find(|&v| {
+            if !matches!(self.locations[v.0 as usize], Host::Register(_)) {
+                return false;
+            }
+            let inner = match self.defs[v.0 as usize] {
+                Some(Op::IntUnary(IntUnary::Widen, x)) if width == 4 => x,
+                _ => v,
+            };
+            let Some(Op::Int(actual, x, y)) = self.defs[inner.0 as usize] else {
+                return false;
+            };
+            if actual != op || x != a {
+                return false;
+            }
+            if matches!(kind, FlagKind::Increment | FlagKind::Decrement) {
+                matches!(self.defs[y.0 as usize], Some(Op::Constant(_, 1)))
+            } else {
+                y == b
+            }
+        })?;
+        Some((arg, width, cc == CC::ne))
+    }
+
     /// Emit one outgoing edge of a multi-block CFG loop (refund + moves + backedge budget).
     fn emit_cfg_edge(
         &mut self,
@@ -2941,26 +2978,7 @@ impl Amd64SsaEmitter<'_> {
         fall: &crate::translate::opt::ir::Target,
     ) {
         self.emit_inc_counts(self.unit.block_total_counts[b], 1);
-        let cbz_fusion = fused_cond.and_then(|(_, flags_val, cc)| {
-            if !matches!(cc, CC::e | CC::ne) {
-                return None;
-            }
-            let Some(Op::Flags {
-                kind: FlagKind::Logic,
-                width,
-                a,
-                b,
-                ..
-            }) = self.defs[flags_val.0 as usize]
-            else {
-                return None;
-            };
-            if a == b && matches!(width, 4 | 8) {
-                Some((a, width, cc == CC::ne))
-            } else {
-                None
-            }
-        });
+        let cbz_fusion = self.zero_branch(fused_cond, taken.args.iter().chain(&fall.args).copied());
         let is_trivial = |t: &crate::translate::opt::ir::Target, edge_flag: bool| -> bool {
             if t.block.0 == 1 || self.unit.edge_refunds.contains_key(&(b as u32, edge_flag)) {
                 return false;
