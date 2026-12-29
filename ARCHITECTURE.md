@@ -8,7 +8,7 @@ Hitode runs the original x86-32 Windows executables and DLLs of classic ADV (vis
 
 The approach is borrowed from console emulators. The game's own code runs unchanged as the *guest*. Hitode provides what that code expects from its "hardware": Wine's Windows userland over an NT platform of its own, graphics, audio and video devices, time and threads. Where a library call or a hot leaf function has a proven-equivalent native implementation, Hitode may run that instead, as long as the guest cannot tell the difference.
 
-The main targets are games that use GDI, DirectDraw, Direct3D 8–11, DirectSound and the classic video paths. OpenGL is out of scope. AMD64 guests have an experimental console and a Wine64 session that uses the shared surface store; that path is not product game support.
+The main targets are games that use GDI, DirectDraw, Direct3D 8–11, DirectSound and the classic video paths. OpenGL is out of scope. AMD64 guests have an experimental console and a Wine64 session that uses the shared surface store, with DirectSound, WASAPI mmdevapi unix calls, waveOut and XAudio2 mixing on the same `AudioControl`; that path is not product game support.
 
 ## Principles
 

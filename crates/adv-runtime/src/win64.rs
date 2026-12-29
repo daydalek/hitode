@@ -13,9 +13,10 @@
 //! Software surfaces use the shared `adv-device` store through an AMD64
 //! guest-memory adapter. The freestanding console still installs no GDI or
 //! DirectX fronts. A Wine64 session maps the matching PE modules and Unix
-//! libraries, then serves GDI, DirectDraw, Direct3D, DirectSound, DirectShow
-//! and input through that same store. Guest win32k system calls use those
-//! fronts instead of a second device stack.
+//! libraries, then serves GDI, DirectDraw, Direct3D, DirectSound, WASAPI
+//! mmdevapi unix calls, waveOut, XAudio2, DirectShow and input through that
+//! same store and `AudioControl`. Guest win32k system calls use those fronts
+//! instead of a second device stack.
 
 mod kernel32;
 mod lifecycle;
@@ -28,6 +29,8 @@ mod syscalls64;
 mod win32k64;
 #[cfg(unix)]
 mod wine;
+#[cfg(unix)]
+mod wine_audio;
 #[cfg(unix)]
 mod wine_fronts;
 #[cfg(unix)]

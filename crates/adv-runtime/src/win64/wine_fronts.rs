@@ -1,4 +1,5 @@
-//! Win64 GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input fronts.
+//! Win64 GDI, DirectDraw, Direct3D, DirectSound, waveOut, XAudio2, DirectShow
+//! and input fronts.
 //!
 //! These fronts decode the Microsoft x64 ABI and draw, mix and decode through
 //! the shared `adv-device` store. They do not add a second device stack.
@@ -20,6 +21,8 @@ pub(super) use modern::modern_calls;
 mod dsound_buffer;
 pub(super) use dshow::graph_calls;
 mod gdi_text;
+mod winmm_wave;
+mod xaudio2;
 
 use super::surface::guest_memory;
 use crate::user_core::{
@@ -339,6 +342,22 @@ pub enum FrontCall {
     Dxgi(&'static str),
     #[cfg(feature = "gpu")]
     Modern(&'static str, &'static str),
+    WaveOut(&'static str),
+    XaCreate,
+    XaQuery,
+    XaAddRef,
+    XaRelease,
+    XaCreateSource,
+    XaCreateMaster,
+    XaStartEngine,
+    XaStopEngine,
+    XaVoiceQuery,
+    XaSetVolume,
+    XaDestroyVoice,
+    XaVoiceStart,
+    XaVoiceStop,
+    XaSubmitBuffer,
+    XaGetState,
     ReturnZero,
 }
 
@@ -641,13 +660,48 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::MfCallback("OnClockRestart"),
     FrontCall::MfCallback("OnProcessSample"),
     FrontCall::MfCallback("OnShutdown"),
+    FrontCall::WaveOut("waveOutGetNumDevs"),
+    FrontCall::WaveOut("waveOutOpen"),
+    FrontCall::WaveOut("waveOutClose"),
+    FrontCall::WaveOut("waveOutPrepareHeader"),
+    FrontCall::WaveOut("waveOutUnprepareHeader"),
+    FrontCall::WaveOut("waveOutWrite"),
+    FrontCall::WaveOut("waveOutPause"),
+    FrontCall::WaveOut("waveOutRestart"),
+    FrontCall::WaveOut("waveOutReset"),
+    FrontCall::WaveOut("waveOutGetPosition"),
+    FrontCall::WaveOut("waveOutGetVolume"),
+    FrontCall::WaveOut("waveOutSetVolume"),
+    FrontCall::WaveOut("waveOutGetDevCapsA"),
+    FrontCall::WaveOut("waveOutGetDevCapsW"),
+    FrontCall::WaveOut("waveOutGetID"),
+    FrontCall::WaveOut("waveOutBreakLoop"),
+    FrontCall::XaCreate,
+    FrontCall::XaQuery,
+    FrontCall::XaAddRef,
+    FrontCall::XaRelease,
+    FrontCall::XaCreateSource,
+    FrontCall::XaCreateMaster,
+    FrontCall::XaStartEngine,
+    FrontCall::XaStopEngine,
+    FrontCall::XaVoiceQuery,
+    FrontCall::XaSetVolume,
+    FrontCall::XaDestroyVoice,
+    FrontCall::XaVoiceStart,
+    FrontCall::XaVoiceStop,
+    FrontCall::XaSubmitBuffer,
+    FrontCall::XaGetState,
     FrontCall::ReturnZero,
 ];
 
 pub struct Fronts {
     pub store: SurfaceStore,
-    audio_out: AudioControl,
+    pub(crate) audio_out: AudioControl,
     audio_tick_ms: Option<u64>,
+    waves: winmm_wave::Waves,
+    xaudio_engines: HashMap<u64, xaudio2::Engine>,
+    xaudio_voice_objs: HashMap<u64, u64>,
+    xaudio_generation: u64,
     next_handle: u64,
     kmt_adapters: HashSet<u32>,
     kmt_devices: HashSet<u32>,
@@ -689,7 +743,7 @@ pub struct Fronts {
     notify_guest: HashMap<u32, u64>,
     next_notify_event: u32,
     pending_audio_notices: Vec<(u64, u64, u64, u64, bool)>,
-    pending_event_signals: Vec<u64>,
+    pub(crate) pending_event_signals: Vec<u64>,
     graphs: HashMap<u64, dshow::Graph>,
     sinks: HashMap<u64, dshow::SampleSink>,
     mf_audio_vols: HashMap<u64, dshow::AudioVolumeObj>,
@@ -969,6 +1023,10 @@ impl Fronts {
             store,
             audio_out: AudioControl::new(false),
             audio_tick_ms: None,
+            waves: winmm_wave::Waves::default(),
+            xaudio_engines: HashMap::new(),
+            xaudio_voice_objs: HashMap::new(),
+            xaudio_generation: 1,
             next_handle: 0x1000,
             kmt_adapters: HashSet::new(),
             kmt_devices: HashSet::new(),
@@ -1248,10 +1306,13 @@ impl Fronts {
         true
     }
 
-    pub fn sync_audio(&mut self, elapsed: std::time::Duration) {
+    pub fn sync_audio(&mut self, memory: &mut GuestAddressSpace, elapsed: std::time::Duration) {
         let ms = elapsed.as_millis() as u64;
         let guest_us = elapsed.as_micros() as u64;
-        if !self.sound_buffers.is_empty() && self.audio_tick_ms != Some(ms) {
+        let has_voices = !self.sound_buffers.is_empty()
+            || self.waves.active()
+            || !self.xaudio_engines.is_empty();
+        if has_voices && self.audio_tick_ms != Some(ms) {
             self.audio_tick_ms = Some(ms);
             self.audio_out.sync_clock(guest_us);
         }
@@ -1310,6 +1371,9 @@ impl Fronts {
                     Err(_) => true,
                 }
             });
+        if self.waves.active() {
+            self.pump_wave_out(memory, now);
+        }
     }
 
     pub fn take_pending_event_signals(&mut self) -> Vec<u64> {
@@ -2333,6 +2397,22 @@ impl Fronts {
             | FrontCall::DsSetSpeakerConfig
             | FrontCall::DsCompact => self.sound_device_call(call, memory, args),
             FrontCall::DsDuplicateBuffer => self.duplicate_sound_buffer(memory, args),
+            FrontCall::WaveOut(name) => self.wave_out_call(name, memory, args),
+            FrontCall::XaCreate => self.xaudio2_create(memory, args),
+            FrontCall::XaQuery
+            | FrontCall::XaAddRef
+            | FrontCall::XaRelease
+            | FrontCall::XaCreateSource
+            | FrontCall::XaCreateMaster
+            | FrontCall::XaStartEngine
+            | FrontCall::XaStopEngine
+            | FrontCall::XaVoiceQuery
+            | FrontCall::XaSetVolume
+            | FrontCall::XaDestroyVoice
+            | FrontCall::XaVoiceStart
+            | FrontCall::XaVoiceStop
+            | FrontCall::XaSubmitBuffer
+            | FrontCall::XaGetState => self.xaudio2_call(call, memory, args),
             FrontCall::CoInitialize | FrontCall::CoUninitialize => Ok(0),
             FrontCall::CoCreateInstance => self.create_graph(memory, args),
             FrontCall::DdQuery | FrontCall::DdSurfaceQuery => self.query(memory, args),
@@ -5198,9 +5278,11 @@ impl Fronts {
             (offset_of!(D3DCAPS9, MaxVertexIndex), 65535),
             (offset_of!(D3DCAPS9, MaxStreams), 4),
             (offset_of!(D3DCAPS9, MaxStreamStride), 256),
-            (offset_of!(D3DCAPS9, VertexShaderVersion), 0xfffe_0200),
-            (offset_of!(D3DCAPS9, MaxVertexShaderConst), 256),
-            (offset_of!(D3DCAPS9, PixelShaderVersion), 0xffff_0200),
+            // Fixed-function FVF draws only: do not advertise Shader Model 2.0
+            // while Create*Shader still rejects programmable bytecode.
+            (offset_of!(D3DCAPS9, VertexShaderVersion), 0u32),
+            (offset_of!(D3DCAPS9, MaxVertexShaderConst), 0),
+            (offset_of!(D3DCAPS9, PixelShaderVersion), 0),
             (offset_of!(D3DCAPS9, NumberOfAdaptersInGroup), 1),
             (offset_of!(D3DCAPS9, NumSimultaneousRTs), 1),
             (offset_of!(D3DCAPS9, StretchRectFilterCaps), 0x0100_0100),
@@ -8053,7 +8135,7 @@ mod tests {
         assert_eq!(call(&mut f, &mut m, D3D_VTBL[2], &[factory]), 0);
     }
 
-    // spec: EXEC-AMD64-61
+    // spec: EXEC-AMD64-61 EXEC-AMD64-81
     #[test]
     fn d3d9_caps_write_the_shared_abi_layout_without_unimplemented_features() {
         let (mut m, mut f) = fronts();
@@ -8145,9 +8227,9 @@ mod tests {
                 (offset_of!(D3DCAPS9, MaxVertexIndex), 65535),
                 (offset_of!(D3DCAPS9, MaxStreams), 4),
                 (offset_of!(D3DCAPS9, MaxStreamStride), 256),
-                (offset_of!(D3DCAPS9, VertexShaderVersion), 0xfffe_0200),
-                (offset_of!(D3DCAPS9, MaxVertexShaderConst), 256),
-                (offset_of!(D3DCAPS9, PixelShaderVersion), 0xffff_0200),
+                (offset_of!(D3DCAPS9, VertexShaderVersion), 0u32),
+                (offset_of!(D3DCAPS9, MaxVertexShaderConst), 0),
+                (offset_of!(D3DCAPS9, PixelShaderVersion), 0),
                 (offset_of!(D3DCAPS9, NumberOfAdaptersInGroup), 1),
                 (offset_of!(D3DCAPS9, NumSimultaneousRTs), 1),
                 (offset_of!(D3DCAPS9, StretchRectFilterCaps), 0x0100_0100),
@@ -8194,6 +8276,34 @@ mod tests {
             m.read(out, &mut actual).unwrap();
             assert_eq!(actual, expected);
         }
+
+        // Programmable shaders are unsupported: Create*Shader fails and leaves
+        // the out pointer cleared instead of minting a dummy COM object.
+        let shader_fn = page + 0x500;
+        let shader_out = page + 0x520;
+        m.write(shader_fn, &0xfffeu32.to_le_bytes()).unwrap();
+        write_u64(&mut m, shader_out, 0xdead_beef).unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DevCreateVertexShader,
+                &mut m,
+                &args(&[device, shader_fn, shader_out])
+            )
+            .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(read_u64(&m, shader_out).unwrap(), 0);
+        write_u64(&mut m, shader_out, 0xdead_beef).unwrap();
+        assert_eq!(
+            f.dispatch(
+                FrontCall::DevCreatePixelShader,
+                &mut m,
+                &args(&[device, shader_fn, shader_out])
+            )
+            .unwrap(),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(read_u64(&m, shader_out).unwrap(), 0);
     }
 
     // spec: EXEC-AMD64-61

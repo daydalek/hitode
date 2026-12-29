@@ -406,6 +406,7 @@ fn run_wine_inner(
             unix: dist.join("lib/wine/x86_64-unix"),
             nt,
             media: super::wine_media::WineMedia::new(),
+            audio: super::wine_audio::WineAudio::new(),
             fronts: None,
             front_thunks: HashMap::new(),
             co_create_trampoline: None,
@@ -548,6 +549,7 @@ struct Session {
     unix: PathBuf,
     nt: Nt,
     media: super::wine_media::WineMedia,
+    audio: super::wine_audio::WineAudio,
     fronts: Option<Fronts>,
     front_thunks: HashMap<FrontCall, u64>,
     co_create_trampoline: Option<u64>,
@@ -1462,6 +1464,7 @@ impl Session {
             unix: PathBuf::new(),
             nt,
             media: super::wine_media::WineMedia::new(),
+            audio: super::wine_audio::WineAudio::new(),
             fronts: None,
             front_thunks: HashMap::new(),
             co_create_trampoline: None,
@@ -1607,7 +1610,7 @@ impl Session {
                 self.pump_dialog_bridge(threads)?;
             }
             if let Some(fronts) = &mut self.fronts {
-                fronts.sync_audio(elapsed);
+                fronts.sync_audio(&mut self.memory, elapsed);
                 fronts.pump_media(&mut self.memory, &mut self.nt, elapsed);
             }
             let signals = self
@@ -3253,8 +3256,34 @@ impl Session {
         }
     }
 
+    fn dispatch_audio_unix(
+        &mut self,
+        code: u32,
+        args: u64,
+        now_us: u64,
+    ) -> io::Result<super::wine_audio::AudioCall> {
+        let fronts = self
+            .fronts
+            .as_mut()
+            .ok_or_else(|| io::Error::other("audio fronts absent"))?;
+        let result = self
+            .audio
+            .dispatch(&mut self.memory, &mut fronts.audio_out, code, args, now_us)
+            .map_err(io::Error::other)?;
+        fronts
+            .pending_event_signals
+            .extend(self.audio.take_signals());
+        Ok(result)
+    }
+
     fn poll_waiting_threads(&mut self, threads: &mut threads::ThreadTable) -> io::Result<()> {
         self.media.pump();
+        let now_us = self.nt.started.elapsed().as_micros() as u64;
+        if let Some(fronts) = self.fronts.as_mut() {
+            for event in self.audio.pump_periods(&mut fronts.audio_out, now_us) {
+                fronts.pending_event_signals.push(event);
+            }
+        }
         for idx in 0..threads.slots.len() {
             if threads.slots[idx].suspend_count != 0 {
                 continue;
@@ -3265,6 +3294,15 @@ impl Session {
                         .media
                         .dispatch_after_pump(&mut self.memory, code, args)
                         .map_err(io::Error::other)?
+                    {
+                        threads.slots[idx].state.regs[0] = u64::from(status);
+                        threads.slots[idx].status = threads::ThreadStatus::Ready;
+                    }
+                }
+                threads::ThreadStatus::WaitingUnixAudio { code, args } => {
+                    let now_us = self.nt.started.elapsed().as_micros() as u64;
+                    if let super::wine_audio::AudioCall::Ready(status) =
+                        self.dispatch_audio_unix(code, args, now_us)?
                     {
                         threads.slots[idx].state.regs[0] = u64::from(status);
                         threads.slots[idx].status = threads::ThreadStatus::Ready;
@@ -3441,6 +3479,30 @@ impl Session {
                             ret_from_thunk(&self.memory, &mut threads.current_mut().state);
                             threads.current_mut().status =
                                 threads::ThreadStatus::WaitingUnixMedia { code, args };
+                            return Ok(DispatchStep::Yield);
+                        }
+                    }
+                } else if self.fronts.is_some()
+                    && self
+                        .nt
+                        .unix_stem(handle)
+                        .is_some_and(super::wine_audio::is_audio_unix)
+                {
+                    let code = threads.current().state.regs[RDX] as u32;
+                    let args = threads.current().state.regs[R8];
+                    let now_us = self.nt.started.elapsed().as_micros() as u64;
+                    let res = self.dispatch_audio_unix(code, args, now_us)?;
+                    if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                        prof.record_syscall(t0.elapsed());
+                    }
+                    match res {
+                        super::wine_audio::AudioCall::Ready(status) => {
+                            threads.current_mut().state.regs[0] = u64::from(status);
+                        }
+                        super::wine_audio::AudioCall::Pending => {
+                            ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                            threads.current_mut().status =
+                                threads::ThreadStatus::WaitingUnixAudio { code, args };
                             return Ok(DispatchStep::Yield);
                         }
                     }
@@ -5992,6 +6054,26 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("dsound.dll", "DirectSoundEnumerateA") => FrontCall::DsEnumerateA,
         ("dsound.dll", "DirectSoundEnumerateW") => FrontCall::DsEnumerateW,
         ("dsound.dll", "GetDeviceID") => FrontCall::DsGetDeviceId,
+        ("winmm.dll", "waveOutGetNumDevs") => FrontCall::WaveOut("waveOutGetNumDevs"),
+        ("winmm.dll", "waveOutOpen") => FrontCall::WaveOut("waveOutOpen"),
+        ("winmm.dll", "waveOutClose") => FrontCall::WaveOut("waveOutClose"),
+        ("winmm.dll", "waveOutPrepareHeader") => FrontCall::WaveOut("waveOutPrepareHeader"),
+        ("winmm.dll", "waveOutUnprepareHeader") => FrontCall::WaveOut("waveOutUnprepareHeader"),
+        ("winmm.dll", "waveOutWrite") => FrontCall::WaveOut("waveOutWrite"),
+        ("winmm.dll", "waveOutPause") => FrontCall::WaveOut("waveOutPause"),
+        ("winmm.dll", "waveOutRestart") => FrontCall::WaveOut("waveOutRestart"),
+        ("winmm.dll", "waveOutReset") => FrontCall::WaveOut("waveOutReset"),
+        ("winmm.dll", "waveOutGetPosition") => FrontCall::WaveOut("waveOutGetPosition"),
+        ("winmm.dll", "waveOutGetVolume") => FrontCall::WaveOut("waveOutGetVolume"),
+        ("winmm.dll", "waveOutSetVolume") => FrontCall::WaveOut("waveOutSetVolume"),
+        ("winmm.dll", "waveOutGetDevCapsA") => FrontCall::WaveOut("waveOutGetDevCapsA"),
+        ("winmm.dll", "waveOutGetDevCapsW") => FrontCall::WaveOut("waveOutGetDevCapsW"),
+        ("winmm.dll", "waveOutGetID") => FrontCall::WaveOut("waveOutGetID"),
+        ("winmm.dll", "waveOutBreakLoop") => FrontCall::WaveOut("waveOutBreakLoop"),
+        ("xaudio2_8.dll", "XAudio2Create")
+        | ("xaudio2_9.dll", "XAudio2Create")
+        | ("xaudio2_8.dll", "XAudio2CreateWithVersionInfo")
+        | ("xaudio2_9.dll", "XAudio2CreateWithVersionInfo") => FrontCall::XaCreate,
         ("mf.dll", "MFCreateVideoRenderer") => FrontCall::MfVideo("Create"),
         ("mf.dll", "MFCreateVideoRendererActivate") => FrontCall::MfRenderer(true),
         ("mf.dll", "MFCreateAudioRendererActivate") => FrontCall::MfRenderer(false),

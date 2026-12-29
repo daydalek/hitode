@@ -777,6 +777,12 @@ impl Nt {
             .insert(name.trim_end_matches(".so").to_ascii_lowercase(), funcs);
     }
 
+    pub fn unix_stem(&self, handle: u64) -> Option<&str> {
+        self.unix_funcs
+            .iter()
+            .find_map(|(k, &v)| (v == handle).then_some(k.as_str()))
+    }
+
     pub fn note_image(&mut self, base: u64, name: &str) {
         if !self.mapped_images.contains(&base) {
             self.mapped_images.push(base);
@@ -794,7 +800,7 @@ impl Nt {
         let code = state.regs[RDX] as u32;
         let args = state.regs[R8];
         if handle != 0 && handle != NTDLL_UNIXLIB && !self.is_ntdll_unix(handle) {
-            return Ok(self.module_unix_call(handle, code));
+            return Ok(self.module_unix_call(handle, code, args));
         }
         match code {
             0 => self.load_so_dll(memory, args),
@@ -816,7 +822,7 @@ impl Nt {
         self.unix_funcs.get("ntdll").copied() == Some(handle)
     }
 
-    fn module_unix_call(&mut self, handle: u64, code: u32) -> u32 {
+    fn module_unix_call(&mut self, handle: u64, code: u32, _args: u64) -> u32 {
         // win32u's Unix init only registers its syscall table. The session
         // serves those win32k calls through the shared fronts.
         if self.unix_funcs.get("win32u").copied() == Some(handle) && code == 0 {
@@ -838,7 +844,16 @@ impl Nt {
                 self.note_missing(format!("unixlib {stem} call {code}"));
                 return STATUS_NOT_IMPLEMENTED;
             }
-            return STATUS_SUCCESS;
+            // Explicit init stubs: process_attach (0) and process_detach (1)
+            // do not write caller output buffers. Served tables (winegstreamer,
+            // mmdevapi audio drivers) never reach here. Every other known
+            // unixlib entry used to return STATUS_SUCCESS silently and leave
+            // guests reading uninitialized memory.
+            if matches!(code, 0 | 1) {
+                return STATUS_SUCCESS;
+            }
+            self.note_missing(format!("unixlib {stem} call {code}"));
+            return STATUS_NOT_IMPLEMENTED;
         }
         self.note_missing(format!("unixlib {handle:#x} call {code}"));
         STATUS_NOT_IMPLEMENTED
@@ -3428,6 +3443,7 @@ mod tests {
         assert_eq!(read_u32(&memory, mbi + 36).unwrap(), 0x40); // PAGE_EXECUTE_READWRITE
     }
 
+    // spec: EXEC-AMD64-80
     #[test]
     fn read_write_virtual_memory_and_network_unixlib_guards() {
         let mut nt = Nt::new(PathBuf::from("."), PathBuf::from("."));
@@ -3472,8 +3488,34 @@ mod tests {
         nt.note_unix("ws2_32.so", 0x7f00_1000);
         nt.note_unix("dnsapi.so", 0x7f00_2000);
         nt.note_unix("win32u.so", 0x7f00_3000);
-        assert_eq!(nt.module_unix_call(0x7f00_1000, 0), STATUS_NOT_IMPLEMENTED);
-        assert_eq!(nt.module_unix_call(0x7f00_2000, 1), STATUS_NOT_IMPLEMENTED);
-        assert_eq!(nt.module_unix_call(0x7f00_3000, 0), STATUS_SUCCESS);
+        nt.note_unix("winecoreaudio.so", 0x7f00_4000);
+        nt.note_unix("winevulkan.so", 0x7f00_5000);
+        assert_eq!(
+            nt.module_unix_call(0x7f00_1000, 0, 0),
+            STATUS_NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            nt.module_unix_call(0x7f00_2000, 1, 0),
+            STATUS_NOT_IMPLEMENTED
+        );
+        assert_eq!(nt.module_unix_call(0x7f00_3000, 0, 0), STATUS_SUCCESS);
+        // Documented process_attach / process_detach stubs stay successful.
+        assert_eq!(nt.module_unix_call(0x7f00_4000, 0, 0), STATUS_SUCCESS);
+        assert_eq!(nt.module_unix_call(0x7f00_4000, 1, 0), STATUS_SUCCESS);
+        // Non-init entries on unserved unixlibs must not silently succeed.
+        assert_eq!(
+            nt.module_unix_call(0x7f00_4000, 3, 0),
+            STATUS_NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            nt.module_unix_call(0x7f00_5000, 2, 0),
+            STATUS_NOT_IMPLEMENTED
+        );
+        assert!(
+            nt.missing
+                .iter()
+                .any(|m| m == "unixlib winecoreaudio call 3")
+        );
+        assert!(nt.missing.iter().any(|m| m == "unixlib winevulkan call 2"));
     }
 }

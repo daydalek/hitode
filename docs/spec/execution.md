@@ -509,6 +509,21 @@ Unsupported display configuration queries MUST NOT report success with untouched
 **Rule**: Registered Raw Input devices MUST receive host mouse and keyboard transitions as `WM_INPUT` messages at their target windows. `NtUserGetRawInputData` MUST return the queued record for the handled message. Devicelist and deviceinfo queries MUST report the virtual mouse and keyboard.
 **Verification**: Test
 
+### EXEC-AMD64-80 Wine64 unixlib honesty and report gaps
+
+**Rule**: Unserved Wine64 unixlib entries other than documented `process_attach` and `process_detach` stubs MUST record a missing diagnostic and return `STATUS_NOT_IMPLEMENTED`. Network unixlibs MUST keep that policy for every entry. Wine64 `--report` JSON MUST include categorized `missing` entries for win32k names, unixlib calls, and NT syscalls when any gap was recorded.
+**Verification**: Test — `adv-runtime --lib -- wine_nt::tests::read_write_virtual_memory_and_network_unixlib_guards`, `adv-shell --lib -- win64::tests::zero_native_telemetry_is_not_invented_for_wine_or_an_unstarted_console`
+
+### EXEC-AMD64-81 Wine64 D3D9 shader capability honesty
+
+**Rule**: Wine64 D3D9 device caps MUST report zero vertex and pixel shader versions while programmable shaders are not executed. `CreateVertexShader` and `CreatePixelShader` MUST fail with `D3DERR_INVALIDCALL` and MUST NOT invent dummy shader objects.
+**Verification**: Test — `adv-runtime --lib -- wine_fronts::tests::d3d9_caps_write_the_shared_abi_layout_without_unimplemented_features`
+
+### EXEC-AMD64-82 Wine64 host audio paths
+
+**Rule**: Wine64 MUST serve WASAPI mmdevapi unix calls, `winmm` waveOut exports, and XAudio2 creation through the session `AudioControl`. Device enumeration, stream creation, PCM submission, and teardown MUST reach the shared mixer. Unserved audio unixlib entries MUST NOT report success with empty outputs.
+**Verification**: Test — `adv-runtime --lib -- win64::wine_audio::tests`, `adv-runtime --lib -- win64::wine_fronts::winmm_wave::tests`, `adv-runtime --lib -- win64::wine_fronts::xaudio2::tests`
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

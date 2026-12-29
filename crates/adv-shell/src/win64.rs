@@ -172,13 +172,58 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
 
 fn wine_report(outcome: &adv_runtime::win64::WineOutcome, audio: Option<&str>) -> String {
     let audio = report_audio(audio);
+    let missing = wine_missing_json(&outcome.missing);
     format!(
         concat!(
             "{{\"backend\":\"{}\",\"guest_arch\":\"amd64\",",
             "\"personality\":\"wine64\",\"stop_reason\":\"guest_exit\",",
-            "\"guest_exit_code\":{},\"instructions\":{},\"presented\":{}{}}}\n"
+            "\"guest_exit_code\":{},\"instructions\":{},\"presented\":{}{}{}}}\n"
         ),
-        outcome.backend, outcome.exit, outcome.instructions, outcome.presented, audio
+        outcome.backend, outcome.exit, outcome.instructions, outcome.presented, audio, missing
+    )
+}
+
+/// Summarize unresolved Wine64 gaps for `--report`. Win32k names, NT
+/// `syscall N`, and `unixlib …` / `unix call N` entries share `missing`.
+fn wine_missing_json(missing: &[String]) -> String {
+    if missing.is_empty() {
+        return String::new();
+    }
+    let mut win32k = Vec::new();
+    let mut unixlib = Vec::new();
+    let mut syscall = Vec::new();
+    let mut other = Vec::new();
+    for entry in missing {
+        if entry.starts_with("unixlib ") || entry.starts_with("unix call ") {
+            unixlib.push(entry.as_str());
+        } else if entry.starts_with("syscall ") {
+            syscall.push(entry.as_str());
+        } else if entry.starts_with("NtUser")
+            || entry.starts_with("NtGdi")
+            || entry.starts_with("NtDw")
+        {
+            win32k.push(entry.as_str());
+        } else {
+            other.push(entry.as_str());
+        }
+    }
+    let quote = |items: &[&str]| {
+        items
+            .iter()
+            .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        concat!(
+            ",\"missing\":{{\"all\":[{}],\"win32k\":[{}],",
+            "\"unixlib\":[{}],\"syscall\":[{}],\"other\":[{}]}}"
+        ),
+        quote(&missing.iter().map(String::as_str).collect::<Vec<_>>()),
+        quote(&win32k),
+        quote(&unixlib),
+        quote(&syscall),
+        quote(&other)
     )
 }
 
@@ -1076,7 +1121,7 @@ mod tests {
         }
     }
 
-    // spec: EXEC-AMD64-26 EXEC-AMD64-60
+    // spec: EXEC-AMD64-26 EXEC-AMD64-60 EXEC-AMD64-80
     #[test]
     fn zero_native_telemetry_is_not_invented_for_wine_or_an_unstarted_console() {
         let wine = wine_report(
@@ -1091,19 +1136,28 @@ mod tests {
             None,
         );
         assert!(wine.contains("\"backend\":\"interpreter\""));
+        assert!(!wine.contains("\"missing\""));
         let wine_jit = wine_report(
             &adv_runtime::win64::WineOutcome {
                 exit: 7,
                 instructions: 4,
                 dist: PathBuf::new(),
                 presented: 2,
-                missing: Vec::new(),
+                missing: vec![
+                    "NtUserFoo".into(),
+                    "unixlib winevulkan call 2".into(),
+                    "syscall 999".into(),
+                ],
                 backend: "jit",
             },
             Some(r#""device_requested":true"#),
         );
         assert!(wine_jit.contains(r#""audio":{"device_requested":true}"#));
         assert!(wine_jit.contains("\"backend\":\"jit\""));
+        assert!(wine_jit.contains("\"missing\""));
+        assert!(wine_jit.contains("\"win32k\":[\"NtUserFoo\"]"));
+        assert!(wine_jit.contains("\"unixlib\":[\"unixlib winevulkan call 2\"]"));
+        assert!(wine_jit.contains("\"syscall\":[\"syscall 999\"]"));
         assert!(wine.contains("\"personality\":\"wine64\""));
         for report in [wine, report_without_exit(true, "unsupported_host")] {
             assert!(!report.contains("jit_stats") && !report.contains("native_instructions"));
