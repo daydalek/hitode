@@ -1,9 +1,9 @@
 //! Tests read lazy producers; only recovery constructs a guest EFLAGS word.
 use super::{
     A, Asr, B, C, Cond, Emitter, FlagKind, FlagRecipe, Host, Lsl, Lsr, Reg, T, U, VReg, W, X, adcs,
-    add_imm, add_immediate, adds, adds_imm, and_imm, ands, cmp, cmp_imm, cset, eor, eor_imm,
-    fmov_from_v, fmov_to_v, lsl_imm, lsr_imm, movz, mul, mvn, orr, orr_imm, sbcs, sbfx, shiftv,
-    smulh, sub, sub_imm, subs, subs_imm, ubfx,
+    add_imm, add_immediate, adds, adds_imm, and_imm, ands, cmp, cmp_imm, cset, eor, fmov_from_v,
+    fmov_to_v, lsl_imm, lsr_imm, movz, mul, mvn, orr, orr_imm, sbcs, sbfx, shiftv, smulh, sub,
+    sub_imm, subs, subs_imm, ubfx,
 };
 use crate::asm::Asm;
 use crate::translate::front::tags::ConditionCode as CC;
@@ -385,6 +385,36 @@ pub(super) fn recipe_bit<E: FlagAsm>(e: &mut E, r: FlagRecipe, b: u32) {
         return;
     }
     if b == 4 {
+        // AF depends only on carry or borrow out of the low nibble.
+        // With a constant RHS we can test that nibble directly, without
+        // rebuilding the full result or loading a sign-extended immediate.
+        let rhs = match kind {
+            Add | Sub => r.immediate,
+            Increment | Decrement => Some(1),
+            _ => None,
+        };
+        if let Some(rhs) = rhs {
+            let low = (rhs & 15) as u32;
+            if low == 0 {
+                e.imm(T, 0);
+                return;
+            }
+            let ar = e.gp_at(a, T);
+            let add = matches!(kind, Add | Increment);
+            let threshold = if add { 16 - low } else { low };
+            if threshold == 1 {
+                e.asm_mut().emit(crate::encode::tst_imm(W, ar, 15));
+                e.asm_mut()
+                    .emit(cset(W, T, if add { Cond::Ne } else { Cond::Eq }));
+            } else {
+                e.asm_mut().emit_all(&[
+                    and_imm(W, T, ar, 15),
+                    cmp_imm(W, T, threshold, false),
+                    cset(W, T, if add { Cond::Hs } else { Cond::Lo }),
+                ]);
+            }
+            return;
+        }
         match kind {
             Shl | Shr | Sar => prior_bit(e, prior, b),
             Logic if e.is_amd64() => prior_bit(e, prior, b),
@@ -394,13 +424,9 @@ pub(super) fn recipe_bit<E: FlagAsm>(e: &mut E, r: FlagRecipe, b: u32) {
                 arithmetic(e, r, T);
                 let ar = e.gp_at(a, U);
                 e.asm_mut().emit(eor(W, T, T, ar, Lsl, 0));
-                match kind {
-                    Increment | Decrement => e.asm_mut().emit(eor_imm(W, T, T, 1)),
-                    Negate => {}
-                    _ => {
-                        let br = e.gp_at(b_op, U);
-                        e.asm_mut().emit(eor(W, T, T, br, Lsl, 0));
-                    }
+                if kind != Negate {
+                    let br = e.gp_at(b_op, U);
+                    e.asm_mut().emit(eor(W, T, T, br, Lsl, 0));
                 }
                 e.asm_mut().emit(ubfx(W, T, T, b, 1));
             }

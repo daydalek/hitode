@@ -2675,6 +2675,41 @@ fn loop_zero_branches_use_live_counters_and_preserve_flags_on_exit() {
 
 // spec: EXEC-AMD64-72
 #[test]
+fn immediate_auxiliary_carry_covers_all_low_nibbles() {
+    for sub in [false, true] {
+        for rhs in -8..8i32 {
+            let code = assemble(CODE_BASE, |a| {
+                let mut exit = a.create_label();
+                a.mov(rax, qword_ptr(rsi)).unwrap();
+                if sub {
+                    a.sub(rax, rhs).unwrap();
+                } else {
+                    a.add(eax, rhs).unwrap();
+                }
+                // Only AF from the arithmetic survives this TEST.
+                a.test(edx, edx).unwrap();
+                a.jmp(exit).unwrap();
+                a.set_label(&mut exit).unwrap();
+                a.ret().unwrap();
+            });
+            for lhs in 0..16 {
+                // Seed the input via a guest load so both tiers see a
+                // variable left operand and a constant right operand.
+                let mut bytes = vec![0xff; PAGE_SIZE];
+                bytes[0] = 0xf0 | lhs;
+                let scene = Scenario::simple("immediate_af", code.clone(), 10)
+                    .with_data(DATA_BASE, RW, bytes)
+                    .with_init(|s| {
+                        s.regs[6] = DATA_BASE;
+                    });
+                assert_4way(&scene);
+            }
+        }
+    }
+}
+
+// spec: EXEC-AMD64-72
+#[test]
 fn logical_backedges_recover_auxiliary_carry_on_early_faults_and_budget_exits() {
     for wide in [false, true] {
         let code = assemble(CODE_BASE, |a| {

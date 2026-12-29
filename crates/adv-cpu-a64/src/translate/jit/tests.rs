@@ -221,7 +221,7 @@ fn whole_unit_emission_matches_baseline() {
             "switch" => (48, 0x1b76e4b83d612bcd),
             "loop" => (119, 0x648442f8babf1b84),
             "worker" => (180, 0x39997dede511de73),
-            "resident" => (620, 0xaf5b1bb47b612f38),
+            "resident" => (616, 0xc9a74ec27bf7dfd7),
             _ => unreachable!(),
         };
         assert_eq!((words.len(), digest), baseline, "{name}");

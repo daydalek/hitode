@@ -135,6 +135,10 @@ When flags are needed only for recovery at the next loop head, a logical
 operation can save its result and the preceding auxiliary carry bit.
 Budget exits and early faults rebuild the flags from this pair. A fault
 before the first backedge retains the original flags.
+For an isolated auxiliary carry query after constant addition or
+subtraction, both x86 frontends use a low-nibble comparison in the
+AArch64 backend. A carry crosses bit 3 when the sum reaches 16, and a
+borrow occurs when the left nibble is smaller than the right one.
 
 For branching AMD64 loops, discovery stops at a latch even when an
 enclosing loop starts nearby. The JIT can validate up to 64 iterations
