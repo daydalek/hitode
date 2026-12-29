@@ -794,7 +794,7 @@ pub(super) fn removable(prefix: &Path, dist: &Path, guest: &str) -> Result<Remov
         });
     }
     if drive.is_some() {
-        return Err(ACCESS_DENIED);
+        return Err(status::OBJECT_NAME_INVALID);
     }
     if parts.len() == 1 && !trailing {
         let dist_root = root_directory(dist)?;
@@ -1070,7 +1070,7 @@ pub(super) fn rename_target(
         });
     }
     if drive.is_some() {
-        return Err(ACCESS_DENIED);
+        return Err(status::OBJECT_NAME_INVALID);
     }
     if parts.len() == 1 && !trailing {
         let dist_root = root_directory(dist)?;

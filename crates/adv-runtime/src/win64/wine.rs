@@ -1560,7 +1560,8 @@ impl Session {
             teb,
             limit: Some(Duration::from_secs(10)),
             frame_limit: None,
-            time_skip: true,
+            // Unit fixtures leave skip off; enable explicitly in clock tests.
+            time_skip: false,
             stop_reason: None,
             family_has_child: false,
             retired: 0,
@@ -1672,13 +1673,18 @@ impl Session {
         if !self.time_skip || self.family_has_child {
             return false;
         }
-        let startup = self.fronts.as_ref().is_none_or(|f| f.presented() == 0);
-        let ctrl = self.fronts.as_ref().is_some_and(|f| {
-            let keys = f.keyboard_state();
+        // Startup skip needs a presenter so "before the first frame" is defined.
+        // Without fronts, only Ctrl (also tracked on fronts) can request a skip.
+        let Some(fronts) = self.fronts.as_ref() else {
+            return false;
+        };
+        let startup = fronts.presented() == 0;
+        let ctrl = {
+            let keys = fronts.keyboard_state();
             [0x11usize, 0xa2, 0xa3]
                 .into_iter()
                 .any(|vk| keys[vk] & 0x80 != 0)
-        });
+        };
         startup || ctrl
     }
 
