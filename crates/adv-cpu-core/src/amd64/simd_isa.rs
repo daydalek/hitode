@@ -530,6 +530,9 @@ fn execute_round(
     for lane in 0..lanes {
         let off = lane * width;
         let raw = lane_at(&input, off, width);
+        // Finite values with |x| >= 2^p (p = mantissa width) are already integers;
+        // ±Inf shares the all-ones exponent. Both must bypass the i64 round-trip.
+        let exact_int_exp = if width == 4 { 150u32 } else { 1075 };
         let (rounded, flags) = if raw & !sign == 0 {
             // ±0 round to themselves.
             (raw, 0u16)
@@ -542,6 +545,8 @@ fn execute_round(
             };
             let inv = u16::from(super::is_snan(raw, width));
             (quieted, inv)
+        } else if float_biased_exp(raw, width) >= exact_int_exp {
+            (raw, 0u16)
         } else {
             sf::configure_sse(state.mxcsr);
             let as_int = sf::sse_convert(raw, from, 2, rc);
@@ -716,11 +721,11 @@ fn execute_string_cmp(
             }
         }
         _ => {
-            // Equal ordered: IntRes1[j] = AND_i BoolRes[i, j+i] (SDM validity matrix).
+            // Equal ordered: IntRes1[j] = AND_i BoolRes[i, j+i] (SDM Table 4-4).
             for j in 0..max_len {
                 let mut ok = true;
                 for i in 0..(max_len - j) {
-                    if !bool_res(&a, &src, i, j + i, len_a, len_b, element, signed) {
+                    if !bool_res_ordered(&a, &src, i, j + i, len_a, len_b, element, signed) {
                         ok = false;
                         break;
                     }
@@ -833,10 +838,38 @@ fn bool_res(
     element: usize,
     signed: bool,
 ) -> bool {
+    // Equal Each (SDM Table 4-4): both invalid → true; mixed validity → false.
     match (ia < len_a, ib < len_b) {
         (true, true) => elements_equal(a, b, ia, ib, element, signed),
         (false, false) => true,
         _ => false,
+    }
+}
+
+fn bool_res_ordered(
+    a: &[u8; 16],
+    b: &[u8; 16],
+    ia: usize,
+    ib: usize,
+    len_a: usize,
+    len_b: usize,
+    element: usize,
+    signed: bool,
+) -> bool {
+    // Equal Ordered (SDM Table 4-4): once the needle ends, remaining haystack
+    // bytes do not fail the match; a valid needle past the haystack fails.
+    match (ia < len_a, ib < len_b) {
+        (true, true) => elements_equal(a, b, ia, ib, element, signed),
+        (false, _) => true,
+        (true, false) => false,
+    }
+}
+
+fn float_biased_exp(raw: u64, width: usize) -> u32 {
+    if width == 4 {
+        ((raw as u32) >> 23) & 0xff
+    } else {
+        ((raw >> 52) & 0x7ff) as u32
     }
 }
 

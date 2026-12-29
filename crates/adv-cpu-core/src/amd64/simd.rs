@@ -2951,7 +2951,7 @@ mod tests {
             .unwrap();
         assert_eq!(s.regs[1] as u32, 0);
 
-        // Equal Ordered with len_a == 0 and len_b < max: upper IntRes1 bits set.
+        // Equal Ordered with len_a == 0 and len_b < max: all IntRes1 bits set.
         s.xmm[0] = [0; 16];
         s.xmm[1] = [1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         s.regs[0] = 0; // LengthA = 0
@@ -2960,8 +2960,20 @@ mod tests {
         s.step_scalar(&[0x66, 0x0f, 0x3a, 0x60, 0xc1, 0x0c])
             .unwrap();
         let bits = u16::from_le_bytes(s.xmm[0][0..2].try_into().unwrap());
-        // IntRes1[j] true for j >= len_b (=3): bits 3..15 set.
-        assert_eq!(bits, 0xfff8);
+        // Needle already ended: every j matches (SDM Table 4-4).
+        assert_eq!(bits, 0xffff);
+
+        // Equal Ordered substring: a="AB" (len 2) in b="ABC" (len 3) matches at j=0.
+        s.xmm[0] = [0; 16];
+        s.xmm[1] = [0; 16];
+        s.xmm[0][0..2].copy_from_slice(b"AB");
+        s.xmm[1][0..3].copy_from_slice(b"ABC");
+        s.regs[0] = 2;
+        s.regs[2] = 3;
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x60, 0xc1, 0x0c])
+            .unwrap();
+        let bits = u16::from_le_bytes(s.xmm[0][0..2].try_into().unwrap());
+        assert_eq!(bits & 1, 1); // j=0 matches
 
         // ROUNDSS: imm8 bit2 uses MXCSR.RC; upper lanes preserved; -0.0 / NaN.
         s.xmm[6] = [0xaa; 16];
@@ -3015,5 +3027,34 @@ mod tests {
             .unwrap(); // roundsd xmm2, xmm3, MXCSR
         assert_eq!(f64::from_le_bytes(s.xmm[2][..8].try_into().unwrap()), 1.0);
         assert_eq!(&s.xmm[2][8..], &[0xdd; 8]);
+
+        // ROUND must leave ±Inf and already-integral large floats unchanged.
+        s.mxcsr = 0x1f80;
+        s.xmm[4] = [0; 16];
+        s.xmm[4][..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        s.xmm[4][4..8].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        s.xmm[4][8..12].copy_from_slice(&1e10f32.to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x08, 0xe4, 0x00])
+            .unwrap(); // roundps xmm4, xmm4, nearest
+        assert_eq!(
+            f32::from_le_bytes(s.xmm[4][..4].try_into().unwrap()),
+            f32::INFINITY
+        );
+        assert_eq!(
+            f32::from_le_bytes(s.xmm[4][4..8].try_into().unwrap()),
+            f32::NEG_INFINITY
+        );
+        assert_eq!(
+            f32::from_le_bytes(s.xmm[4][8..12].try_into().unwrap()),
+            1e10f32
+        );
+
+        s.xmm[5] = [0; 16];
+        s.xmm[5][..8].copy_from_slice(&1e20f64.to_le_bytes());
+        s.xmm[5][8..].copy_from_slice(&(-1e20f64).to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x09, 0xed, 0x00])
+            .unwrap(); // roundpd xmm5, xmm5, nearest
+        assert_eq!(f64::from_le_bytes(s.xmm[5][..8].try_into().unwrap()), 1e20);
+        assert_eq!(f64::from_le_bytes(s.xmm[5][8..].try_into().unwrap()), -1e20);
     }
 }
