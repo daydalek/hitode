@@ -118,11 +118,14 @@ pub enum FrontCall {
     UserBeginPaint,
     UserEndPaint,
     UserDefWindowProc,
+    UserDefWindowProcA,
     UserGetMessage,
     UserPeekMessage,
     UserDispatchMessage,
     UserPostMessage,
     UserSendMessage,
+    UserSendMessageA,
+    UserCallWindowProc,
     UserDestroyWindow,
     UserPostQuitMessage,
     UserGetWindowRect,
@@ -371,11 +374,14 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::UserBeginPaint,
     FrontCall::UserEndPaint,
     FrontCall::UserDefWindowProc,
+    FrontCall::UserDefWindowProcA,
     FrontCall::UserGetMessage,
     FrontCall::UserPeekMessage,
     FrontCall::UserDispatchMessage,
     FrontCall::UserPostMessage,
     FrontCall::UserSendMessage,
+    FrontCall::UserSendMessageA,
+    FrontCall::UserCallWindowProc,
     FrontCall::UserDestroyWindow,
     FrontCall::UserPostQuitMessage,
     FrontCall::UserGetWindowRect,
@@ -647,9 +653,13 @@ pub struct Fronts {
     kmt_devices: HashSet<u32>,
     dcs: HashMap<u64, Dc>,
     fonts: gdi_text::Fonts,
+    codepage: u32,
     windows: HashMap<u64, Window>,
+    top_level_order: Vec<u64>,
+    window_seq: u64,
     classes: HashMap<u16, u64>,
     class_names: HashMap<String, u16>,
+    class_display: HashMap<u16, String>,
     cursor_counts: HashMap<u32, i32>,
     next_class_atom: u16,
     d3d_factories: HashMap<u64, u32>,
@@ -832,6 +842,21 @@ struct Window {
     height: u32,
     wndproc: u64,
     longs: HashMap<i32, u64>,
+    props: HashMap<String, u64>,
+    parent: u64,
+    owner: u64,
+    class_name: String,
+    text: String,
+    font: u64,
+    dialog_info: u64,
+    children: Vec<u64>,
+    created_us: u64,
+    is_unicode: bool,
+    check: u32,
+    items: Vec<String>,
+    selection: i32,
+    range: Option<(i32, i32)>,
+    value: i32,
 }
 
 impl Window {
@@ -843,7 +868,25 @@ impl Window {
         self.longs.get(&-20).copied().unwrap_or(0) as u32
     }
 
-    /// Client area in screen coordinates: `(client_x, client_y, client_w, client_h)`.
+    fn control_id(&self) -> u32 {
+        self.longs.get(&-12).copied().unwrap_or(0) as u32
+    }
+
+    fn enabled(&self) -> bool {
+        self.style() & 0x0800_0000 == 0
+    }
+
+    fn control_kind(&self) -> adv_device::ui::ControlKind {
+        let list = if self.class_name.eq_ignore_ascii_case("SysListView32") {
+            self.style() & 0x1000 == 0
+        } else {
+            self.style() & (0x8 | 0x800) == 0
+                && (self.style() & 0x30 == 0 || self.style() & 0x40 != 0)
+        };
+        adv_device::ui::kind(&self.class_name, self.style(), list, false)
+    }
+
+    /// Client area relative to this window's own origin: `(client_x, client_y, client_w, client_h)`.
     fn client_rect_screen(&self) -> (i32, i32, u32, u32) {
         let (l, t, r, b) = window_frame_insets(self.style(), self.ex_style(), false);
         let h_frame = (l + r).max(0) as u32;
@@ -931,9 +974,13 @@ impl Fronts {
             kmt_devices: HashSet::new(),
             dcs: HashMap::new(),
             fonts: gdi_text::Fonts::default(),
+            codepage: 932,
             windows: HashMap::new(),
+            top_level_order: Vec::new(),
+            window_seq: 0,
             classes: HashMap::new(),
             class_names: HashMap::new(),
+            class_display: HashMap::new(),
             cursor_counts: HashMap::new(),
             next_class_atom: 0xc1a5,
             d3d_factories: HashMap::new(),
@@ -1369,16 +1416,6 @@ impl Fronts {
         1
     }
 
-    pub fn is_window_visible(&self, hwnd: u64) -> bool {
-        if hwnd == 0 {
-            return false;
-        }
-        if hwnd == self.desktop {
-            return true;
-        }
-        self.windows.get(&hwnd).is_some_and(|w| w.visible)
-    }
-
     pub fn set_focus(&mut self, hwnd: u64) -> u64 {
         if hwnd != 0 && !self.has_window(hwnd) {
             return 0;
@@ -1467,6 +1504,22 @@ impl Fronts {
     }
 
     pub fn active_window(&self) -> u64 {
+        if self.activated != 0
+            && self
+                .windows
+                .get(&self.activated)
+                .is_some_and(|w| w.visible && w.parent == 0)
+        {
+            return self.activated;
+        }
+        if let Some(&dlg) = self
+            .top_level_order
+            .iter()
+            .rev()
+            .find(|&&h| self.is_dialog_window(h))
+        {
+            return dlg;
+        }
         if self.presented_window != 0 && self.windows.contains_key(&self.presented_window) {
             return self.presented_window;
         }
@@ -1532,7 +1585,7 @@ impl Fronts {
         }
         self.windows
             .iter()
-            .filter(|(h, _)| **h != self.desktop)
+            .filter(|(h, w)| **h != self.desktop && w.parent == 0)
             .max_by_key(|(h, w)| (w.visible, w.wndproc != 0, **h))
             .map_or(0, |(&h, _)| h)
     }
@@ -1991,7 +2044,22 @@ impl Fronts {
             FrontCall::UserBeginPaint => self.begin_paint(memory, args[0], args[1]),
             FrontCall::UserReleaseDc => Ok(self.release_window_dc(args[0], args[1])),
             FrontCall::UserEndPaint => self.end_paint(memory, args[0], args[1]),
-            FrontCall::UserDefWindowProc => Ok(self.def_window_proc(args[0], args[1] as u32)),
+            FrontCall::UserDefWindowProc => Ok(self.def_window_proc_full(
+                memory,
+                args[0],
+                args[1] as u32,
+                args[2],
+                args[3],
+                true,
+            )),
+            FrontCall::UserDefWindowProcA => Ok(self.def_window_proc_full(
+                memory,
+                args[0],
+                args[1] as u32,
+                args[2],
+                args[3],
+                false,
+            )),
             FrontCall::UserDispatchMessage => Ok(0),
             FrontCall::UserGetMessage | FrontCall::UserPeekMessage => {
                 let get = call == FrontCall::UserGetMessage;
@@ -2034,7 +2102,9 @@ impl Fronts {
                     args[3],
                 )))
             }
-            FrontCall::UserSendMessage => Ok(0),
+            FrontCall::UserSendMessage
+            | FrontCall::UserSendMessageA
+            | FrontCall::UserCallWindowProc => Ok(0),
             FrontCall::UserDestroyWindow => Ok(self.destroy_window(args[0])),
             FrontCall::UserPostQuitMessage => {
                 self.post_quit_message(args[0]);
@@ -2096,8 +2166,10 @@ impl Fronts {
                     let n = CALLS.fetch_add(1, Ordering::Relaxed);
                     let packed = (i64::from(cursor[0]) << 32) | (cursor[1] as u32 as i64);
                     let prev = LAST_XY.load(Ordering::Relaxed);
-                    let dx = (cursor[0] - (prev >> 32) as i32).abs();
-                    let dy = (cursor[1] - (prev as i32)).abs();
+                    let dx = cursor[0]
+                        .saturating_sub((prev >> 32) as i32)
+                        .saturating_abs();
+                    let dy = cursor[1].saturating_sub(prev as i32).saturating_abs();
                     if n < 5 || prev == i64::MIN || dx > 24 || dy > 24 {
                         LAST_XY.store(packed, Ordering::Relaxed);
                         eprintln!(
@@ -2122,9 +2194,14 @@ impl Fronts {
             ),
             FrontCall::UserMessageBoxA | FrontCall::UserMessageBoxW => {
                 if input_trace_enabled() {
+                    let wide = call == FrontCall::UserMessageBoxW;
+                    let text =
+                        super::wine::message_string(memory, args[1], wide).unwrap_or_default();
+                    let caption =
+                        super::wine::message_string(memory, args[2], wide).unwrap_or_default();
                     eprintln!(
-                        "[win64-input] {} hwnd={:#x} flags={:#x}",
-                        if call == FrontCall::UserMessageBoxW {
+                        "[win64-input] {} hwnd={:#x} flags={:#x} caption={caption:?} text={text:?}",
+                        if wide {
                             "message_box_w"
                         } else {
                             "message_box_a"
@@ -2543,6 +2620,7 @@ impl Fronts {
                     return 0;
                 }
                 self.fonts.handles.remove(&handle);
+                self.fonts.raw_logfonts.remove(&handle);
             }
             return 1;
         }
@@ -2888,12 +2966,27 @@ impl Fronts {
         if hwnd == self.desktop {
             return 0;
         }
+        let Some(children) = self.windows.get(&hwnd).map(|w| w.children.clone()) else {
+            return 0;
+        };
+        for child in children {
+            let _ = self.destroy_window(child);
+        }
         if self.activated == hwnd {
             self.activated = 0;
+        }
+        if self.presented_window == hwnd {
+            self.presented_window = 0;
         }
         let Some(window) = self.windows.remove(&hwnd) else {
             return 0;
         };
+        if window.parent != 0
+            && let Some(parent) = self.windows.get_mut(&window.parent)
+        {
+            parent.children.retain(|&c| c != hwnd);
+        }
+        self.top_level_order.retain(|&h| h != hwnd);
         self.dcs.retain(|_, dc| dc.window != Some(hwnd));
         self.user.on_window_destroyed(hwnd);
         self.store.delete(window.surface);
@@ -3034,10 +3127,79 @@ impl Fronts {
         if name_us >= 0x10000 {
             let buf = read_u64(memory, name_us + 8).unwrap_or(0);
             if buf >= 0x10000
-                && let Some(name) = read_class_name(memory, buf, true)
+                && let Some(raw) =
+                    super::wine::message_string(memory, buf, true).filter(|s| !s.is_empty())
             {
-                self.class_names.insert(name, atom);
+                self.class_names.insert(raw.to_lowercase(), atom);
+                self.class_display.insert(atom, raw);
             }
+        }
+        Ok(u64::from(atom))
+    }
+
+    pub fn init_client_pfn_arrays(
+        &mut self,
+        memory: &GuestAddressSpace,
+        _pfn_a: u64,
+        pfn_w: u64,
+    ) -> u64 {
+        if pfn_w == 0 {
+            return 0;
+        }
+        // Wine 11 user32!winproc_init PFNCLIENTW slot layout.
+        const BUILTINS: &[(u16, &str, usize)] = &[
+            (0x0084, "ScrollBar", 0),
+            (0x8000, "#32768", 2),
+            (0x8001, "#32769", 3),
+            (0x8003, "#32771", 5),
+            (0x0080, "Button", 7),
+            (0x0085, "ComboBox", 8),
+            (0xc009, "ComboLBox", 9),
+            (0x8002, "#32770", 10),
+            (0x0081, "Edit", 11),
+            (0x0083, "ListBox", 12),
+            (0xc00d, "MDIClient", 13),
+            (0x0082, "Static", 14),
+            (0xc00f, "IME", 15),
+        ];
+        for &(atom, name, slot) in BUILTINS {
+            let Ok(proc_va) = read_u64(memory, pfn_w + slot as u64 * 8) else {
+                continue;
+            };
+            if proc_va != 0 {
+                self.classes.insert(atom, proc_va);
+                self.class_names.insert(name.to_lowercase(), atom);
+                self.class_display.insert(atom, name.to_string());
+            }
+        }
+        0
+    }
+
+    pub fn get_class_info_ex(
+        &self,
+        memory: &mut GuestAddressSpace,
+        class_us: u64,
+        wc_out: u64,
+    ) -> Result<u64, String> {
+        let ptr = if class_us >= 0x10000 {
+            read_u64(memory, class_us + 8).unwrap_or(0)
+        } else {
+            class_us
+        };
+        let atom = if ptr != 0 && ptr < 0x10000 {
+            let a = ptr as u16;
+            self.classes.contains_key(&a).then_some(a)
+        } else if ptr >= 0x10000 {
+            read_class_name(memory, ptr, true).and_then(|name| self.class_names.get(&name).copied())
+        } else {
+            None
+        };
+        let Some(atom) = atom else {
+            return Ok(0);
+        };
+        let wndproc = self.classes.get(&atom).copied().unwrap_or(0);
+        if wc_out != 0 {
+            let _ = write_u64(memory, wc_out + 8, wndproc);
         }
         Ok(u64::from(atom))
     }
@@ -3059,9 +3221,11 @@ impl Fronts {
         self.next_class_atom = self.next_class_atom.wrapping_add(1).max(0xc000);
         self.classes.insert(atom, wndproc);
         if name_ptr >= 0x10000
-            && let Some(name) = read_class_name(memory, name_ptr, wide)
+            && let Some(raw) =
+                super::wine::message_string(memory, name_ptr, wide).filter(|s| !s.is_empty())
         {
-            self.class_names.insert(name, atom);
+            self.class_names.insert(raw.to_lowercase(), atom);
+            self.class_display.insert(atom, raw);
         }
         Ok(u64::from(atom))
     }
@@ -3363,6 +3527,689 @@ impl Fronts {
         }
     }
 
+    pub fn def_window_proc_full(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        wide: bool,
+    ) -> u64 {
+        match msg {
+            // WM_SETTEXT
+            0x000c => {
+                if let Some(text) = super::wine::message_string(memory, lparam, wide)
+                    && let Some(w) = self.windows.get_mut(&hwnd)
+                {
+                    w.text = text;
+                    return 1;
+                }
+                0
+            }
+            // WM_GETTEXT
+            0x000d => {
+                let max_len = wparam as u32 as usize;
+                if max_len == 0 || lparam == 0 {
+                    return 0;
+                }
+                let Some(text) = self.windows.get(&hwnd).map(|w| w.text.clone()) else {
+                    return 0;
+                };
+                if wide {
+                    let units: Vec<u16> = text.encode_utf16().take(max_len - 1).collect();
+                    let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+                    for u in &units {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&[0, 0]);
+                    if memory.write(lparam, &bytes).is_err() {
+                        return 0;
+                    }
+                    units.len() as u64
+                } else {
+                    let encoded = adv_os::nls::Codec::new(self.codepage).encode(&text);
+                    let take = encoded.len().min(max_len - 1);
+                    let mut bytes = Vec::with_capacity(take + 1);
+                    bytes.extend_from_slice(&encoded[..take]);
+                    bytes.push(0);
+                    if memory.write(lparam, &bytes).is_err() {
+                        return 0;
+                    }
+                    take as u64
+                }
+            }
+            // WM_GETTEXTLENGTH
+            0x000e => {
+                let Some(w) = self.windows.get(&hwnd) else {
+                    return 0;
+                };
+                if wide {
+                    w.text.encode_utf16().count() as u64
+                } else {
+                    adv_os::nls::Codec::new(self.codepage).encode(&w.text).len() as u64
+                }
+            }
+            // WM_SETFONT
+            0x0030 => {
+                if let Some(w) = self.windows.get_mut(&hwnd) {
+                    w.font = wparam;
+                }
+                0
+            }
+            // WM_GETFONT
+            0x0031 => self.windows.get(&hwnd).map_or(0, |w| w.font),
+            // WM_SYSCOMMAND (SC_CLOSE)
+            0x0112 if (wparam as u32 & 0xfff0) == 0xf060 => {
+                let tid = self.windows.get(&hwnd).map_or(0, |w| w.owner_tid);
+                self.user.post_message(tid, hwnd, 0x0010, 0, 0);
+                0
+            }
+            _ => self.def_window_proc(hwnd, msg),
+        }
+    }
+
+    pub fn note_window_message(
+        &mut self,
+        memory: &GuestAddressSpace,
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        wide: bool,
+    ) {
+        match msg {
+            // WM_SETTEXT
+            0x000c => {
+                if let Some(text) = super::wine::message_string(memory, lparam, wide)
+                    && let Some(w) = self.windows.get_mut(&hwnd)
+                {
+                    w.text = text;
+                }
+            }
+            // WM_SETFONT
+            0x0030 => {
+                if let Some(w) = self.windows.get_mut(&hwnd) {
+                    w.font = wparam;
+                }
+            }
+            // BM_SETCHECK
+            0x00f1 => {
+                if let Some(w) = self.windows.get_mut(&hwnd) {
+                    w.check = (wparam as u32) & 3;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn attach_window_extra(&mut self, hwnd: u64, parent_arg: u64, menu: u64, instance: u64) {
+        let Some((style, valid_parent)) = self.windows.get(&hwnd).map(|w| {
+            let valid = parent_arg != 0 && parent_arg != hwnd && self.has_window(parent_arg);
+            (w.style(), valid)
+        }) else {
+            return;
+        };
+        let is_child = (style & 0x4000_0000) != 0;
+        let (parent, owner) = if is_child {
+            (if valid_parent { parent_arg } else { 0 }, 0)
+        } else {
+            (
+                0,
+                if valid_parent && parent_arg != self.desktop {
+                    parent_arg
+                } else {
+                    0
+                },
+            )
+        };
+        if let Some(w) = self.windows.get_mut(&hwnd) {
+            w.parent = parent;
+            w.owner = owner;
+            w.longs.insert(-12, menu);
+            w.longs.insert(-8, if is_child { parent } else { owner });
+            w.longs.insert(-6, instance);
+        }
+        if parent != 0 {
+            if let Some(p) = self.windows.get_mut(&parent)
+                && !p.children.contains(&hwnd)
+            {
+                p.children.push(hwnd);
+            }
+        } else if hwnd != self.desktop && !self.top_level_order.contains(&hwnd) {
+            self.top_level_order.push(hwnd);
+        }
+    }
+
+    pub fn get_dialog_info(&self, hwnd: u64) -> u64 {
+        self.windows.get(&hwnd).map_or(0, |w| w.dialog_info)
+    }
+
+    pub fn set_dialog_info(&mut self, hwnd: u64, info: u64) -> u64 {
+        if let Some(w) = self.windows.get_mut(&hwnd) {
+            w.dialog_info = info;
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn get_parent(&self, hwnd: u64) -> u64 {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return 0;
+        };
+        if w.style() & 0x4000_0000 != 0 {
+            w.parent
+        } else {
+            w.owner
+        }
+    }
+
+    pub fn get_ancestor(&self, hwnd: u64, flags: u32) -> u64 {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return 0;
+        };
+        match flags {
+            // GA_PARENT
+            1 => {
+                if w.parent != 0 {
+                    w.parent
+                } else if hwnd == self.desktop {
+                    0
+                } else {
+                    self.desktop
+                }
+            }
+            // GA_ROOT
+            2 => {
+                let mut cur = hwnd;
+                for _ in 0..64 {
+                    let Some(p) = self.windows.get(&cur).map(|win| win.parent) else {
+                        break;
+                    };
+                    if p == 0 || p == self.desktop {
+                        break;
+                    }
+                    cur = p;
+                }
+                cur
+            }
+            // GA_ROOTOWNER
+            3 => {
+                let mut cur = hwnd;
+                for _ in 0..64 {
+                    let next = self.get_parent(cur);
+                    if next == 0 || next == self.desktop || next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+                cur
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn get_window_relative(&self, hwnd: u64, cmd: u32) -> u64 {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return 0;
+        };
+        let siblings: &[u64] = if w.parent != 0 {
+            self.windows
+                .get(&w.parent)
+                .map_or(&[], |p| p.children.as_slice())
+        } else {
+            self.top_level_order.as_slice()
+        };
+        match cmd {
+            // GW_HWNDFIRST
+            0 => siblings.first().copied().unwrap_or(0),
+            // GW_HWNDLAST
+            1 => siblings.last().copied().unwrap_or(0),
+            // GW_HWNDNEXT
+            2 => siblings
+                .iter()
+                .position(|&h| h == hwnd)
+                .and_then(|i| siblings.get(i + 1).copied())
+                .unwrap_or(0),
+            // GW_HWNDPREV
+            3 => siblings
+                .iter()
+                .position(|&h| h == hwnd)
+                .and_then(|i| i.checked_sub(1).and_then(|p| siblings.get(p).copied()))
+                .unwrap_or(0),
+            // GW_OWNER
+            4 => w.owner,
+            // GW_CHILD
+            5 => w.children.first().copied().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    pub fn is_child(&self, parent: u64, child: u64) -> bool {
+        if parent == 0 || child == 0 || parent == child {
+            return false;
+        }
+        let mut cur = child;
+        for _ in 0..64 {
+            let Some(p) = self.windows.get(&cur).map(|w| w.parent) else {
+                return false;
+            };
+            if p == 0 {
+                return false;
+            }
+            if p == parent {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    }
+
+    pub fn enable_window(&mut self, hwnd: u64, enable: bool) -> u64 {
+        let Some(w) = self.windows.get_mut(&hwnd) else {
+            return 0;
+        };
+        let style = w.longs.entry(-16).or_insert(0);
+        let was_disabled = (*style & 0x0800_0000) != 0;
+        if enable {
+            *style &= !0x0800_0000;
+        } else {
+            *style |= 0x0800_0000;
+        }
+        u64::from(was_disabled)
+    }
+
+    pub fn is_window_enabled(&self, hwnd: u64) -> bool {
+        if hwnd == self.desktop {
+            return true;
+        }
+        self.windows.get(&hwnd).is_some_and(Window::enabled)
+    }
+
+    pub fn is_window_visible_tree(&self, hwnd: u64) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        if hwnd == self.desktop {
+            return true;
+        }
+        let mut cur = hwnd;
+        for _ in 0..64 {
+            let Some(w) = self.windows.get(&cur) else {
+                return false;
+            };
+            if !w.visible {
+                return false;
+            }
+            if w.parent == 0 || w.parent == self.desktop {
+                return true;
+            }
+            cur = w.parent;
+        }
+        false
+    }
+
+    pub fn is_window_unicode(&self, hwnd: u64) -> bool {
+        self.windows.get(&hwnd).is_some_and(|w| w.is_unicode)
+    }
+
+    pub fn get_class_name(
+        &self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        us_ptr: u64,
+    ) -> Result<u64, String> {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        if us_ptr == 0 {
+            return Ok(0);
+        }
+        let mut hdr = [0u8; 16];
+        memory
+            .read(us_ptr, &mut hdr)
+            .map_err(|e| format!("{e:?}"))?;
+        let max_bytes = u16::from_le_bytes(hdr[2..4].try_into().unwrap()) as usize;
+        let buf = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        if buf == 0 || max_bytes < 2 {
+            return Ok(0);
+        }
+        let max_units = max_bytes / 2;
+        let units: Vec<u16> = w.class_name.encode_utf16().take(max_units - 1).collect();
+        let mut raw = Vec::with_capacity((units.len() + 1) * 2);
+        for u in &units {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        raw.extend_from_slice(&[0, 0]);
+        memory.write(buf, &raw).map_err(|e| format!("{e:?}"))?;
+        let byte_len = (units.len() * 2) as u16;
+        memory
+            .write(us_ptr, &byte_len.to_le_bytes())
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(units.len() as u64)
+    }
+
+    pub fn internal_get_window_text(
+        &self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        buf: u64,
+        max_count: i32,
+    ) -> Result<u64, String> {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        if buf == 0 || max_count <= 0 {
+            return Ok(0);
+        }
+        let max_units = max_count as usize;
+        let units: Vec<u16> = w.text.encode_utf16().take(max_units - 1).collect();
+        let mut raw = Vec::with_capacity((units.len() + 1) * 2);
+        for u in &units {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        raw.extend_from_slice(&[0, 0]);
+        memory.write(buf, &raw).map_err(|e| format!("{e:?}"))?;
+        Ok(units.len() as u64)
+    }
+
+    fn window_screen_origin(&self, hwnd: u64) -> (i32, i32) {
+        let mut x = 0i32;
+        let mut y = 0i32;
+        let mut cur = hwnd;
+        for step in 0..64 {
+            let Some(w) = self.windows.get(&cur) else {
+                break;
+            };
+            x = x.saturating_add(w.x);
+            y = y.saturating_add(w.y);
+            if step > 0 {
+                let (fl, ft, _, _) = window_frame_insets(w.style(), w.ex_style(), false);
+                x = x.saturating_add(fl);
+                y = y.saturating_add(ft);
+            }
+            if w.parent == 0 || w.parent == self.desktop {
+                break;
+            }
+            cur = w.parent;
+        }
+        (x, y)
+    }
+
+    fn window_client_screen_rect(&self, hwnd: u64) -> (i32, i32, u32, u32) {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return (0, 0, 1, 1);
+        };
+        let (sx, sy) = self.window_screen_origin(hwnd);
+        let (l, t, r, b) = window_frame_insets(w.style(), w.ex_style(), false);
+        let h_frame = (l + r).max(0) as u32;
+        let v_frame = (t + b).max(0) as u32;
+        let (cx, cw) = if w.width > h_frame {
+            (sx.saturating_add(l), w.width - h_frame)
+        } else {
+            (sx, w.width.max(1))
+        };
+        let (cy, ch) = if w.height > v_frame {
+            (sy.saturating_add(t), w.height - v_frame)
+        } else {
+            (sy, w.height.max(1))
+        };
+        (cx, cy, cw, ch)
+    }
+
+    fn is_dialog_window(&self, hwnd: u64) -> bool {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return false;
+        };
+        if w.parent != 0 || !w.visible || hwnd == self.desktop {
+            return false;
+        }
+        if w.class_name.eq_ignore_ascii_case("#32770") {
+            let mut pending: Vec<u64> = w.children.clone();
+            let mut has_control = false;
+            while let Some(child_hwnd) = pending.pop() {
+                let Some(child) = self.windows.get(&child_hwnd) else {
+                    continue;
+                };
+                if child.visible {
+                    match child.control_kind() {
+                        adv_device::ui::ControlKind::Unavailable => return false,
+                        adv_device::ui::ControlKind::Container => {}
+                        _ => has_control = true,
+                    }
+                    pending.extend(child.children.iter().copied());
+                }
+            }
+            return has_control;
+        }
+        !w.children.is_empty()
+            && w.children.iter().all(|c| {
+                self.windows
+                    .get(c)
+                    .is_some_and(|ch| ch.control_kind() != adv_device::ui::ControlKind::Unavailable)
+            })
+            && w.children.iter().any(|c| {
+                self.windows.get(c).is_some_and(|ch| {
+                    ch.class_name.eq_ignore_ascii_case("Button") && ch.style() & 0xf <= 1
+                })
+            })
+    }
+
+    pub fn dialog_refresh_targets(&self) -> Vec<(u64, u32, String, u32)> {
+        let mut out = Vec::new();
+        for &top in &self.top_level_order {
+            if !self.is_dialog_window(top) {
+                continue;
+            }
+            let mut pending = std::collections::VecDeque::new();
+            if let Some(w) = self.windows.get(&top) {
+                pending.extend(w.children.iter().copied());
+            }
+            while let Some(ch_hwnd) = pending.pop_front() {
+                if let Some(ch) = self.windows.get(&ch_hwnd) {
+                    out.push((ch_hwnd, ch.owner_tid, ch.class_name.clone(), ch.style()));
+                    pending.extend(ch.children.iter().copied());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn update_dialog_control_state(
+        &mut self,
+        hwnd: u64,
+        check: Option<u32>,
+        items: Option<Vec<String>>,
+        selection: Option<i32>,
+        text: Option<String>,
+        font: Option<u64>,
+    ) {
+        let Some(w) = self.windows.get_mut(&hwnd) else {
+            return;
+        };
+        if let Some(c) = check {
+            w.check = c & 3;
+        }
+        if let Some(list) = items {
+            w.items = list;
+        }
+        if let Some(sel) = selection {
+            w.selection = sel;
+        }
+        if let Some(t) = text {
+            w.text = t;
+        }
+        if let Some(f) = font
+            && f != 0
+        {
+            w.font = f;
+        }
+    }
+
+    pub fn build_dialog_set(&self) -> adv_device::ui::DialogSet {
+        use adv_device::ui::{
+            DialogControl, DialogSet, DialogTarget, DialogWindow, Rect as UiRect,
+        };
+        let mut set = DialogSet {
+            active: self.active_window() as u32,
+            blocks_game: self.presented_window != 0
+                && !self.is_window_enabled(self.presented_window),
+            dialogs: Vec::new(),
+        };
+        for &top in &self.top_level_order {
+            if !self.is_dialog_window(top) {
+                continue;
+            }
+            let Some(dialog) = self.windows.get(&top) else {
+                continue;
+            };
+            let mut controls = Vec::new();
+            let mut pending: std::collections::VecDeque<(u64, bool)> =
+                dialog.children.iter().map(|&c| (c, true)).collect();
+            while let Some((ch_hwnd, shown)) = pending.pop_front() {
+                let Some(ch) = self.windows.get(&ch_hwnd) else {
+                    continue;
+                };
+                let shown = shown && ch.visible;
+                for &grand in &ch.children {
+                    pending.push_back((grand, shown));
+                }
+                controls.push(DialogControl {
+                    target: DialogTarget {
+                        dialog: top as u32,
+                        hwnd: ch_hwnd as u32,
+                        parent: ch.parent as u32,
+                        id: ch.control_id(),
+                        created_us: ch.created_us,
+                    },
+                    class: ch.class_name.clone(),
+                    style: ch.style(),
+                    ex_style: ch.ex_style(),
+                    text: ch.text.clone(),
+                    rect: UiRect {
+                        left: ch.x,
+                        top: ch.y,
+                        right: ch.x.saturating_add(ch.width as i32),
+                        bottom: ch.y.saturating_add(ch.height as i32),
+                    },
+                    visible: shown,
+                    enabled: ch.enabled(),
+                    check: ch.check & 3,
+                    items: ch.items.clone(),
+                    selection: ch.selection,
+                    range: ch.range,
+                    value: ch.value,
+                    font: self.dialog_font(ch.font),
+                    kind: ch.control_kind(),
+                    image: None,
+                });
+            }
+            let (sx, sy) = self.window_screen_origin(top);
+            let (_, _, cw, ch) = self.window_client_screen_rect(top);
+            let owner_enabled = dialog.owner == 0 || self.is_window_enabled(dialog.owner);
+            set.dialogs.push(DialogWindow {
+                target: DialogTarget {
+                    dialog: top as u32,
+                    hwnd: top as u32,
+                    parent: 0,
+                    id: 0,
+                    created_us: dialog.created_us,
+                },
+                owner: dialog.owner as u32,
+                owner_enabled,
+                class: dialog.class_name.clone(),
+                style: dialog.style(),
+                ex_style: dialog.ex_style(),
+                text: dialog.text.clone(),
+                rect: UiRect {
+                    left: sx,
+                    top: sy,
+                    right: sx.saturating_add(dialog.width as i32),
+                    bottom: sy.saturating_add(dialog.height as i32),
+                },
+                client_size: (cw as i32, ch as i32),
+                visible: true,
+                enabled: dialog.enabled(),
+                modal: dialog.owner != 0 && !owner_enabled,
+                focus: self.focus_window() as u32,
+                font: self.dialog_font(dialog.font),
+                controls,
+            });
+        }
+        set
+    }
+
+    pub fn build_hwnd_list(
+        &self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u64, String> {
+        let hwnd = args[1];
+        let children = args[2] != 0;
+        let tid = args[4] as u32;
+        let max_count = args[5] as u32;
+        let list_ptr = args[6];
+        let out_count_ptr = args[7];
+        let raw: Vec<u64> = if hwnd == 0 || hwnd == self.desktop {
+            self.top_level_order.clone()
+        } else if children {
+            self.windows
+                .get(&hwnd)
+                .map_or_else(Vec::new, |w| w.children.clone())
+        } else if let Some(w) = self.windows.get(&hwnd) {
+            let siblings: &[u64] = if w.parent != 0 {
+                self.windows
+                    .get(&w.parent)
+                    .map_or(&[], |p| p.children.as_slice())
+            } else {
+                self.top_level_order.as_slice()
+            };
+            siblings
+                .iter()
+                .position(|&h| h == hwnd)
+                .map_or_else(|| vec![hwnd], |i| siblings[i..].to_vec())
+        } else {
+            Vec::new()
+        };
+        let filtered: Vec<u64> = raw
+            .into_iter()
+            .filter(|h| {
+                tid == 0
+                    || self
+                        .windows
+                        .get(h)
+                        .is_some_and(|w| w.owner_tid == tid || w.owner_tid == 0)
+            })
+            .collect();
+        let needed = (filtered.len() + 1) as u32;
+        if out_count_ptr != 0 {
+            Self::raw_write_u32(memory, out_count_ptr, needed)?;
+        }
+        if needed > max_count {
+            return Ok(0xc000_0023);
+        }
+        if list_ptr != 0 {
+            for (i, h) in filtered.iter().enumerate() {
+                write_u64(memory, list_ptr + i as u64 * 8, *h)?;
+            }
+            write_u64(memory, list_ptr + filtered.len() as u64 * 8, 0)?;
+        }
+        Ok(0)
+    }
+
+    pub fn window_hwnd_from_u32(&self, low: u32) -> Option<u64> {
+        let cand = u64::from(low);
+        self.windows.contains_key(&cand).then_some(cand)
+    }
+
+    pub fn post_window_message(&mut self, hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> bool {
+        let Some(tid) = self.windows.get(&hwnd).map(|w| w.owner_tid) else {
+            return false;
+        };
+        self.user.post_message(tid, hwnd, msg, wparam, lparam)
+    }
+
     pub fn has_window(&self, hwnd: u64) -> bool {
         hwnd != 0 && (hwnd == self.desktop || self.windows.contains_key(&hwnd))
     }
@@ -3399,6 +4246,70 @@ impl Fronts {
         w.longs.get(&offset).copied().unwrap_or(0)
     }
 
+    fn prop_key(memory: &GuestAddressSpace, name: u64) -> Option<String> {
+        if name == 0 {
+            return None;
+        }
+        if name < 0x10000 {
+            return Some(format!("#{}", name as u16));
+        }
+        super::wine::message_string(memory, name, true)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+    }
+
+    pub fn set_prop(&mut self, memory: &GuestAddressSpace, hwnd: u64, name: u64, data: u64) -> u64 {
+        let Some(key) = Self::prop_key(memory, name) else {
+            return 0;
+        };
+        let Some(w) = self.windows.get_mut(&hwnd) else {
+            return 0;
+        };
+        w.props.insert(key, data);
+        1
+    }
+
+    pub fn get_prop(&self, memory: &GuestAddressSpace, hwnd: u64, name: u64) -> u64 {
+        let Some(key) = Self::prop_key(memory, name) else {
+            return 0;
+        };
+        self.windows
+            .get(&hwnd)
+            .and_then(|w| w.props.get(&key).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn remove_prop(&mut self, memory: &GuestAddressSpace, hwnd: u64, name: u64) -> u64 {
+        let Some(key) = Self::prop_key(memory, name) else {
+            return 0;
+        };
+        self.windows
+            .get_mut(&hwnd)
+            .and_then(|w| w.props.remove(&key))
+            .unwrap_or(0)
+    }
+
+    pub fn register_window_message(&mut self, memory: &GuestAddressSpace, name_us: u64) -> u64 {
+        let ptr = if name_us >= 0x10000 {
+            read_u64(memory, name_us + 8).unwrap_or(0)
+        } else {
+            0
+        };
+        let Some(name) = super::wine::message_string(memory, ptr, true)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+        else {
+            return 0;
+        };
+        if let Some(&atom) = self.class_names.get(&format!("msg:{name}")) {
+            return u64::from(atom);
+        }
+        let atom = self.next_class_atom;
+        self.next_class_atom = self.next_class_atom.wrapping_add(1).max(0xc000);
+        self.class_names.insert(format!("msg:{name}"), atom);
+        u64::from(atom)
+    }
+
     pub fn client_to_screen(
         &self,
         memory: &mut GuestAddressSpace,
@@ -3406,13 +4317,13 @@ impl Fronts {
         pt_ptr: u64,
         to_screen: bool,
     ) -> Result<u64, String> {
-        let Some(w) = self.windows.get(&hwnd) else {
+        if !self.windows.contains_key(&hwnd) {
             return Ok(0);
-        };
+        }
         if pt_ptr == 0 {
             return Ok(0);
         }
-        let (cx, cy, _, _) = w.client_rect_screen();
+        let (cx, cy, _, _) = self.window_client_screen_rect(hwnd);
         let mut buf = [0u8; 8];
         memory
             .read(pt_ptr, &mut buf)
@@ -3431,8 +4342,8 @@ impl Fronts {
             let n = CALLS.fetch_add(1, Ordering::Relaxed);
             let packed = (i64::from(nx) << 32) | (ny as u32 as i64);
             let prev = LAST_XY.load(Ordering::Relaxed);
-            let dx = (nx - (prev >> 32) as i32).abs();
-            let dy = (ny - (prev as i32)).abs();
+            let dx = nx.saturating_sub((prev >> 32) as i32).saturating_abs();
+            let dy = ny.saturating_sub(prev as i32).saturating_abs();
             if n < 5 || prev == i64::MIN || dx > 24 || dy > 24 {
                 LAST_XY.store(packed, Ordering::Relaxed);
                 eprintln!(
@@ -3460,6 +4371,30 @@ impl Fronts {
     }
 
     pub fn get_window_rect(
+        &self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        rect_ptr: u64,
+    ) -> Result<u64, String> {
+        let Some(w) = self.windows.get(&hwnd) else {
+            return Ok(0);
+        };
+        if rect_ptr == 0 {
+            return Ok(0);
+        }
+        let (sx, sy) = self.window_screen_origin(hwnd);
+        let mut rect = [0u8; 16];
+        rect[0..4].copy_from_slice(&sx.to_le_bytes());
+        rect[4..8].copy_from_slice(&sy.to_le_bytes());
+        rect[8..12].copy_from_slice(&(sx.saturating_add(w.width as i32)).to_le_bytes());
+        rect[12..16].copy_from_slice(&(sy.saturating_add(w.height as i32)).to_le_bytes());
+        memory
+            .write(rect_ptr, &rect)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(1)
+    }
+
+    pub fn get_child_rect(
         &self,
         memory: &mut GuestAddressSpace,
         hwnd: u64,
@@ -3559,10 +4494,8 @@ impl Fronts {
             if hwnd == 0 || hwnd == self.desktop {
                 (0i32, 0i32)
             } else {
-                self.windows.get(&hwnd).map_or((0, 0), |w| {
-                    let (cx, cy, _, _) = w.client_rect_screen();
-                    (cx, cy)
-                })
+                let (cx, cy, _, _) = self.window_client_screen_rect(hwnd);
+                (cx, cy)
             }
         };
         let (fx, fy) = origin(hwnd_from);
@@ -3599,9 +4532,10 @@ impl Fronts {
             return Ok(0);
         }
         let mut buf = [0u8; 60];
-        let right = w.x.saturating_add(w.width as i32);
-        let bottom = w.y.saturating_add(w.height as i32);
-        let (cx, cy, cw, ch) = w.client_rect_screen();
+        let (sx, sy) = self.window_screen_origin(hwnd);
+        let right = sx.saturating_add(w.width as i32);
+        let bottom = sy.saturating_add(w.height as i32);
+        let (cx, cy, cw, ch) = self.window_client_screen_rect(hwnd);
         let cright = cx.saturating_add(cw as i32);
         let cbottom = cy.saturating_add(ch as i32);
         let style = w.style();
@@ -3609,8 +4543,8 @@ impl Fronts {
         let (fl, _, _, fb) = window_frame_insets(style, ex_style, false);
         let status = u32::from(hwnd == self.active_window());
         buf[0..4].copy_from_slice(&60u32.to_le_bytes());
-        buf[4..8].copy_from_slice(&w.x.to_le_bytes());
-        buf[8..12].copy_from_slice(&w.y.to_le_bytes());
+        buf[4..8].copy_from_slice(&sx.to_le_bytes());
+        buf[8..12].copy_from_slice(&sy.to_le_bytes());
         buf[12..16].copy_from_slice(&right.to_le_bytes());
         buf[16..20].copy_from_slice(&bottom.to_le_bytes());
         buf[20..24].copy_from_slice(&cx.to_le_bytes());
@@ -3704,15 +4638,35 @@ impl Fronts {
         let y = coord(args[5]);
         let width = dimension(args[6], self.store.width);
         let height = dimension(args[7], self.store.height);
-        let wndproc = if args[1] != 0 && args[1] < 0x10000 {
-            self.classes.get(&(args[1] as u16)).copied().unwrap_or(0)
+        let (wndproc, class_name) = if args[1] != 0 && args[1] < 0x10000 {
+            let atom = args[1] as u16;
+            let proc = self.classes.get(&atom).copied().unwrap_or(0);
+            let name = self
+                .class_display
+                .get(&atom)
+                .cloned()
+                .unwrap_or_else(|| format!("#{atom}"));
+            (proc, name)
         } else if args[1] >= 0x10000 {
-            read_class_name(memory, args[1], wide)
-                .and_then(|name| self.class_names.get(&name).copied())
-                .and_then(|atom| self.classes.get(&atom).copied())
-                .unwrap_or(0)
+            let raw = super::wine::message_string_cp(memory, args[1], wide, self.codepage)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            let lower = raw.to_lowercase();
+            let atom = self.class_names.get(&lower).copied();
+            let proc = atom
+                .and_then(|a| self.classes.get(&a).copied())
+                .unwrap_or(0);
+            let display = atom
+                .and_then(|a| self.class_display.get(&a).cloned())
+                .unwrap_or(raw);
+            (proc, display)
         } else {
-            0
+            (0, String::new())
+        };
+        let text = if args[2] >= 0x10000 {
+            super::wine::message_string_cp(memory, args[2], wide, self.codepage).unwrap_or_default()
+        } else {
+            String::new()
         };
         let (fl, ft, fr, fb) = window_frame_insets(style as u32, ex_style as u32, false);
         let h_frame = (fl + fr).max(0) as u32;
@@ -3739,9 +4693,11 @@ impl Fronts {
         longs.insert(-16, style);
         longs.insert(-20, ex_style);
         let visible = (style & 0x1000_0000) != 0;
+        self.window_seq = self.window_seq.saturating_add(1);
+        let created_us = self.window_seq;
         if input_trace_enabled() {
             eprintln!(
-                "[win64-input] create_window hwnd={handle:#x} tid={} style={style:#x} ex={ex_style:#x} outer=({x},{y},{width}x{height}) client=({client_w}x{client_h}) visible={visible} has_proc={}",
+                "[win64-input] create_window hwnd={handle:#x} tid={} class={class_name:?} style={style:#x} ex={ex_style:#x} outer=({x},{y},{width}x{height}) client=({client_w}x{client_h}) visible={visible} has_proc={}",
                 self.user.current_tid(),
                 wndproc != 0
             );
@@ -3761,6 +4717,21 @@ impl Fronts {
                 height,
                 wndproc,
                 longs,
+                props: HashMap::new(),
+                parent: 0,
+                owner: 0,
+                class_name,
+                text,
+                font: 0,
+                dialog_info: 0,
+                children: Vec::new(),
+                created_us,
+                is_unicode: wide,
+                check: 0,
+                items: Vec::new(),
+                selection: -1,
+                range: None,
+                value: 0,
             },
         );
         if visible && handle != self.desktop {
@@ -8764,5 +9735,117 @@ mod tests {
         m.read(raw_out, &mut raw_bytes).unwrap();
         assert_eq!(i32::from_le_bytes(raw_bytes[36..40].try_into().unwrap()), 0);
         assert_eq!(i32::from_le_bytes(raw_bytes[40..44].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn dialog_controls_project_into_dialog_set_and_build_hwnd_list() {
+        let (mut m, mut f) = fronts();
+        let scratch = 0x2000_0000u64;
+        m.map_zeroed(
+            scratch,
+            2 * 4096,
+            adv_cpu::amd64::Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+
+        // Populate pfnClientW[0..25] with fake built-in WndProcs (index 10 = #32770).
+        let pfn_w = scratch;
+        for i in 0u64..25 {
+            m.write(pfn_w + i * 8, &(0x1_0000_0000 + i * 0x10).to_le_bytes())
+                .unwrap();
+        }
+        f.init_client_pfn_arrays(&m, 0, pfn_w);
+        assert_eq!(
+            f.classes.get(&0x8002).copied(),
+            Some(0x1_0000_0000 + 10 * 0x10)
+        );
+        let dlg_atom = f.class_names.get("#32770").copied().unwrap();
+        assert_eq!(dlg_atom, 0x8002);
+
+        let write_wstr = |mem: &mut GuestAddressSpace, addr: u64, s: &str| {
+            let bytes: Vec<u8> = s
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            mem.write(addr, &bytes).unwrap();
+        };
+        let title_ptr = scratch + 0x100;
+        let btn_cls_ptr = scratch + 0x140;
+        let radio_txt_ptr = scratch + 0x160;
+        let ok_txt_ptr = scratch + 0x1a0;
+        write_wstr(&mut m, title_ptr, "Startup");
+        write_wstr(&mut m, btn_cls_ptr, "Button");
+        write_wstr(&mut m, radio_txt_ptr, "1280 x 720");
+        write_wstr(&mut m, ok_txt_ptr, "Start");
+
+        // Create a visible top-level dialog (#32770) and two child controls (radio + push button).
+        let dlg = f
+            .create_window(
+                &mut m,
+                &[0, 0x8002, title_ptr, 0x10c8_0000, 100, 100, 400, 300],
+            )
+            .unwrap();
+        f.attach_window_extra(dlg, 0, 0, 0);
+        let radio = f
+            .create_window(
+                &mut m,
+                &[0, btn_cls_ptr, radio_txt_ptr, 0x5001_0009, 20, 30, 160, 24],
+            )
+            .unwrap();
+        f.attach_window_extra(radio, dlg, 1001, 0);
+        let ok_btn = f
+            .create_window(
+                &mut m,
+                &[0, btn_cls_ptr, ok_txt_ptr, 0x5001_0001, 200, 240, 100, 28],
+            )
+            .unwrap();
+        f.attach_window_extra(ok_btn, dlg, 1, 0);
+        f.update_dialog_control_state(radio, Some(1), None, None, None, None);
+
+        // NtUserBuildHwndList enumerates children of `dlg` for GetDlgItem.
+        let out_list = scratch + 0x200;
+        let out_count = scratch + 0x300;
+        assert_eq!(
+            f.build_hwnd_list(&mut m, &[0, dlg, 1, 0, 0, 8, out_list, out_count]),
+            Ok(0)
+        );
+        let mut count_bytes = [0u8; 4];
+        m.read(out_count, &mut count_bytes).unwrap();
+        // NtUserBuildHwndList appends Wine's HWND_BOTTOM (0) sentinel after the children.
+        assert_eq!(u32::from_le_bytes(count_bytes), 3);
+        assert_eq!(read_u64(&m, out_list).unwrap(), radio);
+        assert_eq!(read_u64(&m, out_list + 8).unwrap(), ok_btn);
+        assert_eq!(read_u64(&m, out_list + 16).unwrap(), 0);
+
+        // build_dialog_set projects the dialog and both controls with check state.
+        let set = f.build_dialog_set();
+        assert_eq!(set.dialogs.len(), 1);
+        assert_eq!(set.dialogs[0].text, "Startup");
+        assert_eq!(set.dialogs[0].controls.len(), 2);
+        let r = set.dialogs[0]
+            .controls
+            .iter()
+            .find(|c| c.target.id == 1001)
+            .unwrap();
+        assert_eq!(r.text, "1280 x 720");
+        assert_eq!(r.check, 1);
+
+        // Codepage 936 switches WM_GETTEXT ANSI encoding to GBK.
+        f.set_codepage(936);
+        f.note_window_message(&m, dlg, 0x000c, 0, 0, true);
+        if let Some(w) = f.windows.get_mut(&dlg) {
+            w.text = "中文".to_string();
+        }
+        let ansi_buf = scratch + 0x400;
+        let written = f.def_window_proc_full(&mut m, dlg, 0x000d, 16, ansi_buf, false);
+        assert_eq!(written, 4);
+        let mut raw = [0u8; 4];
+        m.read(ansi_buf, &mut raw).unwrap();
+        assert_eq!(raw, adv_os::nls::Codec::new(936).encode("中文").as_slice());
     }
 }

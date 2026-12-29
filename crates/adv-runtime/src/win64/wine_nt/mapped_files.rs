@@ -75,6 +75,15 @@ impl Views {
         (view.end > base).then_some(view.end)
     }
 
+    pub(super) fn next_base(&self, page: u64) -> Option<u64> {
+        self.0.range(page..).next().map(|(&base, _)| base)
+    }
+
+    pub(super) fn region_at(&self, address: u64) -> Option<(u64, u64, bool)> {
+        let (base, view) = self.at(address)?;
+        Some((base, view.end, view.kind == ViewKind::Image))
+    }
+
     fn at(&self, address: u64) -> Option<(u64, &View)> {
         let (&base, view) = self.0.range(..=address).next_back()?;
         (address < view.end).then_some((base, view))

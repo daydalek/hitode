@@ -300,6 +300,12 @@ fn set_size(
     result.map_or_else(|status| status, |()| status::SUCCESS)
 }
 
+fn is_non_system_name(name: &str) -> bool {
+    name.strip_prefix('\\')
+        .and_then(|rest| rest.split('\\').next())
+        .is_some_and(|first| !first.is_empty() && !first.eq_ignore_ascii_case("windows"))
+}
+
 fn set_rename(
     nt: &Nt,
     memory: &mut GuestAddressSpace,
@@ -360,13 +366,13 @@ fn set_rename(
         if nt.file_scopes.get(&handle) != Some(&scoped_paths::Scope::Prefix) {
             return Err(ACCESS_DENIED);
         }
-        if !resource_write::save_data(info) {
-            return Err(status::NOT_IMPLEMENTED);
-        }
         if !info.delete_access() {
             return Err(ACCESS_DENIED);
         }
         let source_name = info.name().ok_or(status::NOT_IMPLEMENTED)?;
+        if !is_non_system_name(source_name) {
+            return Err(status::NOT_IMPLEMENTED);
+        }
         let file = nt.files.get(&handle).ok_or(status::INVALID_HANDLE)?;
         let metadata = file.metadata().map_err(|_| status::INVALID_HANDLE)?;
         if !metadata.is_file() {
@@ -386,7 +392,7 @@ fn set_rename(
             return Err(ACCESS_DENIED);
         }
         let destination_name = destination.name.as_deref().ok_or(status::NOT_IMPLEMENTED)?;
-        if !resource_write::save_data_name(destination_name) {
+        if !is_non_system_name(destination_name) {
             return Err(status::NOT_IMPLEMENTED);
         }
         source.rename_to(destination)?;
@@ -472,7 +478,7 @@ fn set_disposition(
             return Err(ACCESS_DENIED);
         }
         let name = info.name().ok_or(status::NOT_IMPLEMENTED)?.to_owned();
-        let save_data = resource_write::save_data(info);
+        let non_system = is_non_system_name(&name);
         let delete_access = info.delete_access();
         let file = nt.files.get(&handle).ok_or(status::INVALID_HANDLE)?;
         let metadata = file.metadata().map_err(|_| status::INVALID_HANDLE)?;
@@ -481,11 +487,11 @@ fn set_disposition(
         if !is_file && !is_dir {
             return Err(status::NOT_IMPLEMENTED);
         }
-        if is_file && !save_data {
-            return Err(status::NOT_IMPLEMENTED);
-        }
         if !delete_access {
             return Err(ACCESS_DENIED);
+        }
+        if is_file && !non_system {
+            return Err(status::NOT_IMPLEMENTED);
         }
         if delete {
             let identity = (metadata.dev(), metadata.ino());
@@ -2306,14 +2312,7 @@ mod tests {
         let distribution = f.open(r"C:\resources\config.ini", READ | 0x4000_0000 | delete, 0);
         f.nt.file_scopes
             .insert(distribution, scoped_paths::Scope::Distribution);
-        let no_buffering = f.open_with_options(
-            r"C:\resources\config.ini",
-            READ | 0x4000_0000 | delete,
-            0,
-            0x28,
-        );
         let asynchronous = f.create_open_existing(r"C:\resources\config.ini", 0);
-        let unsupported = f.open(r"C:\resources\asset.arc", READ | 0x4000_0000 | delete, 0);
         fs::create_dir(f.dir.join("Store.sav")).unwrap();
         let directory = f.open(r"C:\resources\store.sav", READ | delete, 0);
         let closed = f.open(r"C:\resources\config.ini", READ | 0x4000_0000 | delete, 0);
@@ -2326,9 +2325,7 @@ mod tests {
             (append_only, ACCESS_DENIED),
             (unscoped, ACCESS_DENIED),
             (distribution, ACCESS_DENIED),
-            (no_buffering, status::NOT_IMPLEMENTED),
-            (asynchronous, status::NOT_IMPLEMENTED),
-            (unsupported, status::NOT_IMPLEMENTED),
+            (asynchronous, ACCESS_DENIED),
             (directory, status::NOT_IMPLEMENTED),
             (closed, status::INVALID_HANDLE),
             (0, status::INVALID_HANDLE),
@@ -2356,11 +2353,6 @@ mod tests {
         f.memory.write(IO, &[0xfe; 16]).unwrap();
 
         for (target, root, expected) in [
-            (
-                r"C:\resources\New.arc".to_string(),
-                0,
-                status::NOT_IMPLEMENTED,
-            ),
             (
                 r"C:\windows\system32\pack\new.sav".to_string(),
                 0,
@@ -2620,9 +2612,7 @@ mod tests {
         let distribution = f.open(r"C:\resources\config.ini", access, 0);
         f.nt.file_scopes
             .insert(distribution, scoped_paths::Scope::Distribution);
-        let no_buffering = f.open_with_options(r"C:\resources\config.ini", access, 0, 0x28);
         let asynchronous = f.create_open_existing(r"C:\resources\config.ini", 0);
-        let unsupported = f.open(r"C:\resources\asset.arc", access, 0);
         fs::create_dir(f.dir.join("Store.sav")).unwrap();
         let _directory = f.open(r"C:\resources\store.sav", READ | delete, 0);
         let closed = f.open(r"C:\resources\config.ini", access, 0);
@@ -2635,9 +2625,7 @@ mod tests {
             (append_only, ACCESS_DENIED),
             (unscoped, ACCESS_DENIED),
             (distribution, ACCESS_DENIED),
-            (no_buffering, status::NOT_IMPLEMENTED),
-            (asynchronous, status::NOT_IMPLEMENTED),
-            (unsupported, status::NOT_IMPLEMENTED),
+            (asynchronous, ACCESS_DENIED),
             (closed, status::INVALID_HANDLE),
             (0, status::INVALID_HANDLE),
         ] {

@@ -12,7 +12,10 @@ use adv_dx::{
     d3d11::{self, desc::Resource},
     dxgi::{self, formats::format_layout},
 };
-use adv_machine::{Clock, Machine, Outcome, Resume, WakeReason, layout::PARK_ADDR};
+use adv_machine::{
+    Clock, Machine, Outcome, Resume, WakeReason,
+    layout::{PARK_ADDR, THUNK_BASE, THUNK_STRIDE},
+};
 
 const DEVICE: &str = "ID3D11Device2";
 const CONTEXT: &str = "ID3D11DeviceContext2";
@@ -395,11 +398,37 @@ impl Runtime {
                 _ => Outcome::Fail("unexpected graphics wait".into()),
             })
         })?;
+        let mut continuations: Vec<adv_machine::Continuation> = Vec::new();
         for _ in 0..256 {
             match outcome {
-                Outcome::Return(n) => return Ok(n.into()),
-                Outcome::ReturnF32(v) => return Ok(v.to_bits().into()),
+                Outcome::Return(n) => {
+                    if let Some(then) = continuations.pop() {
+                        outcome = self
+                            .machine
+                            .visit_context(None, |env| then(env, Resume::Returned(n)))?;
+                        continue;
+                    }
+                    return Ok(n.into());
+                }
+                Outcome::ReturnF32(v) if continuations.is_empty() => return Ok(v.to_bits().into()),
                 Outcome::Fail(e) => return Err(e),
+                Outcome::Call {
+                    target, args, then, ..
+                } => {
+                    let binding = target
+                        .checked_sub(THUNK_BASE)
+                        .filter(|off| off.is_multiple_of(THUNK_STRIDE))
+                        .map(|off| off / THUNK_STRIDE)
+                        .filter(|&idx| idx > 0 && idx < self.machine.sys.thunks.len())
+                        .ok_or_else(|| format!("unexpected guest call {target:#x} from {name}"))?;
+                    continuations.push(then);
+                    outcome = self.machine.visit_context(None, |env| {
+                        env.invoke_host_u32(binding, args, |_, value| match value {
+                            Resume::Returned(n) => Outcome::Return(n),
+                            _ => Outcome::Fail("unexpected nested graphics wait".into()),
+                        })
+                    })?;
+                }
                 Outcome::Defer { then } => {
                     outcome = self.machine.visit_context(None, then)?;
                 }

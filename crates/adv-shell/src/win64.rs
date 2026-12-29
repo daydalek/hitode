@@ -2,11 +2,9 @@
 //! Win64 distribution, otherwise the freestanding console.
 use super::Options;
 use adv_runtime::win64::{
-    Amd64Source, ConsoleResult, ConsoleStop, JitConsoleResult, console_failure_reason, dist_ready,
-    run_wine_with_capture,
+    Amd64Source, ConsoleResult, ConsoleStop, JitConsoleResult, WineHostBridge, WineHostEvent,
+    console_failure_reason, dist_ready, run_wine_with_capture,
 };
-#[cfg(target_os = "macos")]
-use adv_runtime::win64::{WineHostBridge, WineHostEvent};
 use std::{
     fs::{File, Metadata, OpenOptions},
     io::{self, Seek, Write},
@@ -146,13 +144,93 @@ fn run_wine_session(
     if !options.headless {
         return run_wine_windowed(options, exe, dist, &prefix, limit, _audio);
     }
+    let auto_host = if let Some(ms) = options.auto_dialog_ms {
+        let delay = Duration::from_millis(u64::from(ms));
+        let (dialog_set_tx, dialog_set_rx) = std::sync::mpsc::channel::<adv_runtime::DialogSet>();
+        let (frame_tx, _frame_rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(1);
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<WineHostEvent>();
+        let _ = std::thread::Builder::new()
+            .name("win64-auto-dialog".into())
+            .spawn(move || {
+                let mut seen: std::collections::HashMap<u32, (std::time::Instant, u32)> =
+                    std::collections::HashMap::new();
+                let mut latest = adv_runtime::DialogSet::default();
+                loop {
+                    match dialog_set_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(set) => latest = set,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    let now = std::time::Instant::now();
+                    seen.retain(|hwnd, _| latest.dialogs.iter().any(|d| d.target.hwnd == *hwnd));
+                    for dialog in latest.dialogs.iter().filter(|d| d.enabled) {
+                        let (since, clicks) = seen.entry(dialog.target.hwnd).or_insert((now, 0));
+                        if *clicks >= 3 || now < *since + delay * (*clicks + 1) {
+                            continue;
+                        }
+                        let buttons: Vec<_> = dialog
+                            .controls
+                            .iter()
+                            .filter(|c| {
+                                c.target.parent == dialog.target.hwnd
+                                    && c.class.eq_ignore_ascii_case("Button")
+                                    && c.style & 0xf <= 1
+                                    && c.visible
+                                    && c.enabled
+                            })
+                            .collect();
+                        let pick = buttons
+                            .iter()
+                            .find(|b| b.style & 0xf == 1)
+                            .or_else(|| buttons.iter().find(|b| b.target.id == 1))
+                            .or_else(|| buttons.first());
+                        if let Some(button) = pick {
+                            *clicks += 1;
+                            if event_tx
+                                .send(WineHostEvent::Dialog(adv_runtime::DialogEvent::Click(
+                                    button.target,
+                                )))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        Some(WineHostBridge {
+            dialogs: None,
+            dialog_sets: Some(dialog_set_tx),
+            audio: None,
+            frames: frame_tx,
+            events: event_rx,
+            wake: Box::new(|| {}),
+            codepage: options.codepage,
+            display_gpu: None,
+        })
+    } else if options.codepage.is_some() {
+        let (frame_tx, _frame_rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(1);
+        let (_event_tx, event_rx) = std::sync::mpsc::channel::<WineHostEvent>();
+        Some(WineHostBridge {
+            dialogs: None,
+            dialog_sets: None,
+            audio: None,
+            frames: frame_tx,
+            events: event_rx,
+            wake: Box::new(|| {}),
+            codepage: options.codepage,
+            display_gpu: None,
+        })
+    } else {
+        None
+    };
     let (res, frame) = run_wine_with_capture(
         exe,
         dist,
         &prefix,
         Some(limit.unwrap_or(Duration::from_secs(30))),
         options.win64_jit_requested,
-        None,
+        auto_host,
     );
     if let Some(path) = options.screenshot.as_deref()
         && let Some((w, h, bgra)) = frame
@@ -269,7 +347,14 @@ fn run_wine_windowed(
     let mut audio = None;
     let (dialog_tx, dialog_rx) = mpsc::channel();
     let dialogs = (!options.hidden).then_some(dialog_tx);
+    let (dialog_set_tx, dialog_set_rx) = mpsc::channel::<adv_runtime::DialogSet>();
+    let dialog_sets = (!options.hidden).then_some(dialog_set_tx);
     let (event_tx, event_rx) = mpsc::channel::<WineHostEvent>();
+    let dialog_event_tx = event_tx.clone();
+    window.set_dialog_event_sink(Box::new(move |event| {
+        let _ = dialog_event_tx.send(WineHostEvent::Dialog(event));
+        Ok(())
+    }));
     let done = Arc::new(AtomicBool::new(false));
     struct Completion(Arc<AtomicBool>, WakeEvent);
     impl Drop for Completion {
@@ -285,6 +370,7 @@ fn run_wine_windowed(
     let dist_owned = dist.to_path_buf();
     let prefix_owned = prefix.to_path_buf();
     let jit = options.win64_jit_requested;
+    let codepage = options.codepage;
 
     let worker = std::thread::Builder::new()
         .name("win64-wine".into())
@@ -297,10 +383,12 @@ fn run_wine_windowed(
             };
             let bridge = WineHostBridge {
                 dialogs,
+                dialog_sets,
                 audio: audio_tx,
                 frames: frame_tx,
                 events: event_rx,
                 wake: Box::new(move || wake_cb.signal()),
+                codepage,
                 display_gpu: Some(display_gpu),
             };
             run_wine_with_capture(
@@ -331,6 +419,10 @@ fn run_wine_windowed(
             } else {
                 let _ = event_tx.send(WineHostEvent::MessageBoxResult(0));
             }
+        }
+        if let Some(dialog_set) = dialog_set_rx.try_iter().last() {
+            sequencer.reset();
+            window.set_dialogs(&dialog_set)?;
         }
         for ev in window.pump() {
             match ev {

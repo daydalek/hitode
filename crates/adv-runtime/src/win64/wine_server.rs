@@ -310,7 +310,7 @@ impl Client {
         Ok((reply, size))
     }
 
-    pub fn seed_japanese_locale(&mut self) -> io::Result<()> {
+    pub fn seed_locale(&mut self, codepage: u32) -> io::Result<()> {
         let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
         let utf16z = |s: &str| -> Vec<u8> {
             s.encode_utf16()
@@ -334,15 +334,22 @@ impl Client {
                 }
                 Ok(())
             };
+        let acp = codepage.to_string();
+        let (maccp, lang) = match codepage {
+            936 => ("10008", "0804"),
+            950 => ("10002", "0404"),
+            932 => ("10001", "0411"),
+            _ => ("10000", "0409"),
+        };
         set_strings(
             self,
             r"\Registry\Machine\System\CurrentControlSet\Control\Nls\Codepage",
-            &[("ACP", "932"), ("OEMCP", "932"), ("MACCP", "10001")],
+            &[("ACP", &acp), ("OEMCP", &acp), ("MACCP", maccp)],
         )?;
         set_strings(
             self,
             r"\Registry\Machine\System\CurrentControlSet\Control\Nls\Language",
-            &[("Default", "0411"), ("InstallLanguage", "0411")],
+            &[("Default", lang), ("InstallLanguage", lang)],
         )?;
         Ok(())
     }

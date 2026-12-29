@@ -100,6 +100,15 @@ pub struct WineMessageBox {
 }
 
 pub(super) fn message_string(memory: &GuestAddressSpace, ptr: u64, wide: bool) -> Option<String> {
+    message_string_cp(memory, ptr, wide, 932)
+}
+
+pub(super) fn message_string_cp(
+    memory: &GuestAddressSpace,
+    ptr: u64,
+    wide: bool,
+    codepage: u32,
+) -> Option<String> {
     if ptr == 0 {
         return Some(String::new());
     }
@@ -121,7 +130,7 @@ pub(super) fn message_string(memory: &GuestAddressSpace, ptr: u64, wide: bool) -
                     .collect();
                 String::from_utf16_lossy(&units)
             } else {
-                adv_os::nls::Codec::new(932).decode(&bytes)
+                adv_os::nls::Codec::new(codepage).decode(&bytes)
             });
         }
         bytes.extend_from_slice(&unit[..stride as usize]);
@@ -131,6 +140,7 @@ pub(super) fn message_string(memory: &GuestAddressSpace, ptr: u64, wide: bool) -
 
 pub enum WineHostEvent {
     MessageBoxResult(u32),
+    Dialog(adv_device::ui::DialogEvent),
     FocusLost,
     Input {
         message: u32,
@@ -142,10 +152,12 @@ pub enum WineHostEvent {
 
 pub struct WineHostBridge {
     pub dialogs: Option<std::sync::mpsc::Sender<WineMessageBox>>,
+    pub dialog_sets: Option<std::sync::mpsc::Sender<adv_device::ui::DialogSet>>,
     pub audio: Option<std::sync::mpsc::Sender<adv_device::AudioStream>>,
     pub frames: std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>,
     pub events: std::sync::mpsc::Receiver<WineHostEvent>,
     pub wake: Box<dyn Fn() + Send>,
+    pub codepage: Option<u32>,
     #[cfg(feature = "gpu")]
     pub display_gpu: Option<adv_device::gpu::Gpu>,
 }
@@ -192,40 +204,11 @@ fn run_wine_inner(
     prefix: &Path,
     limit: Option<Duration>,
     jit: bool,
-    host: Option<WineHostBridge>,
+    mut host: Option<WineHostBridge>,
     captured: &mut Option<CapturedFrame>,
 ) -> io::Result<WineOutcome> {
-    let profile = WallProfile::from_env();
-    let profile_enabled = profile.is_some();
+    let profile_enabled = WallProfile::from_env().is_some();
     super::wine_fronts::set_d3d_draw_profile_enabled(profile_enabled);
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios"
-        )
-    ))]
-    let jit_engine = new_jit_engine(jit)?.map(|e| {
-        e.with_profile(profile_enabled)
-            .with_background_compilation()
-    });
-    #[cfg(not(all(
-        target_arch = "aarch64",
-        any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios"
-        )
-    )))]
-    let jit_engine = new_jit_engine(jit)?;
-    let backend = if jit_engine.is_some() {
-        "jit"
-    } else {
-        "interpreter"
-    };
     if !dist_ready(dist) {
         return Err(unsupported(
             "Wine64 distribution is missing PE modules or Unix libraries",
@@ -241,97 +224,34 @@ fn run_wine_inner(
     seed_prefix_registry(prefix)?;
     populate_system32(prefix, &windows)?;
     copy_exe(prefix, exe)?;
-    let server = ServerProcess::start(dist, prefix)?;
-    let mut client = Client::connect(server.shared(), &server.socket_dir)?;
 
-    let exe_bytes = fs::read(exe)?;
-    let exe_image = Pe64Image::parse(&exe_bytes).map_err(invalid_pe)?;
-    let ntdll_bytes = fs::read(windows.join("ntdll.dll"))?;
-    let ntdll_image = Pe64Image::parse(&ntdll_bytes).map_err(invalid_pe)?;
-
-    let mut memory = if jit_engine.is_some() {
-        GuestAddressSpace::new_windowed(1_048_576)
-    } else {
-        GuestAddressSpace::new(1_048_576)
+    let codepage = host
+        .as_ref()
+        .and_then(|bridge| bridge.codepage)
+        .unwrap_or_else(|| crate::codepage::detect_file(exe).unwrap_or(932));
+    let started_all = Instant::now();
+    let initial_name = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("app.exe")
+        .to_string();
+    let initial_image = format!("C:\\{initial_name}");
+    let mut launch = super::wine_nt::SpawnedProcess {
+        exe_bytes: fs::read(exe)?,
+        exe_name: initial_name,
+        image_path: initial_image.clone(),
+        command_line: initial_image,
+        current_dir: r"C:\".to_string(),
+        environment: None,
     };
-    let map_rw = Permissions {
-        read: true,
-        write: true,
-        execute: false,
-    };
-    memory
-        .map_zeroed(KUSER, PAGE * 2, map_rw)
-        .map_err(map_error)?;
-    memory
-        .write(KUSER + 0x26c, &10u32.to_le_bytes())
-        .map_err(map_error)?;
-    // SharedUserData SystemCall stays clear so Wine x64 stubs use SYSCALL.
+    let mut total_retired = 0u64;
+    let mut total_presented = 0u64;
+    let mut all_missing: Vec<String> = Vec::new();
+    let mut final_backend = if jit { "jit" } else { "interpreter" };
+    let mut final_exit = 0u32;
 
-    let ntdll_base = ntdll_image.headers().image_base;
-    map_pe_bytes(&mut memory, &ntdll_image, ntdll_base, &ntdll_bytes).map_err(io::Error::other)?;
-    let exe_base = exe_image.headers().image_base;
-    map_pe_bytes(&mut memory, &exe_image, exe_base, &exe_bytes).map_err(io::Error::other)?;
-
-    // Keep the thunk page below the committed stack.
-    let thunk_base = STACK_TOP - 0x40_0000;
-    memory
-        .map_zeroed(
-            thunk_base,
-            0x10_0000,
-            Permissions {
-                read: true,
-                write: false,
-                execute: true,
-            },
-        )
-        .map_err(map_error)?;
-
-    let mut nt = Nt::new(prefix.to_path_buf(), dist.join("lib/wine/x86_64-windows"));
-    if let Some(root) = exe
-        .canonicalize()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-    {
-        nt.set_game_root(root);
-    }
-    let mut session = Session {
-        memory,
-        thunks: Thunks::new(thunk_base),
-        modules: HashMap::new(),
-        windows,
-        unix: dist.join("lib/wine/x86_64-unix"),
-        nt,
-        media: super::wine_media::WineMedia::new(),
-        fronts: None,
-        front_thunks: HashMap::new(),
-        co_create_trampoline: None,
-        mf_session_trampoline: None,
-        crt_stub_cursor: None,
-        mf_session_get_service_vtbl: None,
-        mf_session_get_service_orig: None,
-        active_video_renderer: None,
-        mf_scratch: None,
-        syscall_thunk: 0,
-        unix_thunk: 0,
-        callback_return_thunk: 0,
-        peb: 0,
-        teb: 0,
-        limit,
-        retired: 0,
-        front_scan_count: 0,
-        elf_next: 0x0000_7f00_0000_0000,
-        host_sysv: HashMap::new(),
-        seh: super::seh::FunctionTableRegistry::default(),
-        exe_name: exe
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("app.exe")
-            .to_string(),
-        backend,
-        host,
-        last_sent_present: 0,
-        host_closed: false,
-        profile,
+    for _hop in 0..8 {
+        let remaining_limit = limit.map(|l| l.saturating_sub(started_all.elapsed()));
         #[cfg(all(
             target_arch = "aarch64",
             any(
@@ -341,78 +261,219 @@ fn run_wine_inner(
                 target_os = "ios"
             )
         ))]
-        jit: jit_engine,
-    };
-    session.syscall_thunk = session.thunks.alloc(Thunk::Syscall)?;
-    session.unix_thunk = session.thunks.alloc(Thunk::UnixCall)?;
-    session.callback_return_thunk = session.thunks.alloc(Thunk::CallbackReturn)?;
-    session
-        .memory
-        .write(KUSER + 0x1000, &session.syscall_thunk.to_le_bytes())
-        .map_err(map_error)?;
-    session.register_front_thunks()?;
-    session.add_module("ntdll.dll", ntdll_base, &ntdll_image)?;
-    session.add_module(&session.exe_name.clone(), exe_base, &exe_image)?;
-    session.register_module_pdata(ntdll_base, &ntdll_image);
-    session.register_module_pdata(exe_base, &exe_image);
-    session.nt.note_image(ntdll_base, "ntdll.dll");
-    session.nt.note_image(exe_base, &session.exe_name.clone());
-    if let Ok(file) = fs::File::open(session.windows.join("ntdll.dll")) {
-        session
-            .nt
-            .record_bootstrap_image(ntdll_base, u64::from(ntdll_image.mapped_size()), &file);
-    }
-    if let Ok(file) = fs::File::open(exe) {
-        session
-            .nt
-            .record_bootstrap_image(exe_base, u64::from(exe_image.mapped_size()), &file);
-    }
-    session.patch_dispatchers(ntdll_base, &ntdll_image)?;
-    session.install_process(exe_base, client.pid, client.tid)?;
-    let apiset_path = session.windows.join("apisetschema.dll");
-    if apiset_path.is_file() {
-        let bytes = fs::read(&apiset_path)?;
-        session.install_api_set_map(&bytes)?;
-    }
-    session.install_fronts()?;
-    session.hook_front_exports("ntdll.dll", ntdll_base, &ntdll_image)?;
-    #[cfg(feature = "gpu")]
-    let native_present = session
-        .host
-        .as_ref()
-        .is_some_and(|host| host.display_gpu.is_some());
-    if let Some(fronts) = session.fronts.as_mut() {
-        fronts.configure_fonts(exe, dist, prefix);
-        #[cfg(feature = "gpu")]
-        fronts.set_native_present(native_present);
-    }
-    session.load_unix_libraries()?;
-    session
-        .nt
-        .note_unix("winegstreamer", super::wine_media::WINEGSTREAMER_UNIXLIB);
-    let _ = client.seed_japanese_locale();
-    client.init_process_done(session.teb, session.peb)?;
+        let jit_engine = new_jit_engine(jit)?.map(|e| {
+            e.with_profile(profile_enabled)
+                .with_background_compilation()
+        });
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        )))]
+        let jit_engine = new_jit_engine(jit)?;
+        let backend = if jit_engine.is_some() {
+            "jit"
+        } else {
+            "interpreter"
+        };
+        final_backend = backend;
+        let server = ServerProcess::start(dist, prefix)?;
+        let mut client = Client::connect(server.shared(), &server.socket_dir)?;
 
-    let ldr = session.export(ntdll_base, &ntdll_image, "LdrInitializeThunk")?;
-    let rtl = session.export(ntdll_base, &ntdll_image, "RtlUserThreadStart")?;
-    let entry = exe_base + u64::from(exe_image.headers().entry_rva);
-    let run = session.start_thread(ldr, rtl, entry, Some(client));
-    if let Some(fronts) = session.fronts.as_mut()
-        && fronts.presented() > 0
-    {
-        *captured = fronts.readback_primary_bgra(&session.memory);
+        let exe_image = Pe64Image::parse(&launch.exe_bytes).map_err(invalid_pe)?;
+        let ntdll_bytes = fs::read(windows.join("ntdll.dll"))?;
+        let ntdll_image = Pe64Image::parse(&ntdll_bytes).map_err(invalid_pe)?;
+
+        let mut memory = if jit_engine.is_some() {
+            GuestAddressSpace::new_windowed(1_048_576)
+        } else {
+            GuestAddressSpace::new(1_048_576)
+        };
+        let map_rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        memory
+            .map_zeroed(KUSER, PAGE * 2, map_rw)
+            .map_err(map_error)?;
+        memory
+            .write(KUSER + 0x26c, &10u32.to_le_bytes())
+            .map_err(map_error)?;
+        // SharedUserData SystemCall stays clear so Wine x64 stubs use SYSCALL.
+
+        let ntdll_base = ntdll_image.headers().image_base;
+        map_pe_bytes(&mut memory, &ntdll_image, ntdll_base, &ntdll_bytes)
+            .map_err(io::Error::other)?;
+        let exe_base = exe_image.headers().image_base;
+        map_pe_bytes(&mut memory, &exe_image, exe_base, &launch.exe_bytes)
+            .map_err(io::Error::other)?;
+
+        // Keep the thunk page below the committed stack.
+        let thunk_base = STACK_TOP - 0x40_0000;
+        memory
+            .map_zeroed(
+                thunk_base,
+                0x10_0000,
+                Permissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .map_err(map_error)?;
+
+        let mut nt = Nt::new(prefix.to_path_buf(), dist.join("lib/wine/x86_64-windows"));
+        if let Some(root) = exe
+            .canonicalize()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+        {
+            nt.set_game_root(root);
+        }
+        let mut session = Session {
+            memory,
+            thunks: Thunks::new(thunk_base),
+            modules: HashMap::new(),
+            windows: windows.clone(),
+            unix: dist.join("lib/wine/x86_64-unix"),
+            nt,
+            media: super::wine_media::WineMedia::new(),
+            fronts: None,
+            front_thunks: HashMap::new(),
+            co_create_trampoline: None,
+            mf_session_trampoline: None,
+            crt_stub_cursor: None,
+            mf_session_get_service_vtbl: None,
+            mf_session_get_service_orig: None,
+            active_video_renderer: None,
+            mf_scratch: None,
+            syscall_thunk: 0,
+            unix_thunk: 0,
+            callback_return_thunk: 0,
+            peb: 0,
+            teb: 0,
+            limit: remaining_limit,
+            retired: 0,
+            front_scan_count: 0,
+            elf_next: 0x0000_7f00_0000_0000,
+            host_sysv: HashMap::new(),
+            seh: super::seh::FunctionTableRegistry::default(),
+            exe_name: launch.exe_name.clone(),
+            codepage,
+            host: host.take(),
+            last_sent_present: 0,
+            last_dialog_set: adv_device::ui::DialogSet::default(),
+            last_dialog_refresh: None,
+            pending_dialog_events: std::collections::VecDeque::new(),
+            dialog_dirty: false,
+            in_dialog_refresh: false,
+            host_closed: false,
+            profile: WallProfile::from_env(),
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios"
+                )
+            ))]
+            jit: jit_engine,
+        };
+        session.syscall_thunk = session.thunks.alloc(Thunk::Syscall)?;
+        session.unix_thunk = session.thunks.alloc(Thunk::UnixCall)?;
+        session.callback_return_thunk = session.thunks.alloc(Thunk::CallbackReturn)?;
+        session
+            .memory
+            .write(KUSER + 0x1000, &session.syscall_thunk.to_le_bytes())
+            .map_err(map_error)?;
+        session.register_front_thunks()?;
+        session.add_module("ntdll.dll", ntdll_base, &ntdll_image)?;
+        session.add_module(&session.exe_name.clone(), exe_base, &exe_image)?;
+        session.register_module_pdata(ntdll_base, &ntdll_image);
+        session.register_module_pdata(exe_base, &exe_image);
+        session.nt.note_image(ntdll_base, "ntdll.dll");
+        session.nt.note_image(exe_base, &session.exe_name.clone());
+        if let Ok(file) = fs::File::open(session.windows.join("ntdll.dll")) {
+            session.nt.record_bootstrap_image(
+                ntdll_base,
+                u64::from(ntdll_image.mapped_size()),
+                &file,
+            );
+        }
+        if let Ok(file) = fs::File::open(exe) {
+            session
+                .nt
+                .record_bootstrap_image(exe_base, u64::from(exe_image.mapped_size()), &file);
+        }
+        session.patch_dispatchers(ntdll_base, &ntdll_image)?;
+        session.install_process_with_params(exe_base, client.pid, client.tid, &launch)?;
+        let apiset_path = session.windows.join("apisetschema.dll");
+        if apiset_path.is_file() {
+            let bytes = fs::read(&apiset_path)?;
+            session.install_api_set_map(&bytes)?;
+        }
+        session.install_fronts()?;
+        session.hook_front_exports("ntdll.dll", ntdll_base, &ntdll_image)?;
+        #[cfg(feature = "gpu")]
+        let native_present = session
+            .host
+            .as_ref()
+            .is_some_and(|host| host.display_gpu.is_some());
+        if let Some(fronts) = session.fronts.as_mut() {
+            fronts.set_codepage(codepage);
+            fronts.configure_fonts(exe, dist, prefix);
+            #[cfg(feature = "gpu")]
+            fronts.set_native_present(native_present);
+        }
+        session.load_unix_libraries()?;
+        session
+            .nt
+            .note_unix("winegstreamer", super::wine_media::WINEGSTREAMER_UNIXLIB);
+        let _ = client.seed_locale(codepage);
+        client.init_process_done(session.teb, session.peb)?;
+
+        let ldr = session.export(ntdll_base, &ntdll_image, "LdrInitializeThunk")?;
+        let rtl = session.export(ntdll_base, &ntdll_image, "RtlUserThreadStart")?;
+        let entry = exe_base + u64::from(exe_image.headers().entry_rva);
+        let run = session.start_thread(ldr, rtl, entry, Some(client));
+        if let Some(fronts) = session.fronts.as_mut()
+            && fronts.presented() > 0
+        {
+            *captured = fronts.readback_primary_bgra(&session.memory);
+        }
+        total_retired = total_retired.saturating_add(session.retired);
+        total_presented =
+            total_presented.saturating_add(session.fronts.as_ref().map_or(0, Fronts::presented));
+        for name in &session.nt.missing {
+            if !all_missing.contains(name) {
+                all_missing.push(name.clone());
+            }
+        }
+        let host_closed = session.host_closed;
+        host = session.host.take();
+        let next_child = session.nt.take_spawned_process();
+        drop(server);
+        let exit = run?;
+        final_exit = exit;
+        if !host_closed && let Some(child) = next_child {
+            launch = child;
+            continue;
+        }
+        break;
     }
-    let exit = run?;
-    let missing = session.nt.missing.clone();
-    let presented = session.fronts.as_ref().map(Fronts::presented).unwrap_or(0);
-    drop(server);
     Ok(WineOutcome {
-        exit,
-        instructions: session.retired,
+        exit: final_exit,
+        instructions: total_retired,
         dist: dist.to_path_buf(),
-        presented,
-        missing,
-        backend: session.backend,
+        presented: total_presented,
+        missing: all_missing,
+        backend: final_backend,
     })
 }
 
@@ -445,9 +506,14 @@ struct Session {
     host_sysv: HashMap<u64, String>,
     seh: super::seh::FunctionTableRegistry,
     exe_name: String,
-    backend: &'static str,
+    codepage: u32,
     host: Option<WineHostBridge>,
     last_sent_present: u64,
+    last_dialog_set: adv_device::ui::DialogSet,
+    last_dialog_refresh: Option<Instant>,
+    pending_dialog_events: std::collections::VecDeque<adv_device::ui::DialogEvent>,
+    dialog_dirty: bool,
+    in_dialog_refresh: bool,
     host_closed: bool,
     profile: Option<WallProfile>,
     #[cfg(all(
@@ -931,7 +997,27 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(test)]
     fn install_process(&mut self, exe_base: u64, pid: u32, tid: u32) -> io::Result<()> {
+        let image_path = format!("C:\\{}", self.exe_name);
+        let launch = super::wine_nt::SpawnedProcess {
+            exe_bytes: Vec::new(),
+            exe_name: self.exe_name.clone(),
+            image_path: image_path.clone(),
+            command_line: image_path,
+            current_dir: r"C:\".to_string(),
+            environment: None,
+        };
+        self.install_process_with_params(exe_base, pid, tid, &launch)
+    }
+
+    fn install_process_with_params(
+        &mut self,
+        exe_base: u64,
+        pid: u32,
+        tid: u32,
+        launch: &super::wine_nt::SpawnedProcess,
+    ) -> io::Result<()> {
         let stack_size = 0x20_0000;
         let stack_base = STACK_TOP;
         let stack_limit = stack_base - stack_size;
@@ -988,8 +1074,12 @@ impl Session {
         write_u32(&mut self.memory, self.peb + 0x120, 19045)?;
         write_u32(&mut self.memory, self.peb + 0x124, 2)?;
         write_u64(&mut self.memory, self.peb + 0x20, params)?;
-        let path = format!("C:\\{}", self.exe_name);
+        let path = launch.image_path.as_str();
         self.nt.image_path = format!(r"\??\{path}");
+        let mut dir = launch.current_dir.clone();
+        if !dir.ends_with('\\') {
+            dir.push('\\');
+        }
         // UNICODE_STRING headers sit inside RTL_USER_PROCESS_PARAMETERS.
         // Keep each Buffer after the 1040-byte structure so ImagePathName
         // cannot overwrite CommandLine.
@@ -997,31 +1087,64 @@ impl Session {
         write_u32(&mut self.memory, params + 4, 0x410)?;
         write_u32(&mut self.memory, params + 8, 1)?;
         // RtlSetCurrentDirectory_U appends a trailing slash into DosPath.
-        data = write_unicode_at(&mut self.memory, params + 0x38, data, r"C:\", 260 * 2)?;
-        data = write_unicode_at(&mut self.memory, params + 0x60, data, &path, 260 * 2)?;
-        data = write_unicode_at(&mut self.memory, params + 0x70, data, &path, 260 * 2)?;
-        data = write_unicode_at(&mut self.memory, params + 0xb0, data, &path, 260 * 2)?;
-        let env: Vec<u8> = concat!(
-            "SystemRoot=C:\\windows\0",
-            "TEMP=C:\\windows\\temp\0",
-            "TMP=C:\\windows\\temp\0",
-            "USERNAME=Player\0",
-            "WINEUSERNAME=Player\0",
-            "USERPROFILE=C:\\Users\\Player\0",
-            "APPDATA=C:\\Users\\Player\\AppData\\Roaming\0",
-            "LOCALAPPDATA=C:\\Users\\Player\\AppData\\Local\0\0",
-        )
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-        self.memory.write(data, &env).map_err(map_error)?;
-        write_u64(&mut self.memory, params + 0x80, data)?;
-        write_u64(&mut self.memory, params + 0x3f0, env.len() as u64)?;
-        write_u32(
+        let cmd_max =
+            ((launch.command_line.encode_utf16().count() + 1) * 2).clamp(260 * 2, 4096) as u16;
+        let dir_max = ((dir.encode_utf16().count() + 1) * 2).clamp(260 * 2, 4096) as u16;
+        let path_max = ((path.encode_utf16().count() + 1) * 2).clamp(260 * 2, 4096) as u16;
+        data = write_unicode_at(&mut self.memory, params + 0x38, data, &dir, dir_max)?;
+        data = write_unicode_at(&mut self.memory, params + 0x60, data, path, path_max)?;
+        data = write_unicode_at(
             &mut self.memory,
-            params,
-            (data + env.len() as u64 - params) as u32,
+            params + 0x70,
+            data,
+            &launch.command_line,
+            cmd_max,
         )?;
+        data = write_unicode_at(&mut self.memory, params + 0xb0, data, path, path_max)?;
+        let env: Vec<u8> = launch.environment.clone().unwrap_or_else(|| {
+            concat!(
+                "SystemRoot=C:\\windows\0",
+                "TEMP=C:\\windows\\temp\0",
+                "TMP=C:\\windows\\temp\0",
+                "USERNAME=Player\0",
+                "WINEUSERNAME=Player\0",
+                "USERPROFILE=C:\\Users\\Player\0",
+                "APPDATA=C:\\Users\\Player\\AppData\\Roaming\0",
+                "LOCALAPPDATA=C:\\Users\\Player\\AppData\\Local\0\0",
+            )
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect()
+        });
+        let env_base = if data + env.len() as u64 <= params + 0x2000 {
+            self.memory.write(data, &env).map_err(map_error)?;
+            write_u32(
+                &mut self.memory,
+                params,
+                (data + env.len() as u64 - params) as u32,
+            )?;
+            data
+        } else {
+            let env_pages = (env.len() as u64).div_ceil(PAGE).max(1) * PAGE;
+            let base = self.nt.next_alloc;
+            self.nt.next_alloc = base.saturating_add(env_pages);
+            self.memory
+                .map_zeroed(
+                    base,
+                    env_pages,
+                    Permissions {
+                        read: true,
+                        write: true,
+                        execute: false,
+                    },
+                )
+                .map_err(map_error)?;
+            self.memory.write(base, &env).map_err(map_error)?;
+            write_u32(&mut self.memory, params, (data - params) as u32)?;
+            base
+        };
+        write_u64(&mut self.memory, params + 0x80, env_base)?;
+        write_u64(&mut self.memory, params + 0x3f0, env.len() as u64)?;
         self.nt.peb = self.peb;
         self.nt.teb = self.teb;
         // Wine's gdi32 indexes PEB.GdiSharedHandleTable (PEB + 0xf8) by the low 16 bits
@@ -1278,9 +1401,14 @@ impl Session {
             host_sysv: HashMap::new(),
             seh: super::seh::FunctionTableRegistry::default(),
             exe_name: "test.exe".to_string(),
-            backend: "interpreter",
+            codepage: 932,
             host: None,
             last_sent_present: 0,
+            last_dialog_set: adv_device::ui::DialogSet::default(),
+            last_dialog_refresh: None,
+            pending_dialog_events: std::collections::VecDeque::new(),
+            dialog_dirty: false,
+            in_dialog_refresh: false,
             host_closed: false,
             profile: None,
             #[cfg(all(
@@ -1393,6 +1521,9 @@ impl Session {
                 ));
             }
             self.pump_host_bridge();
+            if stop.is_none() && !self.in_dialog_refresh {
+                self.pump_dialog_bridge(threads)?;
+            }
             if let Some(fronts) = &mut self.fronts {
                 fronts.sync_audio(elapsed);
                 fronts.pump_media(&mut self.memory, &mut self.nt, elapsed);
@@ -3366,14 +3497,32 @@ impl Session {
                     ret_from_thunk(&self.memory, &mut threads.current_mut().state);
                     return Ok(DispatchStep::Continue);
                 }
-                if call == FrontCall::UserSendMessage {
-                    let value = self.dispatch_wndproc_message(
+                if matches!(
+                    call,
+                    FrontCall::UserSendMessage | FrontCall::UserSendMessageA
+                ) {
+                    let value = self.dispatch_send_message(
                         threads,
                         args[0],
                         args[1] as u32,
                         args[2],
                         args[3],
+                        call == FrontCall::UserSendMessage,
                     )?;
+                    threads.current_mut().state.regs[0] = value;
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Continue);
+                }
+                if call == FrontCall::UserCallWindowProc {
+                    let value = if args[0] != 0 {
+                        self.invoke_guest_callback(
+                            threads,
+                            args[0],
+                            [args[1], u64::from(args[2] as u32), args[3], args[4]],
+                        )?
+                    } else {
+                        0
+                    };
                     threads.current_mut().state.regs[0] = value;
                     ret_from_thunk(&self.memory, &mut threads.current_mut().state);
                     return Ok(DispatchStep::Continue);
@@ -3467,6 +3616,12 @@ impl Session {
                             &xmm,
                             caller.as_deref(),
                         );
+                        if super::wine_fronts::input_trace_enabled()
+                            && let Ok(hr) = res
+                            && (hr as u32) >= 0x8000_0000
+                        {
+                            eprintln!("[win64-input] modern {face}::{method} -> {hr:#x}");
+                        }
                         if method == "GetResourceMinLOD"
                             && let Ok(bits) = res
                         {
@@ -3515,8 +3670,10 @@ impl Session {
                 {
                     let wide = call == FrontCall::UserMessageBoxW;
                     let dialog = WineMessageBox {
-                        text: message_string(&self.memory, args[1], wide).unwrap_or_default(),
-                        caption: message_string(&self.memory, args[2], wide).unwrap_or_default(),
+                        text: message_string_cp(&self.memory, args[1], wide, self.codepage)
+                            .unwrap_or_default(),
+                        caption: message_string_cp(&self.memory, args[2], wide, self.codepage)
+                            .unwrap_or_default(),
                         flags: args[3] as u32,
                     };
                     value = 0;
@@ -3564,11 +3721,29 @@ impl Session {
             ThreadOp::SuspendThread {
                 handle,
                 prev_count_ptr,
-            } => threads.suspend(&mut self.memory, handle, prev_count_ptr)?,
+            } => {
+                if self.nt.is_child_handle(handle) {
+                    if prev_count_ptr != 0 {
+                        let _ = write_u32(&mut self.memory, prev_count_ptr, 0);
+                    }
+                    threads::STATUS_SUCCESS
+                } else {
+                    threads.suspend(&mut self.memory, handle, prev_count_ptr)?
+                }
+            }
             ThreadOp::ResumeThread {
                 handle,
                 prev_count_ptr,
-            } => threads.resume(&mut self.memory, handle, prev_count_ptr)?,
+            } => {
+                if self.nt.is_child_handle(handle) {
+                    if prev_count_ptr != 0 {
+                        let _ = write_u32(&mut self.memory, prev_count_ptr, 1);
+                    }
+                    threads::STATUS_SUCCESS
+                } else {
+                    threads.resume(&mut self.memory, handle, prev_count_ptr)?
+                }
+            }
             ThreadOp::TerminateThread { handle, exit_code } => {
                 match threads.terminate_thread(handle, exit_code)? {
                     Ok(Some(code)) => return Ok(DispatchStep::Exit(code)),
@@ -3793,7 +3968,7 @@ impl Session {
                     return Ok(DispatchStep::Continue);
                 }
                 return Err(io::Error::other(format!(
-                    "unhandled Win64 NtRaiseException {code:#x}"
+                    "unhandled Win64 NtRaiseException {code:#x} (fault_rip={fault_rip:#x}, params={params:x?})"
                 )));
             }
         };
@@ -3847,7 +4022,28 @@ impl Session {
             "NtUserGetProcessDpiAwarenessContext" => {
                 return Ok(u64::from(fronts.process_dpi(args[0])));
             }
-            "NtUserInitializeClientPfnArrays" | "NtUserInitialize" => return Ok(0),
+            "NtUserInitializeClientPfnArrays" => {
+                return Ok(fronts.init_client_pfn_arrays(&self.memory, args[0], args[1]));
+            }
+            "NtUserInitialize" => return Ok(0),
+            "NtUserGetClassInfoEx" => {
+                return fronts.get_class_info_ex(&mut self.memory, args[1], args[2]);
+            }
+            "NtUserGetClassName" => {
+                return fronts.get_class_name(&mut self.memory, args[0], args[2]);
+            }
+            "NtUserInternalGetWindowText" => {
+                return fronts.internal_get_window_text(
+                    &mut self.memory,
+                    args[0],
+                    args[1],
+                    args[2] as i32,
+                );
+            }
+            "NtUserBuildHwndList" => {
+                return fronts.build_hwnd_list(&mut self.memory, &args);
+            }
+            "NtUserNotifyWinEvent" | "NtUserUnregisterClass" => return Ok(1),
             "NtGdiOpenDCW" | "NtGdiCreateCompatibleDC" => FrontCall::GdiCreateCompatibleDc,
             "NtGdiCreatePatternBrushInternal" => {
                 return fronts.create_pattern_brush(&mut self.memory, args[0]);
@@ -3925,13 +4121,18 @@ impl Session {
                     args[2],
                 );
             }
-            "NtUserEnableWindow" => return Ok(0),
+            "NtUserEnableWindow" => {
+                return Ok(fronts.enable_window(args[0], args[1] != 0));
+            }
             "NtUserRedrawWindow" => return Ok(1),
             "NtUserModifyUserStartupInfoFlags" => return Ok(0),
             "NtUserRegisterClassExWOW" => {
                 return fronts.register_class_ex(&self.memory, args[0], args[1]);
             }
-            "NtUserGetKeyboardLayout" => return Ok(0x0411_0411),
+            "NtUserGetKeyboardLayout" => {
+                let lcid = u64::from(crate::codepage::locale(self.codepage));
+                return Ok((lcid << 16) | lcid);
+            }
             "NtUserGetKeyNameText" => {
                 return Ok(key_name_text(
                     &mut self.memory,
@@ -3946,15 +4147,7 @@ impl Session {
             "NtUserSetCapture" => return Ok(fronts.set_capture(args[0])),
             "NtUserReleaseCapture" => return Ok(fronts.release_capture()),
             "NtUserGetAncestor" => {
-                let hwnd = args[0];
-                if !fronts.has_window(hwnd) {
-                    return Ok(0);
-                }
-                return Ok(match args[1] as u32 {
-                    1 => 0,
-                    2 | 3 => hwnd,
-                    _ => 0,
-                });
+                return Ok(fronts.get_ancestor(args[0], args[1] as u32));
             }
             "NtUserWindowFromPoint" => {
                 return Ok(fronts.window_from_point(args[0] as i32, args[1] as i32));
@@ -4033,6 +4226,9 @@ impl Session {
             "NtGdiSelectFont" => return Ok(fronts.select_font(args[0], args[1])),
             "NtGdiGetGlyphOutline" => FrontCall::GdiGetGlyphOutlineW,
             "NtGdiGetTextMetricsW" if args[2] as u32 >= 60 => FrontCall::GdiGetTextMetricsW,
+            "NtGdiGetTextExtentExW" => {
+                return Ok(fronts.get_text_extent_ex_w(&mut self.memory, &args));
+            }
             "NtGdiEnumFonts" => {
                 return win32k_enum_fonts(
                     &mut self.memory,
@@ -4074,6 +4270,11 @@ impl Session {
                 return fronts.create_bitmap(&mut self.memory, 64, 64);
             }
             "NtGdiExtGetObjectW" => {
+                if let Some(written) =
+                    fronts.write_font_object(&mut self.memory, args[0], args[1] as u32, args[2])?
+                {
+                    return Ok(written);
+                }
                 return fronts.write_bitmap_object(
                     &mut self.memory,
                     args[0],
@@ -4125,8 +4326,17 @@ impl Session {
             "NtUserPeekMessage" => FrontCall::UserPeekMessage,
             "NtUserPostMessage" => FrontCall::UserPostMessage,
             "NtUserPostQuitMessage" => FrontCall::UserPostQuitMessage,
-            "NtUserTranslateMessage" => return Ok(0),
+            "NtUserTranslateMessage" | "NtUserCallMsgFilter" => return Ok(0),
             "NtUserInvalidateRect" => return Ok(1),
+            "NtUserGetDoubleClickTime" => return Ok(500),
+            "NtUserGetProp" => return Ok(fronts.get_prop(&self.memory, args[0], args[1])),
+            "NtUserSetProp" => {
+                return Ok(fronts.set_prop(&self.memory, args[0], args[1], args[2]));
+            }
+            "NtUserRemoveProp" => return Ok(fronts.remove_prop(&self.memory, args[0], args[1])),
+            "NtUserRegisterWindowMessage" => {
+                return Ok(fronts.register_window_message(&self.memory, args[0]));
+            }
             _ => {
                 self.nt.note_missing(name);
                 return Ok(0);
@@ -4328,27 +4538,32 @@ impl Session {
         let call_type = args[5] as u32;
         match call_type {
             // NtUserDefWindowProc
-            0x029e => Ok(self
-                .fronts
-                .as_mut()
-                .map_or(0, |f| f.def_window_proc(hwnd, msg))),
-            // NtUserCallWindowProc
+            0x029e => Ok(self.fronts.as_mut().map_or(0, |f| {
+                f.def_window_proc_full(&mut self.memory, hwnd, msg, wparam, lparam, args[6] == 0)
+            })),
+            // NtUserCallWindowProc: result_info is &win_proc_params whose +0 holds WNDPROC.
             0x02ab => {
                 if result_info != 0 {
-                    self.invoke_guest_callback(
-                        threads,
-                        result_info,
-                        [hwnd, u64::from(msg), wparam, lparam],
-                    )
-                } else {
-                    Ok(0)
+                    let func = read_u64(&self.memory, result_info).unwrap_or(0);
+                    if func != 0 {
+                        let _ = self.memory.write(result_info + 0x08, &hwnd.to_le_bytes());
+                        let _ = self.memory.write(result_info + 0x10, &msg.to_le_bytes());
+                        let _ = self.memory.write(result_info + 0x18, &wparam.to_le_bytes());
+                        let _ = self.memory.write(result_info + 0x20, &lparam.to_le_bytes());
+                        let _ = self.memory.write(result_info + 0x28, &0u64.to_le_bytes());
+                        let _ = self.memory.write(result_info + 0x38, &func.to_le_bytes());
+                        let _ = self.memory.write(result_info + 0x40, &0u64.to_le_bytes());
+                        return Ok(1);
+                    }
                 }
+                Ok(0)
             }
             // NtUserSendMessage
-            0x02b1 => self.dispatch_wndproc_message(threads, hwnd, msg, wparam, lparam),
+            0x02b1 => self.dispatch_send_message(threads, hwnd, msg, wparam, lparam, args[6] == 0),
             // NtUserSendMessageTimeout
             0x02b3 => {
-                let res = self.dispatch_wndproc_message(threads, hwnd, msg, wparam, lparam)?;
+                let res =
+                    self.dispatch_send_message(threads, hwnd, msg, wparam, lparam, args[6] == 0)?;
                 if result_info != 0
                     && self
                         .memory
@@ -4361,11 +4576,73 @@ impl Session {
             }
             // NtUserSendNotifyMessage | NtUserSendMessageCallback
             0x02b7 | 0x02b8 => {
-                let _ = self.dispatch_wndproc_message(threads, hwnd, msg, wparam, lparam)?;
+                let _ =
+                    self.dispatch_send_message(threads, hwnd, msg, wparam, lparam, args[6] == 0)?;
                 Ok(1)
             }
             _ => Ok(0),
         }
+    }
+
+    fn dispatch_send_message(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        wide: bool,
+    ) -> io::Result<u64> {
+        if let Some(fronts) = self.fronts.as_mut() {
+            fronts.note_window_message(&self.memory, hwnd, msg, wparam, lparam, wide);
+        }
+        let target_unicode = self
+            .fronts
+            .as_ref()
+            .is_some_and(|f| f.is_window_unicode(hwnd));
+        if !wide
+            && target_unicode
+            && lparam >= 0x10000
+            && matches!(msg, 0x000c | 0x0143 | 0x014a | 0x0180 | 0x0181)
+            && let Some(text) = message_string_cp(&self.memory, lparam, false, self.codepage)
+        {
+            let mut utf16: Vec<u8> = text
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let saved_rsp = threads.current().state.regs[RSP];
+            let len = ((utf16.len() as u64) + 0x1f) & !0xf;
+            let buf = saved_rsp.wrapping_sub(len + 0x40) & !0xf;
+            if self.memory.write(buf, &utf16).is_ok() {
+                utf16.clear();
+                threads.current_mut().state.regs[RSP] = buf;
+                let res = self.dispatch_wndproc_message(threads, hwnd, msg, wparam, buf);
+                threads.current_mut().state.regs[RSP] = saved_rsp;
+                return res;
+            }
+        }
+        if !wide && target_unicode && msg == 0x000d && lparam >= 0x10000 && wparam > 0 {
+            let max_bytes = (wparam as u32 as usize).min(4096);
+            let saved_rsp = threads.current().state.regs[RSP];
+            let buf_bytes = ((max_bytes * 2) as u64 + 0x1f) & !0xf;
+            let buf = saved_rsp.wrapping_sub(buf_bytes + 0x40) & !0xf;
+            if self.memory.write(buf, &vec![0u8; max_bytes * 2]).is_ok() {
+                threads.current_mut().state.regs[RSP] = buf;
+                let res = self.dispatch_wndproc_message(threads, hwnd, msg, max_bytes as u64, buf);
+                threads.current_mut().state.regs[RSP] = saved_rsp;
+                let _ = res?;
+                let text = message_string(&self.memory, buf, true).unwrap_or_default();
+                let encoded = adv_os::nls::Codec::new(self.codepage).encode(&text);
+                let take = encoded.len().min(max_bytes - 1);
+                let mut out = Vec::with_capacity(take + 1);
+                out.extend_from_slice(&encoded[..take]);
+                out.push(0);
+                let _ = self.memory.write(lparam, &out);
+                return Ok(take as u64);
+            }
+        }
+        self.dispatch_wndproc_message(threads, hwnd, msg, wparam, lparam)
     }
 
     fn dispatch_wndproc_message(
@@ -4377,7 +4654,10 @@ impl Session {
         lparam: u64,
     ) -> io::Result<u64> {
         let trace = super::wine_fronts::input_trace_enabled()
-            && matches!(msg, 0x201..=0x209 | 0x0084 | 0x0021 | 0x00ff);
+            && matches!(
+                msg,
+                0x201..=0x209 | 0x0084 | 0x0021 | 0x00ff | 0x0111 | 0x00f5
+            );
         let Some(proc_va) = self.fronts.as_ref().and_then(|f| f.window_proc(hwnd)) else {
             if trace {
                 eprintln!(
@@ -4388,6 +4668,9 @@ impl Session {
         };
         let ret =
             self.invoke_guest_callback(threads, proc_va, [hwnd, u64::from(msg), wparam, lparam])?;
+        if matches!(msg, 0x0111 | 0x00f5 | 0x00f1 | 0x000c) {
+            self.dialog_dirty = true;
+        }
         if trace {
             let lx = lparam as i16 as i32;
             let ly = (lparam >> 16) as i16 as i32;
@@ -4421,6 +4704,10 @@ impl Session {
         if hwnd == 0 {
             return Ok(0);
         }
+        if let Some(fronts) = self.fronts.as_mut() {
+            fronts.attach_window_extra(hwnd, extra[3], extra[2], extra[1]);
+        }
+        self.dialog_dirty = true;
         let Some(proc_va) = self.fronts.as_ref().and_then(|f| f.window_proc(hwnd)) else {
             return Ok(hwnd);
         };
@@ -4625,8 +4912,8 @@ impl Session {
                     let height = read_u64(&self.memory, rsp + 0x48).unwrap_or(0);
                     let parent = read_u64(&self.memory, rsp + 0x50).unwrap_or(0);
                     let menu = read_u64(&self.memory, rsp + 0x58).unwrap_or(0);
+                    let instance = read_u64(&self.memory, rsp + 0x60).unwrap_or(0);
                     let params = read_u64(&self.memory, rsp + 0x68).unwrap_or(0);
-                    let instance = read_u64(&self.memory, rsp + 0x78).unwrap_or(0);
                     let class_arg = if args[1] >= 0x10000 {
                         let buf = read_u64(&self.memory, args[1] + 8).unwrap_or(0);
                         if buf != 0 { buf } else { args[1] }
@@ -4833,6 +5120,10 @@ impl Session {
         while let Ok(event) = host.events.try_recv() {
             match event {
                 WineHostEvent::MessageBoxResult(_) => {}
+                WineHostEvent::Dialog(dialog_event) => {
+                    self.pending_dialog_events.push_back(dialog_event);
+                    self.dialog_dirty = true;
+                }
                 WineHostEvent::FocusLost => {
                     if let Some(fronts) = self.fronts.as_mut() {
                         fronts.release_host_input();
@@ -4883,6 +5174,346 @@ impl Session {
                 self.last_sent_present = presented;
             }
         }
+    }
+
+    fn invoke_on_window_thread(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        tid: u32,
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+    ) -> io::Result<u64> {
+        let idx = threads
+            .slots
+            .iter()
+            .position(|slot| {
+                slot.tid == tid && !matches!(slot.status, threads::ThreadStatus::Exited(_))
+            })
+            .unwrap_or(threads.current);
+        let saved_current = threads.current;
+        let saved_status =
+            std::mem::replace(&mut threads.slots[idx].status, threads::ThreadStatus::Ready);
+        threads.current = idx;
+        let result = self.dispatch_wndproc_message(threads, hwnd, msg, wparam, lparam);
+        threads.slots[idx].status = saved_status;
+        threads.current = saved_current;
+        result
+    }
+
+    fn pump_dialog_bridge(&mut self, threads: &mut threads::ThreadTable) -> io::Result<()> {
+        self.in_dialog_refresh = true;
+        let result = self.pump_dialog_bridge_inner(threads);
+        self.in_dialog_refresh = false;
+        result
+    }
+
+    fn pump_dialog_bridge_inner(&mut self, threads: &mut threads::ThreadTable) -> io::Result<()> {
+        while let Some(event) = self.pending_dialog_events.pop_front() {
+            self.apply_dialog_event(threads, event)?;
+        }
+        let now = Instant::now();
+        let should_refresh = self.dialog_dirty
+            || self
+                .last_dialog_refresh
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100));
+        if !should_refresh {
+            return Ok(());
+        }
+        self.dialog_dirty = false;
+        self.last_dialog_refresh = Some(now);
+        let targets = self
+            .fronts
+            .as_ref()
+            .map_or_else(Vec::new, Fronts::dialog_refresh_targets);
+        for (hwnd, tid, class_name, style) in targets {
+            let has_proc = self
+                .fronts
+                .as_ref()
+                .and_then(|f| f.window_proc(hwnd))
+                .is_some();
+            if !has_proc {
+                continue;
+            }
+            let mut check = None;
+            let mut items = None;
+            let mut selection = None;
+            if class_name.eq_ignore_ascii_case("Button") && matches!(style & 0xf, 2..=6 | 9) {
+                if let Ok(v) = self.invoke_on_window_thread(threads, tid, hwnd, 0x00f0, 0, 0) {
+                    check = Some(v as u32 & 3);
+                }
+            } else if class_name.eq_ignore_ascii_case("ComboBox")
+                || class_name.eq_ignore_ascii_case("ListBox")
+            {
+                let (m_count, m_cur, m_len, m_text) = if class_name.eq_ignore_ascii_case("ComboBox")
+                {
+                    (0x0146u32, 0x0147u32, 0x0149u32, 0x0148u32)
+                } else {
+                    (0x018bu32, 0x0188u32, 0x018au32, 0x0189u32)
+                };
+                if let Ok(count) = self.invoke_on_window_thread(threads, tid, hwnd, m_count, 0, 0) {
+                    let count = (count as i32).clamp(0, 256) as usize;
+                    let mut list = Vec::with_capacity(count);
+                    let idx = threads
+                        .slots
+                        .iter()
+                        .position(|s| {
+                            s.tid == tid && !matches!(s.status, threads::ThreadStatus::Exited(_))
+                        })
+                        .unwrap_or(threads.current);
+                    let saved_rsp = threads.slots[idx].state.regs[RSP];
+                    let scratch = saved_rsp.wrapping_sub(0x480) & !0xf;
+                    if self.memory.write(scratch, &[0u8; 512]).is_ok() {
+                        threads.slots[idx].state.regs[RSP] = scratch;
+                        for i in 0..count {
+                            let len = self
+                                .invoke_on_window_thread(threads, tid, hwnd, m_len, i as u64, 0)
+                                .unwrap_or(0) as i32;
+                            if (0..255).contains(&len) {
+                                let _ = self.invoke_on_window_thread(
+                                    threads, tid, hwnd, m_text, i as u64, scratch,
+                                );
+                                list.push(
+                                    message_string(&self.memory, scratch, true).unwrap_or_default(),
+                                );
+                            } else {
+                                list.push(String::new());
+                            }
+                        }
+                        threads.slots[idx].state.regs[RSP] = saved_rsp;
+                    }
+                    items = Some(list);
+                }
+                if let Ok(sel) = self.invoke_on_window_thread(threads, tid, hwnd, m_cur, 0, 0) {
+                    selection = Some(sel as i32);
+                }
+            }
+            let font = self
+                .invoke_on_window_thread(threads, tid, hwnd, 0x0031, 0, 0)
+                .ok()
+                .filter(|&f| f != 0);
+            if let Some(fronts) = self.fronts.as_mut() {
+                fronts.update_dialog_control_state(hwnd, check, items, selection, None, font);
+            }
+        }
+        let Some(set) = self.fronts.as_ref().map(Fronts::build_dialog_set) else {
+            return Ok(());
+        };
+        if set != self.last_dialog_set {
+            if super::wine_fronts::input_trace_enabled() {
+                eprintln!(
+                    "[win64-input] dialog_set count={} blocks={} active={:#x}",
+                    set.dialogs.len(),
+                    set.blocks_game,
+                    set.active
+                );
+                for d in &set.dialogs {
+                    eprintln!(
+                        "[win64-input]   dialog hwnd={:#x} class={:?} text={:?} client={:?} controls={}",
+                        d.target.hwnd,
+                        d.class,
+                        d.text,
+                        d.client_size,
+                        d.controls.len()
+                    );
+                    for c in &d.controls {
+                        eprintln!(
+                            "[win64-input]     ctrl hwnd={:#x} id={} kind={:?} rect=({},{},{},{}) vis={} en={} chk={} text={:?}",
+                            c.target.hwnd,
+                            c.target.id,
+                            c.kind,
+                            c.rect.left,
+                            c.rect.top,
+                            c.rect.right,
+                            c.rect.bottom,
+                            c.visible,
+                            c.enabled,
+                            c.check,
+                            c.text
+                        );
+                    }
+                }
+            }
+            self.last_dialog_set = set.clone();
+            if let Some(host) = self.host.as_ref()
+                && let Some(tx) = host.dialog_sets.as_ref()
+            {
+                let _ = tx.send(set);
+                (host.wake)();
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_dialog_event(
+        &mut self,
+        threads: &mut threads::ThreadTable,
+        event: adv_device::ui::DialogEvent,
+    ) -> io::Result<()> {
+        use adv_device::ui::DialogEvent;
+        let target = event.target();
+        let Some(set) = self.fronts.as_ref().map(Fronts::build_dialog_set) else {
+            return Ok(());
+        };
+        let Some(dialog) = set
+            .dialogs
+            .iter()
+            .find(|d| d.target.hwnd == target.dialog && d.enabled)
+        else {
+            return Ok(());
+        };
+        let control = dialog
+            .controls
+            .iter()
+            .find(|c| c.target == target && c.visible && c.enabled);
+        let Some(fronts) = self.fronts.as_mut() else {
+            return Ok(());
+        };
+        let Some(dlg_hwnd) = fronts.window_hwnd_from_u32(target.dialog) else {
+            return Ok(());
+        };
+        let ctrl_hwnd = fronts.window_hwnd_from_u32(target.hwnd);
+        let parent_hwnd = fronts.window_hwnd_from_u32(target.parent);
+        let command = |code: u32| u64::from((target.id & 0xffff) | (code << 16));
+        match (&event, control, ctrl_hwnd) {
+            (DialogEvent::Close(_), _, _) if target.hwnd == target.dialog => {
+                fronts.post_window_message(dlg_hwnd, 0x0010, 0, 0);
+            }
+            (DialogEvent::Activate(_), _, _) if target == dialog.target => {
+                fronts.set_foreground_window(dlg_hwnd);
+            }
+            (DialogEvent::Move { x, y, .. }, _, _) if target == dialog.target => {
+                let _ = fronts.set_window_pos(&mut self.memory, dlg_hwnd, *x, *y, 0, 0, 0x15);
+            }
+            (DialogEvent::Key { key, shift, .. }, _, _) => {
+                let usable = |c: &&adv_device::ui::DialogControl| c.visible && c.enabled;
+                if *key == 9 {
+                    let stops: Vec<_> = dialog
+                        .controls
+                        .iter()
+                        .filter(usable)
+                        .filter(|c| c.style & 0x0001_0000 != 0)
+                        .collect();
+                    if !stops.is_empty() {
+                        let next = stops
+                            .iter()
+                            .position(|c| c.target.hwnd == dialog.focus)
+                            .map_or(if *shift { stops.len() - 1 } else { 0 }, |i| {
+                                if *shift {
+                                    (i + stops.len() - 1) % stops.len()
+                                } else {
+                                    (i + 1) % stops.len()
+                                }
+                            });
+                        if let Some(h) = fronts.window_hwnd_from_u32(stops[next].target.hwnd) {
+                            fronts.set_focus(h);
+                        }
+                    }
+                } else if matches!(*key, 13 | 27) {
+                    let want_id = if *key == 13 { 1 } else { 2 };
+                    let buttons: Vec<_> = dialog
+                        .controls
+                        .iter()
+                        .filter(usable)
+                        .filter(|c| {
+                            c.target.parent == dialog.target.hwnd
+                                && c.class.eq_ignore_ascii_case("Button")
+                                && c.style & 0xf <= 1
+                        })
+                        .collect();
+                    let pick = if *key == 13 {
+                        buttons
+                            .iter()
+                            .find(|b| b.style & 0xf == 1)
+                            .or_else(|| buttons.iter().find(|b| b.target.id == want_id))
+                    } else {
+                        buttons.iter().find(|b| b.target.id == want_id)
+                    };
+                    if let Some(btn) = pick
+                        && let Some(h) = fronts.window_hwnd_from_u32(btn.target.hwnd)
+                    {
+                        fronts.post_window_message(h, 0x00f5, 0, 0);
+                    } else if *key == 27 {
+                        fronts.post_window_message(dlg_hwnd, 0x0010, 0, 0);
+                    }
+                }
+            }
+            (DialogEvent::Click(_), Some(c), Some(h))
+                if c.class.eq_ignore_ascii_case("Button") && c.style & 0xf != 7 =>
+            {
+                fronts.post_window_message(h, 0x00f5, 0, 0);
+            }
+            (DialogEvent::Select { index, .. }, Some(c), Some(h))
+                if (0..c.items.len() as i32).contains(index) =>
+            {
+                let tid = fronts.window_thread(h).unwrap_or(threads.current().tid);
+                let is_lb = c.class.eq_ignore_ascii_case("ListBox");
+                let is_cb = c.class.eq_ignore_ascii_case("ComboBox");
+                let notify = !is_lb || c.style & 1 != 0;
+                if is_lb || is_cb {
+                    let msg = if is_lb { 0x0186 } else { 0x014e };
+                    let _ =
+                        self.invoke_on_window_thread(threads, tid, h, msg, *index as u32 as u64, 0);
+                    if notify && let (Some(fronts), Some(p)) = (self.fronts.as_mut(), parent_hwnd) {
+                        fronts.post_window_message(p, 0x0111, command(1), h);
+                    }
+                }
+            }
+            (DialogEvent::Track { value, code, .. }, Some(c), Some(h))
+                if c.class.eq_ignore_ascii_case("msctls_trackbar32") && *code <= 8 =>
+            {
+                let (min, max) = c.range.unwrap_or((0, 100));
+                let val = (*value).clamp(min.min(max), min.max(max));
+                let scroll = if c.style & 2 != 0 { 0x0115 } else { 0x0114 };
+                let tid = fronts.window_thread(h).unwrap_or(threads.current().tid);
+                let _ = self.invoke_on_window_thread(threads, tid, h, 0x0405, 1, val as u32 as u64);
+                if let (Some(fronts), Some(p)) = (self.fronts.as_mut(), parent_hwnd) {
+                    fronts.post_window_message(
+                        p,
+                        scroll,
+                        u64::from(*code) | (u64::from(val as u32) << 16),
+                        h,
+                    );
+                }
+            }
+            (DialogEvent::Text { text, .. }, Some(c), Some(h))
+                if c.class.eq_ignore_ascii_case("Edit")
+                    && c.style & 0x800 == 0
+                    && text.len() <= 65536 =>
+            {
+                let tid = fronts.window_thread(h).unwrap_or(threads.current().tid);
+                fronts.update_dialog_control_state(h, None, None, None, Some(text.clone()), None);
+                let utf16: Vec<u8> = text
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                let idx = threads
+                    .slots
+                    .iter()
+                    .position(|s| {
+                        s.tid == tid && !matches!(s.status, threads::ThreadStatus::Exited(_))
+                    })
+                    .unwrap_or(threads.current);
+                let saved_rsp = threads.slots[idx].state.regs[RSP];
+                let len = ((utf16.len() as u64) + 0x1f) & !0xf;
+                let scratch = saved_rsp.wrapping_sub(len + 0x40) & !0xf;
+                if self.memory.write(scratch, &utf16).is_ok() {
+                    threads.slots[idx].state.regs[RSP] = scratch;
+                    let _ = self.invoke_on_window_thread(threads, tid, h, 0x000c, 0, scratch);
+                    threads.slots[idx].state.regs[RSP] = saved_rsp;
+                }
+                if let (Some(fronts), Some(p)) = (self.fronts.as_mut(), parent_hwnd) {
+                    fronts.post_window_message(p, 0x0111, command(0x300), h);
+                }
+            }
+            (DialogEvent::Focus(_), Some(_), Some(h)) => {
+                fronts.set_focus(h);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn patch_loaded_fronts(&mut self) -> io::Result<()> {
@@ -5210,9 +5841,8 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("user32.dll", "ReleaseDC") => FrontCall::UserReleaseDc,
         ("user32.dll", "BeginPaint") => FrontCall::UserBeginPaint,
         ("user32.dll", "EndPaint") => FrontCall::UserEndPaint,
-        ("user32.dll", "DefWindowProcA") | ("user32.dll", "DefWindowProcW") => {
-            FrontCall::UserDefWindowProc
-        }
+        ("user32.dll", "DefWindowProcA") => FrontCall::UserDefWindowProcA,
+        ("user32.dll", "DefWindowProcW") => FrontCall::UserDefWindowProc,
         ("user32.dll", "GetMessageA") | ("user32.dll", "GetMessageW") => FrontCall::UserGetMessage,
         ("user32.dll", "PeekMessageA") | ("user32.dll", "PeekMessageW") => {
             FrontCall::UserPeekMessage
@@ -5223,8 +5853,10 @@ fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
         ("user32.dll", "PostMessageA") | ("user32.dll", "PostMessageW") => {
             FrontCall::UserPostMessage
         }
-        ("user32.dll", "SendMessageA") | ("user32.dll", "SendMessageW") => {
-            FrontCall::UserSendMessage
+        ("user32.dll", "SendMessageA") => FrontCall::UserSendMessageA,
+        ("user32.dll", "SendMessageW") => FrontCall::UserSendMessage,
+        ("user32.dll", "CallWindowProcA") | ("user32.dll", "CallWindowProcW") => {
+            FrontCall::UserCallWindowProc
         }
         ("user32.dll", "DestroyWindow") => FrontCall::UserDestroyWindow,
         ("user32.dll", "PostQuitMessage") => FrontCall::UserPostQuitMessage,
@@ -5868,7 +6500,7 @@ fn win32k_call_no_param(
     code: u32,
 ) -> Result<u64, String> {
     match code {
-        0 => fronts.desktop_window(memory),
+        0 | 4 => fronts.desktop_window(memory),
         1 => Ok(0x0010_0008),
         6 => Ok(1),
         _ => Ok(0),
@@ -5918,7 +6550,10 @@ fn win32k_call_two_param(
     code: u32,
 ) -> Result<u64, String> {
     match code {
-        0 | 1 | 11 | 12 => Ok(1),
+        // NtUserCallTwoParam_GetWinProc (0) / AllocWinProc (9)
+        0 => Ok(if arg1 >= 0x10000 { arg1 } else { 1 }),
+        9 => Ok(arg1),
+        1 | 11 | 12 => Ok(1),
         // NtUserCallTwoParam_GetMonitorInfo
         2 => fronts.get_monitor_info(memory, arg2),
         // NtUserCallTwoParam_GetSystemMetricsForDpi
@@ -5936,6 +6571,8 @@ fn win32k_call_two_param(
 fn win32k_call_hwnd(fronts: &mut Fronts, hwnd: u64, code: u32) -> u64 {
     let valid = fronts.has_window(hwnd);
     match code {
+        // NtUserCallHwnd_GetDialogInfo
+        1 => fronts.get_dialog_info(hwnd),
         // NtUserCallHwnd_GetDpiForWindow
         2 => 96,
         // NtUserCallHwnd_GetLastActivePopup / NtUserGetFullWindowHandle
@@ -5947,14 +6584,17 @@ fn win32k_call_hwnd(fronts: &mut Fronts, hwnd: u64, code: u32) -> u64 {
             }
         }
         // NtUserCallHwnd_GetParent
-        5 => 0,
+        5 => fronts.get_parent(hwnd),
         // NtUserCallHwnd_GetWindowDpiAwarenessContext
         6 => u64::from(fronts.process_dpi(0)),
-        // IsWindow / IsWindowEnabled / IsWindowUnicode /
-        // IsCurrentProcessWindow / IsCurrentThreadWindow
-        10 | 11 | 12 | 16 | 17 => u64::from(valid),
+        // IsWindow / IsCurrentProcessWindow / IsCurrentThreadWindow
+        10 | 16 | 17 => u64::from(valid),
+        // IsWindowEnabled
+        11 => u64::from(valid && fronts.is_window_enabled(hwnd)),
+        // IsWindowUnicode
+        12 => u64::from(valid && fronts.is_window_unicode(hwnd)),
         // IsWindowVisible
-        13 => u64::from(fronts.is_window_visible(hwnd)),
+        13 => u64::from(fronts.is_window_visible_tree(hwnd)),
         // SetForegroundWindowInternal
         14 => fronts.set_foreground_window(hwnd),
         _ => 0,
@@ -5962,7 +6602,7 @@ fn win32k_call_hwnd(fronts: &mut Fronts, hwnd: u64, code: u32) -> u64 {
 }
 
 fn win32k_call_hwnd_param(
-    fronts: &Fronts,
+    fronts: &mut Fronts,
     teb: u64,
     memory: &mut adv_cpu::amd64::GuestAddressSpace,
     hwnd: u64,
@@ -5973,7 +6613,7 @@ fn win32k_call_hwnd_param(
         // NtUserCallHwndParam_ClientToScreen
         0 => fronts.client_to_screen(memory, hwnd, param, true),
         // NtUserCallHwndParam_GetChildRect
-        1 => fronts.get_window_rect(memory, hwnd, param),
+        1 => fronts.get_child_rect(memory, hwnd, param),
         // NtUserCallHwndParam_GetWindowInfo
         8 => fronts.get_window_info(memory, hwnd, param),
         // NtUserCallHwndParam_GetWindowLongA/W / GetWindowLongPtrA/W
@@ -5997,7 +6637,7 @@ fn win32k_call_hwnd_param(
             fronts.get_client_rect(memory, hwnd, rect_ptr)
         }
         // NtUserCallHwndParam_GetWindowRelative
-        16 => Ok(0),
+        16 => Ok(fronts.get_window_relative(hwnd, param as u32)),
         // NtUserCallHwndParam_GetWindowThread
         17 => {
             let Some(tid) = fronts.window_thread(hwnd) else {
@@ -6012,7 +6652,7 @@ fn win32k_call_hwnd_param(
             Ok(u64::from(tid))
         }
         // NtUserCallHwndParam_IsChild
-        19 => Ok(0),
+        19 => Ok(u64::from(fronts.is_child(hwnd, param))),
         // NtUserCallHwndParam_MapWindowPoints (param = &map_window_points_params)
         20 => {
             if param == 0 {
@@ -6032,6 +6672,8 @@ fn win32k_call_hwnd_param(
         22 => Ok(0x0001_0001),
         // NtUserCallHwndParam_ScreenToClient
         23 => fronts.client_to_screen(memory, hwnd, param, false),
+        // NtUserCallHwndParam_SetDialogInfo
+        24 => Ok(fronts.set_dialog_info(hwnd, param)),
         // NtUserCallHwndParam_GetWinMonitorDpi
         28 => Ok(96),
         _ => Ok(0),
@@ -7090,7 +7732,6 @@ mod tests {
             ))]
             if use_jit {
                 session.jit = Some(jit_console::new_block_engine().unwrap());
-                session.backend = "jit";
             }
             let _ = use_jit;
             // Guest: 1000-iteration ALU loop, store accumulator, then
@@ -8079,10 +8720,12 @@ mod tests {
         let (frames, _frames) = std::sync::mpsc::sync_channel(1);
         session.host = Some(WineHostBridge {
             dialogs: Some(dialogs),
+            dialog_sets: None,
             audio: None,
             frames,
             events,
             wake: Box::new(|| {}),
+            codepage: None,
             #[cfg(feature = "gpu")]
             display_gpu: None,
         });
@@ -8124,10 +8767,12 @@ mod tests {
         let gpu = adv_device::gpu::Gpu::request(false).expect("execution GPU");
         session.host = Some(WineHostBridge {
             dialogs: None,
+            dialog_sets: None,
             audio: None,
             frames,
             events,
             wake: Box::new(|| {}),
+            codepage: None,
             display_gpu: Some(gpu),
         });
         let fronts = session.fronts.as_mut().unwrap();
@@ -8333,10 +8978,12 @@ mod tests {
         let (frames, _rx) = std::sync::mpsc::sync_channel(1);
         session.host = Some(WineHostBridge {
             dialogs: None,
+            dialog_sets: None,
             audio: None,
             frames,
             events,
             wake: Box::new(|| {}),
+            codepage: None,
             #[cfg(feature = "gpu")]
             display_gpu: None,
         });

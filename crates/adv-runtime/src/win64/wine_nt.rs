@@ -38,6 +38,7 @@ const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
 const STATUS_PREDEFINED_HANDLE: u32 = 0x4000_0016;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
 const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+const STATUS_PARTIAL_COPY: u32 = 0x8000_000d;
 const STATUS_NO_MORE_ENTRIES: u32 = 0x8000_001a;
 const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
 const STATUS_DLL_NOT_FOUND: u32 = 0xc000_0135;
@@ -79,6 +80,9 @@ pub struct Nt {
     directory_scans: scoped_directory::Scans,
     sections: HashMap<u64, Section>,
     keys: HashSet<u64>,
+    process_handles: HashSet<u64>,
+    child_handles: HashSet<u64>,
+    spawned_processes: std::collections::VecDeque<SpawnedProcess>,
     pub mapped_images: Vec<u64>,
     mapped_names: HashMap<u64, String>,
     pending_pdata: Vec<(u64, u64, u64, Vec<adv_pe::Pe64RuntimeFunction>)>,
@@ -93,6 +97,16 @@ pub struct Nt {
     game_root: Option<PathBuf>,
     nls_dir: PathBuf,
     pub missing: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SpawnedProcess {
+    pub exe_bytes: Vec<u8>,
+    pub exe_name: String,
+    pub image_path: String,
+    pub command_line: String,
+    pub current_dir: String,
+    pub environment: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -124,6 +138,9 @@ impl Nt {
             directory_scans: scoped_directory::Scans::default(),
             sections: HashMap::new(),
             keys: HashSet::new(),
+            process_handles: HashSet::new(),
+            child_handles: HashSet::new(),
+            spawned_processes: std::collections::VecDeque::new(),
             mapped_images: Vec::new(),
             mapped_names: HashMap::new(),
             pending_pdata: Vec::new(),
@@ -155,6 +172,14 @@ impl Nt {
             }
             self.missing.push(name);
         }
+    }
+
+    pub(super) fn take_spawned_process(&mut self) -> Option<SpawnedProcess> {
+        self.spawned_processes.pop_front()
+    }
+
+    pub(super) fn is_child_handle(&self, handle: u64) -> bool {
+        self.child_handles.contains(&handle)
     }
 
     pub(super) fn set_game_root(&mut self, root: PathBuf) {
@@ -308,6 +333,8 @@ impl Nt {
             self.sections.insert(new_handle, section);
             if close_source {
                 self.sections.remove(&handle);
+                self.process_handles.remove(&handle);
+                self.child_handles.remove(&handle);
             }
             return Ok(Ok(new_handle));
         }
@@ -346,6 +373,8 @@ impl Nt {
         self.file_information.remove(&handle);
         self.directory_scans.forget(handle);
         self.sections.remove(&handle);
+        self.process_handles.remove(&handle);
+        self.child_handles.remove(&handle);
         if self.keys.remove(&handle)
             && let Some(client) = client
         {
@@ -393,6 +422,8 @@ impl Nt {
             "NtFreeVirtualMemory" => SyscallEffect::Status(self.free_data(memory, &args)?),
             "NtProtectVirtualMemory" => SyscallEffect::Status(self.protect(memory, &args)?),
             "NtQueryVirtualMemory" => SyscallEffect::Status(self.query_virtual(memory, &args)?),
+            "NtReadVirtualMemory" => SyscallEffect::Status(self.read_virtual(memory, &args)?),
+            "NtWriteVirtualMemory" => SyscallEffect::Status(self.write_virtual(memory, &args)?),
             "NtContinue" | "NtContinueEx" => {
                 restore_context(memory, state, args[0])?;
                 SyscallEffect::Continue
@@ -630,6 +661,12 @@ impl Nt {
             "NtSetInformationProcess" | "NtFlushInstructionCache" => {
                 SyscallEffect::Status(STATUS_SUCCESS)
             }
+            "NtSetThreadExecutionState" => {
+                if args[1] != 0 {
+                    let _ = write_u32(memory, args[1], 0x8000_0000);
+                }
+                SyscallEffect::Status(STATUS_SUCCESS)
+            }
             "NtTestAlert" => SyscallEffect::ThreadOp(super::wine::ThreadOp::TestAlert),
             "NtAlertThread" => {
                 SyscallEffect::ThreadOp(super::wine::ThreadOp::AlertThread { handle: args[0] })
@@ -696,6 +733,9 @@ impl Nt {
                 prev: args[1],
                 out_handle: args[5],
             }),
+            "NtCreateUserProcess" => {
+                SyscallEffect::Status(self.create_user_process(memory, state, &args)?)
+            }
             "NtOpenProcess" => {
                 // Only the current process can be opened in this session;
                 // other pids stay honestly unimplemented.
@@ -716,7 +756,10 @@ impl Nt {
                     let handle = self.next_handle;
                     self.next_handle += 4;
                     match write_u64(memory, args[0], handle) {
-                        Ok(()) => SyscallEffect::Status(STATUS_SUCCESS),
+                        Ok(()) => {
+                            self.process_handles.insert(handle);
+                            SyscallEffect::Status(STATUS_SUCCESS)
+                        }
                         Err(_) => SyscallEffect::Status(STATUS_ACCESS_VIOLATION),
                     }
                 }
@@ -779,7 +822,22 @@ impl Nt {
         if self.unix_funcs.get("win32u").copied() == Some(handle) && code == 0 {
             return STATUS_SUCCESS;
         }
-        if self.unix_funcs.values().any(|&funcs| funcs == handle) {
+        if let Some(stem) = self
+            .unix_funcs
+            .iter()
+            .find_map(|(k, &v)| (v == handle).then_some(k.clone()))
+        {
+            if super::wine_fronts::input_trace_enabled() {
+                eprintln!("[win64-input] unix_call dll={stem} code={code}");
+            }
+            // Network/DNS unixlibs have no process_attach at index 0; every
+            // entry is a live host query that expects populated output buffers.
+            // Returning STATUS_SUCCESS leaves output structs (e.g. ADDRINFOA)
+            // uninitialized and causes callers to dereference garbage pointers.
+            if matches!(stem.as_str(), "ws2_32" | "dnsapi" | "nsiproxy") {
+                self.note_missing(format!("unixlib {stem} call {code}"));
+                return STATUS_NOT_IMPLEMENTED;
+            }
             return STATUS_SUCCESS;
         }
         self.note_missing(format!("unixlib {handle:#x} call {code}"));
@@ -855,10 +913,13 @@ impl Nt {
                 && protect == data_reservations::PAGE_READWRITE
                 && flags == data_reservations::MEM_RESERVE)
         {
-            if args[0] != u64::MAX || args[2] != 0 || protect != data_reservations::PAGE_READWRITE {
+            if args[0] != u64::MAX || args[2] != 0 {
                 return Ok(STATUS_INVALID_PARAMETER);
             }
-            match self.private_data.allocate(memory, requested, size, flags) {
+            match self
+                .private_data
+                .allocate_with_protect(memory, requested, size, flags, protect)
+            {
                 Ok((base, len)) => {
                     write_u64(memory, base_ptr, base)?;
                     write_u64(memory, size_ptr, len)?;
@@ -904,10 +965,21 @@ impl Nt {
         let is_reserve = flags & data_reservations::MEM_RESERVE != 0;
         let want_commit = flags & data_reservations::MEM_COMMIT != 0;
         let perms = Permissions {
-            read: protect != 0x01,
+            read: (protect & 0xff) != 0x01,
             write: protect & 0xcc != 0 || protect & 0x04 != 0,
             execute: protect & 0xf0 != 0,
         };
+        if requested != 0 && is_reserve {
+            let Some(end) = base.checked_add(size) else {
+                return Ok(adv_nt::status::NO_MEMORY);
+            };
+            if self.section_views.overlap_end(base, end).is_some()
+                || self.vm_alloc_overlap_end(base, end).is_some()
+                || memory.next_mapped_page(base).is_some_and(|p| p < end)
+            {
+                return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
+            }
+        }
         if is_reserve && !want_commit {
             if let Some((alloc_base, alloc_size)) = self.vm_alloc_at(base) {
                 let end = base.saturating_add(size);
@@ -945,7 +1017,7 @@ impl Nt {
                 }
                 cur = next_mapped.saturating_add(PAGE);
             }
-            if requested == 0 {
+            if requested == 0 || is_reserve {
                 self.vm_allocs.insert(base, size);
             }
             write_u64(memory, base_ptr, base)?;
@@ -1049,25 +1121,38 @@ impl Nt {
             };
         }
         let base = address & !(PAGE - 1);
-        let size = requested_size.div_ceil(PAGE) * PAGE;
+        let Some(end) = address
+            .checked_add(requested_size.max(1))
+            .and_then(|v| v.checked_add(PAGE - 1))
+            .map(|v| v & !(PAGE - 1))
+        else {
+            return Ok(STATUS_INVALID_PARAMETER);
+        };
+        let size = (end - base).max(PAGE);
         if self.private_data.overlaps(base, size) {
             return Ok(adv_nt::status::CONFLICTING_ADDRESSES);
         }
+        let old = memory
+            .page_permissions(base)
+            .map(win_protect)
+            .unwrap_or(0x04);
         if memory.page_permissions(base).is_some() {
             memory
                 .protect(
                     base,
-                    size.max(PAGE),
+                    size,
                     Permissions {
-                        read: true,
+                        read: (prot & 0xff) != 0x01,
                         write: prot & 0xcc != 0 || prot & 0x04 != 0,
                         execute: prot & 0xf0 != 0,
                     },
                 )
                 .map_err(|error| format!("NtProtectVirtualMemory: {error:?}"))?;
         }
+        write_u64(memory, args[1], base)?;
+        write_u64(memory, args[2], size)?;
         if args[4] != 0 {
-            write_u32(memory, args[4], 0x04)?;
+            write_u32(memory, args[4], old)?;
         }
         Ok(STATUS_SUCCESS)
     }
@@ -1077,6 +1162,7 @@ impl Nt {
         memory: &mut GuestAddressSpace,
         args: &[u64; 8],
     ) -> Result<u32, String> {
+        const USER_MAX_END: u64 = 0x0000_7fff_ffff_0000;
         let class = args[2] as u32;
         let info = args[3];
         if class == MEMORY_WINE_UNIX_WOW64_FUNCS {
@@ -1104,11 +1190,14 @@ impl Nt {
         if class != MEMORY_BASIC_INFORMATION {
             return Ok(STATUS_INVALID_INFO_CLASS);
         }
+        if args[4] < 48 {
+            return Ok(STATUS_INFO_LENGTH_MISMATCH);
+        }
         let page = args[1] & !(PAGE - 1);
+        if page >= USER_MAX_END {
+            return Ok(STATUS_INVALID_PARAMETER);
+        }
         if let Some(region) = self.private_data.info(memory, page) {
-            if args[4] < 48 {
-                return Ok(STATUS_INFO_LENGTH_MISMATCH);
-            }
             if info != 0 {
                 write_u64(memory, info, region.base)?;
                 write_u64(memory, info + 8, region.allocation)?;
@@ -1123,46 +1212,170 @@ impl Nt {
             }
             return Ok(STATUS_SUCCESS);
         }
-        if memory.page_permissions(page).is_none() {
-            if info != 0 {
-                write_u64(memory, info, page)?;
-                write_u64(memory, info + 8, 0)?;
-                write_u32(memory, info + 16, 0)?;
-                write_u64(memory, info + 24, PAGE)?;
-                write_u32(memory, info + 32, 0x10000)?;
-                write_u32(memory, info + 36, 0)?;
-                write_u32(memory, info + 40, 0)?;
+        let Some(perms) = memory.page_permissions(page) else {
+            if let Some((alloc_base, alloc_size)) = self.vm_alloc_at(page) {
+                let alloc_end = alloc_base.saturating_add(alloc_size).min(USER_MAX_END);
+                let end = memory
+                    .next_mapped_page(page)
+                    .unwrap_or(alloc_end)
+                    .min(alloc_end);
+                if info != 0 {
+                    write_u64(memory, info, page)?;
+                    write_u64(memory, info + 8, alloc_base)?;
+                    write_u32(memory, info + 16, 0x04)?;
+                    write_u64(memory, info + 24, end.saturating_sub(page).max(PAGE))?;
+                    write_u32(memory, info + 32, data_reservations::MEM_RESERVE)?;
+                    write_u32(memory, info + 36, 0)?;
+                    write_u32(memory, info + 40, 0x20000)?;
+                }
+            } else {
+                let next_used = [
+                    memory.next_mapped_page(page),
+                    self.private_data.next_base(page),
+                    self.section_views.next_base(page),
+                    self.vm_allocs.range(page..).next().map(|(&b, _)| b),
+                    Some(USER_MAX_END),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|&addr| addr > page)
+                .min()
+                .unwrap_or(USER_MAX_END)
+                .min(USER_MAX_END);
+                if info != 0 {
+                    write_u64(memory, info, page)?;
+                    write_u64(memory, info + 8, 0)?;
+                    write_u32(memory, info + 16, 0)?;
+                    write_u64(memory, info + 24, next_used - page)?;
+                    write_u32(memory, info + 32, 0x10000)?;
+                    write_u32(memory, info + 36, 0)?;
+                    write_u32(memory, info + 40, 0)?;
+                }
             }
             if args[5] != 0 {
                 write_u64(memory, args[5], 48)?;
             }
             return Ok(STATUS_SUCCESS);
-        }
-        let mut allocation = page;
-        while allocation >= PAGE && memory.page_permissions(allocation - PAGE).is_some() {
-            allocation -= PAGE;
-        }
+        };
+        let (allocation, bound_end, mem_type) =
+            if let Some((base, end, is_image)) = self.section_views.region_at(page) {
+                (
+                    base,
+                    end.min(USER_MAX_END),
+                    if is_image { 0x100_0000 } else { 0x4_0000 },
+                )
+            } else if let Some((base, size)) = self.vm_alloc_at(page) {
+                (base, base.saturating_add(size).min(USER_MAX_END), 0x2_0000)
+            } else {
+                let mut allocation = page;
+                while allocation >= PAGE && memory.page_permissions(allocation - PAGE).is_some() {
+                    allocation -= PAGE;
+                }
+                let image = {
+                    let mut mz = [0u8; 2];
+                    memory.read(allocation, &mut mz).is_ok() && mz == *b"MZ"
+                };
+                (
+                    allocation,
+                    USER_MAX_END,
+                    if image { 0x100_0000 } else { 0x2_0000 },
+                )
+            };
+        let protect = win_protect(perms);
         let mut end = page + PAGE;
-        while memory.page_permissions(end).is_some() {
+        while end < bound_end && memory.page_permissions(end) == Some(perms) {
             end += PAGE;
         }
-        let image = {
-            let mut mz = [0u8; 2];
-            memory.read(allocation, &mut mz).is_ok() && mz == *b"MZ"
-        };
         if info != 0 {
             write_u64(memory, info, page)?;
             write_u64(memory, info + 8, allocation)?;
-            write_u32(memory, info + 16, 0x04)?;
+            write_u32(memory, info + 16, protect)?;
             write_u64(memory, info + 24, end - page)?;
             write_u32(memory, info + 32, 0x1000)?;
-            write_u32(memory, info + 36, 0x04)?;
-            write_u32(memory, info + 40, if image { 0x100_0000 } else { 0x20000 })?;
+            write_u32(memory, info + 36, protect)?;
+            write_u32(memory, info + 40, mem_type)?;
         }
         if args[5] != 0 {
             write_u64(memory, args[5], 48)?;
         }
         Ok(STATUS_SUCCESS)
+    }
+
+    fn is_current_process(&self, handle: u64) -> bool {
+        handle == u64::MAX || self.process_handles.contains(&handle)
+    }
+
+    fn copy_virtual(
+        &self,
+        memory: &mut GuestAddressSpace,
+        process: u64,
+        src: u64,
+        dst: u64,
+        size: u64,
+        out_len: u64,
+    ) -> Result<u32, String> {
+        if !self.is_current_process(process) {
+            return Ok(STATUS_INVALID_HANDLE);
+        }
+        if out_len != 0
+            && memory
+                .check(out_len, 8, adv_cpu::amd64::Access::Write)
+                .is_err()
+        {
+            return Ok(STATUS_ACCESS_VIOLATION);
+        }
+        const CHUNK: usize = 64 * 1024;
+        let mut buf = vec![0u8; (size as usize).min(CHUNK)];
+        let mut copied = 0u64;
+        while copied < size {
+            let step = (size - copied).min(CHUNK as u64) as usize;
+            let Some(s) = src.checked_add(copied) else {
+                break;
+            };
+            let Some(d) = dst.checked_add(copied) else {
+                break;
+            };
+            if memory.read(s, &mut buf[..step]).is_err() || memory.write(d, &buf[..step]).is_err() {
+                // Retry page-by-page so a partial readable/writable prefix still copies.
+                let mut offset = 0usize;
+                while offset < step {
+                    let page_rem = (PAGE - ((s + offset as u64) & (PAGE - 1))) as usize;
+                    let sub = (step - offset).min(page_rem);
+                    if memory.read(s + offset as u64, &mut buf[..sub]).is_err()
+                        || memory.write(d + offset as u64, &buf[..sub]).is_err()
+                    {
+                        break;
+                    }
+                    offset += sub;
+                }
+                copied += offset as u64;
+                if out_len != 0 {
+                    let _ = write_u64(memory, out_len, copied);
+                }
+                return Ok(STATUS_PARTIAL_COPY);
+            }
+            copied += step as u64;
+        }
+        if out_len != 0 {
+            write_u64(memory, out_len, copied)?;
+        }
+        Ok(STATUS_SUCCESS)
+    }
+
+    fn read_virtual(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        self.copy_virtual(memory, args[0], args[1], args[2], args[3], args[4])
+    }
+
+    fn write_virtual(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        self.copy_virtual(memory, args[0], args[2], args[1], args[3], args[4])
     }
 
     fn open_key(
@@ -1681,6 +1894,223 @@ impl Nt {
         Ok(STATUS_SUCCESS)
     }
 
+    fn create_user_process(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        state: &ScalarState,
+        args: &[u64; 8],
+    ) -> Result<u32, String> {
+        const PS_ATTRIBUTE_IMAGE_NAME: u64 = 0x20005;
+        const PS_ATTRIBUTE_CLIENT_ID: u64 = 0x10003;
+        const PS_ATTRIBUTE_IMAGE_INFO: u64 = 0x00006;
+        const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
+
+        let proc_out = args[0];
+        let thread_out = args[1];
+        if proc_out == 0
+            || thread_out == 0
+            || memory
+                .check(proc_out, 8, adv_cpu::amd64::Access::Write)
+                .is_err()
+            || memory
+                .check(thread_out, 8, adv_cpu::amd64::Access::Write)
+                .is_err()
+        {
+            return Ok(STATUS_ACCESS_VIOLATION);
+        }
+        let rsp = state.regs[RSP];
+        let params_ptr = read_u64(memory, rsp + 0x48).unwrap_or(0);
+        let create_info_ptr = read_u64(memory, rsp + 0x50).unwrap_or(0);
+        let attr_list_ptr = read_u64(memory, rsp + 0x58).unwrap_or(0);
+
+        let read_utf16_bytes =
+            |mem: &GuestAddressSpace, ptr: u64, byte_len: usize| -> Option<String> {
+                if ptr == 0 || byte_len == 0 || byte_len > 65536 || !byte_len.is_multiple_of(2) {
+                    return None;
+                }
+                let mut raw = vec![0u8; byte_len];
+                mem.read(ptr, &mut raw).ok()?;
+                let units: Vec<u16> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .take_while(|&u| u != 0)
+                    .collect();
+                Some(String::from_utf16_lossy(&units))
+            };
+
+        let read_param_us =
+            |mem: &GuestAddressSpace, base: u64, off: u64, normalized: bool| -> Option<String> {
+                let mut hdr = [0u8; 16];
+                mem.read(base.checked_add(off)?, &mut hdr).ok()?;
+                let len = u16::from_le_bytes(hdr[0..2].try_into().unwrap()) as usize;
+                let mut buf = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+                if buf == 0 || len == 0 {
+                    return None;
+                }
+                if !normalized {
+                    buf = base.checked_add(buf)?;
+                }
+                read_utf16_bytes(mem, buf, len)
+            };
+
+        let mut current_dir = r"C:\".to_string();
+        let mut param_image = String::new();
+        let mut command_line = String::new();
+        let mut environment: Option<Vec<u8>> = None;
+        if params_ptr != 0 {
+            let flags = read_u32(memory, params_ptr + 8).unwrap_or(0);
+            let normalized = (flags & 1) != 0;
+            if let Some(dir) = read_param_us(memory, params_ptr, 0x38, normalized)
+                && !dir.is_empty()
+            {
+                current_dir = dir;
+            }
+            if let Some(img) = read_param_us(memory, params_ptr, 0x60, normalized) {
+                param_image = img;
+            }
+            if let Some(cmd) = read_param_us(memory, params_ptr, 0x70, normalized) {
+                command_line = cmd;
+            }
+            let mut env_ptr = read_u64(memory, params_ptr + 0x80).unwrap_or(0);
+            if env_ptr != 0 {
+                if !normalized {
+                    env_ptr = params_ptr.wrapping_add(env_ptr);
+                }
+                let max_env = read_u64(memory, params_ptr + 0x3f0).unwrap_or(0).min(65536) as usize;
+                let mut buf = Vec::new();
+                let limit_units = if max_env >= 4 { max_env / 2 } else { 32768 };
+                let mut prev_zero = false;
+                for i in 0..limit_units {
+                    let mut u = [0u8; 2];
+                    if memory.read(env_ptr + i as u64 * 2, &mut u).is_err() {
+                        break;
+                    }
+                    buf.extend_from_slice(&u);
+                    let is_zero = u == [0, 0];
+                    if is_zero && prev_zero {
+                        break;
+                    }
+                    prev_zero = is_zero;
+                }
+                if buf.len() >= 4 {
+                    if !buf.ends_with(&[0, 0, 0, 0]) {
+                        buf.extend_from_slice(&[0, 0, 0, 0]);
+                    }
+                    environment = Some(buf);
+                }
+            }
+        }
+
+        let mut attr_image: Option<String> = None;
+        let mut client_id_out: Option<u64> = None;
+        let mut image_info_out: Option<(u64, usize)> = None;
+        if attr_list_ptr != 0 {
+            let total = read_u64(memory, attr_list_ptr).unwrap_or(0).min(4096);
+            let mut off = 8u64;
+            while off + 32 <= total {
+                let attr = read_u64(memory, attr_list_ptr + off).unwrap_or(0);
+                let size = read_u64(memory, attr_list_ptr + off + 8).unwrap_or(0) as usize;
+                let val_ptr = read_u64(memory, attr_list_ptr + off + 16).unwrap_or(0);
+                match attr {
+                    PS_ATTRIBUTE_IMAGE_NAME => {
+                        attr_image = read_utf16_bytes(memory, val_ptr, size);
+                    }
+                    PS_ATTRIBUTE_CLIENT_ID if val_ptr != 0 && size >= 16 => {
+                        client_id_out = Some(val_ptr);
+                    }
+                    PS_ATTRIBUTE_IMAGE_INFO if val_ptr != 0 && size >= 64 => {
+                        image_info_out = Some((val_ptr, size));
+                    }
+                    _ => {}
+                }
+                off += 32;
+            }
+        }
+
+        let target_path = attr_image
+            .or_else(|| (!param_image.is_empty()).then_some(param_image.clone()))
+            .unwrap_or_else(|| self.image_path.clone());
+        let target_name = target_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if target_name == "winedbg.exe" {
+            return Ok(STATUS_NOT_IMPLEMENTED);
+        }
+        let mut opened = match scoped_paths::open_with_game(
+            &self.prefix,
+            &self.dist_windows,
+            self.game_root.as_deref(),
+            &target_path,
+            scoped_paths::OpenSpec::read_only(),
+        ) {
+            Ok(opened) => opened,
+            Err(status) => return Ok(status),
+        };
+        let mut exe_bytes = Vec::new();
+        if opened.file.read_to_end(&mut exe_bytes).is_err() {
+            return Ok(STATUS_INVALID_IMAGE_FORMAT);
+        }
+        let Ok(pe) = Pe64Image::parse(&exe_bytes) else {
+            return Ok(STATUS_INVALID_IMAGE_FORMAT);
+        };
+        if let Some((out, _)) = image_info_out {
+            let info = section_image_info(&exe_bytes, &pe);
+            let _ = memory.write(out, &info);
+        }
+        let dos_image = if !param_image.is_empty() {
+            param_image
+        } else {
+            target_path
+                .strip_prefix(r"\??\")
+                .unwrap_or(&target_path)
+                .to_string()
+        };
+        let exe_name = dos_image
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("child.exe")
+            .to_string();
+        if command_line.is_empty() {
+            command_line = dos_image.clone();
+        }
+        let proc_handle = self.next_handle;
+        self.next_handle += 4;
+        let thread_handle = self.next_handle;
+        self.next_handle += 4;
+        self.child_handles.insert(proc_handle);
+        self.child_handles.insert(thread_handle);
+        write_u64(memory, proc_out, proc_handle)?;
+        write_u64(memory, thread_out, thread_handle)?;
+        if let Some(cid_ptr) = client_id_out {
+            let idx = self.spawned_processes.len() as u64 + 1;
+            let _ = write_u64(memory, cid_ptr, 0x100 + idx * 8);
+            let _ = write_u64(memory, cid_ptr + 8, 0x104 + idx * 8);
+        }
+        if create_info_ptr != 0 {
+            let _ = write_u32(memory, create_info_ptr + 8, 7); // PsCreateSuccess
+        }
+        if super::wine_fronts::input_trace_enabled() {
+            eprintln!(
+                "[win64-input] spawn_process image={dos_image:?} cmd={command_line:?} dir={current_dir:?}"
+            );
+        }
+        self.spawned_processes.push_back(SpawnedProcess {
+            exe_bytes,
+            exe_name,
+            image_path: dos_image,
+            command_line,
+            current_dir,
+            environment,
+        });
+        Ok(STATUS_SUCCESS)
+    }
+
     fn query_process(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -1707,13 +2137,21 @@ impl Nt {
                     write_u32(memory, info, 0)?;
                 }
             }
-            27 => {
-                let needed = 16 + (self.image_path.encode_utf16().count() as u64 + 1) * 2;
+            27 | 43 => {
+                let path = if class == 43 {
+                    self.image_path
+                        .strip_prefix(r"\??\")
+                        .unwrap_or(&self.image_path)
+                        .to_string()
+                } else {
+                    self.image_path.clone()
+                };
+                let needed = 16 + (path.encode_utf16().count() as u64 + 1) * 2;
                 if args[4] != 0 {
                     write_u64(memory, args[4], needed)?;
                 }
                 if info != 0 && length >= needed {
-                    write_unicode(memory, info, &self.image_path)?;
+                    write_unicode(memory, info, &path)?;
                 } else if length < needed {
                     return Ok(STATUS_INFO_LENGTH_MISMATCH);
                 }
@@ -2552,6 +2990,17 @@ fn same_mapped_image(memory: &GuestAddressSpace, base: u64, pe: &Pe64Image<'_>) 
         && u32::from_le_bytes(size) == pe.headers().size_of_image
 }
 
+fn win_protect(p: Permissions) -> u32 {
+    match (p.read, p.write, p.execute) {
+        (_, true, true) => 0x40,       // PAGE_EXECUTE_READWRITE
+        (true, false, true) => 0x20,   // PAGE_EXECUTE_READ
+        (false, false, true) => 0x10,  // PAGE_EXECUTE
+        (_, true, false) => 0x04,      // PAGE_READWRITE
+        (true, false, false) => 0x02,  // PAGE_READONLY
+        (false, false, false) => 0x01, // PAGE_NOACCESS
+    }
+}
+
 fn dll_stem(name: &str) -> String {
     let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
     file.trim_end_matches(".dll")
@@ -2924,5 +3373,107 @@ mod tests {
         assert!(memory.page_permissions(region_base + 2 * PAGE).is_some());
         assert!(!nt.ensure_reserved_page(&mut memory, region_base + 2 * PAGE + 0x18));
         assert!(!nt.ensure_reserved_page(&mut memory, region_base + 3 * PAGE));
+    }
+
+    #[test]
+    fn query_and_protect_virtual_memory_report_full_free_spans_and_previous_protect() {
+        let mut nt = Nt::new(PathBuf::from("."), PathBuf::from("."));
+        let mut memory = GuestAddressSpace::new(4 * 1024 * 1024);
+        let scratch = 0x2000_0000u64;
+        memory
+            .map_zeroed(
+                scratch,
+                2 * PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+
+        // Free query above mapped scratch returns the full contiguous MEM_FREE span.
+        let mbi = scratch + 0x100;
+        let query_addr = 0x3000_0000u64;
+        assert_eq!(
+            nt.query_virtual(&mut memory, &[u64::MAX, query_addr, 0, mbi, 48, 0, 0, 0])
+                .unwrap(),
+            STATUS_SUCCESS
+        );
+        assert_eq!(read_u64(&memory, mbi).unwrap(), query_addr);
+        assert!(read_u64(&memory, mbi + 24).unwrap() > 16 * PAGE);
+        assert_eq!(read_u32(&memory, mbi + 32).unwrap(), 0x10000); // MEM_FREE
+
+        // NtProtectVirtualMemory updates permissions across pages and reports oldProtect.
+        let base_ptr = scratch + 0x200;
+        let size_ptr = scratch + 0x208;
+        let old_ptr = scratch + 0x210;
+        let target = scratch + PAGE;
+        write_u64(&mut memory, base_ptr, target + 0x123).unwrap();
+        write_u64(&mut memory, size_ptr, 0x200).unwrap();
+        assert_eq!(
+            nt.protect(
+                &mut memory,
+                &[u64::MAX, base_ptr, size_ptr, 0x40, old_ptr, 0, 0, 0]
+            )
+            .unwrap(),
+            STATUS_SUCCESS
+        );
+        assert_eq!(read_u32(&memory, old_ptr).unwrap(), 0x04); // PAGE_READWRITE
+        assert_eq!(
+            nt.query_virtual(&mut memory, &[u64::MAX, target, 0, mbi, 48, 0, 0, 0])
+                .unwrap(),
+            STATUS_SUCCESS
+        );
+        assert_eq!(read_u32(&memory, mbi + 36).unwrap(), 0x40); // PAGE_EXECUTE_READWRITE
+    }
+
+    #[test]
+    fn read_write_virtual_memory_and_network_unixlib_guards() {
+        let mut nt = Nt::new(PathBuf::from("."), PathBuf::from("."));
+        let mut memory = GuestAddressSpace::new(4 * 1024 * 1024);
+        let scratch = 0x2000_0000u64;
+        memory
+            .map_zeroed(
+                scratch,
+                PAGE,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        memory.write(scratch + 0x100, b"hello-win64").unwrap();
+        let written_ptr = scratch + 0x300;
+        assert_eq!(
+            nt.read_virtual(
+                &mut memory,
+                &[
+                    u64::MAX,
+                    scratch + 0x100,
+                    scratch + 0x200,
+                    11,
+                    written_ptr,
+                    0,
+                    0,
+                    0
+                ]
+            )
+            .unwrap(),
+            STATUS_SUCCESS
+        );
+        let mut out = [0u8; 11];
+        memory.read(scratch + 0x200, &mut out).unwrap();
+        assert_eq!(&out, b"hello-win64");
+        assert_eq!(read_u64(&memory, written_ptr).unwrap(), 11);
+
+        // Network/DNS unixlibs must not report STATUS_SUCCESS with uninitialized outputs.
+        nt.note_unix("ws2_32.so", 0x7f00_1000);
+        nt.note_unix("dnsapi.so", 0x7f00_2000);
+        nt.note_unix("win32u.so", 0x7f00_3000);
+        assert_eq!(nt.module_unix_call(0x7f00_1000, 0), STATUS_NOT_IMPLEMENTED);
+        assert_eq!(nt.module_unix_call(0x7f00_2000, 1), STATUS_NOT_IMPLEMENTED);
+        assert_eq!(nt.module_unix_call(0x7f00_3000, 0), STATUS_SUCCESS);
     }
 }

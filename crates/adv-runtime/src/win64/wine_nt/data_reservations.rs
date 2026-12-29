@@ -27,6 +27,11 @@ pub(super) const MEM_RELEASE: u32 = 0x8000;
 pub(super) const PAGE_NOACCESS: u32 = 1;
 pub(super) const PAGE_READONLY: u32 = 2;
 pub(super) const PAGE_READWRITE: u32 = 4;
+pub(super) const PAGE_WRITECOPY: u32 = 8;
+pub(super) const PAGE_EXECUTE: u32 = 0x10;
+pub(super) const PAGE_EXECUTE_READ: u32 = 0x20;
+pub(super) const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+pub(super) const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 
 fn round_up(n: u64, align: u64) -> Option<u64> {
     n.checked_add(align - 1).map(|n| n & !(align - 1))
@@ -49,20 +54,28 @@ fn permission(protection: u32) -> Option<Permissions> {
             write: false,
             execute: false,
         }),
-        PAGE_READWRITE => Some(RW),
+        PAGE_READWRITE | PAGE_WRITECOPY => Some(RW),
+        PAGE_EXECUTE | PAGE_EXECUTE_READ => Some(Permissions {
+            read: true,
+            write: false,
+            execute: true,
+        }),
+        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => Some(Permissions {
+            read: true,
+            write: true,
+            execute: true,
+        }),
         _ => None,
     }
 }
 fn protection(p: Permissions) -> Option<u32> {
-    if p.execute {
-        return None;
-    }
-    Some(if p.write {
-        PAGE_READWRITE
-    } else if p.read {
-        PAGE_READONLY
-    } else {
-        PAGE_NOACCESS
+    Some(match (p.read, p.write, p.execute) {
+        (_, true, true) => PAGE_EXECUTE_READWRITE,
+        (true, false, true) => PAGE_EXECUTE_READ,
+        (false, false, true) => PAGE_EXECUTE,
+        (_, true, false) => PAGE_READWRITE,
+        (true, false, false) => PAGE_READONLY,
+        (false, false, false) => PAGE_NOACCESS,
     })
 }
 
@@ -190,6 +203,10 @@ impl DataReservations {
         (region.end > base).then_some(region.end)
     }
 
+    pub(super) fn next_base(&self, page: u64) -> Option<u64> {
+        self.0.range(page..).next().map(|(&base, _)| base)
+    }
+
     fn reserve(&mut self, memory: &GuestAddressSpace, size: u64) -> Result<(u64, u64), u32> {
         let (_, len) = page_span(0, size)?;
         let mut base = START;
@@ -223,6 +240,7 @@ impl DataReservations {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn allocate(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -230,6 +248,18 @@ impl DataReservations {
         bytes: u64,
         flags: u32,
     ) -> Result<(u64, u64), u32> {
+        self.allocate_with_protect(memory, base, bytes, flags, PAGE_READWRITE)
+    }
+
+    pub(super) fn allocate_with_protect(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        base: u64,
+        bytes: u64,
+        flags: u32,
+        protect: u32,
+    ) -> Result<(u64, u64), u32> {
+        let perms = permission(protect).ok_or(INVALID_PARAMETER)?;
         if base == 0 {
             if flags != MEM_RESERVE {
                 return Err(INVALID_PARAMETER);
@@ -239,7 +269,7 @@ impl DataReservations {
         if flags != MEM_COMMIT {
             return Err(CONFLICTING_ADDRESSES);
         }
-        self.commit(memory, base, bytes)
+        self.commit(memory, base, bytes, perms)
     }
 
     fn commit(
@@ -247,6 +277,7 @@ impl DataReservations {
         memory: &mut GuestAddressSpace,
         address: u64,
         bytes: u64,
+        perms: Permissions,
     ) -> Result<(u64, u64), u32> {
         let (start, end) = page_span(address, bytes)?;
         let (allocation, reservation) = self.at(start).ok_or(MEMORY_NOT_ALLOCATED)?;
@@ -256,7 +287,7 @@ impl DataReservations {
         let owned_runs = reservation.committed.runs_in(start, end);
         let mut pending = Vec::<(u64, u64)>::new();
         let mut cursor = start;
-        for (rs, re) in owned_runs {
+        for &(rs, re) in &owned_runs {
             if cursor < rs {
                 if memory
                     .next_mapped_page(cursor)
@@ -267,7 +298,7 @@ impl DataReservations {
                 pending.push((cursor, rs - cursor));
             }
             for page in (rs..re).step_by(PAGE as usize) {
-                if memory.page_permissions(page).is_none_or(|p| p.execute) {
+                if memory.page_permissions(page).is_none() {
                     return Err(CONFLICTING_ADDRESSES);
                 }
             }
@@ -283,7 +314,7 @@ impl DataReservations {
             pending.push((cursor, end - cursor));
         }
         for (i, &(base, len)) in pending.iter().enumerate() {
-            if let Err(e) = memory.map_zeroed(base, len, RW) {
+            if let Err(e) = memory.map_zeroed(base, len, perms) {
                 for &(mapped, length) in &pending[..i] {
                     // These ranges were mapped by this transaction and have
                     // not been published to any caller.
@@ -296,6 +327,9 @@ impl DataReservations {
                     _ => CONFLICTING_ADDRESSES,
                 });
             }
+        }
+        for &(rs, re) in &owned_runs {
+            let _ = memory.protect(rs, re - rs, perms);
         }
         let reservation = self.0.get_mut(&allocation).unwrap();
         for (base, len) in pending {
@@ -320,7 +354,7 @@ impl DataReservations {
         for &(rs, re) in &runs {
             if (rs..re)
                 .step_by(PAGE as usize)
-                .any(|page| memory.page_permissions(page).is_none_or(|p| p.execute))
+                .any(|page| memory.page_permissions(page).is_none())
             {
                 return Err(CONFLICTING_ADDRESSES);
             }
@@ -372,7 +406,7 @@ impl DataReservations {
                 return Err(CONFLICTING_ADDRESSES);
             }
             for page in (rs..re).step_by(PAGE as usize) {
-                if memory.page_permissions(page).is_none_or(|p| p.execute) {
+                if memory.page_permissions(page).is_none() {
                     return Err(CONFLICTING_ADDRESSES);
                 }
             }
@@ -406,10 +440,9 @@ impl DataReservations {
         let (base, end) = page_span(address, bytes)?;
         let (_, r) = self.at(base).ok_or(MEMORY_NOT_ALLOCATED)?;
         if end > r.end
-            || (base..end).step_by(PAGE as usize).any(|page| {
-                !r.committed.contains(page)
-                    || memory.page_permissions(page).is_none_or(|p| p.execute)
-            })
+            || (base..end)
+                .step_by(PAGE as usize)
+                .any(|page| !r.committed.contains(page) || memory.page_permissions(page).is_none())
         {
             return Err(CONFLICTING_ADDRESSES);
         }
@@ -538,10 +571,15 @@ mod tests {
             (info.allocation, info.len, info.state, info.protect),
             (base, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE)
         );
-        assert_eq!(r.protect(&mut m, mid, PAGE, 0x40), Err(INVALID_PARAMETER));
+        assert_eq!(r.protect(&mut m, mid, PAGE, 0x99), Err(INVALID_PARAMETER));
+        assert_eq!(
+            r.protect(&mut m, mid, PAGE, PAGE_EXECUTE_READWRITE),
+            Ok((mid, PAGE, PAGE_READWRITE))
+        );
+        assert_eq!(r.info(&m, mid).unwrap().protect, PAGE_EXECUTE_READWRITE);
         assert_eq!(
             r.protect(&mut m, mid, PAGE, PAGE_READONLY),
-            Ok((mid, PAGE, PAGE_READWRITE))
+            Ok((mid, PAGE, PAGE_EXECUTE_READWRITE))
         );
         assert!(m.write(mid, &[0]).is_err());
         assert_eq!(r.info(&m, mid).unwrap().protect, PAGE_READONLY);

@@ -22,8 +22,10 @@ const GDI_ERROR: u64 = u32::MAX as u64;
 
 pub(super) struct Fonts {
     pub(super) handles: HashMap<u64, FontRequest>,
+    pub(super) raw_logfonts: HashMap<u64, [u8; 92]>,
     resources: HashMap<u64, FontResourceId>,
     text: Text,
+    codepage: u32,
     calls: u64,
 }
 
@@ -38,14 +40,35 @@ impl Default for Fonts {
             .collect();
         Self {
             handles,
-            resources: HashMap::new(),
+            raw_logfonts: HashMap::new(),
             text,
+            codepage: 932,
+            resources: HashMap::new(),
             calls: 0,
         }
     }
 }
 
+impl Fonts {
+    pub(super) fn set_codepage(&mut self, codepage: u32) {
+        self.codepage = codepage;
+        let (encoding, lang) = match codepage {
+            936 => (Encoding::SimplifiedChinese, "zh-CN"),
+            950 => (Encoding::TraditionalChinese, "zh-TW"),
+            932 => (Encoding::Japanese, "ja-JP"),
+            _ => (Encoding::Latin, "en-US"),
+        };
+        self.text.set_ansi_encoding(encoding);
+        self.text.set_language(lang);
+    }
+}
+
 impl Fronts {
+    pub(crate) fn set_codepage(&mut self, codepage: u32) {
+        self.codepage = codepage;
+        self.fonts.set_codepage(codepage);
+    }
+
     pub(crate) fn configure_fonts(
         &mut self,
         exe: &std::path::Path,
@@ -79,7 +102,111 @@ impl Fronts {
             );
         }
         self.fonts.handles.insert(handle, font);
+        self.fonts.raw_logfonts.insert(handle, raw);
         handle
+    }
+
+    pub(crate) fn write_font_object(
+        &self,
+        memory: &mut GuestAddressSpace,
+        handle: u64,
+        count: u32,
+        buffer: u64,
+    ) -> Result<Option<u64>, String> {
+        let Some(font) = self.fonts.handles.get(&handle) else {
+            return Ok(None);
+        };
+        if buffer == 0 {
+            return Ok(Some(92));
+        }
+        let raw = self
+            .fonts
+            .raw_logfonts
+            .get(&handle)
+            .copied()
+            .unwrap_or_else(|| {
+                let mut buf = [0u8; 92];
+                buf[0..4].copy_from_slice(&font.height.to_le_bytes());
+                buf[4..8].copy_from_slice(&font.width.to_le_bytes());
+                buf[16..20].copy_from_slice(&font.weight.to_le_bytes());
+                buf[20] = u8::from(font.italic);
+                buf[23] = 1;
+                for (i, unit) in font.face.encode_utf16().take(31).enumerate() {
+                    buf[28 + i * 2..30 + i * 2].copy_from_slice(&unit.to_le_bytes());
+                }
+                buf
+            });
+        let n = (count as usize).min(raw.len());
+        if n > 0 {
+            memory
+                .write(buffer, &raw[..n])
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        Ok(Some(n as u64))
+    }
+
+    pub(super) fn dialog_font(&self, handle: u64) -> Option<adv_device::ui::DialogFont> {
+        let font = self.fonts.handles.get(&handle)?;
+        Some(adv_device::ui::DialogFont {
+            face: font.face.clone(),
+            height: font.height,
+            weight: font.weight,
+            italic: font.italic,
+            charset: self
+                .fonts
+                .raw_logfonts
+                .get(&handle)
+                .map_or(1, |raw| raw[23]),
+        })
+    }
+
+    pub(crate) fn get_text_extent_ex_w(&mut self, m: &mut GuestAddressSpace, a: &[u64; 8]) -> u64 {
+        let Some(dc) = self.dcs.get(&a[0]) else {
+            return 0;
+        };
+        let Some(font) = self.fonts.handles.get(&dc.selected_font) else {
+            return 0;
+        };
+        let count = a[2] as i32;
+        if count < 0 || a[6] == 0 {
+            return 0;
+        }
+        let Some(units) = read_run(m, a[1], count as u64, 65535) else {
+            return 0;
+        };
+        let text = &mut self.fonts.text;
+        let Ok(total) = text.extent(font, TextInput::Unicode(&units)) else {
+            return 0;
+        };
+        let max_ext = a[3] as i32;
+        let nfit_ptr = a[4];
+        let dxs_ptr = a[5];
+        if nfit_ptr != 0 || dxs_ptr != 0 {
+            let mut fit = 0i32;
+            for i in 0..units.len() {
+                let w = text
+                    .extent(font, TextInput::Unicode(&units[..=i]))
+                    .map_or(0, |s| s.width);
+                if dxs_ptr != 0 && m.write(dxs_ptr + i as u64 * 4, &w.to_le_bytes()).is_err() {
+                    return 0;
+                }
+                if nfit_ptr != 0 && w <= max_ext {
+                    fit = (i + 1) as i32;
+                }
+            }
+            if nfit_ptr != 0 && m.write(nfit_ptr, &fit.to_le_bytes()).is_err() {
+                return 0;
+            }
+        }
+        if m.write(
+            a[6],
+            &[total.width.to_le_bytes(), total.height.to_le_bytes()].concat(),
+        )
+        .is_err()
+        {
+            return 0;
+        }
+        1
     }
 
     pub(crate) fn select_font(&mut self, dc: u64, font: u64) -> u64 {
@@ -206,7 +333,7 @@ impl Fronts {
                     a[1] as u32,
                     a[2] as u32,
                     matrix,
-                    (call == GdiGetGlyphOutlineA).then(|| Codec::new(932)),
+                    (call == GdiGetGlyphOutlineA).then(|| Codec::new(self.fonts.codepage)),
                 )?;
                 let glyph = text.glyph(font, request).ok()?;
                 m.check(a[3], 20, Access::Write).ok()?;

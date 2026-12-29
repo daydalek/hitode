@@ -157,6 +157,11 @@ impl ScalarState {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
         }
+        if insn.mnemonic() == M::Emms {
+            self.x87_tag = 0xffff;
+            self.rip = insn.next_ip();
+            return Ok(ScalarStep::Advanced);
+        }
         if matches!(
             insn.mnemonic(),
             M::Fxsave | M::Fxsave64 | M::Fxrstor | M::Fxrstor64

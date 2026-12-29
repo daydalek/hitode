@@ -117,6 +117,10 @@ pub(super) enum Op {
         width: usize,
     },
     MulAddWords,
+    MulDwordsToQwords {
+        signed: bool,
+    },
+    SumAbsDiffBytes,
     PackedExtend {
         src_width: usize,
         dst_width: usize,
@@ -574,6 +578,9 @@ impl Op {
                 width: 4,
             },
             Code::Pmaddwd_xmm_xmmm128 => Self::MulAddWords,
+            Code::Pmuludq_xmm_xmmm128 => Self::MulDwordsToQwords { signed: false },
+            Code::Pmuldq_xmm_xmmm128 => Self::MulDwordsToQwords { signed: true },
+            Code::Psadbw_xmm_xmmm128 => Self::SumAbsDiffBytes,
             Code::Pmovzxbw_xmm_xmmm64 => Self::PackedExtend {
                 src_width: 1,
                 dst_width: 2,
@@ -1012,6 +1019,46 @@ impl Op {
                     let b1 = i32::from(i16::from_le_bytes([rhs[off + 2], rhs[off + 3]]));
                     let sum = a0.wrapping_mul(b0).wrapping_add(a1.wrapping_mul(b1));
                     out[off..off + 4].copy_from_slice(&sum.to_le_bytes());
+                }
+                state.xmm[index] = out;
+                Ok(())
+            }
+            Self::MulDwordsToQwords { signed } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let lhs = state.xmm[index];
+                let rhs = read(state, insn, 16, true, space.as_deref())?;
+                let mut out = [0u8; 16];
+                for i in 0..2 {
+                    let off = i * 8;
+                    let prod = if signed {
+                        let a =
+                            i64::from(i32::from_le_bytes(lhs[off..off + 4].try_into().unwrap()));
+                        let b =
+                            i64::from(i32::from_le_bytes(rhs[off..off + 4].try_into().unwrap()));
+                        a.wrapping_mul(b) as u64
+                    } else {
+                        let a =
+                            u64::from(u32::from_le_bytes(lhs[off..off + 4].try_into().unwrap()));
+                        let b =
+                            u64::from(u32::from_le_bytes(rhs[off..off + 4].try_into().unwrap()));
+                        a.wrapping_mul(b)
+                    };
+                    out[off..off + 8].copy_from_slice(&prod.to_le_bytes());
+                }
+                state.xmm[index] = out;
+                Ok(())
+            }
+            Self::SumAbsDiffBytes => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let lhs = state.xmm[index];
+                let rhs = read(state, insn, 16, true, space.as_deref())?;
+                let mut out = [0u8; 16];
+                for lane in 0..2 {
+                    let base = lane * 8;
+                    let sum: u64 = (0..8)
+                        .map(|i| u64::from(lhs[base + i].abs_diff(rhs[base + i])))
+                        .sum();
+                    out[base..base + 8].copy_from_slice(&sum.to_le_bytes());
                 }
                 state.xmm[index] = out;
                 Ok(())
@@ -2540,5 +2587,78 @@ mod tests {
         space.read(data, &mut buf).unwrap();
         assert_eq!(&buf[0..16], &s.xmm[1]);
         assert_eq!(&buf[16..32], &s.xmm[1]);
+    }
+
+    // spec: EXEC-AMD64-24
+    #[test]
+    fn pmuludq_pmuldq_psadbw_and_emms_compute_expected_lanes_and_tag_word() {
+        let code = 0x1_c000_0000_u64;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut space = GuestAddressSpace::new(1);
+        space.map_zeroed(code, page, rw).unwrap();
+        let bytes = [
+            &[0x66, 0x0f, 0xf4, 0xc1][..],       // pmuludq xmm0, xmm1
+            &[0x66, 0x0f, 0x38, 0x28, 0xd3][..], // pmuldq xmm2, xmm3
+            &[0x66, 0x0f, 0xf6, 0xe5][..],       // psadbw xmm4, xmm5
+            &[0x0f, 0x77][..],                   // emms
+        ]
+        .concat();
+        space.write(code, &bytes).unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+
+        let mut s = ScalarState::new(code);
+        // pmuludq: unsigned low dwords of each qword.
+        s.xmm[0][0..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        s.xmm[0][8..12].copy_from_slice(&1000u32.to_le_bytes());
+        s.xmm[1][0..4].copy_from_slice(&2u32.to_le_bytes());
+        s.xmm[1][8..12].copy_from_slice(&3000u32.to_le_bytes());
+        // pmuldq: signed low dwords of each qword.
+        s.xmm[2][0..4].copy_from_slice(&(-7i32).to_le_bytes());
+        s.xmm[2][8..12].copy_from_slice(&(-100_000i32).to_le_bytes());
+        s.xmm[3][0..4].copy_from_slice(&9i32.to_le_bytes());
+        s.xmm[3][8..12].copy_from_slice(&(-4i32).to_le_bytes());
+        // psadbw: sum of abs diffs per 8-byte half.
+        s.xmm[4] = [10, 20, 30, 40, 50, 60, 70, 80, 255, 0, 1, 2, 3, 4, 5, 6];
+        s.xmm[5] = [15, 10, 30, 35, 55, 60, 65, 90, 0, 255, 1, 2, 3, 4, 5, 6];
+        s.x87_tag = 0x1234;
+
+        s.step(&mut space).unwrap(); // pmuludq
+        assert_eq!(
+            u64::from_le_bytes(s.xmm[0][0..8].try_into().unwrap()),
+            0xffff_ffffu64 * 2
+        );
+        assert_eq!(
+            u64::from_le_bytes(s.xmm[0][8..16].try_into().unwrap()),
+            3_000_000
+        );
+
+        s.step(&mut space).unwrap(); // pmuldq
+        assert_eq!(i64::from_le_bytes(s.xmm[2][0..8].try_into().unwrap()), -63);
+        assert_eq!(
+            i64::from_le_bytes(s.xmm[2][8..16].try_into().unwrap()),
+            400_000
+        );
+
+        s.step(&mut space).unwrap(); // psadbw
+        assert_eq!(u64::from_le_bytes(s.xmm[4][0..8].try_into().unwrap()), 40);
+        assert_eq!(u64::from_le_bytes(s.xmm[4][8..16].try_into().unwrap()), 510);
+
+        s.step(&mut space).unwrap(); // emms
+        assert_eq!(s.x87_tag, 0xffff);
     }
 }

@@ -461,6 +461,43 @@ fn open_prefixed(
     }
 }
 
+fn ensure_prefix_parents(
+    prefix: &Path,
+    prefix_leading: &[&str],
+    game: &Path,
+    parents: &[&str],
+) -> Result<(), u32> {
+    if parents.is_empty() {
+        return Ok(());
+    }
+    let resolved = open_under(
+        game,
+        parents,
+        true,
+        OpenSpec::read_only().with_create_options(0x1),
+    )?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut dir = root_directory(prefix)?;
+    for &component in prefix_leading {
+        let name = entry(&dir, component)?.ok_or(status::OBJECT_PATH_NOT_FOUND)?;
+        dir = fs::openat(&dir, &name, dir_flags, Mode::empty()).map_err(io_status)?;
+    }
+    for component in &resolved.components {
+        let name = match entry(&dir, component)? {
+            Some(existing) => existing,
+            None => {
+                match fs::mkdirat(&dir, component.as_str(), Mode::from_bits_truncate(0o755)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(io_status(error)),
+                }
+                OsString::from(component)
+            }
+        };
+        dir = fs::openat(&dir, &name, dir_flags, Mode::empty()).map_err(io_status)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_missing(
     prefix: &Path,
@@ -488,11 +525,16 @@ fn open_missing(
     let game_opened = match open_under(game, parts, trailing, OpenSpec::read_only()) {
         Ok(opened) => opened,
         Err(error) if missing(error) => {
-            return if allow_create && spec.create {
-                create_prefix()
-            } else {
-                Err(missing_code)
-            };
+            if allow_create && spec.create {
+                if missing_code == status::OBJECT_PATH_NOT_FOUND
+                    && error == status::OBJECT_NAME_NOT_FOUND
+                    && let Some((_, parents)) = parts.split_last()
+                {
+                    ensure_prefix_parents(prefix, &prefix_parts[..prefix_omit], game, parents)?;
+                }
+                return create_prefix();
+            }
+            return Err(missing_code);
         }
         Err(error) => return Err(error),
     };
@@ -509,11 +551,15 @@ fn open_missing(
     if spec.exclusive {
         return Err(NAME_COLLISION);
     }
-    if missing_code != status::OBJECT_NAME_NOT_FOUND {
-        return Err(missing_code);
-    }
     if !game_opened.file.metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(ACCESS_DENIED);
+    }
+    if missing_code == status::OBJECT_PATH_NOT_FOUND {
+        if let Some((_, parents)) = parts.split_last() {
+            ensure_prefix_parents(prefix, &prefix_parts[..prefix_omit], game, parents)?;
+        }
+    } else if missing_code != status::OBJECT_NAME_NOT_FOUND {
+        return Err(missing_code);
     }
     let copy_spec = OpenSpec {
         write: spec.write,
@@ -1317,5 +1363,44 @@ mod tests {
                 "first"
             );
         }
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn writing_inside_game_root_subdirectory_materializes_prefix_parent_only() {
+        let f = Fixture::new();
+        let game = f.root.join("game");
+        fs::create_dir_all(game.join("Plugin/Data")).unwrap();
+        fs::write(game.join("Plugin/Data/original.bin"), b"orig").unwrap();
+
+        let create_rw = OpenSpec::from_disposition(true, 5, 0x4000_0000).unwrap();
+        let opened = open_with_game(
+            &f.prefix,
+            &f.dist,
+            Some(&game),
+            r"C:\Plugin\Data\created.bin",
+            create_rw,
+        )
+        .unwrap();
+        assert_eq!(opened.scope, Scope::Prefix);
+        assert!(f.prefix.join("drive_c/Plugin/Data/created.bin").is_file());
+        assert!(!game.join("Plugin/Data/created.bin").exists());
+
+        // Copy-on-write over an existing game_root file inside the same subdirectory.
+        let cow = open_with_game(
+            &f.prefix,
+            &f.dist,
+            Some(&game),
+            r"C:\Plugin\Data\original.bin",
+            OpenSpec::from_disposition(true, 1, 0xc000_0000).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cow.scope, Scope::Prefix);
+        assert_eq!(content(cow.file), "orig");
+        assert!(f.prefix.join("drive_c/Plugin/Data/original.bin").is_file());
+        assert_eq!(
+            fs::read(game.join("Plugin/Data/original.bin")).unwrap(),
+            b"orig"
+        );
     }
 }
