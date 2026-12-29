@@ -348,7 +348,12 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-AMD64-54 AMD64 CPUID and RDTSC
 
-**Rule**: AMD64 `CPUID` MUST write the virtual long-mode profile into `EAX`, `EBX`, `ECX` and `EDX` and MUST clear the upper 32 bits of those registers. The profile MUST report long mode, NX, SSE and SSE2 and MUST NOT report x87, AVX, `SYSCALL` or `RDTSCP`. AMD64 `RDTSC` MUST report monotonic 1 GHz elapsed real time in `EDX:EAX`, zero-extend those registers, and leave flags unchanged.
+**Rule**: AMD64 `CPUID` MUST write the virtual long-mode profile into `EAX`, `EBX`, `ECX` and `EDX` and MUST clear the upper 32 bits of those registers. The profile MUST advertise only complete AMD64 sets and MUST NOT report MMX, SSE3, AVX, XSAVE, `SYSCALL` or `RDTSCP`. AMD64 `RDTSC` MUST report monotonic 1 GHz elapsed real time in `EDX:EAX`, zero-extend those registers, and leave flags unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-79 AMD64 SSSE3, SSE4 and bit-count forms
+
+**Rule**: AMD64 MUST execute complete SSSE3, the listed SSE4.1/SSE4.2 packed forms, `CRC32`, and `POPCNT`/`LZCNT` with Intel SDM lane and flag semantics. Declined AArch64 JIT forms MUST fall back to the interpreter. Win32 Tier-1 results MUST stay unchanged.
 **Verification**: Test
 
 ### EXEC-AMD64-55 Console failure diagnostics

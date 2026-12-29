@@ -3,6 +3,9 @@ use super::{Gpr, GuestAddressSpace, ScalarState, ScalarStepError, sign_extend_bi
 use crate::floating::{SseArithmetic, arithmetic_lane, softfloat as sf};
 use iced_x86::{Code, Instruction, OpKind, Register};
 
+#[path = "simd_isa.rs"]
+mod simd_isa;
+
 #[derive(Clone, Copy)]
 pub(super) enum BitwiseOp {
     And,
@@ -147,6 +150,7 @@ pub(super) enum Op {
     },
     ExtractWord,
     InsertWord,
+    Ext(simd_isa::ExtOp),
 }
 
 impl Op {
@@ -535,6 +539,10 @@ impl Op {
                 op: PackedIntOp::AverageUnsigned,
                 width: 2,
             },
+            Code::Pminsb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MinSigned,
+                width: 1,
+            },
             Code::Pminsw_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::MinSigned,
                 width: 2,
@@ -542,6 +550,10 @@ impl Op {
             Code::Pminsd_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::MinSigned,
                 width: 4,
+            },
+            Code::Pmaxsb_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MaxSigned,
+                width: 1,
             },
             Code::Pmaxsw_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::MaxSigned,
@@ -555,6 +567,10 @@ impl Op {
                 op: PackedIntOp::MinUnsigned,
                 width: 1,
             },
+            Code::Pminuw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MinUnsigned,
+                width: 2,
+            },
             Code::Pminud_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::MinUnsigned,
                 width: 4,
@@ -562,6 +578,10 @@ impl Op {
             Code::Pmaxub_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::MaxUnsigned,
                 width: 1,
+            },
+            Code::Pmaxuw_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::MaxUnsigned,
+                width: 2,
             },
             Code::Pmaxud_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::MaxUnsigned,
@@ -641,6 +661,16 @@ impl Op {
                 dst_width: 8,
                 signed: true,
             },
+            Code::Pmovzxbq_xmm_xmmm16 => Self::PackedExtend {
+                src_width: 1,
+                dst_width: 8,
+                signed: false,
+            },
+            Code::Pmovsxbq_xmm_xmmm16 => Self::PackedExtend {
+                src_width: 1,
+                dst_width: 8,
+                signed: true,
+            },
             Code::Packsswb_xmm_xmmm128 => Self::Pack {
                 src_width: 2,
                 signed_out: true,
@@ -669,6 +699,10 @@ impl Op {
                 op: PackedIntOp::CmpEq,
                 width: 4,
             },
+            Code::Pcmpeqq_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::CmpEq,
+                width: 8,
+            },
             Code::Pcmpgtb_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::CmpGt,
                 width: 1,
@@ -680,6 +714,10 @@ impl Op {
             Code::Pcmpgtd_xmm_xmmm128 => Self::PackedInt {
                 op: PackedIntOp::CmpGt,
                 width: 4,
+            },
+            Code::Pcmpgtq_xmm_xmmm128 => Self::PackedInt {
+                op: PackedIntOp::CmpGt,
+                width: 8,
             },
             Code::Pmovmskb_r32_xmm | Code::Pmovmskb_r64_xmm => Self::MoveMask { width: 1 },
             Code::Movmskps_r32_xmm | Code::Movmskps_r64_xmm => Self::MoveMask { width: 4 },
@@ -763,7 +801,7 @@ impl Op {
             },
             Code::Pslldq_xmm_imm8 => Self::ByteShift { left: true },
             Code::Psrldq_xmm_imm8 => Self::ByteShift { left: false },
-            _ => return None,
+            other => Self::Ext(simd_isa::ExtOp::decode(other)?),
         })
     }
 
@@ -1195,11 +1233,12 @@ impl Op {
                 state.xmm[index] = out;
                 Ok(())
             }
+            Self::Ext(op) => op.execute(state, insn, space),
         }
     }
 }
 
-fn lane_at(bytes: &[u8; 16], offset: usize, width: usize) -> u64 {
+pub(super) fn lane_at(bytes: &[u8; 16], offset: usize, width: usize) -> u64 {
     let mut buf = [0u8; 8];
     buf[..width].copy_from_slice(&bytes[offset..offset + width]);
     u64::from_le_bytes(buf)
@@ -1302,14 +1341,25 @@ fn apply_packed_int(lhs: [u8; 16], rhs: [u8; 16], op: PackedIntOp, width: usize)
                     0
                 }
             }
+            (PackedIntOp::CmpGt, 8) => {
+                if (a as i64) > (b as i64) {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
             (PackedIntOp::AverageUnsigned, 1 | 2) => (a + b).div_ceil(2),
+            (PackedIntOp::MinSigned, 1) => u64::from((a as i8).min(b as i8) as u8),
             (PackedIntOp::MinSigned, 2) => u64::from((a as i16).min(b as i16) as u16),
             (PackedIntOp::MinSigned, 4) => u64::from((a as i32).min(b as i32) as u32),
+            (PackedIntOp::MaxSigned, 1) => u64::from((a as i8).max(b as i8) as u8),
             (PackedIntOp::MaxSigned, 2) => u64::from((a as i16).max(b as i16) as u16),
             (PackedIntOp::MaxSigned, 4) => u64::from((a as i32).max(b as i32) as u32),
             (PackedIntOp::MinUnsigned, 1) => u64::from((a as u8).min(b as u8)),
+            (PackedIntOp::MinUnsigned, 2) => u64::from((a as u16).min(b as u16)),
             (PackedIntOp::MinUnsigned, 4) => u64::from((a as u32).min(b as u32)),
             (PackedIntOp::MaxUnsigned, 1) => u64::from((a as u8).max(b as u8)),
+            (PackedIntOp::MaxUnsigned, 2) => u64::from((a as u16).max(b as u16)),
             (PackedIntOp::MaxUnsigned, 4) => u64::from((a as u32).max(b as u32)),
             (PackedIntOp::MulLow, 2) => u64::from((a as u16).wrapping_mul(b as u16)),
             (PackedIntOp::MulLow, 4) => u64::from((a as u32).wrapping_mul(b as u32)),
@@ -1414,7 +1464,11 @@ fn apply_packed_shift(lhs: [u8; 16], count: u64, kind: ShiftKind, width: usize) 
     out
 }
 
-fn commit_mxcsr(state: &mut ScalarState, pre: u16, post: u16) -> Result<(), ScalarStepError> {
+pub(super) fn commit_mxcsr(
+    state: &mut ScalarState,
+    pre: u16,
+    post: u16,
+) -> Result<(), ScalarStepError> {
     let masks = (state.mxcsr >> 7) as u16 & 0x3f;
     let flags = if pre & !masks != 0 { pre } else { pre | post };
     state.mxcsr |= u32::from(flags);
@@ -1668,7 +1722,7 @@ fn float_to_i64(bits: u64, src_width: usize, rc_bits: u8) -> (u64, u16, u16) {
     (rounded as i64 as u64, 0, post)
 }
 
-fn is_nan(a: u64, width: usize) -> bool {
+pub(super) fn is_nan(a: u64, width: usize) -> bool {
     if width == 4 {
         a & 0x7f80_0000 == 0x7f80_0000 && a & 0x7fffff != 0
     } else {
@@ -1676,7 +1730,7 @@ fn is_nan(a: u64, width: usize) -> bool {
     }
 }
 
-fn is_snan(a: u64, width: usize) -> bool {
+pub(super) fn is_snan(a: u64, width: usize) -> bool {
     is_nan(a, width) && a & if width == 4 { 1 << 22 } else { 1 << 51 } == 0
 }
 
@@ -1723,11 +1777,11 @@ fn compare_floats(a: u64, b: u64, width: usize) -> u8 {
     }
 }
 
-fn xmm(reg: Register) -> Option<usize> {
+pub(super) fn xmm(reg: Register) -> Option<usize> {
     (reg.is_xmm() && reg.number() < 16).then(|| reg.number())
 }
 
-fn low_lane(bytes: &[u8; 16], width: usize) -> u64 {
+pub(super) fn low_lane(bytes: &[u8; 16], width: usize) -> u64 {
     let mut buf = [0u8; 8];
     buf[..width].copy_from_slice(&bytes[..width]);
     u64::from_le_bytes(buf)
@@ -1769,7 +1823,7 @@ fn read_insert_word(
     }
 }
 
-fn read(
+pub(super) fn read(
     state: &ScalarState,
     insn: &Instruction,
     width: usize,
@@ -1798,7 +1852,7 @@ fn read(
     Ok(bytes)
 }
 
-fn write(
+pub(super) fn write(
     state: &mut ScalarState,
     insn: &Instruction,
     width: usize,
@@ -2738,5 +2792,269 @@ mod tests {
 
         s.step(&mut space).unwrap(); // emms
         assert_eq!(s.x87_tag, 0xffff);
+    }
+
+    // spec: EXEC-AMD64-79
+    #[test]
+    fn ssse3_sse41_high_frequency_forms() {
+        let mut s = ScalarState::new(0);
+        // PSHUFB: control selects bytes; high bit zeroes the lane.
+        s.xmm[0] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        s.xmm[1] = [3, 0x80, 1, 0, 15, 14, 0x8f, 2, 4, 5, 6, 7, 8, 9, 10, 11];
+        s.step_scalar(&[0x66, 0x0f, 0x38, 0x00, 0xc1]).unwrap(); // pshufb xmm0, xmm1
+        assert_eq!(s.xmm[0][0], 3);
+        assert_eq!(s.xmm[0][1], 0);
+        assert_eq!(s.xmm[0][2], 1);
+        assert_eq!(s.xmm[0][3], 0);
+        assert_eq!(s.xmm[0][4], 15);
+        assert_eq!(s.xmm[0][6], 0);
+
+        // PALIGNR imm8=5: right-shift the 32-byte concatenation by 5.
+        s.xmm[0] = [0x10; 16];
+        s.xmm[1] = [0x20; 16];
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x05])
+            .unwrap();
+        assert_eq!(&s.xmm[0][..11], &[0x20; 11]);
+        assert_eq!(&s.xmm[0][11..], &[0x10; 5]);
+
+        // PBLENDVB uses XMM0 as the mask.
+        s.xmm[0] = [0x80, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        s.xmm[2] = [1; 16];
+        s.xmm[3] = [9; 16];
+        s.step_scalar(&[0x66, 0x0f, 0x38, 0x10, 0xd3]).unwrap(); // pblendvb xmm2, xmm3
+        assert_eq!(s.xmm[2][0], 9);
+        assert_eq!(s.xmm[2][1], 1);
+        assert_eq!(s.xmm[2][2], 9);
+
+        // PTEST: ZF from AND, CF from ANDN.
+        s.xmm[4] = [0xff; 16];
+        s.xmm[5] = [0; 16];
+        s.rflags = 0x8d5;
+        s.step_scalar(&[0x66, 0x0f, 0x38, 0x17, 0xe5]).unwrap(); // ptest xmm4, xmm5
+        // Zero rhs makes both AND and ANDN empty, so ZF and CF are set.
+        assert_eq!(s.rflags & 0x8d5, 0x41);
+
+        // PCMPEQQ
+        s.xmm[6] = [0; 16];
+        s.xmm[6][0] = 1;
+        s.xmm[7] = [0; 16];
+        s.xmm[7][0] = 1;
+        s.step_scalar(&[0x66, 0x0f, 0x38, 0x29, 0xf7]).unwrap(); // pcmpeqq xmm6, xmm7
+        assert_eq!(&s.xmm[6][..8], &[0xff; 8]);
+        assert_eq!(&s.xmm[6][8..], &[0xff; 8]);
+
+        // PINSRB / PEXTRD
+        s.regs[0] = 0xaa;
+        s.xmm[0] = [0; 16];
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x20, 0xc0, 0x03])
+            .unwrap(); // pinsrb xmm0, eax, 3
+        assert_eq!(s.xmm[0][3], 0xaa);
+        s.regs[1] = 0;
+        s.xmm[0][4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x16, 0xc1, 0x01])
+            .unwrap(); // pextrd ecx, xmm0, 1
+        assert_eq!(s.regs[1] as u32, 0x1122_3344);
+    }
+
+    // spec: EXEC-AMD64-79
+    #[test]
+    fn ssse3_sse4_adversarial_sdm_edge_cases() {
+        // PMULHRSW: (-32768)*(-32768) yields 0x8000, not saturated 0x7FFF.
+        let mut s = ScalarState::new(0);
+        s.xmm[0] = [0; 16];
+        s.xmm[1] = [0; 16];
+        s.xmm[0][0..2].copy_from_slice(&(-32768i16).to_le_bytes());
+        s.xmm[1][0..2].copy_from_slice(&(-32768i16).to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x38, 0x0b, 0xc1]).unwrap(); // pmulhrsw xmm0, xmm1
+        assert_eq!(
+            i16::from_le_bytes(s.xmm[0][0..2].try_into().unwrap()),
+            -32768
+        );
+
+        // PTEST asymmetric vectors.
+        s.xmm[2] = [0; 16];
+        s.xmm[3] = [0xff; 16];
+        s.rflags = 0x8d5;
+        s.step_scalar(&[0x66, 0x0f, 0x38, 0x17, 0xd3]).unwrap(); // ptest xmm2, xmm3
+        assert_eq!(s.rflags & 0x8d5, 0x40); // ZF only (AND empty, ANDN nonempty)
+        s.xmm[2] = [0xff; 16];
+        s.xmm[3] = [0; 16];
+        s.rflags = 0x8d5;
+        s.step_scalar(&[0x66, 0x0f, 0x38, 0x17, 0xd3]).unwrap();
+        assert_eq!(s.rflags & 0x8d5, 0x41); // ZF|CF
+
+        // SSE4.1 PEXTRW (66 0F 3A 15) to register and memory.
+        s.xmm[4] = [0; 16];
+        s.xmm[4][2..4].copy_from_slice(&0xa5c3u16.to_le_bytes());
+        s.regs[0] = u64::MAX;
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x15, 0xe0, 0x01])
+            .unwrap(); // pextrw eax, xmm4, 1
+        assert_eq!(s.regs[0], 0xa5c3);
+
+        let code = 0x1_7000_0000_u64;
+        let data = 0x2_7000_0000_u64;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut space = GuestAddressSpace::new(2);
+        space.map_zeroed(code, page, rw).unwrap();
+        space.map_zeroed(data, page, rw).unwrap();
+        space
+            .write(code, &[0x66, 0x0f, 0x3a, 0x15, 0x3f, 0x03]) // pextrw word [rdi], xmm7, 3
+            .unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+        space.write(data, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+        s.xmm[7][6..8].copy_from_slice(&0xbeefu16.to_le_bytes());
+        s.regs[7] = data;
+        s.rip = code;
+        s.step(&mut space).unwrap();
+        let mut bytes = [0u8; 4];
+        space.read(data, &mut bytes).unwrap();
+        assert_eq!(bytes, [0xef, 0xbe, 0x33, 0x44]);
+
+        // PCMPESTRI REX.W=1: RAX = 0x1_0000_0000 saturates to max elems (16).
+        s = ScalarState::new(0);
+        s.xmm[0] = [0x41; 16];
+        s.xmm[1] = [0x41; 16];
+        s.regs[0] = 0x0000_0001_0000_0000;
+        s.regs[2] = 0x0000_0001_0000_0000;
+        // pcmpestri xmm0, xmm1, 0x00 (equal any, ubyte) with REX.W
+        s.step_scalar(&[0x66, 0x48, 0x0f, 0x3a, 0x61, 0xc1, 0x00])
+            .unwrap();
+        assert_eq!(s.regs[1] as u32, 0); // first match at index 0
+
+        // Absolute value of i32::MIN / i64::MIN saturates to max.
+        s.regs[0] = i32::MIN as u32 as u64;
+        s.regs[2] = i32::MIN as u32 as u64;
+        s.regs[1] = 0xdead;
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x61, 0xc1, 0x00])
+            .unwrap();
+        assert_eq!(s.regs[1] as u32, 0);
+
+        s.regs[0] = i64::MIN as u64;
+        s.regs[2] = i64::MIN as u64;
+        s.regs[1] = 0xdead;
+        s.step_scalar(&[0x66, 0x48, 0x0f, 0x3a, 0x61, 0xc1, 0x00])
+            .unwrap();
+        assert_eq!(s.regs[1] as u32, 0);
+
+        // Equal Ordered with len_a == 0 and len_b < max: all IntRes1 bits set.
+        s.xmm[0] = [0; 16];
+        s.xmm[1] = [1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        s.regs[0] = 0; // LengthA = 0
+        s.regs[2] = 3; // LengthB = 3
+        // pcmpestrm xmm0, xmm1, 0x0c (equal ordered, ubyte) → bit mask in xmm0
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x60, 0xc1, 0x0c])
+            .unwrap();
+        let bits = u16::from_le_bytes(s.xmm[0][0..2].try_into().unwrap());
+        // Needle already ended: every j matches (SDM Table 4-4).
+        assert_eq!(bits, 0xffff);
+
+        // Equal Ordered substring: a="AB" (len 2) in b="ABC" (len 3) matches at j=0.
+        s.xmm[0] = [0; 16];
+        s.xmm[1] = [0; 16];
+        s.xmm[0][0..2].copy_from_slice(b"AB");
+        s.xmm[1][0..3].copy_from_slice(b"ABC");
+        s.regs[0] = 2;
+        s.regs[2] = 3;
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x60, 0xc1, 0x0c])
+            .unwrap();
+        let bits = u16::from_le_bytes(s.xmm[0][0..2].try_into().unwrap());
+        assert_eq!(bits & 1, 1); // j=0 matches
+
+        // ROUNDSS: imm8 bit2 uses MXCSR.RC; upper lanes preserved; -0.0 / NaN.
+        s.xmm[6] = [0xaa; 16];
+        s.xmm[6][..4].copy_from_slice(&1.5f32.to_le_bytes());
+        s.xmm[7][..4].copy_from_slice(&1.5f32.to_le_bytes());
+        s.mxcsr = 0x1f80; // round nearest (default)
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x0a, 0xf7, 0x04])
+            .unwrap(); // roundss xmm6, xmm7, 0x04 (use MXCSR)
+        assert_eq!(f32::from_le_bytes(s.xmm[6][..4].try_into().unwrap()), 2.0);
+        assert_eq!(&s.xmm[6][4..], &[0xaa; 12]);
+
+        s.xmm[6] = [0xbb; 16];
+        s.xmm[7][..4].copy_from_slice(&(-0.0f32).to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x0a, 0xf7, 0x03])
+            .unwrap(); // truncate
+        assert_eq!(
+            f32::from_le_bytes(s.xmm[6][..4].try_into().unwrap()).to_bits(),
+            (-0.0f32).to_bits()
+        );
+        assert_eq!(&s.xmm[6][4..], &[0xbb; 12]);
+
+        s.xmm[6] = [0xcc; 16];
+        s.xmm[7][..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x0a, 0xf7, 0x00])
+            .unwrap();
+        assert!(f32::from_le_bytes(s.xmm[6][..4].try_into().unwrap()).is_nan());
+        assert_eq!(&s.xmm[6][4..], &[0xcc; 12]);
+
+        // ROUNDPS/PD/SD smoke with MXCSR override bit.
+        s.mxcsr = 0x3f80; // round toward -inf
+        s.xmm[0] = [0; 16];
+        for (i, v) in [1.5f32, -1.5, 2.5, -2.5].into_iter().enumerate() {
+            s.xmm[0][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x08, 0xc0, 0x04])
+            .unwrap(); // roundps xmm0, xmm0, MXCSR
+        assert_eq!(f32::from_le_bytes(s.xmm[0][0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(s.xmm[0][4..8].try_into().unwrap()), -2.0);
+
+        s.xmm[1] = [0; 16];
+        s.xmm[1][..8].copy_from_slice(&1.5f64.to_le_bytes());
+        s.xmm[1][8..].copy_from_slice(&(-1.5f64).to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x09, 0xc9, 0x04])
+            .unwrap(); // roundpd xmm1, xmm1, MXCSR
+        assert_eq!(f64::from_le_bytes(s.xmm[1][..8].try_into().unwrap()), 1.0);
+        assert_eq!(f64::from_le_bytes(s.xmm[1][8..].try_into().unwrap()), -2.0);
+
+        s.xmm[2] = [0xdd; 16];
+        s.xmm[3][..8].copy_from_slice(&1.5f64.to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x0b, 0xd3, 0x04])
+            .unwrap(); // roundsd xmm2, xmm3, MXCSR
+        assert_eq!(f64::from_le_bytes(s.xmm[2][..8].try_into().unwrap()), 1.0);
+        assert_eq!(&s.xmm[2][8..], &[0xdd; 8]);
+
+        // ROUND must leave ±Inf and already-integral large floats unchanged.
+        s.mxcsr = 0x1f80;
+        s.xmm[4] = [0; 16];
+        s.xmm[4][..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        s.xmm[4][4..8].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        s.xmm[4][8..12].copy_from_slice(&1e10f32.to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x08, 0xe4, 0x00])
+            .unwrap(); // roundps xmm4, xmm4, nearest
+        assert_eq!(
+            f32::from_le_bytes(s.xmm[4][..4].try_into().unwrap()),
+            f32::INFINITY
+        );
+        assert_eq!(
+            f32::from_le_bytes(s.xmm[4][4..8].try_into().unwrap()),
+            f32::NEG_INFINITY
+        );
+        assert_eq!(
+            f32::from_le_bytes(s.xmm[4][8..12].try_into().unwrap()),
+            1e10f32
+        );
+
+        s.xmm[5] = [0; 16];
+        s.xmm[5][..8].copy_from_slice(&1e20f64.to_le_bytes());
+        s.xmm[5][8..].copy_from_slice(&(-1e20f64).to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x09, 0xed, 0x00])
+            .unwrap(); // roundpd xmm5, xmm5, nearest
+        assert_eq!(f64::from_le_bytes(s.xmm[5][..8].try_into().unwrap()), 1e20);
+        assert_eq!(f64::from_le_bytes(s.xmm[5][8..].try_into().unwrap()), -1e20);
     }
 }

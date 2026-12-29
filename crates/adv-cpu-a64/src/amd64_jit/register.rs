@@ -5392,9 +5392,14 @@ mod tests {
         reference.step_scalar(&[0x0f, 0xa2]).unwrap();
         assert!(jit.step(&mut state, &[0x0f, 0xa2]).unwrap());
         assert_eq!(state, reference);
+        let ecx = state.regs[1] as u32;
         let features = state.regs[2] as u32;
+        assert_ne!(features & (1 << 0), 0, "fpu");
         assert_ne!(features & (1 << 26), 0, "sse2");
-        assert_eq!(features & (1 << 0), 0, "x87");
+        assert_eq!(features & (1 << 23), 0, "mmx");
+        assert_ne!(ecx & (1 << 9), 0, "ssse3");
+        assert_ne!(ecx & (1 << 23), 0, "popcnt");
+        assert_eq!(ecx & (1 << 28), 0, "avx");
 
         let flags = state.rflags;
         assert!(jit.step(&mut state, &[0x0f, 0x31]).unwrap());

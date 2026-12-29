@@ -231,8 +231,14 @@ impl ScalarState {
         if matches!(insn.mnemonic(), M::Bt | M::Bts | M::Btr | M::Btc) {
             return self.execute_bit_test(insn, space);
         }
-        if matches!(insn.mnemonic(), M::Bsf | M::Bsr | M::Tzcnt) {
+        if matches!(insn.mnemonic(), M::Bsf | M::Bsr | M::Tzcnt | M::Lzcnt) {
             return self.execute_bit_scan(insn, space.as_deref());
+        }
+        if insn.mnemonic() == M::Popcnt {
+            return self.execute_popcnt(insn, space.as_deref());
+        }
+        if insn.mnemonic() == M::Crc32 {
+            return self.execute_crc32(insn, space.as_deref());
         }
         let dst = self.place(insn, 0)?;
         let (value, flags) = match insn.mnemonic() {
@@ -716,32 +722,112 @@ impl ScalarState {
         if !matches!(dst, Place::Register(_)) || width == 1 {
             return Err(unsupported);
         }
+        let bits = width as u32 * 8;
         let src = self.source(insn, 1, space)? & mask(width);
-        if insn.mnemonic() == Mnemonic::Tzcnt {
-            let idx = if src == 0 {
-                width as u64 * 8
-            } else {
-                u64::from(src.trailing_zeros())
-            };
-            dst.write(self, None, idx, unsupported)?;
-            let mut flags = 0;
-            if src == 0 {
-                flags |= CF | ZF;
-            } else if idx == 0 {
-                flags |= ZF;
+        match insn.mnemonic() {
+            Mnemonic::Tzcnt => {
+                let idx = if src == 0 {
+                    u64::from(bits)
+                } else {
+                    u64::from(src.trailing_zeros())
+                };
+                dst.write(self, None, idx, unsupported)?;
+                let mut flags = 0;
+                if src == 0 {
+                    flags |= CF | ZF;
+                } else if idx == 0 {
+                    flags |= ZF;
+                }
+                self.rflags = flags_with(self.rflags, CF | ZF, flags);
             }
-            self.rflags = flags_with(self.rflags, CF | ZF, flags);
-        } else if src == 0 {
-            self.rflags = flags_with(self.rflags, ZF, ZF);
-        } else {
-            let idx = if insn.mnemonic() == Mnemonic::Bsf {
-                u64::from(src.trailing_zeros())
-            } else {
-                u64::from(63 - src.leading_zeros())
-            };
-            dst.write(self, None, idx, unsupported)?;
-            self.rflags = flags_with(self.rflags, ZF, 0);
+            Mnemonic::Lzcnt => {
+                // Leading zeros within the operand width. A zero source shifts
+                // to zero in u64, so leading_zeros would report 64 — clamp it.
+                let idx = if src == 0 {
+                    u64::from(bits)
+                } else {
+                    u64::from((src << (64 - bits)).leading_zeros())
+                };
+                dst.write(self, None, idx, unsupported)?;
+                let mut flags = 0;
+                if src == 0 {
+                    flags |= CF;
+                }
+                if idx == 0 {
+                    flags |= ZF;
+                }
+                self.rflags = flags_with(self.rflags, CF | ZF, flags);
+            }
+            _ if src == 0 => {
+                self.rflags = flags_with(self.rflags, ZF, ZF);
+            }
+            _ => {
+                let idx = if insn.mnemonic() == Mnemonic::Bsf {
+                    u64::from(src.trailing_zeros())
+                } else {
+                    u64::from(bits - 1 - (src << (64 - bits)).leading_zeros())
+                };
+                dst.write(self, None, idx, unsupported)?;
+                self.rflags = flags_with(self.rflags, ZF, 0);
+            }
         }
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn execute_popcnt(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let dst = self.place(insn, 0)?;
+        let width = dst.width();
+        if !matches!(dst, Place::Register(_)) || width == 1 {
+            return Err(unsupported);
+        }
+        let src = self.source(insn, 1, space)? & mask(width);
+        let count = u64::from(src.count_ones());
+        dst.write(self, None, count, unsupported)?;
+        // POPCNT clears OF/SF/AF/CF/PF and sets ZF from the result.
+        self.rflags = flags_with(
+            self.rflags,
+            OF | SF | AF | ZF | PF | CF,
+            if count == 0 { ZF } else { 0 },
+        );
+        self.rip = insn.next_ip();
+        Ok(ScalarStep::Advanced)
+    }
+
+    fn execute_crc32(
+        &mut self,
+        insn: &Instruction,
+        space: Option<&GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let unsupported = ScalarStepError::Unsupported(insn.code());
+        let dst = self.place(insn, 0)?;
+        if !matches!(dst, Place::Register(_)) {
+            return Err(unsupported);
+        }
+        let dst_width = dst.width();
+        if !matches!(dst_width, 4 | 8) {
+            return Err(unsupported);
+        }
+        let src_place = self.place(insn, 1)?;
+        let src_width = src_place.width();
+        if !matches!(src_width, 1 | 2 | 4 | 8) {
+            return Err(unsupported);
+        }
+        if src_width == 8 && dst_width != 8 {
+            return Err(unsupported);
+        }
+        let mut crc = dst.read(self, None, unsupported)? as u32;
+        let src = src_place.read(self, space, unsupported)? & mask(src_width);
+        for i in 0..src_width {
+            crc = crc32_byte(crc, ((src >> (8 * i)) & 0xff) as u8);
+        }
+        // Destination is always zero-extended into the 64-bit register image.
+        dst.write(self, None, u64::from(crc), unsupported)?;
         self.rip = insn.next_ip();
         Ok(ScalarStep::Advanced)
     }
@@ -1704,6 +1790,19 @@ fn flags_with(previous: u64, defined: u64, result: u64) -> u64 {
 
 fn flag(condition: bool, bit: u64) -> u64 {
     if condition { bit } else { 0 }
+}
+
+/// One byte of the SSE4.2 CRC32 residual (Castagnoli polynomial, reflected).
+fn crc32_byte(crc: u32, byte: u8) -> u32 {
+    let mut value = crc ^ u32::from(byte);
+    for _ in 0..8 {
+        value = if value & 1 != 0 {
+            (value >> 1) ^ 0x82f6_3b78
+        } else {
+            value >> 1
+        };
+    }
+    value
 }
 
 fn signed_less(flags: u64) -> bool {
@@ -2725,21 +2824,28 @@ mod tests {
             u64::from(crate::cpu_profile::PROCESSOR_IDENTITY.signature)
         );
         assert_eq!(state.regs[3], 1 << 16);
-        assert_eq!(state.regs[1], 0);
+        let ecx = state.regs[1] as u32;
         let features = state.regs[2] as u32;
-        assert_eq!(features & (1 << 0), 0, "x87");
+        assert_ne!(features & (1 << 0), 0, "fpu");
         assert_ne!(features & (1 << 4), 0, "tsc");
         assert_ne!(features & (1 << 8), 0, "cx8");
         assert_ne!(features & (1 << 15), 0, "cmov");
         assert_eq!(features & (1 << 23), 0, "mmx");
-        assert_eq!(features & (1 << 24), 0, "fxsr");
+        assert_ne!(features & (1 << 24), 0, "fxsr");
         assert_ne!(features & (1 << 25), 0, "sse");
         assert_ne!(features & (1 << 26), 0, "sse2");
-        assert_eq!(state.regs[1] & (1 << 28), 0, "avx");
+        assert_eq!(ecx & (1 << 0), 0, "sse3");
+        assert_ne!(ecx & (1 << 9), 0, "ssse3");
+        assert_ne!(ecx & (1 << 19), 0, "sse4.1");
+        assert_ne!(ecx & (1 << 20), 0, "sse4.2");
+        assert_ne!(ecx & (1 << 23), 0, "popcnt");
+        assert_eq!(ecx & (1 << 28), 0, "avx");
 
         state.regs[0] = 0x8000_0001;
         state.step_scalar(&[0x0f, 0xa2]).unwrap();
+        let extended_ecx = state.regs[1] as u32;
         let extended = state.regs[2] as u32;
+        assert_ne!(extended_ecx & (1 << 5), 0, "lzcnt");
         assert_ne!(extended & (1 << 20), 0, "nx");
         assert_ne!(extended & (1 << 29), 0, "lm");
         assert_eq!(extended & (1 << 11), 0, "syscall");
@@ -2769,6 +2875,41 @@ mod tests {
         timed.step_scalar(&[0x0f, 0x31]).unwrap();
         let later = timed.regs[0] | (timed.regs[2] << 32);
         assert!(later.saturating_sub(second) > 1_000_000);
+    }
+
+    // spec: EXEC-AMD64-79
+    #[test]
+    fn popcnt_lzcnt_and_crc32_match_sdm_flags_and_residual() {
+        let mut s = ScalarState::new(0);
+        s.regs[0] = 0;
+        s.regs[1] = 0x00f0;
+        s.rflags = 0x8d5;
+        s.step_scalar(&[0xf3, 0x0f, 0xb8, 0xc1]).unwrap(); // popcnt eax, ecx
+        assert_eq!(s.regs[0] as u32, 4);
+        assert_eq!(s.rflags & 0x8d5, 0);
+
+        s.regs[0] = 0xffff_ffff;
+        s.regs[1] = 0;
+        s.step_scalar(&[0xf3, 0x0f, 0xb8, 0xc1]).unwrap();
+        assert_eq!(s.regs[0], 0);
+        assert_eq!(s.rflags & 0x8d5, 0x40); // ZF
+
+        s.regs[0] = 0;
+        s.regs[1] = 0x0000_8000;
+        s.rflags = 0;
+        s.step_scalar(&[0xf3, 0x0f, 0xbd, 0xc1]).unwrap(); // lzcnt eax, ecx
+        assert_eq!(s.regs[0] as u32, 16);
+        assert_eq!(s.rflags & (CF | ZF), 0);
+
+        s.regs[1] = 0;
+        s.step_scalar(&[0xf3, 0x0f, 0xbd, 0xc1]).unwrap();
+        assert_eq!(s.regs[0] as u32, 32);
+        assert_eq!(s.rflags & (CF | ZF), CF);
+
+        s.regs[0] = 0xffff_ffff;
+        s.regs[1] = 0x31;
+        s.step_scalar(&[0xf2, 0x0f, 0x38, 0xf0, 0xc1]).unwrap(); // crc32 eax, cl
+        assert_eq!(s.regs[0] as u32, crc32_byte(0xffff_ffff, 0x31));
     }
 
     // spec: EXEC-AMD64-7
