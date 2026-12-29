@@ -104,6 +104,10 @@ pub(super) enum ThreadStatus {
         code: u32,
         args: u64,
     },
+    WaitingUnixAudio {
+        code: u32,
+        args: u64,
+    },
     WaitingMessage {
         msg_ptr: u64,
         hwnd: u64,

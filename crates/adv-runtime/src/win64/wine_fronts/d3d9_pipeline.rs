@@ -130,9 +130,10 @@ impl Fronts {
             DevGetStreamSource => self.dev_get_stream_source(m, a),
             DevSetIndices => self.dev_set_indices(a),
             DevGetIndices => self.dev_get_indices(m, a),
-            DevCreateVertexDeclaration | DevCreateVertexShader | DevCreatePixelShader => {
-                self.dev_create_dummy_obj(m, a)
-            }
+            DevCreateVertexDeclaration => self.dev_create_dummy_obj(m, a),
+            // Programmable shaders are not executed: caps report no SM support,
+            // and creation fails instead of minting a silent dummy object.
+            DevCreateVertexShader | DevCreatePixelShader => self.dev_reject_shader(m, a),
             DevSetVertexDeclaration => {
                 let Some(d) = self.d3d_devices.get_mut(&a[0]) else {
                     return Ok(D3DERR_INVALIDCALL);
@@ -507,7 +508,7 @@ impl Fronts {
         m: &mut GuestAddressSpace,
         a: &[u64; 8],
     ) -> Result<u64, String> {
-        // (this, pDeclOrFunction, ppOut)
+        // (this, pDeclOrFunction, ppOut) — vertex declarations only.
         if a[2] == 0 || !self.d3d_devices.contains_key(&a[0]) {
             return Ok(D3DERR_INVALIDCALL);
         }
@@ -524,6 +525,21 @@ impl Fronts {
         }
         write_u64(m, a[2], obj)?;
         Ok(0)
+    }
+
+    fn dev_reject_shader(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        a: &[u64; 8],
+    ) -> Result<u64, String> {
+        // (this, pFunction, ppOut)
+        if a[2] != 0 {
+            let _ = write_u64(m, a[2], 0);
+        }
+        if !self.d3d_devices.contains_key(&a[0]) || a[1] == 0 || a[2] == 0 {
+            return Ok(D3DERR_INVALIDCALL);
+        }
+        Ok(D3DERR_INVALIDCALL)
     }
 
     fn dev_set_transform(
