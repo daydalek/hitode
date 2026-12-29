@@ -1564,7 +1564,7 @@ mod tests {
         let mut reader = f.audio_out.stream().device_reader(44_100, 2).unwrap();
         let mut output = [0f32; 4096];
         reader.read(&mut output, 0);
-        f.sync_audio(std::time::Duration::from_millis(50));
+        f.sync_audio(&mut m, std::time::Duration::from_millis(50));
         let signals = f.take_pending_event_signals();
         assert!(
             signals.contains(&0x7101),

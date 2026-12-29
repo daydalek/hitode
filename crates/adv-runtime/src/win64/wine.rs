@@ -1610,7 +1610,7 @@ impl Session {
                 self.pump_dialog_bridge(threads)?;
             }
             if let Some(fronts) = &mut self.fronts {
-                fronts.sync_audio(elapsed);
+                fronts.sync_audio(&mut self.memory, elapsed);
                 fronts.pump_media(&mut self.memory, &mut self.nt, elapsed);
             }
             let signals = self
@@ -3266,9 +3266,14 @@ impl Session {
             .fronts
             .as_mut()
             .ok_or_else(|| io::Error::other("audio fronts absent"))?;
-        self.audio
+        let result = self
+            .audio
             .dispatch(&mut self.memory, &mut fronts.audio_out, code, args, now_us)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        fronts
+            .pending_event_signals
+            .extend(self.audio.take_signals());
+        Ok(result)
     }
 
     fn poll_waiting_threads(&mut self, threads: &mut threads::ThreadTable) -> io::Result<()> {

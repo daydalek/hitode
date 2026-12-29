@@ -16,6 +16,7 @@ use std::sync::{
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const STATUS_SUCCESS: u32 = 0;
+const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
 const UNSUPPORTED: u32 = 0x8889_0008;
 const NOT_STOPPED: u32 = 0x8889_0005;
 const OUT_OF_ORDER: u32 = 0x8889_0007;
@@ -98,6 +99,7 @@ pub(super) struct WineAudio {
     next: u64,
     streams: HashMap<u64, Stream>,
     ring_cursor: u64,
+    pending_signals: Vec<u64>,
 }
 
 impl WineAudio {
@@ -106,7 +108,13 @@ impl WineAudio {
             next: 1,
             streams: HashMap::new(),
             ring_cursor: RING_BASE,
+            pending_signals: Vec::new(),
         }
+    }
+
+    /// Guest events that the session must signal after a unix dispatch.
+    pub fn take_signals(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.pending_signals)
     }
 
     pub fn dispatch(
@@ -121,10 +129,10 @@ impl WineAudio {
         match code {
             0 | 1 => Ok(AudioCall::Ready(STATUS_SUCCESS)),
             2 => {
-                // main_loop: signal the supplied event once.
+                // main_loop: signal the supplied event once (Win32 set_event).
                 let event = read_u64(memory, args)?;
                 if event != 0 {
-                    // Session owns NT events; callers observe Ready and signal.
+                    self.pending_signals.push(event);
                 }
                 Ok(AudioCall::Ready(STATUS_SUCCESS))
             }
@@ -141,7 +149,8 @@ impl WineAudio {
                 Ok(AudioCall::Ready(STATUS_SUCCESS))
             }
             9 => self.timer_loop(memory, args),
-            12 | 13 | 21 => Err(format!("unsupported Unix entry {code}")),
+            // Capture paths are not served; return a clean NTSTATUS.
+            12 | 13 | 21 => Ok(AudioCall::Ready(STATUS_NOT_IMPLEMENTED)),
             14 => {
                 self.is_format_supported(memory, args)?;
                 Ok(AudioCall::Ready(STATUS_SUCCESS))
@@ -275,21 +284,41 @@ impl WineAudio {
         let period = read_u64(memory, args + 40)?;
         let share = read_u32(memory, args + 20)?;
         let flags = read_u32(memory, args + 24)?;
-        let period_frames = (period * u64::from(fmt.rate) + 5_000_000) / 10_000_000;
-        let mut frames = ((duration * u64::from(fmt.rate) + 5_000_000) / 10_000_000) as u32;
+        let Some(period_frames) = period
+            .checked_mul(u64::from(fmt.rate))
+            .map(|n| (n + 5_000_000) / 10_000_000)
+        else {
+            return write_u32(memory, args + 56, UNSUPPORTED);
+        };
+        let Some(mut frames) = duration
+            .checked_mul(u64::from(fmt.rate))
+            .map(|n| ((n + 5_000_000) / 10_000_000) as u32)
+        else {
+            return write_u32(memory, args + 56, UNSUPPORTED);
+        };
         if share == 1 && period_frames != 0 {
             frames -= frames % period_frames as u32;
         }
         let frames = frames.max(1);
-        let mix_bytes = frames * fmt.mixer_align();
-        let guest_ring = self.alloc_guest(memory, frames * fmt.align)?;
-        let guest_temp = self.alloc_guest(memory, frames * fmt.align)?;
+        let mix_bytes = u64::from(frames)
+            .checked_mul(u64::from(fmt.mixer_align()))
+            .ok_or_else(|| "audio mix buffer size overflow".to_string())?;
+        let guest_bytes = u64::from(frames)
+            .checked_mul(u64::from(fmt.align))
+            .ok_or_else(|| "audio guest buffer size overflow".to_string())?;
+        if mix_bytes > u64::from(u32::MAX) || guest_bytes > u64::from(u32::MAX) {
+            return write_u32(memory, args + 56, UNSUPPORTED);
+        }
+        let mix_bytes = mix_bytes as u32;
+        let guest_bytes = guest_bytes as u32;
+        let guest_ring = self.alloc_guest(memory, guest_bytes)?;
+        let guest_temp = self.alloc_guest(memory, guest_bytes)?;
         let silent = if fmt.tag == 1 && fmt.bits == 8 {
             128
         } else {
             0
         };
-        fill_guest(memory, guest_ring, frames * fmt.align, silent)?;
+        fill_guest(memory, guest_ring, guest_bytes, silent)?;
         let samples = Arc::new(Samples(
             (0..mix_bytes as usize)
                 .map(|_| AtomicU8::new(silent))
@@ -362,6 +391,11 @@ impl WineAudio {
         if let Some(mut stream) = self.streams.remove(&id) {
             stream.quit = true;
             audio.remove_pcm(id);
+            let guest_bytes =
+                u64::from(stream.frames).saturating_mul(u64::from(stream.format.align));
+            let mapped = guest_bytes.div_ceil(PAGE) * PAGE;
+            let _ = memory.unmap(stream.guest_ring, mapped);
+            let _ = memory.unmap(stream.guest_temp, mapped);
         }
         write_u32(memory, args + 16, 0)
     }
@@ -989,6 +1023,63 @@ mod tests {
             wa.dispatch(&mut m, &mut audio, 5, rel, 6_000).unwrap(),
             AudioCall::Ready(0)
         );
+        assert!(wa.streams.is_empty());
+    }
+
+    // spec: EXEC-AMD64-82
+    #[test]
+    fn main_loop_queues_guest_event_for_signaling() {
+        let (mut m, mut audio, mut wa, base) = scratch();
+        let args = base;
+        let event = 0x7abc_0000_0042u64;
+        write_u64(&mut m, args, event).unwrap();
+        assert_eq!(
+            wa.dispatch(&mut m, &mut audio, 2, args, 0).unwrap(),
+            AudioCall::Ready(STATUS_SUCCESS)
+        );
+        assert_eq!(wa.take_signals(), vec![event]);
+        assert!(wa.take_signals().is_empty());
+    }
+
+    // spec: EXEC-AMD64-82
+    #[test]
+    fn capture_unix_entries_return_not_implemented() {
+        let (mut m, mut audio, mut wa, base) = scratch();
+        for code in [12u32, 13, 21] {
+            assert_eq!(
+                wa.dispatch(&mut m, &mut audio, code, base, 0).unwrap(),
+                AudioCall::Ready(STATUS_NOT_IMPLEMENTED),
+                "capture entry {code}"
+            );
+        }
+    }
+
+    // spec: EXEC-AMD64-82
+    #[test]
+    fn create_stream_rejects_overflowing_buffer_sizes() {
+        let (mut m, mut audio, mut wa, base) = scratch();
+        let create = base;
+        let fmt = base + 0x100;
+        let mut wfx = [0u8; 16];
+        wfx[0..2].copy_from_slice(&1u16.to_le_bytes());
+        wfx[2..4].copy_from_slice(&2u16.to_le_bytes());
+        wfx[4..8].copy_from_slice(&44100u32.to_le_bytes());
+        wfx[8..12].copy_from_slice(&176400u32.to_le_bytes());
+        wfx[12..14].copy_from_slice(&4u16.to_le_bytes());
+        wfx[14..16].copy_from_slice(&16u16.to_le_bytes());
+        m.write(fmt, &wfx).unwrap();
+        write_u32(&mut m, create + 16, 0).unwrap();
+        write_u32(&mut m, create + 20, 0).unwrap();
+        write_u32(&mut m, create + 24, 0).unwrap();
+        // Large duration → frame count * align exceeds u32 before allocation.
+        write_u64(&mut m, create + 32, 250_000_000_000).unwrap();
+        write_u64(&mut m, create + 40, 200_000).unwrap();
+        write_u64(&mut m, create + 48, fmt).unwrap();
+        assert_eq!(
+            wa.dispatch(&mut m, &mut audio, 4, create, 0).unwrap(),
+            AudioCall::Ready(0)
+        );
+        assert_eq!(read_u32(&m, create + 56).unwrap(), UNSUPPORTED);
         assert!(wa.streams.is_empty());
     }
 }

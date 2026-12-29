@@ -20,19 +20,21 @@ const WHDR_INQUEUE: u32 = 16;
 /// Win64 WAVEHDR: lpData, dwBufferLength, dwBytesRecorded, dwUser, dwFlags,
 /// dwLoops, lpNext, reserved — 48 bytes with pointer-sized fields.
 const WAVEHDR_SIZE: u64 = 48;
+/// Reject absurd guest buffer lengths before allocating host scratch.
+const MAX_WAVE_BYTES: u32 = 16 << 20;
 
 #[derive(Clone, Copy)]
-struct Format {
-    channels: u16,
-    rate: u32,
-    bits: u16,
-    tag: u16,
-    align: u16,
-    bytes_sec: u32,
+pub(super) struct Format {
+    pub(super) channels: u16,
+    pub(super) rate: u32,
+    pub(super) bits: u16,
+    pub(super) tag: u16,
+    pub(super) align: u16,
+    pub(super) bytes_sec: u32,
 }
 
 impl Format {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 16 {
             return None;
         }
@@ -67,7 +69,7 @@ impl Format {
             .then_some(f)
     }
 
-    fn samples_into(self, bytes: &[u8], out: &mut Vec<f32>) {
+    pub(super) fn samples_into(self, bytes: &[u8], out: &mut Vec<f32>) {
         let width = usize::from(self.bits / 8);
         out.clear();
         out.reserve(bytes.len() / width);
@@ -92,6 +94,8 @@ struct Wave {
     queue: QueueHandle,
     headers: VecDeque<u64>,
     waiting: VecDeque<QueueBuffer>,
+    /// Completions the mixer settled, as (end frame position, header).
+    done: VecDeque<(u64, u64)>,
     volume: u32,
     paused: Option<u64>,
     scratch: Vec<u8>,
@@ -204,6 +208,7 @@ impl Fronts {
                 queue,
                 headers: VecDeque::new(),
                 waiting: VecDeque::new(),
+                done: VecDeque::new(),
                 volume: 0xffff_ffff,
                 paused: None,
                 scratch: Vec::new(),
@@ -266,8 +271,11 @@ impl Fronts {
         if flags & WHDR_INQUEUE != 0 {
             return Ok(WAVERR_STILLPLAYING);
         }
-        let length =
-            read_u32(m, a[1] + 8)? / u32::from(wave.format.align) * u32::from(wave.format.align);
+        let raw_len = read_u32(m, a[1] + 8)?;
+        if raw_len > MAX_WAVE_BYTES {
+            return Ok(MMSYSERR_INVALPARAM);
+        }
+        let length = raw_len / u32::from(wave.format.align) * u32::from(wave.format.align);
         let byte_len = length as usize;
         wave.scratch.resize(byte_len, 0);
         m.read(data, &mut wave.scratch[..byte_len])
@@ -279,7 +287,7 @@ impl Fronts {
         let now = self.audio_out.playback_clock().now_us(0);
         let buffer = QueueBuffer::new(
             samples,
-            a[1] as u32,
+            (a[1] & 0xffff_ffff) as u32,
             flags & WHDR_BEGINLOOP != 0,
             flags & WHDR_ENDLOOP != 0,
             read_u32(m, a[1] + 28)?,
@@ -319,6 +327,7 @@ impl Fronts {
         }
         wave.headers.clear();
         wave.waiting.clear();
+        wave.done.clear();
         wave.paused = None;
         Ok(MMSYSERR_NOERROR)
     }
@@ -413,23 +422,46 @@ impl Fronts {
     }
 
     /// Settle completed wave headers during audio sync using device time.
-    #[allow(dead_code)]
     pub(super) fn pump_wave_out(&mut self, m: &mut GuestAddressSpace, now_us: u64) {
-        let mut done: Vec<u64> = Vec::new();
-        for wave in self.waves.devices.values_mut() {
-            wave.feed();
-            let played = wave.paused.unwrap_or_else(|| wave.queue.frames(now_us));
-            while let Some(&header) = wave.headers.front() {
-                // Mark DONE once any frames have advanced past open; exact
-                // per-header settlement follows queue completions on Win32.
-                if played == 0 && wave.waiting.is_empty() {
-                    break;
-                }
-                done.push(header);
-                wave.headers.pop_front();
+        for event in self.audio_out.take_queue_events(1) {
+            let adv_device::AudioEvent::Done {
+                source,
+                epoch,
+                tag,
+                frames,
+            } = event
+            else {
+                continue;
+            };
+            let Some(wave) = self
+                .waves
+                .devices
+                .iter_mut()
+                .find(|(handle, _)| source_id(**handle) == source)
+                .map(|(_, wave)| wave)
+            else {
+                continue;
+            };
+            if epoch != wave.queue.epoch() {
+                continue;
+            }
+            if let Some(&header) = wave.headers.iter().find(|h| (**h as u32) == tag) {
+                wave.done.push_back((frames, header));
             }
         }
-        for header in done {
+        let mut completed: Vec<u64> = Vec::new();
+        for wave in self.waves.devices.values_mut() {
+            wave.feed();
+            let position = wave.paused.unwrap_or_else(|| wave.queue.frames(now_us));
+            while wave.done.front().is_some_and(|&(end, _)| end <= position) {
+                let (_, header) = wave.done.pop_front().unwrap();
+                if let Some(index) = wave.headers.iter().position(|&h| h == header) {
+                    wave.headers.remove(index);
+                }
+                completed.push(header);
+            }
+        }
+        for header in completed {
             if let Ok(flags) = read_u32(m, header + 24) {
                 let _ = write_u32(m, header + 24, (flags | WHDR_DONE) & !WHDR_INQUEUE);
             }
@@ -442,6 +474,18 @@ mod tests {
     use super::super::tests::{args, fronts};
     use super::*;
     use adv_cpu::amd64::Permissions;
+    use std::time::Duration;
+
+    fn pcm16_stereo_fmt(m: &mut GuestAddressSpace, at: u64) {
+        let mut wfx = [0u8; 16];
+        wfx[0..2].copy_from_slice(&1u16.to_le_bytes());
+        wfx[2..4].copy_from_slice(&2u16.to_le_bytes());
+        wfx[4..8].copy_from_slice(&44100u32.to_le_bytes());
+        wfx[8..12].copy_from_slice(&176400u32.to_le_bytes());
+        wfx[12..14].copy_from_slice(&4u16.to_le_bytes());
+        wfx[14..16].copy_from_slice(&16u16.to_le_bytes());
+        m.write(at, &wfx).unwrap();
+    }
 
     // spec: EXEC-AMD64-82
     #[test]
@@ -473,14 +517,7 @@ mod tests {
         assert_eq!(&name[..11], b"Hitode Wave");
 
         let fmt = 0x2200u64;
-        let mut wfx = [0u8; 16];
-        wfx[0..2].copy_from_slice(&1u16.to_le_bytes());
-        wfx[2..4].copy_from_slice(&2u16.to_le_bytes());
-        wfx[4..8].copy_from_slice(&44100u32.to_le_bytes());
-        wfx[8..12].copy_from_slice(&176400u32.to_le_bytes());
-        wfx[12..14].copy_from_slice(&4u16.to_le_bytes());
-        wfx[14..16].copy_from_slice(&16u16.to_le_bytes());
-        m.write(fmt, &wfx).unwrap();
+        pcm16_stereo_fmt(&mut m, fmt);
         let phwo = 0x2300u64;
         assert_eq!(
             f.wave_out_call("waveOutOpen", &mut m, &args(&[phwo, 0, fmt, 0, 0, 0]))
@@ -521,5 +558,123 @@ mod tests {
             0
         );
         assert!(f.waves.devices.is_empty());
+    }
+
+    // spec: EXEC-AMD64-82
+    #[test]
+    fn wave_out_write_marks_whdr_done_after_playback_drains() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE * 8,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let fmt = 0x2200u64;
+        pcm16_stereo_fmt(&mut m, fmt);
+        let phwo = 0x2300u64;
+        assert_eq!(
+            f.wave_out_call("waveOutOpen", &mut m, &args(&[phwo, 0, fmt, 0, 0, 0]))
+                .unwrap(),
+            0
+        );
+        let hwo = read_u64(&m, phwo).unwrap();
+        let data = 0x2400u64;
+        // ~23 ms of stereo PCM16 silence.
+        let bytes = 4096u32;
+        m.write(data, &vec![0u8; bytes as usize]).unwrap();
+        let hdr = 0x2500u64;
+        write_u64(&mut m, hdr, data).unwrap();
+        write_u32(&mut m, hdr + 8, bytes).unwrap();
+        write_u32(&mut m, hdr + 24, 0).unwrap();
+        assert_eq!(
+            f.wave_out_call(
+                "waveOutPrepareHeader",
+                &mut m,
+                &args(&[hwo, hdr, WAVEHDR_SIZE])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.wave_out_call("waveOutWrite", &mut m, &args(&[hwo, hdr, WAVEHDR_SIZE]))
+                .unwrap(),
+            0
+        );
+        let flags_after_write = read_u32(&m, hdr + 24).unwrap();
+        assert_eq!(flags_after_write & WHDR_DONE, 0);
+        assert_ne!(flags_after_write & WHDR_INQUEUE, 0);
+
+        let mut reader = f.audio_out.stream().device_reader(44_100, 2).unwrap();
+        let mut output = [0f32; 16_384];
+        for _ in 0..8 {
+            reader.read(&mut output, 0);
+            f.sync_audio(&mut m, Duration::from_millis(50));
+            if read_u32(&m, hdr + 24).unwrap() & WHDR_DONE != 0 {
+                break;
+            }
+        }
+        let flags = read_u32(&m, hdr + 24).unwrap();
+        assert_ne!(flags & WHDR_DONE, 0, "WHDR_DONE must set after drain");
+        assert_eq!(flags & WHDR_INQUEUE, 0);
+        assert_eq!(
+            f.wave_out_call("waveOutClose", &mut m, &args(&[hwo]))
+                .unwrap(),
+            0
+        );
+    }
+
+    // spec: EXEC-AMD64-82
+    #[test]
+    fn wave_out_write_rejects_absurd_buffer_lengths() {
+        let (mut m, mut f) = fronts();
+        m.map_zeroed(
+            0x2000,
+            PAGE * 4,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let fmt = 0x2200u64;
+        pcm16_stereo_fmt(&mut m, fmt);
+        let phwo = 0x2300u64;
+        assert_eq!(
+            f.wave_out_call("waveOutOpen", &mut m, &args(&[phwo, 0, fmt, 0, 0, 0]))
+                .unwrap(),
+            0
+        );
+        let hwo = read_u64(&m, phwo).unwrap();
+        let data = 0x2400u64;
+        m.write(data, &[0u8; 16]).unwrap();
+        let hdr = 0x2500u64;
+        write_u64(&mut m, hdr, data).unwrap();
+        write_u32(&mut m, hdr + 8, MAX_WAVE_BYTES + 4).unwrap();
+        write_u32(&mut m, hdr + 24, 0).unwrap();
+        assert_eq!(
+            f.wave_out_call(
+                "waveOutPrepareHeader",
+                &mut m,
+                &args(&[hwo, hdr, WAVEHDR_SIZE])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.wave_out_call("waveOutWrite", &mut m, &args(&[hwo, hdr, WAVEHDR_SIZE]))
+                .unwrap(),
+            MMSYSERR_INVALPARAM
+        );
+        assert_eq!(
+            f.wave_out_call("waveOutClose", &mut m, &args(&[hwo]))
+                .unwrap(),
+            0
+        );
     }
 }

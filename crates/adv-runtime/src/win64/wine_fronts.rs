@@ -357,6 +357,7 @@ pub enum FrontCall {
     XaVoiceStart,
     XaVoiceStop,
     XaSubmitBuffer,
+    XaGetState,
     ReturnZero,
 }
 
@@ -689,6 +690,7 @@ pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::XaVoiceStart,
     FrontCall::XaVoiceStop,
     FrontCall::XaSubmitBuffer,
+    FrontCall::XaGetState,
     FrontCall::ReturnZero,
 ];
 
@@ -1304,7 +1306,7 @@ impl Fronts {
         true
     }
 
-    pub fn sync_audio(&mut self, elapsed: std::time::Duration) {
+    pub fn sync_audio(&mut self, memory: &mut GuestAddressSpace, elapsed: std::time::Duration) {
         let ms = elapsed.as_millis() as u64;
         let guest_us = elapsed.as_micros() as u64;
         let has_voices = !self.sound_buffers.is_empty()
@@ -1369,6 +1371,9 @@ impl Fronts {
                     Err(_) => true,
                 }
             });
+        if self.waves.active() {
+            self.pump_wave_out(memory, now);
+        }
     }
 
     pub fn take_pending_event_signals(&mut self) -> Vec<u64> {
@@ -2406,7 +2411,8 @@ impl Fronts {
             | FrontCall::XaDestroyVoice
             | FrontCall::XaVoiceStart
             | FrontCall::XaVoiceStop
-            | FrontCall::XaSubmitBuffer => self.xaudio2_call(call, memory, args),
+            | FrontCall::XaSubmitBuffer
+            | FrontCall::XaGetState => self.xaudio2_call(call, memory, args),
             FrontCall::CoInitialize | FrontCall::CoUninitialize => Ok(0),
             FrontCall::CoCreateInstance => self.create_graph(memory, args),
             FrontCall::DdQuery | FrontCall::DdSurfaceQuery => self.query(memory, args),
