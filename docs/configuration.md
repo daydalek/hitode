@@ -207,8 +207,8 @@ host clock. Builds without it omit these hooks.
 | `--seconds` | Fixture | No wall-clock limit |
 | `--instruction-limit` | Fixture | `1000000` for freestanding AMD64 console probes; cannot be combined with `--wine` |
 | `--data-dir` | Feature | `target/adv-data/<exe>` |
-| `--cdrom` | Feature | None; repeat to mount read-only disc images |
-| `--install-dir` | Feature | None: `C:\Program Files` lives in the data folder |
+| `--cdrom` | Feature | None; repeat to mount read-only disc images. Applies to Win32 and Wine64 |
+| `--install-dir` | Feature | None: `C:\Program Files` lives in the data folder. Applies to Win32 and Wine64 |
 | `--program` | Feature | None: the EXE runs |
 | `--arguments` | Feature | Empty; command line after the image path (`--program` when set, else the EXE). Wine64 rejects a line longer than 1024 UTF-16 units |
 | `--no-code-cache` | Diagnostic | Absent: native cache and image precompilation stay on. Wine64 warns until the AMD64 disk code cache is wired; the flag is reserved to bypass that cache |

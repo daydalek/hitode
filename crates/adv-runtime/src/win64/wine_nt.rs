@@ -95,6 +95,10 @@ pub struct Nt {
     prefix: PathBuf,
     dist_windows: PathBuf,
     game_root: Option<PathBuf>,
+    /// Host folder backing guest `C:\Program Files` (`--install-dir`).
+    install_dir: Option<PathBuf>,
+    /// Optical discs mounted for `--cdrom` (drive letter → Vfs media).
+    optical: Option<adv_os::Vfs>,
     nls_dir: PathBuf,
     pub missing: Vec<String>,
 }
@@ -153,6 +157,8 @@ impl Nt {
             prefix,
             dist_windows,
             game_root: None,
+            install_dir: None,
+            optical: None,
             nls_dir,
             missing: Vec::new(),
         }
@@ -190,6 +196,35 @@ impl Nt {
         self.game_root = Some(root);
     }
 
+    pub(super) fn set_install_dir(&mut self, folder: PathBuf) {
+        self.install_dir = Some(folder);
+    }
+
+    pub(super) fn mount_cdrom(
+        &mut self,
+        letter: char,
+        image: &Path,
+        codepage: u32,
+    ) -> std::io::Result<()> {
+        let letter = letter.to_ascii_uppercase();
+        if !letter.is_ascii_alphabetic() || letter == 'C' {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Wine64 --cdrom drive must be a letter other than C",
+            ));
+        }
+        if self.optical.is_none() {
+            let mut cfg = adv_os::OsConfig::new("", "", "");
+            cfg.guest_root = r"C:\".into();
+            cfg.codepage = codepage;
+            self.optical = Some(adv_os::Vfs::new(&cfg));
+        }
+        let vfs = self.optical.as_mut().expect("optical Vfs just inserted");
+        vfs.mount_disc(letter, image).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("Wine64 --cdrom {letter}: {error}"))
+        })
+    }
+
     pub(super) fn module_for_address(&self, address: u64) -> Option<(&str, u64)> {
         let mut best: Option<(u64, &str)> = None;
         for (&base, name) in &self.mapped_names {
@@ -202,10 +237,12 @@ impl Nt {
 
     pub(super) fn open_media(&self, path: &str) -> Option<std::fs::File> {
         let path = path.strip_prefix(r".\").unwrap_or(path);
-        let file = scoped_paths::open_with_game(
+        let file = scoped_paths::open_with_roots(
             &self.prefix,
             &self.dist_windows,
             self.game_root.as_deref(),
+            self.install_dir.as_deref(),
+            self.optical.as_ref(),
             path,
             scoped_paths::OpenSpec::read_only(),
         )
@@ -1766,10 +1803,12 @@ impl Nt {
             read_u64(memory, attributes + 8).map_err(|_| STATUS_ACCESS_VIOLATION)?
         };
         if root == 0 {
-            return scoped_paths::open_with_game(
+            return scoped_paths::open_with_roots(
                 &self.prefix,
                 &self.dist_windows,
                 self.game_root.as_deref(),
+                self.install_dir.as_deref(),
+                self.optical.as_ref(),
                 path,
                 spec,
             );
@@ -2045,10 +2084,12 @@ impl Nt {
         if target_name == "winedbg.exe" {
             return Ok(STATUS_NOT_IMPLEMENTED);
         }
-        let mut opened = match scoped_paths::open_with_game(
+        let mut opened = match scoped_paths::open_with_roots(
             &self.prefix,
             &self.dist_windows,
             self.game_root.as_deref(),
+            self.install_dir.as_deref(),
+            self.optical.as_ref(),
             &target_path,
             scoped_paths::OpenSpec::read_only(),
         ) {
@@ -2162,10 +2203,12 @@ impl Nt {
             }
             37 => {
                 let mut bytes = Vec::new();
-                if let Ok(mut opened) = scoped_paths::open_with_game(
+                if let Ok(mut opened) = scoped_paths::open_with_roots(
                     &self.prefix,
                     &self.dist_windows,
                     self.game_root.as_deref(),
+                    self.install_dir.as_deref(),
+                    self.optical.as_ref(),
                     &self.image_path,
                     scoped_paths::OpenSpec::read_only(),
                 ) && opened.file.read_to_end(&mut bytes).is_ok()

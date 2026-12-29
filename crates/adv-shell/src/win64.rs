@@ -53,20 +53,7 @@ fn amd64_image_path(options: &Options) -> Option<&Path> {
     }
 }
 
-/// Options still rejected until their Wine64 path-scope work lands.
-fn wine64_reject_unsupported(options: &Options) -> Result<(), String> {
-    if !options.cdroms.is_empty() {
-        return Err(
-            "Wine64 does not yet mount --cdrom disc images; use the Win32 path for disc installs"
-                .into(),
-        );
-    }
-    if options.install_dir.is_some() {
-        return Err(
-            "Wine64 does not yet redirect --install-dir; Program Files stays under the Wine64 prefix"
-                .into(),
-        );
-    }
+fn wine64_reject_unsupported(_options: &Options) -> Result<(), String> {
     Ok(())
 }
 
@@ -847,22 +834,22 @@ mod tests {
 
     // spec: EXEC-AMD64-60
     #[test]
-    fn wine64_rejects_disc_and_install_dir_options_explicitly() {
-        for (args, needle) in [
-            (
-                &["fixture.exe", "--wine", "d", "--cdrom", "D=disc.iso"][..],
-                "--cdrom",
-            ),
-            (
-                &["fixture.exe", "--wine", "d", "--install-dir", "/tmp/pf"][..],
-                "--install-dir",
-            ),
+    fn wine64_accepts_disc_and_install_dir_options() {
+        for args in [
+            &["fixture.exe", "--wine", "d", "--cdrom", "D=disc.iso"][..],
+            &["fixture.exe", "--wine", "d", "--install-dir", "/tmp/pf"][..],
         ] {
             let options = Options::parse_args(args.iter().map(|s| (*s).to_owned()))
                 .unwrap()
                 .unwrap();
-            let err = wine64_reject_unsupported(&options).unwrap_err();
-            assert!(err.contains(needle), "{err}");
+            wine64_reject_unsupported(&options).unwrap();
+            let session = wine64_session_options(&options);
+            if options.install_dir.is_some() {
+                assert!(session.install_dir.is_some());
+            }
+            if !options.cdroms.is_empty() {
+                assert_eq!(session.cdroms.len(), 1);
+            }
         }
     }
 

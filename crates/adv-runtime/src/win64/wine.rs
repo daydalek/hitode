@@ -513,9 +513,13 @@ fn run_wine_inner(
             ))]
             jit: jit_engine,
         };
-        // `install_dir` / `cdroms` are accepted on Wine64Options and wired by
-        // the path-scope work; until then they remain unused here.
-        let _ = (&options.install_dir, &options.cdroms);
+        if let Some(install_dir) = options.install_dir.as_ref() {
+            std::fs::create_dir_all(install_dir)?;
+            session.nt.set_install_dir(install_dir.clone());
+        }
+        for &(letter, ref image) in &options.cdroms {
+            session.nt.mount_cdrom(letter, image, codepage)?;
+        }
         session.syscall_thunk = session.thunks.alloc(Thunk::Syscall)?;
         session.unix_thunk = session.thunks.alloc(Thunk::UnixCall)?;
         session.callback_return_thunk = session.thunks.alloc(Thunk::CallbackReturn)?;

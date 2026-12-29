@@ -237,7 +237,8 @@ engine keeps the interpreter for fallbacks, faults and re-entrant guest
 callbacks. `--frames` stops after N presented frames. `--no-time-skip`
 disables Wine64 startup and Ctrl time skip. `--no-code-cache` is
 accepted and warns until the AMD64 disk code cache is enabled.
-`--cdrom` and `--install-dir` are still rejected on Wine64. Streaming stores,
+`--cdrom` mounts read-only disc images on Wine64; `--install-dir`
+redirects `C:\Program Files` to a host folder. Streaming stores,
 prefetch hints and common packed-pixel operations run in translated
 blocks. The performance counter uses the same monotonic origin as the
 shared tick counts and runs at 10 MHz.

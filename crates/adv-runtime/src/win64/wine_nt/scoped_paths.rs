@@ -133,22 +133,28 @@ fn missing(code: u32) -> bool {
     )
 }
 
-fn parse(path: &str) -> Result<(bool, Vec<&str>, bool), u32> {
+/// Guest drive letter when `path` is rooted (`C:\…`), else `None` for relative.
+fn parse(path: &str) -> Result<(Option<char>, Vec<&str>, bool), u32> {
     let stripped = path
         .strip_prefix(r"\??\")
         .or_else(|| path.strip_prefix(r"\\?\"));
     let path = stripped.unwrap_or(path);
-    let drive = matches!(path.as_bytes().get(..3), Some([b'C' | b'c', b':', b'\\']));
-    if stripped.is_some() && !drive {
+    let drive = match path.as_bytes().get(..2) {
+        Some([b'A'..=b'Z' | b'a'..=b'z', b':']) if path.as_bytes().get(2) == Some(&b'\\') => {
+            Some((path.as_bytes()[0] as char).to_ascii_uppercase())
+        }
+        _ => None,
+    };
+    if stripped.is_some() && drive.is_none() {
         return Err(status::OBJECT_NAME_INVALID);
     }
-    let rest = if drive { &path[3..] } else { path };
-    if rest.starts_with('\\') || (!drive && rest.is_empty()) {
+    let rest = if drive.is_some() { &path[3..] } else { path };
+    if rest.starts_with('\\') || (drive.is_none() && rest.is_empty()) {
         return Err(status::OBJECT_NAME_INVALID);
     }
     let trailing = path.ends_with('\\');
     let body = rest.strip_suffix('\\').unwrap_or(rest);
-    let parts: Vec<_> = if body.is_empty() && drive {
+    let parts: Vec<_> = if body.is_empty() && drive.is_some() {
         vec![]
     } else {
         body.split('\\').collect()
@@ -365,9 +371,25 @@ pub(super) fn open_with_game(
     guest: &str,
     spec: OpenSpec,
 ) -> Result<Opened, u32> {
+    open_with_roots(prefix, dist, game, None, None, guest, spec)
+}
+
+/// Open a guest path with optional Program Files redirect and optical mounts.
+pub(super) fn open_with_roots(
+    prefix: &Path,
+    dist: &Path,
+    game: Option<&Path>,
+    install_dir: Option<&Path>,
+    optical: Option<&adv_os::Vfs>,
+    guest: &str,
+    spec: OpenSpec,
+) -> Result<Opened, u32> {
     let normalized = guest.replace('/', "\\");
     let (drive, parts, trailing) = parse(&normalized)?;
-    if drive {
+    if let Some(letter) = drive.filter(|letter| *letter != 'C') {
+        return open_optical(optical, letter, &parts, trailing, spec);
+    }
+    if drive == Some('C') {
         if parts.len() > 2 && parts[0].eq_ignore_ascii_case("windows") {
             if parts[1].eq_ignore_ascii_case("system32") {
                 match dist_file(dist, &parts[2..], trailing, spec, r"\windows\system32") {
@@ -378,6 +400,13 @@ pub(super) fn open_with_game(
             } else if parts[1].eq_ignore_ascii_case("syswow64") {
                 return dist_file(dist, &parts[2..], trailing, spec, r"\windows\syswow64");
             }
+        }
+        if let Some(install) = install_dir
+            && parts
+                .first()
+                .is_some_and(|part| part.eq_ignore_ascii_case("Program Files"))
+        {
+            return open_install_dir(install, &parts[1..], trailing, spec);
         }
         let mut scoped = vec!["drive_c"];
         scoped.extend(parts.iter().copied());
@@ -400,6 +429,106 @@ pub(super) fn open_with_game(
         }
         open_prefixed(prefix, game, "", &parts, &parts, trailing, 0, spec)
     }
+}
+
+fn open_install_dir(
+    install: &Path,
+    parts: &[&str],
+    trailing: bool,
+    spec: OpenSpec,
+) -> Result<Opened, u32> {
+    if spec.create
+        && let Some((_, parents)) = parts.split_last()
+        && !parents.is_empty()
+    {
+        // Program Files redirects write in place; create missing parents.
+        let mut dir = install.to_path_buf();
+        for component in parents {
+            dir.push(component);
+            if let Err(error) = std::fs::create_dir(&dir)
+                && error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(ACCESS_DENIED);
+            }
+        }
+    }
+    open_under(install, parts, trailing, spec).map(|opened| {
+        let spelling = if parts.is_empty() {
+            r"\Program Files".to_owned()
+        } else {
+            format!(r"\Program Files\{}", parts.join("\\"))
+        };
+        Opened {
+            file: opened.file,
+            scope: Scope::Prefix,
+            name: Some(spelling),
+        }
+    })
+}
+
+fn open_optical(
+    optical: Option<&adv_os::Vfs>,
+    letter: char,
+    parts: &[&str],
+    trailing: bool,
+    spec: OpenSpec,
+) -> Result<Opened, u32> {
+    let Some(vfs) = optical.filter(|vfs| vfs.optical_drive(letter).is_some()) else {
+        // Unmapped drive letters stay invalid, matching the prior C:-only parser.
+        return Err(status::OBJECT_NAME_INVALID);
+    };
+    if spec.mutation() {
+        return Err(ACCESS_DENIED);
+    }
+    let guest = if parts.is_empty() {
+        format!(r"{letter}:\")
+    } else {
+        format!(r"{letter}:\{}", parts.join("\\"))
+    };
+    if trailing || parts.is_empty() || vfs.is_dir(&guest) {
+        // Directory handles need a host directory descriptor. Materialize an
+        // empty read-only mirror under the process temp area of the first open
+        // is avoided; reject directory opens until scoped_directory grows an
+        // optical listing path. Root and known directories still report existence
+        // via OBJECT_NAME for CreateFile without FILE_DIRECTORY_FILE.
+        if spec.directory || trailing || parts.is_empty() {
+            return Err(status::NOT_IMPLEMENTED);
+        }
+    }
+    let mut stream = vfs
+        .open_optical_file(&guest)
+        .map_err(|_| status::OBJECT_NAME_NOT_FOUND)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut stream, &mut bytes).map_err(|_| ACCESS_DENIED)?;
+    let mut file = tempfile_ro(&bytes)?;
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|_| ACCESS_DENIED)?;
+    Ok(Opened {
+        file,
+        scope: Scope::Distribution,
+        name: Some(format!(r"\{letter}:\{}", parts.join("\\"))),
+    })
+}
+
+fn tempfile_ro(bytes: &[u8]) -> Result<File, u32> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let path = std::env::temp_dir().join(format!(
+        "hitode-wine64-cd-{}-{}.bin",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    {
+        let mut file = std::fs::File::create(&path).map_err(|_| ACCESS_DENIED)?;
+        file.write_all(bytes).map_err(|_| ACCESS_DENIED)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .open(&path)
+        .map_err(|_| ACCESS_DENIED)?;
+    let _ = std::fs::remove_file(&path);
+    Ok(file)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -644,7 +773,7 @@ fn removable_at(
 pub(super) fn removable(prefix: &Path, dist: &Path, guest: &str) -> Result<Removable, u32> {
     let normalized = guest.replace('/', "\\");
     let (drive, parts, trailing) = parse(&normalized)?;
-    if drive {
+    if drive == Some('C') {
         if parts.len() > 2
             && parts[0].eq_ignore_ascii_case("windows")
             && (parts[1].eq_ignore_ascii_case("system32")
@@ -663,6 +792,9 @@ pub(super) fn removable(prefix: &Path, dist: &Path, guest: &str) -> Result<Remov
             scope: Scope::Prefix,
             name: join_names(Some("\\"), Some(&suffix)),
         });
+    }
+    if drive.is_some() {
+        return Err(ACCESS_DENIED);
     }
     if parts.len() == 1 && !trailing {
         let dist_root = root_directory(dist)?;
@@ -688,7 +820,7 @@ pub(super) fn removable_relative(
 ) -> Result<Removable, u32> {
     let normalized = guest.replace('/', "\\");
     let (drive, parts, trailing) = parse(&normalized)?;
-    if drive {
+    if drive.is_some() {
         return Err(status::OBJECT_NAME_INVALID);
     }
     if scope != Scope::Prefix {
@@ -917,7 +1049,7 @@ pub(super) fn rename_target(
 ) -> Result<RenameEntry, u32> {
     let normalized = guest.replace('/', "\\");
     let (drive, parts, trailing) = parse(&normalized)?;
-    if drive {
+    if drive == Some('C') {
         if parts.len() > 2
             && parts[0].eq_ignore_ascii_case("windows")
             && (parts[1].eq_ignore_ascii_case("system32")
@@ -936,6 +1068,9 @@ pub(super) fn rename_target(
             scope: Scope::Prefix,
             name: join_names(Some("\\"), Some(&suffix)),
         });
+    }
+    if drive.is_some() {
+        return Err(ACCESS_DENIED);
     }
     if parts.len() == 1 && !trailing {
         let dist_root = root_directory(dist)?;
@@ -963,7 +1098,7 @@ pub(super) fn rename_target_relative(
 ) -> Result<RenameEntry, u32> {
     let normalized = guest.replace('/', "\\");
     let (drive, parts, trailing) = parse(&normalized)?;
-    if drive {
+    if drive.is_some() {
         return Err(status::OBJECT_NAME_INVALID);
     }
     if scope != Scope::Prefix {
@@ -998,7 +1133,7 @@ pub(super) fn open_relative(
 ) -> Result<Opened, u32> {
     let normalized = guest.replace('/', "\\");
     let (drive, parts, trailing) = parse(&normalized)?;
-    if drive {
+    if drive.is_some() {
         return Err(status::OBJECT_NAME_INVALID);
     }
     if !root
@@ -1401,6 +1536,92 @@ mod tests {
         assert_eq!(
             fs::read(game.join("Plugin/Data/original.bin")).unwrap(),
             b"orig"
+        );
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
+    fn install_dir_redirects_program_files_writes_in_place() {
+        let f = Fixture::new();
+        let install = f.root.join("chosen-pf");
+        fs::create_dir_all(&install).unwrap();
+        let create = OpenSpec::from_disposition(true, 5, 0x4000_0000).unwrap();
+        let opened = open_with_roots(
+            &f.prefix,
+            &f.dist,
+            None,
+            Some(&install),
+            None,
+            r"C:\Program Files\Vendor\app.bin", // privacy: allow authored guest path
+            create,
+        )
+        .unwrap();
+        assert_eq!(opened.scope, Scope::Prefix);
+        assert_eq!(
+            opened.name.as_deref(),
+            Some(r"\Program Files\Vendor\app.bin") // privacy: allow authored guest path
+        );
+        let host = install.join("Vendor/app.bin");
+        assert!(host.is_file());
+        assert!(
+            !f.prefix
+                .join("drive_c/Program Files/Vendor/app.bin")
+                .exists()
+        );
+        std::io::Write::write_all(&mut (&opened.file), b"payload").ok();
+        drop(opened);
+        // Re-open for read through the redirect.
+        let read = open_with_roots(
+            &f.prefix,
+            &f.dist,
+            None,
+            Some(&install),
+            None,
+            r"C:\Program Files\Vendor\app.bin", // privacy: allow authored guest path
+            OpenSpec::read_only(),
+        )
+        .unwrap();
+        assert_eq!(content(read.file), "payload");
+    }
+
+    // spec: EXEC-AMD64-70 DEV-DISC-4
+    #[test]
+    fn cdrom_mount_reads_optical_fixture_files() {
+        let f = Fixture::new();
+        let image =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../adv-os/tests/fixtures/optical.iso");
+        assert!(image.is_file(), "optical fixture must exist");
+        let mut cfg = adv_os::OsConfig::new("", "", "");
+        cfg.guest_root = r"C:\".into();
+        let mut vfs = adv_os::Vfs::new(&cfg);
+        vfs.mount_disc('D', &image).unwrap();
+        let opened = open_with_roots(
+            &f.prefix,
+            &f.dist,
+            None,
+            None,
+            Some(&vfs),
+            r"D:\ReadMe.txt", // privacy: allow authored guest optical path
+            OpenSpec::read_only(),
+        )
+        .unwrap();
+        assert_eq!(opened.scope, Scope::Distribution);
+        assert!(!content(opened.file).is_empty());
+        assert_eq!(
+            open_with_roots(
+                &f.prefix,
+                &f.dist,
+                None,
+                None,
+                Some(&vfs),
+                r"D:\missing.bin", // privacy: allow authored guest optical path
+                OpenSpec {
+                    write: true,
+                    ..OpenSpec::read_only()
+                },
+            )
+            .err(),
+            Some(ACCESS_DENIED)
         );
     }
 }
