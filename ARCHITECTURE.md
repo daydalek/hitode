@@ -125,6 +125,11 @@ the first unrolled group at the lane that consumes the exact validated prefix.
 The checked body follows immediately and handles the exit or boundary
 iteration without another permission scan.
 
+The AMD64 backend can reuse a register after a narrow load, a SIMD word
+extraction or a byte mask when the producer already cleared the high bits
+required by the next extension. Signed extensions still test the source
+width, and an arbitrary low word can retain stale upper bits.
+
 For branching AMD64 loops, discovery stops at a latch even when an
 enclosing loop starts nearby. The JIT can validate up to 64 iterations
 together for streams whose bases advance by the same constant on every

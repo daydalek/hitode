@@ -1985,6 +1985,44 @@ fn packed_shuffle_fast_paths_match_distinct_and_aliased_inputs() {
     }
 }
 
+// spec: A64A-AMD64-1
+#[test]
+fn narrow_producers_preserve_signed_boundaries_and_clear_stale_high_bits() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut exit = a.create_label();
+        a.pextrw(eax, xmm0, 7).unwrap();
+        a.movsxd(rax, eax).unwrap();
+        a.pmovmskb(ebx, xmm0).unwrap();
+        a.movsxd(rbx, ebx).unwrap();
+        a.movzx(ecx, byte_ptr(rsi)).unwrap();
+        a.movsxd(rcx, ecx).unwrap();
+        a.movzx(edx, word_ptr(rsi)).unwrap();
+        a.movsxd(rdx, edx).unwrap();
+        a.movsx(r8d, byte_ptr(rsi)).unwrap();
+        a.movsxd(r8, r8d).unwrap();
+        a.movsx(r9d, word_ptr(rsi)).unwrap();
+        a.movsxd(r9, r9d).unwrap();
+        a.movsxd(r10, r10d).unwrap();
+        a.mov(r11d, r11d).unwrap();
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    for byte in [0, 0x7f, 0x80, 0xff] {
+        let mut scene = Scenario::simple("narrow_producers", code.clone(), 50)
+            .with_data(DATA_BASE, RW, vec![byte; PAGE_SIZE])
+            .with_init(|s| {
+                s.regs[..4].fill(u64::MAX);
+                s.regs[6] = DATA_BASE;
+                s.regs[8..12].fill(0x1234_5678_8000_0000);
+                s.xmm[0].fill(0xff);
+            });
+        assert_4way(&scene);
+        scene.budget = 7;
+        assert_4way(&scene);
+    }
+}
+
 #[test]
 fn tier2_ssa_admits_expanded_sse_ops_and_matches_interpreter() {
     let code = assemble(CODE_BASE, |a| {

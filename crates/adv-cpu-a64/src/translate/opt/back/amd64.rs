@@ -747,6 +747,46 @@ fn gpr_index(r: Reg) -> Option<u8> {
     (0..16u8).find(|&i| gpr_reg(i) == r)
 }
 
+// For an I32 input already in the destination register, count the bits
+// its producer may leave set. Low32 can alias an X register with a live
+// upper half, so an arbitrary I32 value is not enough to skip a move.
+fn redundant_extension(op: IntUnary, producer: Option<Op>) -> bool {
+    let bits = match producer {
+        Some(Op::Test { .. }) => 1,
+        Some(Op::Load { width: 1, .. } | Op::IntUnary(IntUnary::ZeroExtend8, _)) => 8,
+        // PEXTRW and PMOVMSKB both end in UMOV from a halfword.
+        Some(
+            Op::Load { width: 2, .. }
+            | Op::IntUnary(IntUnary::ZeroExtend16, _)
+            | Op::VecToInt(VecToInt::ExtractWord(_) | VecToInt::ByteMask(true), _),
+        ) => 16,
+        Some(
+            Op::Int(..)
+            | Op::Constant(Type::I32, _)
+            | Op::Select { .. }
+            | Op::Load { width: 4, .. }
+            | Op::IntUnary(
+                IntUnary::Not
+                | IntUnary::Neg
+                | IntUnary::SignExtend8
+                | IntUnary::SignExtend16
+                | IntUnary::ByteSwap,
+                _,
+            ),
+        ) => 32,
+        _ => return false,
+    };
+    match op {
+        IntUnary::ZeroExtend8 => bits <= 8,
+        IntUnary::ZeroExtend16 => bits <= 16,
+        IntUnary::Widen | IntUnary::ZeroExtend32 => true,
+        IntUnary::SignExtend8 => bits < 8,
+        IntUnary::SignExtend16 => bits < 16,
+        IntUnary::SignWiden | IntUnary::SignExtend32 => bits < 32,
+        _ => false,
+    }
+}
+
 fn decompose_ssa_addr(defs: &[Option<Op>], addr: Value) -> (Value, i64) {
     if let Some(Op::Int(IntOp::Add, lhs, rhs)) = defs[addr.0 as usize] {
         for (base, offset) in [(lhs, rhs), (rhs, lhs)] {
@@ -3176,30 +3216,10 @@ impl Amd64SsaEmitter<'_> {
                 let in_ty = self.unit.func.ty(a);
                 let size = if in_ty == Type::I64 { Size::X } else { Size::W };
                 let ar = self.gp_at(self.locations[a.0 as usize], T);
-                let skip = (uop == IntUnary::Low32 && d == ar)
-                    || (matches!(uop, IntUnary::Widen | IntUnary::ZeroExtend32)
-                        && d == ar
-                        && in_ty == Type::I32
-                        && matches!(
-                            self.defs[a.0 as usize],
-                            Some(
-                                Op::Int(..)
-                                    | Op::Constant(Type::I32, _)
-                                    | Op::Test { .. }
-                                    | Op::Select { .. }
-                                    | Op::Load { .. }
-                                    | Op::IntUnary(
-                                        IntUnary::Not
-                                            | IntUnary::Neg
-                                            | IntUnary::ZeroExtend8
-                                            | IntUnary::ZeroExtend16
-                                            | IntUnary::SignExtend8
-                                            | IntUnary::SignExtend16
-                                            | IntUnary::ByteSwap,
-                                        _
-                                    )
-                            )
-                        ));
+                let skip = d == ar
+                    && (uop == IntUnary::Low32
+                        || (in_ty == Type::I32
+                            && redundant_extension(uop, self.defs[a.0 as usize])));
                 if !skip {
                     self.a.emit(match uop {
                         IntUnary::Not => encode::mvn(size, d, ar),
