@@ -128,8 +128,11 @@ iteration without another permission scan.
 For branching AMD64 loops, discovery stops at a latch even when an
 enclosing loop starts nearby. The JIT can validate up to 64 iterations
 together for streams whose bases advance by the same constant on every
-path. Each range fits within two adjacent pages. Data-dependent table
-reads and alignment checks stay at their original sites. A failed guard
+path. Each range fits within two adjacent pages. For a fixed table base,
+the JIT can also bound a byte index unpacked into a word by checking that
+the invariant high bytes are zero. It merges proven read ranges per table.
+Other lookups keep their individual permission checks. All reads and
+alignment checks stay at their original sites. A failed guard
 enters the checked loop without touching guest data. The original branch
 decisions, instruction refunds and per-iteration budget checks remain in
 both paths.

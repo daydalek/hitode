@@ -151,10 +151,90 @@ struct CfgRange {
 
 struct CfgBatch {
     ranges: Vec<CfgRange>,
+    zero_low: Vec<VReg>,
     checked_reads: Vec<Value>,
 }
 
-// Track only 64-bit base + constant addresses. At joins all incoming
+// A byte unpacked against zero and extracted as a word is in 0..=255.
+// Prove only small nonnegative expressions, so neither signed extension
+// nor a 32-bit intermediate can change the bound. Cap the search in DAGs.
+fn table_offset_bound(
+    defs: &[Option<Op>],
+    entry: &[Value],
+    locations: &[Host],
+    v: Value,
+    depth: u8,
+    zero: &mut Option<VReg>,
+) -> Option<u32> {
+    let depth = depth.checked_sub(1)?;
+    let sub = |x, z: &mut Option<VReg>| table_offset_bound(defs, entry, locations, x, depth, z);
+    let bound = match defs[v.0 as usize]? {
+        Op::VecToInt(VecToInt::ExtractWord(_), input) => {
+            let Some(Op::Vec(VecOp::Unpack(encode::Permute::Zip1, 0, true), _, high)) =
+                defs[input.0 as usize]
+            else {
+                return None;
+            };
+            let Host::Vector(reg) = locations[high.0 as usize] else {
+                return None;
+            };
+            if !entry.contains(&high) || zero.is_some_and(|r| r != reg) {
+                return None;
+            }
+            *zero = Some(reg);
+            255
+        }
+        Op::IntUnary(IntUnary::SignWiden | IntUnary::Widen, x) => sub(x, zero)?,
+        Op::Int(IntOp::Add, x, y) => sub(x, zero)? + sub(y, zero)?,
+        Op::Int(op @ (IntOp::Shr | IntOp::Sar | IntOp::Shl), x, shift) => {
+            let Some(Op::Constant(_, n @ 0..=12)) = defs[shift.0 as usize] else {
+                return None;
+            };
+            let upper = sub(x, zero)?;
+            if op == IntOp::Shl {
+                upper << n
+            } else {
+                upper >> n
+            }
+        }
+        _ => return None,
+    };
+    (bound < 4096).then_some(bound)
+}
+
+fn cfg_table(
+    defs: &[Option<Op>],
+    f: &crate::translate::opt::ir::Func,
+    locations: &[Host],
+    addr: Value,
+    width: u8,
+) -> Option<(Reg, VReg, u32)> {
+    // Only preheader values are invariant. A head parameter may change
+    // on a backedge even if it is allocated to the same physical register.
+    let entry = &f.blocks[0].params;
+    if f.ty(addr) != Type::I64 {
+        return None;
+    }
+    let (core, displacement) = decompose_ssa_addr(defs, addr);
+    let Some(Op::Int(IntOp::Add, a, b)) = defs[core.0 as usize] else {
+        return None;
+    };
+    let (base, index) = if entry.contains(&a) { (a, b) } else { (b, a) };
+    if !entry.contains(&base) || f.ty(base) != Type::I64 {
+        return None;
+    }
+    let Host::Register(reg) = locations[base.0 as usize] else {
+        return None;
+    };
+    let mut zero = None;
+    let upper = table_offset_bound(defs, entry, locations, index, 6, &mut zero)?;
+    let bytes = u32::try_from(displacement)
+        .ok()?
+        .checked_add(upper + u32::from(width))?;
+    (bytes <= 4096).then_some((reg, zero?, bytes))
+}
+
+// Track 64-bit base + constant streams. At joins all incoming
 // paths must agree, including paths which skip the actual pixel access.
 fn cfg_ranges(unit: &Amd64SsaUnit, defs: &[Option<Op>], locations: &[Host]) -> Option<CfgBatch> {
     let f = &unit.func;
@@ -169,6 +249,8 @@ fn cfg_ranges(unit: &Amd64SsaUnit, defs: &[Option<Op>], locations: &[Host]) -> O
     let mut spans = vec![(0u32, 0u32); head.params.len()];
     let mut incoming = vec![false; f.blocks.len()];
     let mut checked_reads = Vec::new();
+    let mut zero_low = Vec::new();
+    let mut ranges: Vec<CfgRange> = Vec::new();
     let mut covered = 0;
     for (index, block) in f.blocks.iter().enumerate().skip(1) {
         for &(value, op) in &block.insts {
@@ -192,7 +274,25 @@ fn cfg_ranges(unit: &Amd64SsaUnit, defs: &[Option<Op>], locations: &[Host]) -> O
                         if matches!(op, Op::Store { .. }) {
                             return None;
                         }
-                        checked_reads.push(addr);
+                        if let Some((base, zero, bytes)) =
+                            cfg_table(defs, f, locations, addr, width)
+                        {
+                            if !zero_low.contains(&zero) {
+                                zero_low.push(zero);
+                            }
+                            if let Some(table) = ranges.iter_mut().find(|t| t.base == base) {
+                                table.bytes = table.bytes.max(bytes);
+                            } else {
+                                ranges.push(CfgRange {
+                                    base,
+                                    bytes,
+                                    permissions: 1,
+                                });
+                            }
+                            covered += 1;
+                        } else {
+                            checked_reads.push(addr);
+                        }
                         continue;
                     };
                     covered += 1;
@@ -234,7 +334,6 @@ fn cfg_ranges(unit: &Amd64SsaUnit, defs: &[Option<Op>], locations: &[Host]) -> O
             incoming[to] = true;
         }
     }
-    let mut ranges = Vec::new();
     for (slot, (span, permissions)) in spans.into_iter().enumerate() {
         if span == 0 {
             continue;
@@ -260,6 +359,7 @@ fn cfg_ranges(unit: &Amd64SsaUnit, defs: &[Option<Op>], locations: &[Host]) -> O
     }
     Some(CfgBatch {
         ranges,
+        zero_low,
         checked_reads,
     })
 }
@@ -1744,6 +1844,10 @@ impl Amd64SsaEmitter<'_> {
         let slow = self.block_labels[1];
         self.a.bind(guard);
         load_window_bounds(&mut self.a, bounds);
+        for high in plan.zero_low {
+            self.a.emit(encode::fmov_from_v(Size::X, Reg::new(0), high));
+            self.a.cbz(Size::X, true, Reg::new(0), slow);
+        }
         for r in plan.ranges {
             let end = Reg::new(0);
             let ptr = Reg::new(1);
