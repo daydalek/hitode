@@ -147,7 +147,8 @@ decoded operations and register dependencies. It checks disjoint source and
 destination spans, invariant widening bytes, permissions and the instruction
 budget before running a NEON prefix. When both interpolation coefficients
 fit in bytes and the signed product cannot wrap, widening multiply-adds
-combine two guest iterations per 16-byte vector. Other weights retain the
+combine two guest iterations per 16-byte vector, even on padded rows
+with just one vector and an optional 8-byte tail. Other weights retain the
 wrapping word arithmetic. For independent rows with no scalar
 tail, the dispatcher also validates the row advances, loop test and register
 resets, and watches those code spans for invalidation. Source and destination

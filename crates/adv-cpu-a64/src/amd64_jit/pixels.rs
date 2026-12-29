@@ -590,7 +590,9 @@ fn lanes(src: &[u8], dst: &mut [u8], weight: [u8; 16], shift: u8) {
     // SSE2 low-word multiply and add wrap before unsigned saturation.
     unsafe {
         let words = vreinterpretq_u16_u8(vld1q_u8(weight.as_ptr()));
-        if src.len() >= 128 {
+        // A padded batch can contain many short rows. One complete
+        // vector is enough to pair iterations, even with an 8-byte tail.
+        if src.len() >= 16 {
             let high = vmaxvq_u16(words);
             if shift == 7 && high <= 128 {
                 let b = vmovn_u16(words);
@@ -641,7 +643,7 @@ mod tests {
                     };
                     pair.copy_from_slice(&lane.to_le_bytes());
                 }
-                let mut dst: Vec<u8> = src.iter().map(|x| !x).collect();
+                let dst: Vec<u8> = src.iter().map(|x| !x).collect();
                 let mut expected = dst.clone();
                 for (i, byte) in expected.iter_mut().enumerate() {
                     let a = i16::from(src[i]);
@@ -653,8 +655,16 @@ mod tests {
                         ((a - b).wrapping_mul(k).wrapping_add(b << 8) as u16 >> 8) as u8
                     };
                 }
-                lanes(&src, &mut dst, w, shift);
-                assert_eq!(dst, expected, "shift={shift}, weight={weight}");
+                for len in [8, 16, 24, 120, 128, 520] {
+                    let mut actual = dst.clone();
+                    lanes(&src[..len], &mut actual[..len], w, shift);
+                    assert_eq!(
+                        &actual[..len],
+                        &expected[..len],
+                        "shift={shift}, weight={weight}, len={len}"
+                    );
+                    assert_eq!(&actual[len..], &dst[len..]);
+                }
             }
         }
     }
