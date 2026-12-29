@@ -182,6 +182,10 @@ impl Nt {
         self.child_handles.contains(&handle)
     }
 
+    pub(super) fn has_child_handles(&self) -> bool {
+        !self.child_handles.is_empty()
+    }
+
     pub(super) fn set_game_root(&mut self, root: PathBuf) {
         self.game_root = Some(root);
     }

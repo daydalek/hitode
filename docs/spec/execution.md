@@ -422,6 +422,13 @@ Supported x87 arithmetic and memory forms MUST use the full AMD64 effective addr
 **Rule**: While a Wine64 session executes, the shared tick counts MUST reflect elapsed monotonic session time in milliseconds. The low 32-bit count MUST wrap without resetting the 64-bit count, and interrupt time MUST use 100 ns units. Waiting or polling MUST NOT freeze the published clock indefinitely.
 
 `NtQueryPerformanceCounter` MUST use the same monotonic origin and report 10,000,000 ticks per second, matching Wine's `RtlQueryPerformanceFrequency`.
+
+When time skip is enabled, an idle Wine64 session MAY advance that same
+monotonic origin to the next wait deadline while Ctrl is held, or before
+the first presented frame when every live thread waits on a clock
+deadline (PROC-CLOCK-1). Once a child process handle exists, time skip
+MUST stay disabled (PROC-CLOCK-2). `--no-time-skip` MUST disable both
+paths.
 **Verification**: Test
 
 ### EXEC-AMD64-70 Win64 scoped file name lookup

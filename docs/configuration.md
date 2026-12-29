@@ -191,7 +191,7 @@ host clock. Builds without it omit these hooks.
 | `--wine` | Feature | Required: the Wine userland installation the game runs on. `DIST` may be a single-arch tree, or a dual-arch root with `win32`/`i386` and `win64`/`x86_64`/`amd64` subtrees; a partial root does not shadow a complete subtree. An AMD64 image starts Wine64 when the resolved tree has x86_64 PE modules and Unix libraries |
 | `--wine-prefix` | Host path override | One prefix shared by every game, beside the data folder |
 | `--backend` | Diagnostic | `jit` (Tier 0 with the a64 translator); `interpreter` optional. Freestanding AMD64 headless native execution requires explicit `jit` on supported AArch64 hosts. Wine64 sessions support `interpreter` and `jit` (block engine with interpreter fallback). |
-| `--no-time-skip` | Diagnostic | Absent: startup clock polling and Ctrl time skip allowed when their conditions hold. On Wine64 this flag is accepted, warns at startup, and has no effect |
+| `--no-time-skip` | Diagnostic | Absent: startup clock polling and Ctrl time skip allowed when their conditions hold. Applies to Win32 and Wine64 (Wine64 disables skip once a child process exists) |
 | `--codepage` | Feature | `auto`: 936 for marked or mostly GB2312 executables, otherwise 932; `932`, `936` and `950` (Big5) override. Other values are rejected. Applies to Win32 and Wine64; freestanding AMD64 console rejects an explicit value |
 | `--headless` | Fixture | Off: a host window is shown |
 | `--codec-kernels` | Diagnostic | `native`; `guest` runs guest code and `verify` compares guest and native results. The report's `codec` section includes MDCT and Theora counters. |
@@ -203,7 +203,7 @@ host clock. Builds without it omit these hooks.
 | `--d3d9-shader-cache` | Host path override | Defaults to `--data-dir/artifacts/gpu`; stores bounded WGSL, portable pipeline recipes and supported native driver caches |
 | `--width` | Feature | `640` |
 | `--height` | Feature | `480` |
-| `--frames` | Fixture | No frame limit |
+| `--frames` | Fixture | No frame limit. Honoured by Win32 and Wine64 sessions |
 | `--seconds` | Fixture | No wall-clock limit |
 | `--instruction-limit` | Fixture | `1000000` for freestanding AMD64 console probes; cannot be combined with `--wine` |
 | `--data-dir` | Feature | `target/adv-data/<exe>` |
@@ -211,7 +211,7 @@ host clock. Builds without it omit these hooks.
 | `--install-dir` | Feature | None: `C:\Program Files` lives in the data folder |
 | `--program` | Feature | None: the EXE runs |
 | `--arguments` | Feature | Empty; command line after the image path (`--program` when set, else the EXE). Wine64 rejects a line longer than 1024 UTF-16 units |
-| `--no-code-cache` | Diagnostic | Absent: native cache and image precompilation stay on. On Wine64 this flag is accepted, warns at startup, and has no effect |
+| `--no-code-cache` | Diagnostic | Absent: native cache and image precompilation stay on. Wine64 warns until the AMD64 disk code cache is wired; the flag is reserved to bypass that cache |
 | `--report` | Diagnostic | No output |
 | `--screenshot` | Diagnostic | No output |
 | `--trace` | Diagnostic | No output |
