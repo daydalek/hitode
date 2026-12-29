@@ -498,9 +498,7 @@ fn open_optical(
     let mut stream = vfs
         .open_optical_file(&guest)
         .map_err(|_| status::OBJECT_NAME_NOT_FOUND)?;
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut stream, &mut bytes).map_err(|_| ACCESS_DENIED)?;
-    let mut file = tempfile_ro(&bytes)?;
+    let mut file = tempfile_from_reader(&mut stream)?;
     file.seek(std::io::SeekFrom::Start(0))
         .map_err(|_| ACCESS_DENIED)?;
     Ok(Opened {
@@ -510,7 +508,9 @@ fn open_optical(
     })
 }
 
-fn tempfile_ro(bytes: &[u8]) -> Result<File, u32> {
+/// Materialize a read-only host file by streaming `src` in chunks so large
+/// optical files never require a whole-image buffer.
+fn tempfile_from_reader(src: &mut dyn std::io::Read) -> Result<File, u32> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -521,7 +521,15 @@ fn tempfile_ro(bytes: &[u8]) -> Result<File, u32> {
     ));
     {
         let mut file = std::fs::File::create(&path).map_err(|_| ACCESS_DENIED)?;
-        file.write_all(bytes).map_err(|_| ACCESS_DENIED)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut buf).map_err(|_| ACCESS_DENIED)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|_| ACCESS_DENIED)?;
+        }
+        file.sync_all().map_err(|_| ACCESS_DENIED)?;
     }
     let file = std::fs::OpenOptions::new()
         .read(true)

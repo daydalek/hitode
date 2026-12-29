@@ -480,11 +480,13 @@ Prefetch hints MUST NOT fault on the hinted address. Non-temporal stores MUST pr
 
 The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. Declined instructions fall back individually without disabling compiled execution.
 
-### EXEC-AMD64-80 Persistent AMD64 disk code cache
+### EXEC-AMD64-83 Persistent AMD64 disk code cache
 
-**Rule**: The AMD64 block engine MAY reload unlinked translated blocks from `{data_dir}/artifacts/amd64-code/v1`. A disk key MUST include the entry RIP and the guest span bytes. A load MUST rewrite each stored `block_id` before the block is installed.
+**Rule**: The AMD64 block engine MAY reload unlinked translated blocks from `{data_dir}/artifacts/amd64-code/v2`. A disk key MUST include the entry RIP, guest span bytes, and a codegen fingerprint. That fingerprint MUST cover `Amd64Runtime` layout, the AMD64 CPUID feature mask, format version, and codegen epoch.
 
-A load MUST reject an artifact whose stored span bytes differ from guest memory. `--no-code-cache` MUST skip disk load and store. Host trampoline addresses, address-space IDs and page versions MUST NOT be persisted.
+A load MUST verify a payload SHA-256 over words and metadata. It MUST rewrite each stored `block_id` before install. It MUST delete the artifact when fingerprint, checksum, span, or rewrite checks fail. A load MUST reject span bytes that differ from guest memory. `--no-code-cache` MUST skip disk load and store.
+
+Host trampoline addresses, address-space IDs, page versions, and Tier-2 blend summaries MUST NOT be persisted. Disk-cached blocks install with `blend: None` and re-qualify for Tier-2 blending on hot re-execution.
 **Applies to**: AArch64
 **Verification**: Test
 

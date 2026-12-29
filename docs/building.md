@@ -236,7 +236,8 @@ AArch64; `--backend interpreter` selects the interpreter. The block
 engine keeps the interpreter for fallbacks, faults and re-entrant guest
 callbacks. `--frames` stops after N presented frames. `--no-time-skip`
 disables Wine64 startup and Ctrl time skip. `--no-code-cache` bypasses
-the AMD64 disk code cache under `--data-dir/artifacts/amd64-code/v1`.
+the AMD64 disk code cache under `--data-dir/artifacts/amd64-code/v2`.
+`--env NAME=VALUE` adds allowlisted Wine64 guest environment extras.
 `--cdrom` mounts read-only disc images on Wine64; `--install-dir`
 redirects `C:\Program Files` to a host folder. Streaming stores,
 prefetch hints and common packed-pixel operations run in translated

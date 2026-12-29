@@ -209,9 +209,10 @@ host clock. Builds without it omit these hooks.
 | `--data-dir` | Feature | `target/adv-data/<exe>` |
 | `--cdrom` | Feature | None; repeat to mount read-only disc images. Applies to Win32 and Wine64 |
 | `--install-dir` | Feature | None: `C:\Program Files` lives in the data folder. Applies to Win32 and Wine64 |
+| `--env` | Feature | None; repeat to add or override Wine64 guest environment variables (`NAME=VALUE`). Names must be ASCII identifier-shaped; values cannot contain NUL |
 | `--program` | Feature | None: the EXE runs |
 | `--arguments` | Feature | Empty; command line after the image path (`--program` when set, else the EXE). Wine64 rejects a line longer than 1024 UTF-16 units |
-| `--no-code-cache` | Diagnostic | Absent: native cache and image precompilation stay on. Wine64 stores unlinked AMD64 translated blocks under `--data-dir/artifacts/amd64-code/v1`; this flag bypasses that cache |
+| `--no-code-cache` | Diagnostic | Absent: native cache and image precompilation stay on. Wine64 stores unlinked AMD64 translated blocks under `--data-dir/artifacts/amd64-code/v2`; this flag bypasses that cache |
 | `--report` | Diagnostic | No output |
 | `--screenshot` | Diagnostic | No output |
 | `--trace` | Diagnostic | No output |

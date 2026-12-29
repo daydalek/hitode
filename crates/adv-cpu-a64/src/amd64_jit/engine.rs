@@ -1305,6 +1305,9 @@ impl Amd64BlockEngine {
             self.decoded.insert(id, decoded.clone());
         }
         let entry = self.cache.get(id).unwrap();
+        // Disk artifacts omit Tier-2 blend summaries (EXEC-AMD64-83). Reloaded
+        // Tier-1 blocks therefore install with `blend: None` and re-qualify for
+        // blending on subsequent hot execution through the normal visit path.
         Some(BlockLookup::Native {
             id,
             blend: entry.blend,

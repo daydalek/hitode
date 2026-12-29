@@ -274,6 +274,8 @@ pub struct Options {
     no_code_cache: bool,
     pub cdroms: Vec<(char, PathBuf)>,
     pub install_dir: Option<PathBuf>,
+    /// Extra guest environment pairs (`NAME=value`) for Wine64 PEB identity.
+    pub guest_env: Vec<(String, String)>,
     jit: bool,
     /// The Wine installation to run on.
     wine: Option<PathBuf>,
@@ -517,6 +519,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --no-code-cache         troubleshoot startup: bypass native cache and image precompilation\n\
   --cdrom D=PATH          attach a read-only disc image to guest drive D (repeatable)\n\
   --install-dir DIR       back guest C:\\Program Files with DIR, written in place\n\
+  --env NAME=VALUE        add or override a Wine64 guest environment variable (repeatable)\n\
   --report PATH           write a JSON execution report\n\
   --screenshot PATH       write the final frame as PNG\n\
   --trace PATH            write every completed guest API call to a local trace\n\
@@ -568,6 +571,7 @@ impl Options {
             no_code_cache: false,
             cdroms: Vec::new(),
             install_dir: None,
+            guest_env: Vec::new(),
             jit: true,
             wine: None,
             wine_prefix: None,
@@ -718,6 +722,14 @@ impl Options {
                 }
                 "--wine-prefix" => options.wine_prefix = Some(PathBuf::from(value()?)),
                 "--install-dir" => options.install_dir = Some(PathBuf::from(value()?)),
+                "--env" => {
+                    let pair = value()?;
+                    let (name, value) = pair.split_once('=').ok_or("--env requires NAME=VALUE")?;
+                    if name.is_empty() {
+                        return Err("--env requires a non-empty NAME".into());
+                    }
+                    options.guest_env.push((name.to_owned(), value.to_owned()));
+                }
                 "--no-time-skip" => options.time_skip = false,
                 "--backend" => {
                     options.jit = match value()?.as_str() {

@@ -65,7 +65,7 @@ fn wine64_session_options(options: &Options) -> Wine64Options {
         time_skip: options.time_skip,
         code_cache: !options.no_code_cache,
         data_dir: Some(options.data_dir.clone()),
-        guest_env: Vec::new(),
+        guest_env: options.guest_env.clone(),
     }
 }
 
@@ -823,6 +823,39 @@ mod tests {
         let session = wine64_session_options(&options);
         assert!(!session.code_cache);
         assert!(session.data_dir.is_some());
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn wine64_session_options_plumb_guest_env() {
+        let options = Options::parse_args(
+            [
+                "fixture.exe",
+                "--wine",
+                "d",
+                "--env",
+                "HITODEtest=value",
+                "--env",
+                "ProgramFiles=C:\\Program Files",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        wine64_reject_unsupported(&options).unwrap();
+        let session = wine64_session_options(&options);
+        assert_eq!(
+            session.guest_env,
+            vec![
+                ("HITODEtest".into(), "value".into()),
+                ("ProgramFiles".into(), r"C:\Program Files".into()),
+            ]
+        );
+        // End-to-end: the session extras must build a valid PEB identity block.
+        let block = adv_runtime::win64::build_environment_block(&session.guest_env).unwrap();
+        let pairs = adv_runtime::win64::parse_environment_block(&block);
+        assert!(pairs.iter().any(|(n, v)| n == "HITODEtest" && v == "value"));
     }
 
     // spec: EXEC-AMD64-60

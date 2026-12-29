@@ -1,24 +1,38 @@
 //! Persistent AMD64 translated-block cache.
 //!
-//! Artifacts store unlinked AArch64 words keyed by entry RIP and guest span
-//! bytes. Host trampoline addresses, address-space IDs, page versions and
-//! patched links stay out of the file. A load rewrites `block_id` immediates
-//! and rejects the artifact when the current guest bytes differ.
+//! Artifacts store unlinked AArch64 words keyed by entry RIP, guest span
+//! bytes, and a codegen fingerprint (Amd64Runtime layout, CPUID profile,
+//! codegen epoch). Host trampoline addresses, address-space IDs, page
+//! versions and patched links stay out of the file. A load rewrites
+//! `block_id` immediates, verifies a payload SHA-256, and rejects the
+//! artifact when guest bytes or the fingerprint diverge.
 
 use crate::asm::Asm;
 use crate::encode::Reg;
 use crate::translate::jit::amd64::{
-    Amd64LinkKind, Amd64LinkSite, CompiledAmd64Block, abi::emit_mov_imm64,
+    Amd64LinkKind, Amd64LinkSite, Amd64Runtime, CompiledAmd64Block,
+    abi::{
+        RT_OFF_CPUID_HELPER, RT_OFF_EXIT_BLOCK_ID, RT_OFF_EXIT_REASON, RT_OFF_EXIT_RIP,
+        RT_OFF_FAULT_KIND, RT_OFF_MEM_READ_SLOW, RT_OFF_MEM_WRITE_SLOW, RT_OFF_STATE,
+        RT_OFF_WINDOW_LIMIT, emit_mov_imm64,
+    },
 };
 use adv_cpu_core::amd64::GuestAddressSpace;
+use adv_cpu_core::cpu_profile::cpuid_amd64;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Write};
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"A64AMD64";
-const FORMAT_VERSION: u32 = 1;
+/// On-disk artifact version; bump when the header or body layout changes.
+const FORMAT_VERSION: u32 = 2;
+/// Explicit epoch for AArch64 codegen/ABI; bump on incompatible emit changes.
+const CODEGEN_EPOCH: u32 = 1;
 const MAX_ARTIFACT_BYTES: u64 = 8 << 20;
+const FINGERPRINT_LEN: usize = 32;
+const CHECKSUM_LEN: usize = 32;
 
 /// Counters for persistent AMD64 disk-cache lookups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,7 +100,9 @@ impl Amd64DiskCache {
     }
 
     fn cache_dir(&self) -> Option<PathBuf> {
-        self.root.as_ref().map(|dir| dir.join("v1"))
+        self.root
+            .as_ref()
+            .map(|dir| dir.join(format!("v{FORMAT_VERSION}")))
     }
 
     pub(super) fn load(
@@ -171,6 +187,7 @@ impl Amd64DiskCache {
             || artifact.config_flags != self.config_flags
             || artifact.detailed_counters != self.detailed_counters
             || artifact.profile != self.profile
+            || artifact.fingerprint != codegen_fingerprint()
         {
             let _ = fs::remove_file(&path);
             return LoadResult::Invalid;
@@ -181,7 +198,10 @@ impl Amd64DiskCache {
         }
         let mut compiled = artifact.compiled;
         if !rewrite_block_id(&mut compiled, new_id) {
-            return LoadResult::Miss;
+            // Corrupt or ABI-mismatched id sites: drop the entry so the next
+            // miss recompiles instead of thrashing the same bad file.
+            let _ = fs::remove_file(&path);
+            return LoadResult::Invalid;
         }
         LoadResult::Hit(compiled, artifact.spans)
     }
@@ -216,6 +236,7 @@ impl Amd64DiskCache {
         let artifact = Artifact {
             tier,
             rip,
+            fingerprint: codegen_fingerprint(),
             config_flags: self.config_flags,
             detailed_counters: self.detailed_counters,
             profile: self.profile,
@@ -265,6 +286,35 @@ fn spans_match(memory: &GuestAddressSpace, spans: &[DiskSpan]) -> bool {
     true
 }
 
+/// Hash of JIT/ABI/CPUID identity used in both the cache key and artifact header.
+fn codegen_fingerprint() -> [u8; FINGERPRINT_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"AMD64-CODEGEN");
+    hasher.update(FORMAT_VERSION.to_le_bytes());
+    hasher.update(CODEGEN_EPOCH.to_le_bytes());
+    hasher.update((size_of::<Amd64Runtime>() as u64).to_le_bytes());
+    for off in [
+        RT_OFF_STATE,
+        RT_OFF_EXIT_REASON,
+        RT_OFF_EXIT_BLOCK_ID,
+        RT_OFF_FAULT_KIND,
+        RT_OFF_EXIT_RIP,
+        RT_OFF_MEM_READ_SLOW,
+        RT_OFF_MEM_WRITE_SLOW,
+        RT_OFF_CPUID_HELPER,
+        RT_OFF_WINDOW_LIMIT,
+    ] {
+        hasher.update(off.to_le_bytes());
+    }
+    // Stable guest CPUID feature leaves published by the AMD64 profile.
+    for leaf in [0u32, 1, 0x8000_0000, 0x8000_0001] {
+        for word in cpuid_amd64(leaf, 0) {
+            hasher.update(word.to_le_bytes());
+        }
+    }
+    hasher.finalize().into()
+}
+
 fn artifact_hash(
     rip: u64,
     config_flags: u32,
@@ -275,6 +325,7 @@ fn artifact_hash(
     let mut hasher = Sha256::new();
     hasher.update(MAGIC);
     hasher.update(FORMAT_VERSION.to_le_bytes());
+    hasher.update(codegen_fingerprint());
     hasher.update(rip.to_le_bytes());
     hasher.update(config_flags.to_le_bytes());
     hasher.update([u8::from(detailed_counters), u8::from(profile)]);
@@ -351,6 +402,7 @@ fn encode_imm64(rd: Reg, value: u64) -> Vec<u32> {
 struct Artifact {
     tier: u8,
     rip: u64,
+    fingerprint: [u8; FINGERPRINT_LEN],
     config_flags: u32,
     detailed_counters: bool,
     profile: bool,
@@ -358,43 +410,53 @@ struct Artifact {
     spans: Vec<DiskSpan>,
 }
 
+fn encode_payload(artifact: &Artifact) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(artifact.tier);
+    body.push(u8::from(artifact.detailed_counters));
+    body.push(u8::from(artifact.profile));
+    body.push(0);
+    put_u32(&mut body, artifact.config_flags);
+    put_u64(&mut body, artifact.rip);
+    put_u32(&mut body, artifact.compiled.block_id);
+    put_u32(&mut body, artifact.compiled.inst_count);
+    body.push(u8::from(artifact.compiled.is_self_loop));
+    body.push(u8::from(artifact.compiled.optimized));
+    put_u32(&mut body, artifact.compiled.body_bytes as u32);
+    put_u32(&mut body, artifact.compiled.spill_cells as u32);
+    put_u32(&mut body, artifact.compiled.memory_ops as u32);
+    put_u32(&mut body, artifact.spans.len() as u32);
+    for span in &artifact.spans {
+        put_u64(&mut body, span.addr);
+        put_u32(&mut body, span.bytes.len() as u32);
+        body.extend_from_slice(&span.bytes);
+    }
+    put_u32(&mut body, artifact.compiled.id_sites.len() as u32);
+    for &site in &artifact.compiled.id_sites {
+        put_u32(&mut body, site);
+    }
+    put_u32(&mut body, artifact.compiled.links.len() as u32);
+    for link in &artifact.compiled.links {
+        put_u32(&mut body, link.offset as u32);
+        put_u64(&mut body, link.target_rip);
+        body.push(link_kind_byte(link.kind));
+    }
+    put_u32(&mut body, artifact.compiled.words.len() as u32);
+    for &word in &artifact.compiled.words {
+        put_u32(&mut body, word);
+    }
+    body
+}
+
 fn encode_artifact(artifact: &Artifact) -> Vec<u8> {
-    let mut out = Vec::new();
+    let body = encode_payload(artifact);
+    let checksum: [u8; CHECKSUM_LEN] = Sha256::digest(&body).into();
+    let mut out = Vec::with_capacity(8 + 4 + FINGERPRINT_LEN + CHECKSUM_LEN + body.len());
     out.extend_from_slice(MAGIC);
     put_u32(&mut out, FORMAT_VERSION);
-    out.push(artifact.tier);
-    out.push(u8::from(artifact.detailed_counters));
-    out.push(u8::from(artifact.profile));
-    out.push(0);
-    put_u32(&mut out, artifact.config_flags);
-    put_u64(&mut out, artifact.rip);
-    put_u32(&mut out, artifact.compiled.block_id);
-    put_u32(&mut out, artifact.compiled.inst_count);
-    out.push(u8::from(artifact.compiled.is_self_loop));
-    out.push(u8::from(artifact.compiled.optimized));
-    put_u32(&mut out, artifact.compiled.body_bytes as u32);
-    put_u32(&mut out, artifact.compiled.spill_cells as u32);
-    put_u32(&mut out, artifact.compiled.memory_ops as u32);
-    put_u32(&mut out, artifact.spans.len() as u32);
-    for span in &artifact.spans {
-        put_u64(&mut out, span.addr);
-        put_u32(&mut out, span.bytes.len() as u32);
-        out.extend_from_slice(&span.bytes);
-    }
-    put_u32(&mut out, artifact.compiled.id_sites.len() as u32);
-    for &site in &artifact.compiled.id_sites {
-        put_u32(&mut out, site);
-    }
-    put_u32(&mut out, artifact.compiled.links.len() as u32);
-    for link in &artifact.compiled.links {
-        put_u32(&mut out, link.offset as u32);
-        put_u64(&mut out, link.target_rip);
-        out.push(link_kind_byte(link.kind));
-    }
-    put_u32(&mut out, artifact.compiled.words.len() as u32);
-    for &word in &artifact.compiled.words {
-        put_u32(&mut out, word);
-    }
+    out.extend_from_slice(&artifact.fingerprint);
+    out.extend_from_slice(&checksum);
+    out.extend_from_slice(&body);
     out
 }
 
@@ -406,6 +468,19 @@ fn decode_artifact(bytes: &[u8]) -> Option<Artifact> {
     if cur.u32()? != FORMAT_VERSION {
         return None;
     }
+    let mut fingerprint = [0u8; FINGERPRINT_LEN];
+    fingerprint.copy_from_slice(cur.take(FINGERPRINT_LEN)?);
+    if fingerprint != codegen_fingerprint() {
+        return None;
+    }
+    let mut checksum = [0u8; CHECKSUM_LEN];
+    checksum.copy_from_slice(cur.take(CHECKSUM_LEN)?);
+    let body = bytes.get(cur.at..)?;
+    let expected: [u8; CHECKSUM_LEN] = Sha256::digest(body).into();
+    if checksum != expected {
+        return None;
+    }
+    let mut cur = Cursor { bytes: body, at: 0 };
     let tier = cur.u8()?;
     if tier != 1 && tier != 2 {
         return None;
@@ -469,12 +544,13 @@ fn decode_artifact(bytes: &[u8]) -> Option<Artifact> {
     for _ in 0..word_count {
         words.push(cur.u32()?);
     }
-    if cur.at != bytes.len() {
+    if cur.at != body.len() {
         return None;
     }
     Some(Artifact {
         tier,
         rip,
+        fingerprint,
         config_flags,
         detailed_counters,
         profile,
@@ -611,7 +687,7 @@ mod tests {
     }
 
     fn cache_files(dir: &Path) -> Vec<PathBuf> {
-        let root = dir.join("v1");
+        let root = dir.join(format!("v{FORMAT_VERSION}"));
         let Ok(entries) = fs::read_dir(root) else {
             return Vec::new();
         };
@@ -625,7 +701,7 @@ mod tests {
             .collect()
     }
 
-    // spec: EXEC-AMD64-80
+    // spec: EXEC-AMD64-83
     #[test]
     fn disk_cache_miss_then_hit_across_engines() {
         const CODE: u64 = 0x1_4000_1000;
@@ -654,7 +730,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // spec: EXEC-AMD64-80
+    // spec: EXEC-AMD64-83
     #[test]
     fn disk_cache_invalidates_when_guest_bytes_change() {
         const CODE: u64 = 0x1_4000_2000;
@@ -688,7 +764,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // spec: EXEC-AMD64-80
+    // spec: EXEC-AMD64-83
     #[test]
     fn disabled_code_cache_writes_nothing_and_records_no_hits() {
         const CODE: u64 = 0x1_4000_3000;
@@ -716,7 +792,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // spec: EXEC-AMD64-80
+    // spec: EXEC-AMD64-83
     #[test]
     fn reloaded_block_runs_in_a_fresh_code_cache() {
         const CODE: u64 = 0x1_4000_4000;
@@ -740,6 +816,76 @@ mod tests {
             .with_disk_cache(dir.clone());
         assert_eq!(run_ret(&mut second, &mut mem, CODE), 0x12);
         assert!(second.disk_stats().0 >= 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-83
+    #[test]
+    fn disk_cache_rejects_fingerprint_mismatch_and_deletes() {
+        const CODE: u64 = 0x1_4000_5000;
+        let dir = temp_dir("fingerprint");
+        let mut mem = GuestAddressSpace::new(4);
+        map_rx(&mut mem, CODE, &[0xb8, 0x33, 0x00, 0x00, 0x00, 0xc3]);
+
+        let mut first = Amd64BlockEngine::new()
+            .unwrap()
+            .with_tier2(false)
+            .with_disk_cache(dir.clone());
+        assert_eq!(run_ret(&mut first, &mut mem, CODE), 0x33);
+        let files = cache_files(&dir);
+        assert_eq!(files.len(), 1);
+        let path = &files[0];
+        let mut bytes = fs::read(path).unwrap();
+        // Fingerprint starts after MAGIC (8) + FORMAT_VERSION (4).
+        let fp_at = 12;
+        bytes[fp_at] ^= 0xff;
+        fs::write(path, &bytes).unwrap();
+        assert!(decode_artifact(&bytes).is_none());
+
+        let mut second = Amd64BlockEngine::new()
+            .unwrap()
+            .with_tier2(false)
+            .with_disk_cache(dir.clone());
+        assert_eq!(run_ret(&mut second, &mut mem, CODE), 0x33);
+        let (_, misses, invalidations, stores) = second.disk_stats();
+        assert!(invalidations >= 1, "bad fingerprint must invalidate");
+        assert!(misses >= 1);
+        assert!(stores >= 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: EXEC-AMD64-83
+    #[test]
+    fn disk_cache_rejects_corrupt_payload_checksum_and_deletes() {
+        const CODE: u64 = 0x1_4000_6000;
+        let dir = temp_dir("checksum");
+        let mut mem = GuestAddressSpace::new(4);
+        map_rx(&mut mem, CODE, &[0xb8, 0x44, 0x00, 0x00, 0x00, 0xc3]);
+
+        let mut first = Amd64BlockEngine::new()
+            .unwrap()
+            .with_tier2(false)
+            .with_disk_cache(dir.clone());
+        assert_eq!(run_ret(&mut first, &mut mem, CODE), 0x44);
+        let files = cache_files(&dir);
+        assert_eq!(files.len(), 1);
+        let path = &files[0];
+        let mut bytes = fs::read(path).unwrap();
+        // Flip a byte in the payload after MAGIC+version+fingerprint+checksum.
+        let payload_at = 8 + 4 + FINGERPRINT_LEN + CHECKSUM_LEN;
+        assert!(bytes.len() > payload_at);
+        *bytes.last_mut().unwrap() ^= 0xaa;
+        fs::write(path, &bytes).unwrap();
+        assert!(decode_artifact(&bytes).is_none());
+
+        let mut second = Amd64BlockEngine::new()
+            .unwrap()
+            .with_tier2(false)
+            .with_disk_cache(dir.clone());
+        assert_eq!(run_ret(&mut second, &mut mem, CODE), 0x44);
+        let (_, _, invalidations, stores) = second.disk_stats();
+        assert!(invalidations >= 1, "corrupt payload must invalidate");
+        assert!(stores >= 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
