@@ -2337,7 +2337,7 @@ impl Amd64SsaEmitter<'_> {
         }
 
         // 3b. Pure contiguous copy fast-path: 64-byte/iter `ldp`/`stp` NEON copy
-        // when non-overlapping (or `dst < src`), leaving `>= 1` validated iteration
+        // for independent lanes within each chunk, leaving a validated iteration
         // so overwritten temporaries and deferred flags remain exact.
         if let Some(copy) = &plan.pure_copy {
             let iters_per_64_shift = 6 - copy.width.trailing_zeros();
@@ -2352,29 +2352,9 @@ impl Amd64SsaEmitter<'_> {
             ));
             self.a.cbz(Size::X, false, ADDR_REG, skip_bulk);
 
-            // Compute `x1 = src_start`, `x2 = dst_start`, `x3 = bulk_bytes = chunks << 6`.
+            let copied = self.a.label();
             emit_strip_addr_unchecked(&mut self.a, copy.src.addr, copy.src.min_disp, Reg::new(1));
             emit_strip_addr_unchecked(&mut self.a, copy.dst.addr, copy.dst.min_disp, Reg::new(2));
-            self.a
-                .emit(encode::lsl_imm(Size::X, Reg::new(3), ADDR_REG, 6));
-            // Overlap guard: fall back if `0 <= dst - src < bulk_bytes` (forward overlap or self-copy).
-            self.a.emit(encode::sub(
-                Size::X,
-                Reg::new(4),
-                Reg::new(2),
-                Reg::new(1),
-                Shift::Lsl,
-                0,
-            ));
-            self.a.emit(encode::cmp(
-                Size::X,
-                Reg::new(4),
-                Reg::new(3),
-                Shift::Lsl,
-                0,
-            ));
-            self.a.b_cond(Cond::Lo, skip_bulk);
-
             if !self.cache_window {
                 self.a.emit(encode::ldr(
                     Size::X,
@@ -2400,6 +2380,61 @@ impl Amd64SsaEmitter<'_> {
                 0,
             ));
             self.a.emit(encode::mov(Size::X, Reg::new(4), ADDR_REG));
+            // A chunk reads all 64 bytes before writing. Earlier chunks
+            // can feed later chunks in guest order. Only a forward
+            // dependency inside the chunk needs special handling.
+            let independent = self.a.label();
+            let distance = Reg::new(3);
+            self.a.emit(encode::sub(
+                Size::X,
+                distance,
+                Reg::new(2),
+                Reg::new(1),
+                Shift::Lsl,
+                0,
+            ));
+            self.a.emit(encode::cmp_imm(Size::X, distance, 64, false));
+            self.a.b_cond(Cond::Hs, independent);
+            // Both ranges passed the original permission checks. Identical
+            // streams still advance the induction variables and budget.
+            self.a.cbz(Size::X, false, distance, copied);
+            // When every load reads the preceding store, the entire
+            // prefix repeats the first element, including across pages.
+            self.a
+                .emit(encode::cmp_imm(Size::X, distance, copy.width, false));
+            self.a.b_cond(Cond::Ne, skip_bulk);
+            let seed = VReg::new(16);
+            self.a.emit(if copy.width == 16 {
+                encode::ldr_v(VSize::Q, seed, Reg::new(1), 0)
+            } else {
+                encode::vld1r(
+                    Arr::new(copy.width.trailing_zeros(), true),
+                    seed,
+                    Reg::new(1),
+                )
+            });
+            let repeat = self.a.label();
+            self.a.bind(repeat);
+            for _ in 0..2 {
+                self.a.emit(encode::stp_v(
+                    VSize::Q,
+                    Index::Post,
+                    seed,
+                    seed,
+                    Reg::new(2),
+                    32,
+                ));
+            }
+            self.a.emit(encode::subs_imm(
+                Size::X,
+                Reg::new(4),
+                Reg::new(4),
+                1,
+                false,
+            ));
+            self.a.b_cond(Cond::Ne, repeat);
+            self.a.b(copied);
+            self.a.bind(independent);
             let copy_loop = self.a.label();
             self.a.bind(copy_loop);
             self.a.emit(encode::ldp_v(
@@ -2442,6 +2477,7 @@ impl Amd64SsaEmitter<'_> {
                 false,
             ));
             self.a.b_cond(Cond::Ne, copy_loop);
+            self.a.bind(copied);
 
             // `VAL_REG = bulk_iters = chunks << iters_per_64_shift`.
             self.a.emit(encode::lsl_imm(

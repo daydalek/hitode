@@ -119,11 +119,15 @@ route bulk transfers through checked low-window host copies and fills while
 keeping small calls and fault/watched-page fallbacks in guest code. Win64 Tier-2
 strip-mined self-loops validate multi-page `LowWindow` permissions in 32 KiB
 qword batches, unroll compact side-exit-free bodies 4x while eliding dead upper
-`Pack` halves, and accelerate non-overlapping pure copy self-loops through an
+`Pack` halves, and accelerate contiguous forward copy self-loops through an
 inline 64-byte NEON `ldp`/`stp` fast-path. Every conversion between the
 load and store must preserve the entire stored width. A narrower GPR
 round trip can clear upper bytes even when the access widths match.
-Strips without side exits enter
+Each chunk loads all 64 bytes before storing, so a forward dependency
+of at least 64 bytes can cross chunks in guest order. A gap of one
+element repeats the first value. Identical streams skip data movement
+after both permission checks. Other short forward dependencies run in
+the ordinary loop. Strips without side exits enter
 the first unrolled group at the lane that consumes the exact validated prefix.
 The checked body follows immediately and handles the exit or boundary
 iteration without another permission scan.

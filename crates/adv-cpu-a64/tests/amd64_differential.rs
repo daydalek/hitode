@@ -2542,6 +2542,57 @@ fn copy_strip_must_preserve_zero_extension_before_a_wide_store() {
     }
 }
 
+// spec: EXEC-AMD64-72
+#[test]
+fn copy_strip_preserves_forward_dependencies_and_page_faults() {
+    let bytes: Vec<u8> = (0..PAGE_SIZE).map(|i| (i * 71 + i / 13) as u8).collect();
+    for width in [1, 2, 4, 8, 16] {
+        for delta in [-5, 0, width, 63, 64, 65, 129] {
+            let code = assemble(CODE_BASE, |a| {
+                let mut head = a.create_label();
+                a.lea(rdi, ptr(rsi + delta)).unwrap();
+                a.mov(ecx, 512 / width + 3).unwrap();
+                a.set_label(&mut head).unwrap();
+                match width {
+                    1 => {
+                        a.movzx(eax, byte_ptr(rsi)).unwrap();
+                        a.mov(byte_ptr(rdi), al).unwrap();
+                    }
+                    2 => {
+                        a.movzx(eax, word_ptr(rsi)).unwrap();
+                        a.mov(word_ptr(rdi), ax).unwrap();
+                    }
+                    4 => {
+                        a.mov(eax, dword_ptr(rsi)).unwrap();
+                        a.mov(dword_ptr(rdi), eax).unwrap();
+                    }
+                    8 => {
+                        a.mov(rax, qword_ptr(rsi)).unwrap();
+                        a.mov(qword_ptr(rdi), rax).unwrap();
+                    }
+                    _ => {
+                        a.movups(xmm0, xmmword_ptr(rsi)).unwrap();
+                        a.movups(xmmword_ptr(rdi), xmm0).unwrap();
+                    }
+                }
+                a.add(rsi, width).unwrap();
+                a.add(rdi, width).unwrap();
+                a.sub(ecx, 1).unwrap();
+                a.jnz(head).unwrap();
+                a.ret().unwrap();
+            });
+            let mut sc = Scenario::simple("copy_strip_overlap", code, 4000)
+                .with_data(DATA_BASE, RW, bytes.clone())
+                .with_init(|s| s.regs[6] = DATA_BASE_2 - 279);
+            assert_4way(&sc);
+            sc.budget = (6 * (197 / width) + 5) as u64;
+            assert_4way(&sc);
+            sc.budget = 4000;
+            assert_4way(&sc.with_data(DATA_BASE_2, RO, bytes.clone()));
+        }
+    }
+}
+
 #[test]
 fn strip_loop_add_neg_swapped_cmp_neg_disp_and_faults() {
     // Negative-step `add rcx, -1; jnz` with negative displacement `[rsi - 8]`
