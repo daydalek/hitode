@@ -1261,14 +1261,27 @@ fn plan_strip(
     })
 }
 
-fn unwrap_copy_value(defs: &[Option<Op>], mut v: Value) -> Value {
+// A later widening cannot restore bits that an intermediate value lost.
+// Only follow conversions that preserve every byte of the store.
+fn unwrap_copy_value(defs: &[Option<Op>], mut v: Value, width: u8) -> Value {
     loop {
         match defs[v.0 as usize] {
-            Some(Op::Bits { value, .. })
+            Some(Op::Bits {
+                to: Type::V128,
+                value,
+            }) => v = value,
+            Some(Op::Bits {
+                to: Type::I64 | Type::F64,
+                value,
+            }) if width <= 8 => v = value,
+            Some(Op::Bits {
+                to: Type::I32,
+                value,
+            })
             | Some(Op::IntUnary(
                 IntUnary::Low32 | IntUnary::ZeroExtend32 | IntUnary::Widen,
                 value,
-            )) => v = value,
+            )) if width <= 4 => v = value,
             _ => return v,
         }
     }
@@ -1324,7 +1337,7 @@ fn detect_pure_copy(
                     return None;
                 }
                 let loaded = load_res?;
-                if unwrap_copy_value(defs, value) != loaded {
+                if unwrap_copy_value(defs, value, w) != loaded {
                     return None;
                 }
                 store_count += 1;

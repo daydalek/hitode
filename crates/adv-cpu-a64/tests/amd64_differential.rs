@@ -2496,6 +2496,52 @@ fn loops_read_previous_carry_and_auxiliary_flags() {
     );
 }
 
+// spec: EXEC-AMD64-72
+#[test]
+fn copy_strip_must_preserve_zero_extension_before_a_wide_store() {
+    for vector in [true, false] {
+        let code = assemble(CODE_BASE, |a| {
+            let mut head = a.create_label();
+            a.set_label(&mut head).unwrap();
+            if vector {
+                a.movups(xmm0, xmmword_ptr(rsi)).unwrap();
+                a.movq(rax, xmm0).unwrap();
+                a.movq(xmm0, rax).unwrap();
+                a.movups(xmmword_ptr(rdi), xmm0).unwrap();
+            } else {
+                a.mov(rax, qword_ptr(rsi)).unwrap();
+                a.mov(eax, eax).unwrap();
+                a.mov(qword_ptr(rdi), rax).unwrap();
+            }
+            let step = if vector { 16 } else { 8 };
+            a.add(rsi, step).unwrap();
+            a.add(rdi, step).unwrap();
+            a.sub(ecx, 1).unwrap();
+            a.jnz(head).unwrap();
+            a.ret().unwrap();
+        });
+        let mut sc = Scenario::simple(
+            if vector {
+                "copy_strip_movq"
+            } else {
+                "copy_strip_zero_extend"
+            },
+            code,
+            2048,
+        )
+        .with_data(DATA_BASE, RW, vec![0xad; PAGE_SIZE])
+        .with_init(|s| {
+            s.regs[1] = 129;
+            s.regs[6] = DATA_BASE;
+            s.regs[7] = DATA_BASE_2;
+        });
+        for budget in [150, 2048] {
+            sc.budget = budget;
+            assert_4way(&sc);
+        }
+    }
+}
+
 #[test]
 fn strip_loop_add_neg_swapped_cmp_neg_disp_and_faults() {
     // Negative-step `add rcx, -1; jnz` with negative displacement `[rsi - 8]`
