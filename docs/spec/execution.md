@@ -427,6 +427,13 @@ Supported x87 arithmetic and memory forms MUST use the full AMD64 effective addr
 **Rule**: While a Wine64 session executes, the shared tick counts MUST reflect elapsed monotonic session time in milliseconds. The low 32-bit count MUST wrap without resetting the 64-bit count, and interrupt time MUST use 100 ns units. Waiting or polling MUST NOT freeze the published clock indefinitely.
 
 `NtQueryPerformanceCounter` MUST use the same monotonic origin and report 10,000,000 ticks per second, matching Wine's `RtlQueryPerformanceFrequency`.
+
+When time skip is enabled, an idle Wine64 session MAY advance that same
+monotonic origin to the next wait deadline while Ctrl is held, or before
+the first presented frame when every live thread waits on a clock
+deadline (PROC-CLOCK-1). Once a child process handle exists, time skip
+MUST stay disabled (PROC-CLOCK-2). `--no-time-skip` MUST disable both
+paths.
 **Verification**: Test
 
 ### EXEC-AMD64-70 Win64 scoped file name lookup
@@ -477,6 +484,16 @@ Prefetch hints MUST NOT fault on the hinted address. Non-temporal stores MUST pr
 **Verification**: Test — `adv-cpu-a64 --test amd64_differential`, `adv-runtime --lib -- win64::tests::jit_`
 
 The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. Declined instructions fall back individually without disabling compiled execution.
+
+### EXEC-AMD64-83 Persistent AMD64 disk code cache
+
+**Rule**: The AMD64 block engine MAY reload unlinked translated blocks from `{data_dir}/artifacts/amd64-code/v2`. A disk key MUST include the entry RIP, guest span bytes, and a codegen fingerprint. That fingerprint MUST cover `Amd64Runtime` layout, the AMD64 CPUID feature mask, format version, and codegen epoch.
+
+A load MUST verify a payload SHA-256 over words and metadata. It MUST rewrite each stored `block_id` before install. It MUST delete the artifact when fingerprint, checksum, span, or rewrite checks fail. A load MUST reject span bytes that differ from guest memory. `--no-code-cache` MUST skip disk load and store.
+
+Host trampoline addresses, address-space IDs, page versions, and Tier-2 blend summaries MUST NOT be persisted. Disk-cached blocks install with `blend: None` and re-qualify for Tier-2 blending on hot re-execution.
+**Applies to**: AArch64
+**Verification**: Test
 
 ### EXEC-AMD64-73 Wine64 cooperative guest threads and sleep
 

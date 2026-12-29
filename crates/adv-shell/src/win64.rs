@@ -2,8 +2,8 @@
 //! Win64 distribution, otherwise the freestanding console.
 use super::{Options, ProgramImage};
 use adv_runtime::win64::{
-    Amd64Source, ConsoleResult, ConsoleStop, JitConsoleResult, WineHostBridge, WineHostEvent,
-    console_failure_reason, resolve_wine_dist, run_wine_with_capture,
+    Amd64Source, ConsoleResult, ConsoleStop, JitConsoleResult, Wine64Options, WineHostBridge,
+    WineHostEvent, console_failure_reason, resolve_wine_dist, run_wine_with_options,
 };
 use std::{
     fs::{File, Metadata, OpenOptions},
@@ -53,38 +53,19 @@ fn amd64_image_path(options: &Options) -> Option<&Path> {
     }
 }
 
-/// Shared options that apply to Wine64, plus explicit rejects for the rest.
-fn wine64_reject_unsupported(options: &Options) -> Result<(), String> {
-    if !options.cdroms.is_empty() {
-        return Err(
-            "Wine64 does not yet mount --cdrom disc images; use the Win32 path for disc installs"
-                .into(),
-        );
-    }
-    if options.install_dir.is_some() {
-        return Err(
-            "Wine64 does not yet redirect --install-dir; Program Files stays under the Wine64 prefix"
-                .into(),
-        );
-    }
-    if options.frames.is_some() {
-        return Err(
-            "Wine64 does not yet stop on --frames; use --seconds or omit a frame limit".into(),
-        );
-    }
+fn wine64_reject_unsupported(_options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-fn wine64_warn_noops(options: &Options) {
-    if !options.time_skip {
-        eprintln!(
-            "warning: --no-time-skip has no effect on Wine64 sessions (Ctrl time-skip is not implemented there)"
-        );
-    }
-    if options.no_code_cache {
-        eprintln!(
-            "warning: --no-code-cache has no effect on Wine64 sessions (the block engine has no disk code cache)"
-        );
+fn wine64_session_options(options: &Options) -> Wine64Options {
+    Wine64Options {
+        frames: options.frames,
+        cdroms: options.cdroms.clone(),
+        install_dir: options.install_dir.clone(),
+        time_skip: options.time_skip,
+        code_cache: !options.no_code_cache,
+        data_dir: Some(options.data_dir.clone()),
+        guest_env: options.guest_env.clone(),
     }
 }
 
@@ -132,7 +113,6 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     }
     if options.wine.is_some() {
         wine64_reject_unsupported(options)?;
-        wine64_warn_noops(options);
         let mut audio = None;
         let result = run_wine_session(options, path, &mut audio);
         if let Some(report) = &mut report {
@@ -347,18 +327,20 @@ fn run_wine_session(
         .transpose()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let jit = wine64_backend_jit(options);
+    let session = wine64_session_options(options);
     #[cfg(target_os = "macos")]
     if !options.headless {
         return run_wine_windowed(options, exe, &dist, &prefix, limit, _audio);
     }
     let auto_host = wine64_minimal_host(options);
-    let (res, frame) = run_wine_with_capture(
+    let (res, frame) = run_wine_with_options(
         exe,
         &dist,
         &prefix,
         Some(limit.unwrap_or(Duration::from_secs(30))),
         jit,
         auto_host,
+        &session,
     );
     if let Some(path) = options.screenshot.as_deref()
         && let Some((w, h, bgra)) = frame
@@ -500,6 +482,7 @@ fn run_wine_windowed(
     let jit = wine64_backend_jit(options);
     let codepage = options.codepage;
     let arguments = wine64_host_arguments(options);
+    let session = wine64_session_options(options);
 
     let worker = std::thread::Builder::new()
         .name("win64-wine".into())
@@ -521,13 +504,14 @@ fn run_wine_windowed(
                 arguments,
                 display_gpu: Some(display_gpu),
             };
-            run_wine_with_capture(
+            run_wine_with_options(
                 &exe_owned,
                 &dist_owned,
                 &prefix_owned,
                 limit,
                 jit,
                 Some(bridge),
+                &session,
             )
         })?;
 
@@ -881,31 +865,86 @@ mod tests {
             Some("--codepage")
         );
         wine64_reject_unsupported(&options).unwrap();
+        let session = wine64_session_options(&options);
+        assert!(!session.code_cache);
+        assert!(session.data_dir.is_some());
     }
 
     // spec: EXEC-AMD64-60
     #[test]
-    fn wine64_rejects_disc_and_install_dir_options_explicitly() {
-        for (args, needle) in [
-            (
-                &["fixture.exe", "--wine", "d", "--cdrom", "D=disc.iso"][..],
-                "--cdrom",
-            ),
-            (
-                &["fixture.exe", "--wine", "d", "--install-dir", "/tmp/pf"][..],
-                "--install-dir",
-            ),
-            (
-                &["fixture.exe", "--wine", "d", "--frames", "3"][..],
-                "--frames",
-            ),
+    fn wine64_session_options_plumb_guest_env() {
+        let options = Options::parse_args(
+            [
+                "fixture.exe",
+                "--wine",
+                "d",
+                "--env",
+                "HITODEtest=value",
+                "--env",
+                "ProgramFiles=C:\\Program Files",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        wine64_reject_unsupported(&options).unwrap();
+        let session = wine64_session_options(&options);
+        assert_eq!(
+            session.guest_env,
+            vec![
+                ("HITODEtest".into(), "value".into()),
+                ("ProgramFiles".into(), r"C:\Program Files".into()),
+            ]
+        );
+        // End-to-end: the session extras must build a valid PEB identity block.
+        let block = adv_runtime::win64::build_environment_block(&session.guest_env).unwrap();
+        let pairs = adv_runtime::win64::parse_environment_block(&block);
+        assert!(pairs.iter().any(|(n, v)| n == "HITODEtest" && v == "value"));
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn wine64_accepts_disc_and_install_dir_options() {
+        for args in [
+            &["fixture.exe", "--wine", "d", "--cdrom", "D=disc.iso"][..],
+            &["fixture.exe", "--wine", "d", "--install-dir", "/tmp/pf"][..],
         ] {
             let options = Options::parse_args(args.iter().map(|s| (*s).to_owned()))
                 .unwrap()
                 .unwrap();
-            let err = wine64_reject_unsupported(&options).unwrap_err();
-            assert!(err.contains(needle), "{err}");
+            wine64_reject_unsupported(&options).unwrap();
+            let session = wine64_session_options(&options);
+            if options.install_dir.is_some() {
+                assert!(session.install_dir.is_some());
+            }
+            if !options.cdroms.is_empty() {
+                assert_eq!(session.cdroms.len(), 1);
+            }
         }
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn wine64_accepts_frames_and_time_skip_options() {
+        let options = Options::parse_args(
+            [
+                "fixture.exe",
+                "--wine",
+                "d",
+                "--frames",
+                "3",
+                "--no-time-skip",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        wine64_reject_unsupported(&options).unwrap();
+        let session = wine64_session_options(&options);
+        assert_eq!(session.frames, Some(3));
+        assert!(!session.time_skip);
     }
 
     // spec: EXEC-AMD64-60
@@ -1132,6 +1171,7 @@ mod tests {
                 presented: 2,
                 missing: Vec::new(),
                 backend: "interpreter",
+                stop_reason: None,
             },
             None,
         );
@@ -1149,6 +1189,7 @@ mod tests {
                     "syscall 999".into(),
                 ],
                 backend: "jit",
+                stop_reason: Some("frame_limit"),
             },
             Some(r#""device_requested":true"#),
         );

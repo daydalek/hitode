@@ -738,6 +738,7 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
     };
     e.block_labels = (0..unit.func.blocks.len()).map(|_| e.a.label()).collect();
     e.emit_all();
+    let id_sites = e.a.id_sites().to_vec();
     let words = e.a.finish();
 
     Some(CompiledAmd64Block {
@@ -755,6 +756,8 @@ pub(crate) fn compile_amd64_ssa_with_options_profile(
             .flat_map(|b| &b.insts)
             .filter(|(_, op)| matches!(op, Op::Load { .. } | Op::Store { .. }))
             .count(),
+        block_id,
+        id_sites,
     })
 }
 

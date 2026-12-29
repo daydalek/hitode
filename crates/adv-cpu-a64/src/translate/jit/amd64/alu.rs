@@ -81,6 +81,7 @@ pub(crate) fn compile_block_with_options_profile(
         inst_count: block.insts.len() as u32,
     };
     c.emit_all();
+    let id_sites = c.a.id_sites().to_vec();
     let words = c.a.finish();
     CompiledAmd64Block {
         words,
@@ -92,6 +93,8 @@ pub(crate) fn compile_block_with_options_profile(
         spill_cells: 0,
         memory_ops: (block.total_counts().checked_read + block.total_counts().checked_write)
             as usize,
+        block_id,
+        id_sites,
     }
 }
 

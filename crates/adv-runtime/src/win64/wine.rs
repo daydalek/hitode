@@ -5,9 +5,11 @@
 //! from guest `win32u` use those same fronts.
 
 mod clock;
+mod env;
 mod pacing;
 mod threads;
 
+pub use env::{build_environment_block, parse_environment_block};
 pub(in crate::win64) use threads::{ThreadOp, parse_nt_timeout};
 
 use super::jit_console;
@@ -46,6 +48,42 @@ pub struct WineOutcome {
     pub presented: u64,
     pub missing: Vec<String>,
     pub backend: &'static str,
+    /// Why execution stopped when a frame or wall-clock limit applies.
+    pub stop_reason: Option<&'static str>,
+}
+
+/// Session options shared by the Wine64 CLI and runtime entry points.
+///
+/// Fields reserved for parallel work (`cdroms`, `install_dir`, disk cache)
+/// stay here so callers can plumb them without reshaping the API again.
+#[derive(Clone, Debug, Default)]
+pub struct Wine64Options {
+    /// Stop once this many guest frames have been presented.
+    pub frames: Option<u64>,
+    /// Read-only disc images as `(drive letter, image path)`.
+    pub cdroms: Vec<(char, PathBuf)>,
+    /// Host folder backing guest `C:\Program Files`.
+    pub install_dir: Option<PathBuf>,
+    /// Allow startup clock-poll and Ctrl time skip (PROC-CLOCK-1).
+    pub time_skip: bool,
+    /// Persist AMD64 JIT blocks under `data_dir` when true.
+    pub code_cache: bool,
+    /// Artifact / cache root (`--data-dir`); `None` keeps the disk cache off.
+    pub data_dir: Option<PathBuf>,
+    /// Extra allowlisted `NAME=value` pairs merged into the initial guest block.
+    pub guest_env: Vec<(String, String)>,
+}
+
+impl Wine64Options {
+    /// Defaults used when a caller only supplies the historical positional args.
+    pub fn legacy(limit: Option<Duration>) -> Self {
+        let _ = limit;
+        Self {
+            time_skip: true,
+            code_cache: true,
+            ..Self::default()
+        }
+    }
 }
 
 pub fn dist_ready(dist: &Path) -> bool {
@@ -108,11 +146,22 @@ pub const WINE64_COMMAND_LINE_WCHAR_LIMIT: usize = 1024;
         target_os = "ios"
     )
 ))]
-fn new_jit_engine(jit: bool) -> io::Result<Option<adv_cpu::amd64_jit::Amd64BlockEngine>> {
+fn new_jit_engine(
+    jit: bool,
+    options: &Wine64Options,
+) -> io::Result<Option<adv_cpu::amd64_jit::Amd64BlockEngine>> {
     if jit {
-        Ok(Some(
-            jit_console::new_block_engine()?.with_detailed_counters(false),
-        ))
+        let engine = jit_console::new_block_engine()?.with_detailed_counters(false);
+        let engine = if options.code_cache {
+            if let Some(dir) = &options.data_dir {
+                engine.with_disk_cache(dir.join("artifacts/amd64-code"))
+            } else {
+                engine
+            }
+        } else {
+            engine.with_code_cache(false)
+        };
+        Ok(Some(engine))
     } else {
         Ok(None)
     }
@@ -127,10 +176,10 @@ fn new_jit_engine(jit: bool) -> io::Result<Option<adv_cpu::amd64_jit::Amd64Block
         target_os = "ios"
     )
 )))]
-fn new_jit_engine(jit: bool) -> io::Result<Option<()>> {
+fn new_jit_engine(jit: bool, options: &Wine64Options) -> io::Result<Option<()>> {
     // Unsupported hosts keep the interpreter so the shared JIT default still
     // starts a session; reports name the backend that ran.
-    let _ = jit;
+    let _ = (jit, options);
     Ok(None)
 }
 
@@ -236,8 +285,29 @@ pub fn run_wine_with_capture(
     jit: bool,
     host: Option<WineHostBridge>,
 ) -> (io::Result<WineOutcome>, Option<CapturedFrame>) {
+    run_wine_with_options(
+        exe,
+        dist,
+        prefix,
+        limit,
+        jit,
+        host,
+        &Wine64Options::legacy(limit),
+    )
+}
+
+/// Wine64 entry that applies CLI session options (frames, env, time skip, …).
+pub fn run_wine_with_options(
+    exe: &Path,
+    dist: &Path,
+    prefix: &Path,
+    limit: Option<Duration>,
+    jit: bool,
+    host: Option<WineHostBridge>,
+    options: &Wine64Options,
+) -> (io::Result<WineOutcome>, Option<CapturedFrame>) {
     let mut captured = None;
-    let res = run_wine_inner(exe, dist, prefix, limit, jit, host, &mut captured);
+    let res = run_wine_inner(exe, dist, prefix, limit, jit, host, options, &mut captured);
     (res, captured)
 }
 
@@ -248,6 +318,7 @@ fn run_wine_inner(
     limit: Option<Duration>,
     jit: bool,
     mut host: Option<WineHostBridge>,
+    options: &Wine64Options,
     captured: &mut Option<CapturedFrame>,
 ) -> io::Result<WineOutcome> {
     let profile_enabled = WallProfile::from_env().is_some();
@@ -299,13 +370,14 @@ fn run_wine_inner(
         }
         None => initial_image.clone(),
     };
+    let environment = Some(build_environment_block(&options.guest_env)?);
     let mut launch = super::wine_nt::SpawnedProcess {
         exe_bytes: fs::read(exe)?,
         exe_name: initial_name,
         image_path: initial_image,
         command_line,
         current_dir: r"C:\".to_string(),
-        environment: None,
+        environment,
     };
     let mut total_retired = 0u64;
     let mut total_presented = 0u64;
@@ -324,7 +396,7 @@ fn run_wine_inner(
                 target_os = "ios"
             )
         ))]
-        let jit_engine = new_jit_engine(jit)?.map(|e| {
+        let jit_engine = new_jit_engine(jit, options)?.map(|e| {
             e.with_profile(profile_enabled)
                 .with_background_compilation()
         });
@@ -337,7 +409,7 @@ fn run_wine_inner(
                 target_os = "ios"
             )
         )))]
-        let jit_engine = new_jit_engine(jit)?;
+        let jit_engine = new_jit_engine(jit, options)?;
         let backend = if jit_engine.is_some() {
             "jit"
         } else {
@@ -422,6 +494,10 @@ fn run_wine_inner(
             peb: 0,
             teb: 0,
             limit: remaining_limit,
+            frame_limit: options.frames,
+            time_skip: options.time_skip,
+            stop_reason: None,
+            family_has_child: false,
             retired: 0,
             front_scan_count: 0,
             elf_next: 0x0000_7f00_0000_0000,
@@ -449,6 +525,13 @@ fn run_wine_inner(
             ))]
             jit: jit_engine,
         };
+        if let Some(install_dir) = options.install_dir.as_ref() {
+            std::fs::create_dir_all(install_dir)?;
+            session.nt.set_install_dir(install_dir.clone());
+        }
+        for &(letter, ref image) in &options.cdroms {
+            session.nt.mount_cdrom(letter, image, codepage)?;
+        }
         session.syscall_thunk = session.thunks.alloc(Thunk::Syscall)?;
         session.unix_thunk = session.thunks.alloc(Thunk::UnixCall)?;
         session.callback_return_thunk = session.thunks.alloc(Thunk::CallbackReturn)?;
@@ -520,13 +603,28 @@ fn run_wine_inner(
             }
         }
         let host_closed = session.host_closed;
+        let hop_stop = session.stop_reason;
         host = session.host.take();
         let next_child = session.nt.take_spawned_process();
         drop(server);
         let exit = run?;
         final_exit = exit;
+        if hop_stop == Some("frame_limit") {
+            return Ok(WineOutcome {
+                exit: final_exit,
+                instructions: total_retired,
+                dist: dist.to_path_buf(),
+                presented: total_presented,
+                missing: all_missing,
+                backend: final_backend,
+                stop_reason: hop_stop,
+            });
+        }
         if !host_closed && let Some(child) = next_child {
             launch = child;
+            if launch.environment.is_none() {
+                launch.environment = Some(build_environment_block(&options.guest_env)?);
+            }
             continue;
         }
         break;
@@ -538,6 +636,7 @@ fn run_wine_inner(
         presented: total_presented,
         missing: all_missing,
         backend: final_backend,
+        stop_reason: None,
     })
 }
 
@@ -565,6 +664,11 @@ struct Session {
     peb: u64,
     teb: u64,
     limit: Option<Duration>,
+    frame_limit: Option<u64>,
+    time_skip: bool,
+    stop_reason: Option<&'static str>,
+    /// Once a child process handle exists, Ctrl time skip stays off (PROC-CLOCK-2).
+    family_has_child: bool,
     retired: u64,
     front_scan_count: usize,
     elf_next: u64,
@@ -1185,21 +1289,10 @@ impl Session {
             cmd_max,
         )?;
         data = write_unicode_at(&mut self.memory, params + 0xb0, data, path, path_max)?;
-        let env: Vec<u8> = launch.environment.clone().unwrap_or_else(|| {
-            concat!(
-                "SystemRoot=C:\\windows\0",
-                "TEMP=C:\\windows\\temp\0",
-                "TMP=C:\\windows\\temp\0",
-                "USERNAME=Player\0",
-                "WINEUSERNAME=Player\0",
-                "USERPROFILE=C:\\Users\\Player\0",
-                "APPDATA=C:\\Users\\Player\\AppData\\Roaming\0",
-                "LOCALAPPDATA=C:\\Users\\Player\\AppData\\Local\0\0",
-            )
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect()
-        });
+        let env: Vec<u8> = match launch.environment.clone() {
+            Some(block) => block,
+            None => build_environment_block(&[])?,
+        };
         let env_base = if data + env.len() as u64 <= params + 0x2000 {
             self.memory.write(data, &env).map_err(map_error)?;
             write_u32(
@@ -1480,6 +1573,11 @@ impl Session {
             peb,
             teb,
             limit: Some(Duration::from_secs(10)),
+            frame_limit: None,
+            // Unit fixtures leave skip off; enable explicitly in clock tests.
+            time_skip: false,
+            stop_reason: None,
+            family_has_child: false,
             retired: 0,
             front_scan_count: usize::MAX,
             elf_next: 0x0000_7f00_0000_0000,
@@ -1585,6 +1683,40 @@ impl Session {
         }
     }
 
+    fn ctrl_time_skip_requested(&self) -> bool {
+        if !self.time_skip || self.family_has_child {
+            return false;
+        }
+        // Startup skip needs a presenter so "before the first frame" is defined.
+        // Without fronts, only Ctrl (also tracked on fronts) can request a skip.
+        let Some(fronts) = self.fronts.as_ref() else {
+            return false;
+        };
+        let startup = fronts.presented() == 0;
+        let ctrl = {
+            let keys = fronts.keyboard_state();
+            [0x11usize, 0xa2, 0xa3]
+                .into_iter()
+                .any(|vk| keys[vk] & 0x80 != 0)
+        };
+        startup || ctrl
+    }
+
+    /// Advance the published guest clock and wake waits at `deadline` (PROC-CLOCK-1).
+    fn apply_time_skip(&mut self, threads: &mut threads::ThreadTable, deadline: Instant) -> bool {
+        let now = Instant::now();
+        if deadline <= now {
+            return false;
+        }
+        let skip = deadline.saturating_duration_since(now);
+        if skip.is_zero() {
+            return false;
+        }
+        self.nt.started = self.nt.started.checked_sub(skip).unwrap_or(self.nt.started);
+        threads.wake_expired(deadline);
+        true
+    }
+
     fn run_threads_until(
         &mut self,
         threads: &mut threads::ThreadTable,
@@ -1592,6 +1724,9 @@ impl Session {
     ) -> io::Result<RunStop> {
         let mut shared_clock = clock::SharedClock::default();
         loop {
+            if self.nt.has_child_handles() {
+                self.family_has_child = true;
+            }
             let elapsed = self.nt.started.elapsed();
             if let Some(limit) = self.limit
                 && elapsed >= limit
@@ -1604,6 +1739,13 @@ impl Session {
                         self.retired, presented, self.nt.missing
                     ),
                 ));
+            }
+            let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
+            if let Some(frames) = self.frame_limit
+                && presented >= frames
+            {
+                self.stop_reason = Some("frame_limit");
+                return Ok(RunStop::Exited(threads.current().exit_code.unwrap_or(0)));
             }
             self.pump_host_bridge();
             if stop.is_none() && !self.in_dialog_refresh {
@@ -1664,6 +1806,12 @@ impl Session {
                 .into_iter()
                 .flatten()
                 .min();
+                if let Some(deadline) = nearest
+                    && self.ctrl_time_skip_requested()
+                    && self.apply_time_skip(threads, deadline)
+                {
+                    continue;
+                }
                 let sleep_for = nearest
                     .map_or(Duration::from_millis(1), |d| {
                         d.saturating_duration_since(now)
@@ -1709,6 +1857,13 @@ impl Session {
                             self.retired, presented, self.nt.missing
                         ),
                     ));
+                }
+                let presented = self.fronts.as_ref().map_or(0, Fronts::presented);
+                if let Some(frames) = self.frame_limit
+                    && presented >= frames
+                {
+                    self.stop_reason = Some("frame_limit");
+                    return Ok(RunStop::Exited(threads.current().exit_code.unwrap_or(0)));
                 }
                 shared_clock.refresh(&mut self.memory, elapsed)?;
                 if !threads.current().is_runnable() {
@@ -9979,5 +10134,121 @@ mod tests {
         wfp.regs[RDX] = 120;
         wfp.regs[RSP] = stack - 0x40;
         assert_eq!(session.win32k(tid, &wfp).unwrap(), hwnd);
+    }
+
+    // spec: EXEC-AMD64-66 PROC-CLOCK-1
+    #[test]
+    fn time_skip_advances_published_clock_and_wakes_sleepers() {
+        let memory = GuestAddressSpace::new(1);
+        let nt = Nt::new(PathBuf::from("."), PathBuf::from("."));
+        let mut session = Session::for_unit_test(memory, nt, 0x1000, 0x2000, 0x3000);
+        session.time_skip = true;
+        let before = session.nt.started.elapsed();
+        let state = ScalarState::new(0);
+        let mut threads = threads::ThreadTable::new(
+            state,
+            session.teb,
+            STACK_TOP,
+            STACK_TOP - 0x20_0000,
+            0,
+            None,
+            1,
+            session.peb,
+            session.teb.saturating_sub(0x10_0000),
+            0,
+            0,
+        );
+        let wake_at = Instant::now() + Duration::from_millis(500);
+        threads.slots[0].status = threads::ThreadStatus::Sleeping {
+            until: wake_at,
+            alertable: false,
+        };
+        assert!(session.apply_time_skip(&mut threads, wake_at));
+        assert!(session.nt.started.elapsed() >= before + Duration::from_millis(400));
+        assert!(matches!(
+            threads.slots[0].status,
+            threads::ThreadStatus::Ready
+        ));
+        session.time_skip = false;
+        assert!(!session.ctrl_time_skip_requested());
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn frame_limit_stops_when_presented_reaches_the_budget() {
+        let memory = GuestAddressSpace::new(1);
+        let nt = Nt::new(PathBuf::from("."), PathBuf::from("."));
+        let mut session = Session::for_unit_test(memory, nt, 0x1000, 0x2000, 0x3000);
+        session.frame_limit = Some(0);
+        let state = ScalarState::new(0);
+        let mut threads = threads::ThreadTable::new(
+            state,
+            session.teb,
+            STACK_TOP,
+            STACK_TOP - 0x20_0000,
+            0,
+            None,
+            1,
+            session.peb,
+            session.teb.saturating_sub(0x10_0000),
+            0,
+            0,
+        );
+        let stop = session
+            .run_threads_until(&mut threads, None)
+            .expect("frame limit is a clean stop");
+        assert!(matches!(stop, RunStop::Exited(_)));
+        assert_eq!(session.stop_reason, Some("frame_limit"));
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn install_process_writes_identity_environment_block() {
+        let mut memory = GuestAddressSpace::new_windowed(1_048_576);
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        memory.map_zeroed(0x1000, PAGE, rw).unwrap();
+        let mut nt = Nt::new(PathBuf::from("."), PathBuf::from("."));
+        nt.next_alloc = 0x0000_0001_0000_0000;
+        let mut session = Session::for_unit_test(memory, nt, 0x10_0000, 0, 0);
+        let launch = super::super::wine_nt::SpawnedProcess {
+            exe_bytes: Vec::new(),
+            exe_name: "app.exe".into(),
+            image_path: r"C:\app.exe".into(),
+            command_line: r"C:\app.exe".into(),
+            current_dir: r"C:\".into(),
+            environment: Some(build_environment_block(&[]).unwrap()),
+        };
+        session
+            .install_process_with_params(0x1000, 1, 1, &launch)
+            .unwrap();
+        // PEB+0x20 holds ProcessParameters.
+        let params = {
+            let mut buf = [0u8; 8];
+            session.memory.read(session.peb + 0x20, &mut buf).unwrap();
+            u64::from_le_bytes(buf)
+        };
+        let mut env_ptr = [0u8; 8];
+        session.memory.read(params + 0x80, &mut env_ptr).unwrap();
+        let env_base = u64::from_le_bytes(env_ptr);
+        let mut env_size = [0u8; 8];
+        session.memory.read(params + 0x3f0, &mut env_size).unwrap();
+        let len = usize::try_from(u64::from_le_bytes(env_size)).unwrap();
+        let mut block = vec![0u8; len];
+        session.memory.read(env_base, &mut block).unwrap();
+        let pairs = parse_environment_block(&block);
+        assert!(
+            pairs
+                .iter()
+                .any(|(n, v)| n == "COMPUTERNAME" && v == env::COMPUTER_NAME)
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|(n, v)| n == "USERNAME" && v == env::USER_NAME)
+        );
     }
 }

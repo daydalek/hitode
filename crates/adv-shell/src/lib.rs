@@ -274,6 +274,8 @@ pub struct Options {
     no_code_cache: bool,
     pub cdroms: Vec<(char, PathBuf)>,
     pub install_dir: Option<PathBuf>,
+    /// Extra guest environment pairs (`NAME=value`) for Wine64 PEB identity.
+    pub guest_env: Vec<(String, String)>,
     jit: bool,
     /// The Wine installation to run on.
     wine: Option<PathBuf>,
@@ -492,7 +494,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --backend jit|interpreter   shared guest backend (default: jit on AArch64, with interpreter fallback where JIT is unavailable)\n\
   --row-workers N         additional row helpers, 0 runs batches inline (default: up to 3)\n\
   --no-row-batching       disable proven row batches for comparison\n\
-  --no-time-skip           disable startup clock-poll and Ctrl time skipping (no-op on Wine64)\n\
+  --no-time-skip           disable startup clock-poll and Ctrl time skipping\n\
   --compile fast|speed    automatic JIT region policy (default: fast)\n\
   --no-tiering            keep automatic regions at the selected compile strategy\n\
   --no-region-linking     return to the dispatcher between native regions\n\
@@ -514,9 +516,10 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --seconds N             stop after N seconds of host wall time\n\
   --instruction-limit N   freestanding AMD64 console only; incompatible with --wine (default: 1000000 instructions)\n\
   --data-dir PATH         guest write overlay (default: target/adv-data/<exe>)\n\
-  --no-code-cache         troubleshoot startup: bypass native cache and image precompilation (no-op on Wine64)\n\
+  --no-code-cache         troubleshoot startup: bypass native cache and image precompilation\n\
   --cdrom D=PATH          attach a read-only disc image to guest drive D (repeatable)\n\
   --install-dir DIR       back guest C:\\Program Files with DIR, written in place\n\
+  --env NAME=VALUE        add or override a Wine64 guest environment variable (repeatable)\n\
   --report PATH           write a JSON execution report\n\
   --screenshot PATH       write the final frame as PNG\n\
   --trace PATH            write every completed guest API call to a local trace\n\
@@ -568,6 +571,7 @@ impl Options {
             no_code_cache: false,
             cdroms: Vec::new(),
             install_dir: None,
+            guest_env: Vec::new(),
             jit: true,
             wine: None,
             wine_prefix: None,
@@ -718,6 +722,14 @@ impl Options {
                 }
                 "--wine-prefix" => options.wine_prefix = Some(PathBuf::from(value()?)),
                 "--install-dir" => options.install_dir = Some(PathBuf::from(value()?)),
+                "--env" => {
+                    let pair = value()?;
+                    let (name, value) = pair.split_once('=').ok_or("--env requires NAME=VALUE")?;
+                    if name.is_empty() {
+                        return Err("--env requires a non-empty NAME".into());
+                    }
+                    options.guest_env.push((name.to_owned(), value.to_owned()));
+                }
                 "--no-time-skip" => options.time_skip = false,
                 "--backend" => {
                     options.jit = match value()?.as_str() {
@@ -939,18 +951,20 @@ mod option_tests {
 
     // spec: EXEC-AMD64-60
     #[test]
-    fn help_marks_wine64_noop_flags() {
+    fn wine64_shared_diagnostic_flags_parse() {
         assert!(
-            super::HELP.contains("no-op on Wine64"),
-            "HELP must call out Wine64 no-ops for --no-time-skip / --no-code-cache"
+            !super::HELP.contains("no-op on Wine64"),
+            "HELP must not mark implemented Wine64 flags as no-ops"
         );
         let options = Options::parse_args(
             [
-                "game.exe",
+                "fixture.exe",
                 "--wine",
                 "dist",
                 "--no-time-skip",
                 "--no-code-cache",
+                "--frames",
+                "2",
             ]
             .into_iter()
             .map(str::to_owned),
@@ -959,6 +973,7 @@ mod option_tests {
         .unwrap();
         assert!(!options.time_skip);
         assert!(options.no_code_cache);
+        assert_eq!(options.frames, Some(2));
     }
 }
 

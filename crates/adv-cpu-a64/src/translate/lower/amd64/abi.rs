@@ -237,6 +237,7 @@ pub(crate) fn emit_profile_visit(a: &mut Asm, block_id: u32) {
         RT_REG,
         offset_of!(Amd64Runtime, profile_entries) as u32,
     ));
+    a.record_id_site();
     emit_mov_imm64(a, value, u64::from(block_id));
     a.emit(encode::add(Size::X, ptr, ptr, value, encode::Shift::Lsl, 3));
     a.emit(encode::ldr(Size::X, value, ptr, 0));
@@ -255,6 +256,7 @@ pub(crate) fn emit_profile_visit_scaled(a: &mut Asm, block_id: u32, count_reg: R
         RT_REG,
         offset_of!(Amd64Runtime, profile_entries) as u32,
     ));
+    a.record_id_site();
     emit_mov_imm64(a, value, u64::from(block_id));
     a.emit(encode::add(Size::X, ptr, ptr, value, encode::Shift::Lsl, 3));
     a.emit(encode::ldr(Size::X, value, ptr, 0));
@@ -1135,6 +1137,7 @@ pub fn emit_jump_exit(a: &mut Asm, reason: Amd64Exit, rip: u64, inst_idx: u32, b
     emit_mov_imm64(a, Reg::new(0), reason as u64);
     emit_mov_imm64(a, Reg::new(1), rip);
     emit_mov_imm64(a, Reg::new(2), u64::from(inst_idx));
+    a.record_id_site();
     emit_mov_imm64(a, Reg::new(3), u64::from(block_id));
     emit_ldr_x(a, VAL_REG, RT_REG, RT_OFF_EXIT_TRAMPOLINE);
     a.emit(encode::br(VAL_REG));
@@ -1154,6 +1157,7 @@ pub fn emit_jump_exit_dyn_rip(
     }
     emit_mov_imm64(a, Reg::new(0), reason as u64);
     emit_mov_imm64(a, Reg::new(2), u64::from(inst_idx));
+    a.record_id_site();
     emit_mov_imm64(a, Reg::new(3), u64::from(block_id));
     emit_ldr_x(a, VAL_REG, RT_REG, RT_OFF_EXIT_TRAMPOLINE);
     a.emit(encode::br(VAL_REG));
