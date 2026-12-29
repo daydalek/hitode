@@ -54,6 +54,51 @@ pub fn dist_ready(dist: &Path) -> bool {
         && dist.join("lib/wine/x86_64-unix/win32u.so").is_file()
 }
 
+/// Win32 Wine layout used by the i386 player. Requires the same class of
+/// PE + Unix pair as [`dist_ready`], plus `apisetschema.dll` which session
+/// startup loads with ntdll.
+pub fn win32_dist_ready(dist: &Path) -> bool {
+    dist.join("lib/wine/i386-windows/ntdll.dll").is_file()
+        && dist
+            .join("lib/wine/i386-windows/apisetschema.dll")
+            .is_file()
+        && dist.join("lib/wine/i386-unix/ntdll.so").is_file()
+        && dist.join("lib/wine/i386-unix/win32u.so").is_file()
+}
+
+/// Resolves `--wine DIST` for a guest architecture.
+///
+/// Accepted layouts (first complete match wins):
+/// - `DIST` itself when it holds the architecture's modules (single-arch or
+///   Wine multiarch with both `i386-*` and `x86_64-*` under `lib/wine`)
+/// - `DIST/win64`, `DIST/x86_64`, or `DIST/amd64` for AMD64
+/// - `DIST/win32` or `DIST/i386` for Win32
+///
+/// A partial root (for example only a stub `ntdll.dll`) does not shadow a
+/// complete subtree. Existing single-arch installations keep working.
+pub fn resolve_wine_dist(dist: &Path, amd64: bool) -> Option<PathBuf> {
+    let subdirs: &[&str] = if amd64 {
+        &["win64", "x86_64", "amd64"]
+    } else {
+        &["win32", "i386"]
+    };
+    let ready = if amd64 { dist_ready } else { win32_dist_ready };
+    if ready(dist) {
+        return Some(dist.to_path_buf());
+    }
+    for name in subdirs {
+        let candidate = dist.join(name);
+        if ready(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Maximum UTF-16 units (including the terminating NUL) for a Wine64
+/// `RTL_USER_PROCESS_PARAMETERS` command line written into the PEB block.
+pub const WINE64_COMMAND_LINE_WCHAR_LIMIT: usize = 1024;
+
 #[cfg(all(
     target_arch = "aarch64",
     any(
@@ -83,14 +128,10 @@ fn new_jit_engine(jit: bool) -> io::Result<Option<adv_cpu::amd64_jit::Amd64Block
     )
 )))]
 fn new_jit_engine(jit: bool) -> io::Result<Option<()>> {
-    if jit {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Wine64 JIT requires a supported AArch64 host",
-        ))
-    } else {
-        Ok(None)
-    }
+    // Unsupported hosts keep the interpreter so the shared JIT default still
+    // starts a session; reports name the backend that ran.
+    let _ = jit;
+    Ok(None)
 }
 
 pub struct WineMessageBox {
@@ -158,6 +199,8 @@ pub struct WineHostBridge {
     pub events: std::sync::mpsc::Receiver<WineHostEvent>,
     pub wake: Box<dyn Fn() + Send>,
     pub codepage: Option<u32>,
+    /// Command line after the image path (`GetCommandLineW`); empty uses the path alone.
+    pub arguments: Option<String>,
     #[cfg(feature = "gpu")]
     pub display_gpu: Option<adv_device::gpu::Gpu>,
 }
@@ -236,11 +279,31 @@ fn run_wine_inner(
         .unwrap_or("app.exe")
         .to_string();
     let initial_image = format!("C:\\{initial_name}");
+    let command_line = match host
+        .as_ref()
+        .and_then(|bridge| bridge.arguments.as_deref())
+        .filter(|arguments| !arguments.is_empty())
+    {
+        Some(arguments) => {
+            let line = format!("{initial_image} {arguments}");
+            // Include the terminating NUL that write_unicode_at stores.
+            if line.encode_utf16().count() + 1 > WINE64_COMMAND_LINE_WCHAR_LIMIT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Wine64 --arguments is too long: command line exceeds {WINE64_COMMAND_LINE_WCHAR_LIMIT} UTF-16 units"
+                    ),
+                ));
+            }
+            line
+        }
+        None => initial_image.clone(),
+    };
     let mut launch = super::wine_nt::SpawnedProcess {
         exe_bytes: fs::read(exe)?,
         exe_name: initial_name,
-        image_path: initial_image.clone(),
-        command_line: initial_image,
+        image_path: initial_image,
+        command_line,
         current_dir: r"C:\".to_string(),
         environment: None,
     };
@@ -1083,16 +1146,35 @@ impl Session {
         // UNICODE_STRING headers sit inside RTL_USER_PROCESS_PARAMETERS.
         // Keep each Buffer after the 1040-byte structure so ImagePathName
         // cannot overwrite CommandLine.
+        let cmd_units = launch.command_line.encode_utf16().count() + 1;
+        if cmd_units > WINE64_COMMAND_LINE_WCHAR_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Wine64 command line exceeds {WINE64_COMMAND_LINE_WCHAR_LIMIT} UTF-16 units"
+                ),
+            ));
+        }
         let mut data = params + 0x410;
         write_u32(&mut self.memory, params + 4, 0x410)?;
         write_u32(&mut self.memory, params + 8, 1)?;
         // RtlSetCurrentDirectory_U appends a trailing slash into DosPath.
-        let cmd_max =
-            ((launch.command_line.encode_utf16().count() + 1) * 2).clamp(260 * 2, 4096) as u16;
+        let cmd_max = (cmd_units * 2).clamp(260 * 2, WINE64_COMMAND_LINE_WCHAR_LIMIT * 2) as u16;
         let dir_max = ((dir.encode_utf16().count() + 1) * 2).clamp(260 * 2, 4096) as u16;
         let path_max = ((path.encode_utf16().count() + 1) * 2).clamp(260 * 2, 4096) as u16;
         data = write_unicode_at(&mut self.memory, params + 0x38, data, &dir, dir_max)?;
         data = write_unicode_at(&mut self.memory, params + 0x60, data, path, path_max)?;
+        // Bound the command-line write so it cannot grow past the PEB params block
+        // into later UNICODE_STRING slots when a caller bypasses the CLI check.
+        if data
+            .checked_add(u64::from(cmd_max))
+            .is_none_or(|end| end > params + 0x2000)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Wine64 command line does not fit in the process-parameter block",
+            ));
+        }
         data = write_unicode_at(
             &mut self.memory,
             params + 0x70,
@@ -6442,8 +6524,15 @@ fn write_unicode_at(
     let mut units: Vec<u16> = text.encode_utf16().collect();
     units.push(0);
     let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
-    let maximum = maximum.max(bytes.len() as u16);
-    let mut reserved = vec![0u8; maximum as usize];
+    // Refuse to grow past the reserved MaximumLength: expanding here would
+    // overwrite later RTL_USER_PROCESS_PARAMETERS UNICODE_STRING slots.
+    if bytes.len() > usize::from(maximum) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Wine64 UNICODE_STRING exceeds its reserved buffer",
+        ));
+    }
+    let mut reserved = vec![0u8; usize::from(maximum)];
     reserved[..bytes.len()].copy_from_slice(&bytes);
     memory.write(buffer, &reserved).map_err(map_error)?;
     memory
@@ -7383,6 +7472,63 @@ fn unsupported(message: &str) -> io::Error {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn resolve_wine_dist_prefers_complete_win32_subtree_over_stub_root() {
+        let dir =
+            std::env::temp_dir().join(format!("hitode-wine-stub-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Partial root: only the PE ntdll the old single-file check required.
+        let stub = dir.join("lib/wine/i386-windows/ntdll.dll");
+        fs::create_dir_all(stub.parent().unwrap()).unwrap();
+        fs::write(&stub, b"stub").unwrap();
+        assert!(!win32_dist_ready(&dir));
+        assert!(resolve_wine_dist(&dir, false).is_none());
+
+        let win32 = dir.join("win32");
+        for rel in [
+            "lib/wine/i386-windows/ntdll.dll",
+            "lib/wine/i386-windows/apisetschema.dll",
+            "lib/wine/i386-unix/ntdll.so",
+            "lib/wine/i386-unix/win32u.so",
+        ] {
+            let path = win32.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"fixture").unwrap();
+        }
+        assert!(win32_dist_ready(&win32));
+        assert_eq!(
+            resolve_wine_dist(&dir, false).as_deref(),
+            Some(win32.as_path()),
+            "complete win32/ must win over a stub root"
+        );
+        assert!(resolve_wine_dist(&dir, true).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn install_process_rejects_command_line_over_wchar_limit() {
+        let (mut session, code_base, _, _) = m2_fixture();
+        let over = "x".repeat(WINE64_COMMAND_LINE_WCHAR_LIMIT); // image path + space + this exceeds
+        let launch = super::super::wine_nt::SpawnedProcess {
+            exe_bytes: Vec::new(),
+            exe_name: "probe.exe".into(),
+            image_path: r"C:\probe.exe".into(),
+            command_line: format!(r"C:\probe.exe {over}"),
+            current_dir: r"C:\".into(),
+            environment: None,
+        };
+        let err = session
+            .install_process_with_params(code_base, 1, 1, &launch)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("command line exceeds"),
+            "overlong --arguments must fail clearly: {err}"
+        );
+        assert!(launch.command_line.encode_utf16().count() + 1 > WINE64_COMMAND_LINE_WCHAR_LIMIT);
+    }
 
     // spec: EXEC-AMD64-61
     #[test]
@@ -8726,6 +8872,7 @@ mod tests {
             events,
             wake: Box::new(|| {}),
             codepage: None,
+            arguments: None,
             #[cfg(feature = "gpu")]
             display_gpu: None,
         });
@@ -8773,6 +8920,7 @@ mod tests {
             events,
             wake: Box::new(|| {}),
             codepage: None,
+            arguments: None,
             display_gpu: Some(gpu),
         });
         let fronts = session.fronts.as_mut().unwrap();
@@ -8984,6 +9132,7 @@ mod tests {
             events,
             wake: Box::new(|| {}),
             codepage: None,
+            arguments: None,
             #[cfg(feature = "gpu")]
             display_gpu: None,
         });
