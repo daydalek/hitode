@@ -131,6 +131,10 @@ required by the next extension. Signed extensions still test the source
 width, and an arbitrary low word can retain stale upper bits. A loop
 branch testing for zero can use a live 32- or 64-bit counter result
 directly. Exit records still recover flags from the arithmetic operands.
+When flags are needed only for recovery at the next loop head, a logical
+operation can save its result and the preceding auxiliary carry bit.
+Budget exits and early faults rebuild the flags from this pair. A fault
+before the first backedge retains the original flags.
 
 For branching AMD64 loops, discovery stops at a latch even when an
 enclosing loop starts nearby. The JIT can validate up to 64 iterations

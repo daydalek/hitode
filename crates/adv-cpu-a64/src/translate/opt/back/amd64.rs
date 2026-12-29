@@ -413,6 +413,17 @@ struct DeferredLoopFlags {
     offset: u32,
 }
 
+// Bit zero of a nonzero tag carries the one arithmetic flag not
+// determined by the saved result or operands. Match the interpreter's
+// treatment of AF after logical instructions.
+fn deferred_prior_bit(kind: FlagKind) -> Option<u32> {
+    match kind {
+        FlagKind::Increment | FlagKind::Decrement => Some(0),
+        FlagKind::Logic => Some(4),
+        _ => None,
+    }
+}
+
 fn deferred_loop_flags(
     unit: &Amd64SsaUnit,
     locations: &[Host],
@@ -477,7 +488,11 @@ fn deferred_loop_flags(
             let recipe = flags[n as usize];
             if !matches!(
                 recipe.kind,
-                FlagKind::Add | FlagKind::Sub | FlagKind::Increment | FlagKind::Decrement
+                FlagKind::Add
+                    | FlagKind::Sub
+                    | FlagKind::Increment
+                    | FlagKind::Decrement
+                    | FlagKind::Logic
             ) || !matches!(recipe.width, 4 | 8)
             {
                 return None;
@@ -4031,12 +4046,15 @@ impl Amd64SsaEmitter<'_> {
 
     fn emit_deferred_tag(&mut self, r: FlagRecipe, offset: u32, dst: Reg) {
         let a = self.gp_at(r.a, Reg::new(0));
-        let b = self.gp_at(r.b, Reg::new(1));
-        self.a
-            .emit(encode::stp(Size::X, Index::Offset, a, b, SP, offset as i32));
-        if matches!(r.kind, FlagKind::Increment | FlagKind::Decrement) {
-            // INC/DEC preserve the carry from the preceding recipe.
-            flags::recipe_bit(self, r, 0);
+        if r.kind == FlagKind::Logic {
+            self.a.emit(encode::str(Size::X, a, SP, offset));
+        } else {
+            let b = self.gp_at(r.b, Reg::new(1));
+            self.a
+                .emit(encode::stp(Size::X, Index::Offset, a, b, SP, offset as i32));
+        }
+        if let Some(bit) = deferred_prior_bit(r.kind) {
+            flags::recipe_bit(self, r, bit);
             self.a.emit(encode::orr_imm(Size::W, dst, T, 2));
         } else {
             self.a.emit(encode::movz(Size::W, dst, 2, 0));
@@ -4049,11 +4067,15 @@ impl Amd64SsaEmitter<'_> {
         self.a.cbz(Size::X, false, tag, done);
         let a = Reg::new(0);
         let b = Reg::new(1);
-        if matches!(recipe.kind, FlagKind::Increment | FlagKind::Decrement) {
-            self.a.emit(encode::bfi(Size::X, RFLAGS_REG, tag, 0, 1));
+        if let Some(bit) = deferred_prior_bit(recipe.kind) {
+            self.a.emit(encode::bfi(Size::X, RFLAGS_REG, tag, bit, 1));
         }
-        self.a
-            .emit(encode::ldp(Size::X, Index::Offset, a, b, SP, offset as i32));
+        if recipe.kind == FlagKind::Logic {
+            self.a.emit(encode::ldr(Size::X, a, SP, offset));
+        } else {
+            self.a
+                .emit(encode::ldp(Size::X, Index::Offset, a, b, SP, offset as i32));
+        }
         self.a.emit(encode::mov(Size::X, FLAG_BASE_TMP, RFLAGS_REG));
         let recipe = FlagRecipe {
             a: Host::Register(a),

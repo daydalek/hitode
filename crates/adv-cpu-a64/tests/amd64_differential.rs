@@ -2673,6 +2673,56 @@ fn loop_zero_branches_use_live_counters_and_preserve_flags_on_exit() {
     }
 }
 
+// spec: EXEC-AMD64-72
+#[test]
+fn logical_backedges_recover_auxiliary_carry_on_early_faults_and_budget_exits() {
+    for wide in [false, true] {
+        let code = assemble(CODE_BASE, |a| {
+            let mut head = a.create_label();
+            let mut skip = a.create_label();
+            a.set_label(&mut head).unwrap();
+            a.mov(eax, dword_ptr(rsi)).unwrap();
+            a.test(eax, eax).unwrap();
+            a.jz(skip).unwrap();
+            a.add(r8, 1).unwrap();
+            a.set_label(&mut skip).unwrap();
+            a.add(rsi, 4).unwrap();
+            if wide {
+                a.sub(rcx, 1).unwrap();
+                a.test(rcx, rcx).unwrap();
+            } else {
+                a.sub(ecx, 1).unwrap();
+                a.test(ecx, ecx).unwrap();
+            }
+            a.jnz(head).unwrap();
+            a.ret().unwrap();
+        });
+        // SUB sets AF on 16 -> 15 and clears it on 15 -> 14. TEST
+        // preserves that bit in the reference engine. The two paths
+        // have different instruction counts and join before the latch.
+        let mut data = vec![0; PAGE_SIZE];
+        data[PAGE_SIZE - 8] = 1;
+        let scene = Scenario::simple("logical_backedge", code, 2000).with_data(RO_BASE, RO, data);
+        fn fault_after<const N: u64>(s: &mut ScalarState) {
+            s.regs[1] = 16;
+            s.regs[6] = RO_BASE + PAGE_SIZE as u64 - 4 * N;
+            s.rflags = 0xac7;
+        }
+        for init in [fault_after::<0>, fault_after::<1>, fault_after::<2>] {
+            assert_4way(&scene.clone().with_init(init));
+        }
+        let mut guarded = scene.with_init(|s| {
+            s.regs[1] = 145;
+            s.regs[6] = DATA_BASE;
+            s.rflags = 0xad7;
+        });
+        for budget in [7, 14, 15, 63 * 7, 64 * 7, 65 * 7, 66 * 7, 2000] {
+            guarded.budget = budget;
+            assert_4way(&guarded);
+        }
+    }
+}
+
 // spec: A64A-AMD64-1
 #[test]
 fn cfg_batch_preserves_dynamic_table_alignment_and_faults() {
