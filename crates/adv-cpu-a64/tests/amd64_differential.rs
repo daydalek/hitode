@@ -3188,37 +3188,55 @@ fn cfg_loop_multi_branch_alpha_skip_opaque_blend_faults_smc_and_budgets() {
 #[test]
 fn ssse3_sse41_sse42_and_bitcount_forms() {
     let code = assemble(CODE_BASE, |a| {
-        a.popcnt(eax, ecx).unwrap();
+        a.popcnt(r10d, ecx).unwrap();
         a.lzcnt(edx, r8d).unwrap();
         a.crc32(r9d, bl).unwrap();
-        a.pshufb(xmm1, xmm2).unwrap();
-        a.palignr(xmm3, xmm4, 5u32).unwrap();
-        a.pblendvb(xmm5, xmm6).unwrap();
-        a.ptest(xmm7, xmm8).unwrap();
+        // Equal Ordered, empty A (EAX=0), short B (EDX=3) — before other XMM clobbers.
+        a.pcmpestrm(xmm1, xmm2, 0x0cu32).unwrap();
+        a.pmulhrsw(xmm11, xmm12).unwrap();
+        a.pextrw(word_ptr(rdi), xmm13, 3u32).unwrap();
+        a.roundss(xmm14, xmm15, 4u32).unwrap();
+        a.pshufb(xmm3, xmm4).unwrap();
+        a.palignr(xmm5, xmm6, 5u32).unwrap();
+        a.pblendvb(xmm7, xmm8).unwrap();
+        a.ptest(xmm9, xmm10).unwrap();
         a.pcmpeqq(xmm9, xmm10).unwrap();
         a.ret().unwrap();
     });
+    let mut data = vec![0u8; PAGE_SIZE];
+    data[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
     assert_4way(
-        &Scenario::simple("ssse3_sse4_bitcount", code, 1000).with_init(|s| {
-            // xmm0 is the PBLENDVB mask.
-            s.xmm[0] = [0x80, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-            s.xmm[1] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-            s.xmm[2] = [3, 0x80, 1, 0, 15, 14, 0x8f, 2, 4, 5, 6, 7, 8, 9, 10, 11];
-            s.xmm[3] = [0x10; 16];
-            s.xmm[4] = [0x20; 16];
-            s.xmm[5] = [1; 16];
-            s.xmm[6] = [9; 16];
-            s.xmm[7] = [0xff; 16];
-            s.xmm[8] = [0; 16];
-            s.xmm[9] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-            s.xmm[10] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-            s.regs[0] = 0;
-            s.regs[1] = 0x00f0;
-            s.regs[2] = 0;
-            s.regs[8] = 0x0000_8000;
-            s.regs[3] = 0x31;
-            s.regs[9] = 0xffff_ffff;
-            s.rflags = 0x8d5;
-        }),
+        &Scenario::simple("ssse3_sse4_bitcount", code, 1000)
+            .with_data(DATA_BASE, RW, data)
+            .with_init(|s| {
+                // xmm0 is the PBLENDVB mask (used later).
+                s.xmm[0] = [0x80, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                s.xmm[1] = [0; 16]; // LengthA=0 string
+                s.xmm[2] = [1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                s.xmm[3] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                s.xmm[4] = [3, 0x80, 1, 0, 15, 14, 0x8f, 2, 4, 5, 6, 7, 8, 9, 10, 11];
+                s.xmm[5] = [0x10; 16];
+                s.xmm[6] = [0x20; 16];
+                s.xmm[7] = [1; 16];
+                s.xmm[8] = [9; 16];
+                s.xmm[9] = [0xff; 16];
+                s.xmm[10] = [0; 16];
+                s.xmm[11] = [0; 16];
+                s.xmm[12] = [0; 16];
+                s.xmm[11][0..2].copy_from_slice(&(-32768i16).to_le_bytes());
+                s.xmm[12][0..2].copy_from_slice(&(-32768i16).to_le_bytes());
+                s.xmm[13][6..8].copy_from_slice(&0xbeefu16.to_le_bytes());
+                s.xmm[14] = [0xaa; 16];
+                s.xmm[15][..4].copy_from_slice(&1.5f32.to_le_bytes());
+                s.regs[0] = 0; // EAX length for pcmpestrm
+                s.regs[1] = 0x00f0;
+                s.regs[2] = 3; // EDX length
+                s.regs[8] = 0x0000_8000;
+                s.regs[3] = 0x31;
+                s.regs[9] = 0xffff_ffff;
+                s.regs[7] = DATA_BASE;
+                s.rflags = 0x8d5;
+                s.mxcsr = 0x1f80;
+            }),
     );
 }

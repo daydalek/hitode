@@ -1722,7 +1722,7 @@ fn float_to_i64(bits: u64, src_width: usize, rc_bits: u8) -> (u64, u16, u16) {
     (rounded as i64 as u64, 0, post)
 }
 
-fn is_nan(a: u64, width: usize) -> bool {
+pub(super) fn is_nan(a: u64, width: usize) -> bool {
     if width == 4 {
         a & 0x7f80_0000 == 0x7f80_0000 && a & 0x7fffff != 0
     } else {
@@ -1730,7 +1730,7 @@ fn is_nan(a: u64, width: usize) -> bool {
     }
 }
 
-fn is_snan(a: u64, width: usize) -> bool {
+pub(super) fn is_snan(a: u64, width: usize) -> bool {
     is_nan(a, width) && a & if width == 4 { 1 << 22 } else { 1 << 51 } == 0
 }
 
@@ -2854,5 +2854,166 @@ mod tests {
         s.step_scalar(&[0x66, 0x0f, 0x3a, 0x16, 0xc1, 0x01])
             .unwrap(); // pextrd ecx, xmm0, 1
         assert_eq!(s.regs[1] as u32, 0x1122_3344);
+    }
+
+    // spec: EXEC-AMD64-79
+    #[test]
+    fn ssse3_sse4_adversarial_sdm_edge_cases() {
+        // PMULHRSW: (-32768)*(-32768) yields 0x8000, not saturated 0x7FFF.
+        let mut s = ScalarState::new(0);
+        s.xmm[0] = [0; 16];
+        s.xmm[1] = [0; 16];
+        s.xmm[0][0..2].copy_from_slice(&(-32768i16).to_le_bytes());
+        s.xmm[1][0..2].copy_from_slice(&(-32768i16).to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x38, 0x0b, 0xc1]).unwrap(); // pmulhrsw xmm0, xmm1
+        assert_eq!(
+            i16::from_le_bytes(s.xmm[0][0..2].try_into().unwrap()),
+            -32768
+        );
+
+        // PTEST asymmetric vectors.
+        s.xmm[2] = [0; 16];
+        s.xmm[3] = [0xff; 16];
+        s.rflags = 0x8d5;
+        s.step_scalar(&[0x66, 0x0f, 0x38, 0x17, 0xd3]).unwrap(); // ptest xmm2, xmm3
+        assert_eq!(s.rflags & 0x8d5, 0x40); // ZF only (AND empty, ANDN nonempty)
+        s.xmm[2] = [0xff; 16];
+        s.xmm[3] = [0; 16];
+        s.rflags = 0x8d5;
+        s.step_scalar(&[0x66, 0x0f, 0x38, 0x17, 0xd3]).unwrap();
+        assert_eq!(s.rflags & 0x8d5, 0x41); // ZF|CF
+
+        // SSE4.1 PEXTRW (66 0F 3A 15) to register and memory.
+        s.xmm[4] = [0; 16];
+        s.xmm[4][2..4].copy_from_slice(&0xa5c3u16.to_le_bytes());
+        s.regs[0] = u64::MAX;
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x15, 0xe0, 0x01])
+            .unwrap(); // pextrw eax, xmm4, 1
+        assert_eq!(s.regs[0], 0xa5c3);
+
+        let code = 0x1_7000_0000_u64;
+        let data = 0x2_7000_0000_u64;
+        let page = PAGE_SIZE as u64;
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let mut space = GuestAddressSpace::new(2);
+        space.map_zeroed(code, page, rw).unwrap();
+        space.map_zeroed(data, page, rw).unwrap();
+        space
+            .write(code, &[0x66, 0x0f, 0x3a, 0x15, 0x3f, 0x03]) // pextrw word [rdi], xmm7, 3
+            .unwrap();
+        space
+            .protect(
+                code,
+                page,
+                Permissions {
+                    write: false,
+                    execute: true,
+                    ..rw
+                },
+            )
+            .unwrap();
+        space.write(data, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+        s.xmm[7][6..8].copy_from_slice(&0xbeefu16.to_le_bytes());
+        s.regs[7] = data;
+        s.rip = code;
+        s.step(&mut space).unwrap();
+        let mut bytes = [0u8; 4];
+        space.read(data, &mut bytes).unwrap();
+        assert_eq!(bytes, [0xef, 0xbe, 0x33, 0x44]);
+
+        // PCMPESTRI REX.W=1: RAX = 0x1_0000_0000 saturates to max elems (16).
+        s = ScalarState::new(0);
+        s.xmm[0] = [0x41; 16];
+        s.xmm[1] = [0x41; 16];
+        s.regs[0] = 0x0000_0001_0000_0000;
+        s.regs[2] = 0x0000_0001_0000_0000;
+        // pcmpestri xmm0, xmm1, 0x00 (equal any, ubyte) with REX.W
+        s.step_scalar(&[0x66, 0x48, 0x0f, 0x3a, 0x61, 0xc1, 0x00])
+            .unwrap();
+        assert_eq!(s.regs[1] as u32, 0); // first match at index 0
+
+        // Absolute value of i32::MIN / i64::MIN saturates to max.
+        s.regs[0] = i32::MIN as u32 as u64;
+        s.regs[2] = i32::MIN as u32 as u64;
+        s.regs[1] = 0xdead;
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x61, 0xc1, 0x00])
+            .unwrap();
+        assert_eq!(s.regs[1] as u32, 0);
+
+        s.regs[0] = i64::MIN as u64;
+        s.regs[2] = i64::MIN as u64;
+        s.regs[1] = 0xdead;
+        s.step_scalar(&[0x66, 0x48, 0x0f, 0x3a, 0x61, 0xc1, 0x00])
+            .unwrap();
+        assert_eq!(s.regs[1] as u32, 0);
+
+        // Equal Ordered with len_a == 0 and len_b < max: upper IntRes1 bits set.
+        s.xmm[0] = [0; 16];
+        s.xmm[1] = [1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        s.regs[0] = 0; // LengthA = 0
+        s.regs[2] = 3; // LengthB = 3
+        // pcmpestrm xmm0, xmm1, 0x0c (equal ordered, ubyte) → bit mask in xmm0
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x60, 0xc1, 0x0c])
+            .unwrap();
+        let bits = u16::from_le_bytes(s.xmm[0][0..2].try_into().unwrap());
+        // IntRes1[j] true for j >= len_b (=3): bits 3..15 set.
+        assert_eq!(bits, 0xfff8);
+
+        // ROUNDSS: imm8 bit2 uses MXCSR.RC; upper lanes preserved; -0.0 / NaN.
+        s.xmm[6] = [0xaa; 16];
+        s.xmm[6][..4].copy_from_slice(&1.5f32.to_le_bytes());
+        s.xmm[7][..4].copy_from_slice(&1.5f32.to_le_bytes());
+        s.mxcsr = 0x1f80; // round nearest (default)
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x0a, 0xf7, 0x04])
+            .unwrap(); // roundss xmm6, xmm7, 0x04 (use MXCSR)
+        assert_eq!(f32::from_le_bytes(s.xmm[6][..4].try_into().unwrap()), 2.0);
+        assert_eq!(&s.xmm[6][4..], &[0xaa; 12]);
+
+        s.xmm[6] = [0xbb; 16];
+        s.xmm[7][..4].copy_from_slice(&(-0.0f32).to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x0a, 0xf7, 0x03])
+            .unwrap(); // truncate
+        assert_eq!(
+            f32::from_le_bytes(s.xmm[6][..4].try_into().unwrap()).to_bits(),
+            (-0.0f32).to_bits()
+        );
+        assert_eq!(&s.xmm[6][4..], &[0xbb; 12]);
+
+        s.xmm[6] = [0xcc; 16];
+        s.xmm[7][..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x0a, 0xf7, 0x00])
+            .unwrap();
+        assert!(f32::from_le_bytes(s.xmm[6][..4].try_into().unwrap()).is_nan());
+        assert_eq!(&s.xmm[6][4..], &[0xcc; 12]);
+
+        // ROUNDPS/PD/SD smoke with MXCSR override bit.
+        s.mxcsr = 0x3f80; // round toward -inf
+        s.xmm[0] = [0; 16];
+        for (i, v) in [1.5f32, -1.5, 2.5, -2.5].into_iter().enumerate() {
+            s.xmm[0][i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x08, 0xc0, 0x04])
+            .unwrap(); // roundps xmm0, xmm0, MXCSR
+        assert_eq!(f32::from_le_bytes(s.xmm[0][0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(s.xmm[0][4..8].try_into().unwrap()), -2.0);
+
+        s.xmm[1] = [0; 16];
+        s.xmm[1][..8].copy_from_slice(&1.5f64.to_le_bytes());
+        s.xmm[1][8..].copy_from_slice(&(-1.5f64).to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x09, 0xc9, 0x04])
+            .unwrap(); // roundpd xmm1, xmm1, MXCSR
+        assert_eq!(f64::from_le_bytes(s.xmm[1][..8].try_into().unwrap()), 1.0);
+        assert_eq!(f64::from_le_bytes(s.xmm[1][8..].try_into().unwrap()), -2.0);
+
+        s.xmm[2] = [0xdd; 16];
+        s.xmm[3][..8].copy_from_slice(&1.5f64.to_le_bytes());
+        s.step_scalar(&[0x66, 0x0f, 0x3a, 0x0b, 0xd3, 0x04])
+            .unwrap(); // roundsd xmm2, xmm3, MXCSR
+        assert_eq!(f64::from_le_bytes(s.xmm[2][..8].try_into().unwrap()), 1.0);
+        assert_eq!(&s.xmm[2][8..], &[0xdd; 8]);
     }
 }

@@ -15,28 +15,48 @@ const OF: u64 = 1 << 11;
 pub(in crate::amd64) enum ExtOp {
     Pshufb,
     Palignr,
-    Phadd { width: usize, saturate: bool },
-    Phsub { width: usize, saturate: bool },
+    Phadd {
+        width: usize,
+        saturate: bool,
+    },
+    Phsub {
+        width: usize,
+        saturate: bool,
+    },
     Pmaddubsw,
     Pmulhrsw,
-    Psign { width: usize },
+    Psign {
+        width: usize,
+    },
     Pblendvb,
     Pblendw,
     Blendps,
     Blendpd,
     Blendvps,
     Blendvpd,
-    Round { width: usize, packed: bool },
+    Round {
+        width: usize,
+        packed: bool,
+    },
     Ptest,
-    Extract { width: usize },
-    Insert { width: usize },
+    Extract {
+        width: usize,
+    },
+    Insert {
+        width: usize,
+    },
     Insertps,
     Dpps,
     Dppd,
     Movntdqa,
     Mpsadbw,
     Phminposuw,
-    StringCmp { explicit: bool, index: bool },
+    StringCmp {
+        explicit: bool,
+        index: bool,
+        /// `REX.W=1` forms take signed 64-bit lengths in RAX/RDX.
+        wide_len: bool,
+    },
 }
 
 impl ExtOp {
@@ -97,6 +117,10 @@ impl ExtOp {
             },
             Code::Ptest_xmm_xmmm128 => Self::Ptest,
             Code::Pextrb_r32m8_xmm_imm8 | Code::Pextrb_r64m8_xmm_imm8 => Self::Extract { width: 1 },
+            // SSE4.1 66 0F 3A 15: word extract to r/m16 (memory stores 2 bytes).
+            Code::Pextrw_r32m16_xmm_imm8 | Code::Pextrw_r64m16_xmm_imm8 => {
+                Self::Extract { width: 2 }
+            }
             Code::Pextrd_rm32_xmm_imm8 => Self::Extract { width: 4 },
             Code::Pextrq_rm64_xmm_imm8 => Self::Extract { width: 8 },
             Code::Extractps_rm32_xmm_imm8 | Code::Extractps_r64m32_xmm_imm8 => {
@@ -111,25 +135,35 @@ impl ExtOp {
             Code::Movntdqa_xmm_m128 => Self::Movntdqa,
             Code::Mpsadbw_xmm_xmmm128_imm8 => Self::Mpsadbw,
             Code::Phminposuw_xmm_xmmm128 => Self::Phminposuw,
-            Code::Pcmpestrm_xmm_xmmm128_imm8 | Code::Pcmpestrm64_xmm_xmmm128_imm8 => {
-                Self::StringCmp {
-                    explicit: true,
-                    index: false,
-                }
-            }
-            Code::Pcmpestri_xmm_xmmm128_imm8 | Code::Pcmpestri64_xmm_xmmm128_imm8 => {
-                Self::StringCmp {
-                    explicit: true,
-                    index: true,
-                }
-            }
+            Code::Pcmpestrm_xmm_xmmm128_imm8 => Self::StringCmp {
+                explicit: true,
+                index: false,
+                wide_len: false,
+            },
+            Code::Pcmpestrm64_xmm_xmmm128_imm8 => Self::StringCmp {
+                explicit: true,
+                index: false,
+                wide_len: true,
+            },
+            Code::Pcmpestri_xmm_xmmm128_imm8 => Self::StringCmp {
+                explicit: true,
+                index: true,
+                wide_len: false,
+            },
+            Code::Pcmpestri64_xmm_xmmm128_imm8 => Self::StringCmp {
+                explicit: true,
+                index: true,
+                wide_len: true,
+            },
             Code::Pcmpistrm_xmm_xmmm128_imm8 => Self::StringCmp {
                 explicit: false,
                 index: false,
+                wide_len: false,
             },
             Code::Pcmpistri_xmm_xmmm128_imm8 => Self::StringCmp {
                 explicit: false,
                 index: true,
+                wide_len: false,
             },
             _ => return None,
         })
@@ -218,9 +252,10 @@ impl ExtOp {
                     let off = i * 2;
                     let a = i32::from(i16::from_le_bytes([lhs[off], lhs[off + 1]]));
                     let b = i32::from(i16::from_le_bytes([rhs[off], rhs[off + 1]]));
-                    let prod = (a * b + 0x4000) >> 15;
-                    let sat = prod.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                    out[off..off + 2].copy_from_slice(&sat.to_le_bytes());
+                    // SDM: TEMP = (a*b >> 14) + 1; DEST = TEMP[16:1] (truncate, no sat).
+                    let temp = (a.wrapping_mul(b) >> 14).wrapping_add(1);
+                    let word = (temp >> 1) as i16;
+                    out[off..off + 2].copy_from_slice(&word.to_le_bytes());
                 }
                 state.xmm[index] = out;
                 Ok(())
@@ -442,9 +477,11 @@ impl ExtOp {
                 state.xmm[index] = out;
                 Ok(())
             }
-            Self::StringCmp { explicit, index } => {
-                execute_string_cmp(state, insn, explicit, index, space.as_deref())
-            }
+            Self::StringCmp {
+                explicit,
+                index,
+                wide_len,
+            } => execute_string_cmp(state, insn, explicit, index, wide_len, space.as_deref()),
         }
     }
 }
@@ -488,16 +525,37 @@ fn execute_round(
     let mut pre = 0u16;
     let mut post = 0u16;
     let from = if width == 4 { 0u8 } else { 1u8 };
+    let sign = if width == 4 { 1u64 << 31 } else { 1u64 << 63 };
+    let qnan_bit = if width == 4 { 1u64 << 22 } else { 1u64 << 51 };
     for lane in 0..lanes {
         let off = lane * width;
         let raw = lane_at(&input, off, width);
-        sf::configure_sse(state.mxcsr);
-        let as_int = sf::sse_convert(raw, from, 2, rc);
-        let flags1 = sf::flags();
-        sf::configure_sse(state.mxcsr);
-        let rounded = sf::sse_convert(as_int, 2, from, rc);
-        let flags2 = sf::flags();
-        let mut flags = flags1 | flags2;
+        let (rounded, flags) = if raw & !sign == 0 {
+            // ±0 round to themselves.
+            (raw, 0u16)
+        } else if super::is_nan(raw, width) {
+            // Preserve NaN payload; quiet signaling NaNs.
+            let quieted = if super::is_snan(raw, width) {
+                raw | qnan_bit
+            } else {
+                raw
+            };
+            let inv = u16::from(super::is_snan(raw, width));
+            (quieted, inv)
+        } else {
+            sf::configure_sse(state.mxcsr);
+            let as_int = sf::sse_convert(raw, from, 2, rc);
+            let flags1 = sf::flags();
+            sf::configure_sse(state.mxcsr);
+            let mut result = sf::sse_convert(as_int, 2, from, rc);
+            let flags2 = sf::flags();
+            // Keep the source sign when the rounded magnitude is zero.
+            if result & !sign == 0 {
+                result = (result & !sign) | (raw & sign);
+            }
+            (result, flags1 | flags2)
+        };
+        let mut flags = flags;
         if suppress_pe {
             flags &= !0x20;
         }
@@ -587,6 +645,7 @@ fn execute_string_cmp(
     insn: &Instruction,
     explicit: bool,
     index_out: bool,
+    wide_len: bool,
     space: Option<&GuestAddressSpace>,
 ) -> Result<(), ScalarStepError> {
     let unsupported = ScalarStepError::Unsupported(insn.code());
@@ -605,8 +664,8 @@ fn execute_string_cmp(
 
     let max_len = 16 / element;
     let (len_a, len_b) = if explicit {
-        let la = truncate_len(state.regs[0], max_len); // EAX/RAX
-        let lb = truncate_len(state.regs[2], max_len); // EDX/RDX
+        let la = truncate_len(state.regs[0], max_len, wide_len); // EAX/RAX
+        let lb = truncate_len(state.regs[2], max_len, wide_len); // EDX/RDX
         (la, lb)
     } else {
         (
@@ -653,31 +712,15 @@ fn execute_string_cmp(
         2 => {
             // Equal each: compare a[i] with b[i]
             for i in 0..max_len {
-                let valid_a = i < len_a;
-                let valid_b = i < len_b;
-                int_res1[i] = match (valid_a, valid_b) {
-                    (true, true) => elements_equal(&a, &src, i, i, element, signed),
-                    (false, false) => true,
-                    _ => false,
-                };
+                int_res1[i] = bool_res(&a, &src, i, i, len_a, len_b, element, signed);
             }
         }
         _ => {
-            // Equal ordered: substring search
+            // Equal ordered: IntRes1[j] = AND_i BoolRes[i, j+i] (SDM validity matrix).
             for j in 0..max_len {
-                if j >= len_b {
-                    break;
-                }
-                if len_a == 0 {
-                    int_res1[j] = true;
-                    continue;
-                }
-                if j + len_a > len_b {
-                    break;
-                }
                 let mut ok = true;
-                for i in 0..len_a {
-                    if !elements_equal(&a, &src, i, j + i, element, signed) {
+                for i in 0..(max_len - j) {
+                    if !bool_res(&a, &src, i, j + i, len_a, len_b, element, signed) {
                         ok = false;
                         break;
                     }
@@ -769,9 +812,32 @@ fn execute_string_cmp(
     Ok(())
 }
 
-fn truncate_len(raw: u64, max: usize) -> usize {
-    let v = raw as i32;
-    if v <= 0 { 0 } else { (v as usize).min(max) }
+fn truncate_len(raw: u64, max: usize, wide: bool) -> usize {
+    // SDM: take the absolute value of EAX/RAX (or EDX/RDX), then saturate to MaxSize.
+    // unsigned_abs avoids overflow on i32::MIN / i64::MIN.
+    let abs = if wide {
+        u64::from((raw as i64).unsigned_abs())
+    } else {
+        u64::from((raw as i32).unsigned_abs())
+    };
+    usize::try_from(abs).unwrap_or(usize::MAX).min(max)
+}
+
+fn bool_res(
+    a: &[u8; 16],
+    b: &[u8; 16],
+    ia: usize,
+    ib: usize,
+    len_a: usize,
+    len_b: usize,
+    element: usize,
+    signed: bool,
+) -> bool {
+    match (ia < len_a, ib < len_b) {
+        (true, true) => elements_equal(a, b, ia, ib, element, signed),
+        (false, false) => true,
+        _ => false,
+    }
 }
 
 fn implicit_len(bytes: &[u8; 16], element: usize, max: usize) -> usize {
