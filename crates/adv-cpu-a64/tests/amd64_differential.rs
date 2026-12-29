@@ -2147,41 +2147,74 @@ fn packed_word_products_and_byte_shifts_match_across_tiers() {
 // spec: EXEC-AMD64-24
 #[test]
 fn byte_mask_gathers_every_sign_pattern_without_clobbering_source() {
-    let code = assemble(CODE_BASE, |a| {
-        let mut exit = a.create_label();
-        a.pmovmskb(eax, xmm0).unwrap();
-        a.jmp(exit).unwrap();
-        a.set_label(&mut exit).unwrap();
-        a.ret().unwrap();
-    });
-    let sc = Scenario::simple("all_byte_masks", code, 10);
-    let (mut mem, initial, _) = build_env(&sc);
-    for tier2 in [false, true] {
-        let mut engine = Amd64BlockEngine::new()
-            .unwrap()
-            .with_tier2(tier2)
-            .with_tier2_threshold(0);
-        for mask in 0..=u16::MAX {
-            let mut state = initial.clone();
-            let bytes =
-                std::array::from_fn(|i| (((mask >> i) & 1) as u8) << 7 | ((i * 53) as u8 & 127));
-            state.xmm[0] = bytes;
-            state.regs[0] = u64::MAX;
-            engine
-                .run_slice(
-                    &mut state,
-                    &mut mem,
-                    sc.budget,
-                    ROOT_RSP,
-                    STACK_BASE,
-                    STACK_BASE + STACK_SIZE,
-                    None,
-                )
-                .unwrap();
-            assert_eq!(state.regs[0], u64::from(mask));
-            assert_eq!(state.xmm[0], bytes);
+    for keep in [0xffff, 0xff, 0xaa, 0xaaaa, 0x88, 0x8888, 0x8080, 0x8921] {
+        let code = assemble(CODE_BASE, |a| {
+            let mut exit = a.create_label();
+            a.pmovmskb(eax, xmm0).unwrap();
+            if keep != 0xffff {
+                a.and(eax, keep).unwrap();
+            }
+            a.jmp(exit).unwrap();
+            a.set_label(&mut exit).unwrap();
+            a.ret().unwrap();
+        });
+        let sc = Scenario::simple("all_byte_masks", code, 10);
+        let (mut mem, initial, _) = build_env(&sc);
+        for tier2 in [false, true] {
+            let mut engine = Amd64BlockEngine::new()
+                .unwrap()
+                .with_tier2(tier2)
+                .with_tier2_threshold(0);
+            for mask in 0..=u16::MAX {
+                let mut state = initial.clone();
+                let bytes = std::array::from_fn(|i| {
+                    (((mask >> i) & 1) as u8) << 7 | ((i * 53) as u8 & 127)
+                });
+                state.xmm[0] = bytes;
+                state.regs[0] = u64::MAX;
+                engine
+                    .run_slice(
+                        &mut state,
+                        &mut mem,
+                        sc.budget,
+                        ROOT_RSP,
+                        STACK_BASE,
+                        STACK_BASE + STACK_SIZE,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(state.regs[0], u64::from(mask) & keep as u64);
+                assert_eq!(state.xmm[0], bytes);
+            }
+            assert_eq!(engine.stats.optimized_blocks > 0, tier2);
         }
-        assert_eq!(engine.stats.optimized_blocks > 0, tier2);
+    }
+}
+
+// spec: EXEC-AMD64-24, EXEC-AMD64-72
+#[test]
+fn masked_byte_signs_preserve_live_and_fault_inputs() {
+    // A fault before the AND and a register copy live at exit must
+    // both expose every sign bit.
+    for fault in [true, false] {
+        let code = assemble(CODE_BASE, |a| {
+            let mut exit = a.create_label();
+            a.pmovmskb(eax, xmm0).unwrap();
+            if fault {
+                a.mov(edx, dword_ptr(rsi)).unwrap();
+            } else {
+                a.mov(edx, eax).unwrap();
+            }
+            a.and(eax, 0x88).unwrap();
+            a.jmp(exit).unwrap();
+            a.set_label(&mut exit).unwrap();
+            a.ret().unwrap();
+        });
+        let scene = Scenario::simple("live_byte_signs", code, 10).with_init(|s| {
+            s.xmm[0] = [0xff; 16];
+            s.regs[6] = 0;
+        });
+        assert_4way(&scene);
     }
 }
 

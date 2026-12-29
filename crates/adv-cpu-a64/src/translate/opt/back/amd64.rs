@@ -769,7 +769,7 @@ fn redundant_extension(op: IntUnary, producer: Option<Op>) -> bool {
     let bits = match producer {
         Some(Op::Test { .. }) => 1,
         Some(Op::Load { width: 1, .. } | Op::IntUnary(IntUnary::ZeroExtend8, _)) => 8,
-        // PEXTRW and PMOVMSKB both end in UMOV from a halfword.
+        // PEXTRW and PMOVMSKB both produce at most sixteen bits.
         Some(
             Op::Load { width: 2, .. }
             | Op::IntUnary(IntUnary::ZeroExtend16, _)
@@ -2602,13 +2602,13 @@ impl Amd64SsaEmitter<'_> {
             unreachable!();
         };
         let dst_params = self.unit.func.blocks[taken.block.0 as usize].params.clone();
-        let insts = data.insts.clone();
+        let insts = &data.insts;
 
         // Detect `VecOp::Pack` values whose high 64 bits are dead inside this
         // side-exit-free strip body (e.g. fed solely into `movsd [mem], xmm`).
         self.dead_pack_high.clear();
         if !plan.has_side_exit {
-            for &(res, op) in &insts {
+            for &(res, op) in insts {
                 if let (Some(r), Op::Vec(VecOp::Pack(..), ..)) = (res, op)
                     && !taken.args.contains(&r)
                     && !fall.args.contains(&r)
@@ -2678,16 +2678,7 @@ impl Amd64SsaEmitter<'_> {
             }
             self.skip_deferred_tag = (u32::from(half) + 1 < unroll) && !plan.has_side_exit;
             self.strip_half = plan.has_side_exit.then_some((ctr, half));
-            let mut aligned_addrs: Vec<Value> = Vec::new();
-            for &(result, op) in &insts {
-                if let (Some(r), Some((fc, ..))) = (result, fused_cond)
-                    && r == fc
-                    && self.count_uses(r) == 1
-                {
-                    continue;
-                }
-                self.emit_op(result, op, None, &mut aligned_addrs, false);
-            }
+            self.emit_insts(b, fused_cond);
             self.emit_edge_moves(&taken.args, &dst_params);
         }
         self.unchecked_strip = false;
@@ -2729,39 +2720,7 @@ impl Amd64SsaEmitter<'_> {
             },
             _ => None,
         };
-        let insts = data.insts.clone();
-        let spans = self.block_spans[b].clone();
-        let mut aligned_addrs: Vec<Value> = Vec::new();
-        let mut paired_store = None;
-        for (i, &(result, op)) in insts.iter().enumerate() {
-            if let (Some(r), Some((fc, ..))) = (result, fused_cond)
-                && r == fc
-                && self.count_uses(r) == 1
-            {
-                continue;
-            }
-            // A span or paired write depends on its first probe. That
-            // probe may have been hoisted, and x5 holds the window base.
-            let paired = if self.cfg_guard.is_some() {
-                false
-            } else if self.cache_window && matches!(op, Op::Load { .. }) {
-                paired_store = self.in_place_store(&insts, i);
-                paired_store.is_some()
-            } else {
-                paired_store == Some(i)
-            };
-            self.emit_op(
-                result,
-                op,
-                spans
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .filter(|_| self.cfg_guard.is_none()),
-                &mut aligned_addrs,
-                paired,
-            );
-        }
+        self.emit_insts(b, fused_cond);
 
         match data.end.clone() {
             End::Jump(target) => {
@@ -3131,6 +3090,107 @@ impl Amd64SsaEmitter<'_> {
         self.a.bind(self.block_labels[2]);
         self.emit_exit_target(self.unit.exits[&fall]);
         true
+    }
+
+    fn emit_insts(&mut self, b: usize, fused_cond: Option<(Value, Value, CC)>) {
+        let insts = &self.unit.func.blocks[b].insts;
+        let unchecked = self.unchecked_strip || self.cfg_guard.is_some();
+        let mut aligned_addrs: Vec<Value> = Vec::new();
+        let mut paired_store = None;
+        let mut folded_until = 0;
+        for (i, &(result, op)) in insts.iter().enumerate() {
+            if i < folded_until {
+                continue;
+            }
+            if let (Some(raw), Op::VecToInt(VecToInt::ByteMask(true), src)) = (result, op)
+                && let Some(n) = self.emit_mask_and(raw, src, &insts[i + 1..])
+            {
+                folded_until = i + 1 + n;
+                continue;
+            }
+            if let (Some(r), Some((fc, ..))) = (result, fused_cond)
+                && r == fc
+                && self.count_uses(r) == 1
+            {
+                continue;
+            }
+            // A span or paired write depends on its first probe. That
+            // probe may have been hoisted, and x5 holds the window base.
+            let paired = if unchecked {
+                false
+            } else if self.cache_window && matches!(op, Op::Load { .. }) {
+                paired_store = self.in_place_store(insts, i);
+                paired_store.is_some()
+            } else {
+                paired_store == Some(i)
+            };
+            self.emit_op(
+                result,
+                op,
+                self.block_spans[b]
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .filter(|_| !unchecked),
+                &mut aligned_addrs,
+                paired,
+            );
+        }
+    }
+
+    // Fuse only an adjacent AND. A scalar constant can intervene without
+    // clobbering the vector source. Keep the full mask whenever another
+    // instruction, edge or recovery record can observe it.
+    fn emit_mask_and(
+        &mut self,
+        raw: Value,
+        src: Value,
+        tail: &[(Option<Value>, Op)],
+    ) -> Option<usize> {
+        let gap = usize::from(matches!(
+            tail.first(),
+            Some((_, Op::Constant(Type::I32, _)))
+        ));
+        let &(Some(out), Op::Int(IntOp::And, a, b)) = tail.get(gap)? else {
+            return None;
+        };
+        let constant = if a == raw {
+            b
+        } else if b == raw {
+            a
+        } else {
+            return None;
+        };
+        let Op::Constant(Type::I32, bits) = self.defs[constant.0 as usize]? else {
+            return None;
+        };
+        let lanes = match bits as u16 {
+            0x00ff => Arr::B8,
+            0x00aa => Arr::H4,
+            0xaaaa => Arr::H8,
+            0x0088 => Arr::S2,
+            0x8888 => Arr::S4,
+            0x8080 => Arr::D2,
+            _ => return None,
+        };
+        if self.count_uses(raw) != 1 {
+            return None;
+        }
+        let v = self.v_at(self.locations[src.0 as usize], VTMP0);
+        if gap != 0 {
+            let (result, op) = tail[0];
+            if result != Some(constant) || self.count_uses(constant) != 1 {
+                self.emit_op(result, op, None, &mut Vec::new(), false);
+            }
+        }
+        let dst = self.locations[out.0 as usize];
+        let d = match dst {
+            Host::Register(r) => r,
+            _ => T,
+        };
+        crate::translate::lower::amd64::emit_lane_mask(&mut self.a, d, v, lanes);
+        self.store_gp_dst(Some(dst), d, Type::I32);
+        Some(gap + 1)
     }
 
     fn count_uses(&self, target: Value) -> usize {
@@ -5732,6 +5792,32 @@ mod tests {
         assert_eq!(counts_s, (1, 2, 0, 1));
         assert_states_match(&got_s, &want_s);
         assert_eq!(sdata.as_slice(), want_d.as_slice());
+    }
+
+    // spec: EXEC-AMD64-24, EXEC-AMD64-72
+    #[test]
+    fn masked_byte_signs_skip_unused_packing_stages() {
+        // pmovmskb eax,xmm0 followed by and eax,0x88 and a direct exit.
+        let code = [0x66, 0x0f, 0xd7, 0xc0, 0x25, 0x88, 0, 0, 0, 0xeb, 0];
+        let mut mem = GuestAddressSpace::new(4);
+        mem.map_zeroed(GUEST_CODE, PAGE_SIZE as u64, RW).unwrap();
+        mem.write(GUEST_CODE, &code).unwrap();
+        mem.protect(GUEST_CODE, PAGE_SIZE as u64, RX).unwrap();
+        let block = Amd64BlockBuilder::new(Amd64BlockConfig::default())
+            .build(&mem, GUEST_CODE, |_| false)
+            .unwrap();
+        let unit = lower_amd64_block(&block).unwrap();
+        let compiled = compile_amd64_ssa(&unit, 1).unwrap();
+        assert!(
+            compiled
+                .words
+                .contains(&encode::vusra(Arr::D2, VTMP1, VTMP1, 28))
+        );
+        assert!(
+            !compiled
+                .words
+                .contains(&encode::vusra(Arr::S4, VTMP1, VTMP1, 14))
+        );
     }
 
     #[test]

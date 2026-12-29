@@ -48,21 +48,40 @@ pub struct CompiledAmd64Block {
 
 /// Pack the sixteen byte sign bits into a zero-extended AMD64 register.
 pub fn emit_byte_mask(a: &mut Asm, dst: Reg, src: VReg) {
-    // Both backends reserve V17. Each wider lane combines the live low
-    // bits from two adjacent lanes. The residues above them are discarded.
+    emit_lane_mask(a, dst, src, Arr::B16);
+}
+
+/// PMOVMSKB followed by a mask keeping the last byte of each lane.
+/// A short arrangement selects just the low eight bytes of the input.
+pub fn emit_lane_mask(a: &mut Asm, dst: Reg, src: VReg, lanes: Arr) {
+    // Both backends reserve V17. Start at the requested lane size so
+    // unselected bits never enter the sum. Each USRA doubles the lane
+    // width, placing the right sign bits beside the left ones.
     let tmp = VReg::new(17);
     a.emit(encode::vshift(
         encode::ShiftImm::Ushr,
-        Arr::B16,
+        lanes,
         tmp,
         src,
-        7,
+        lanes.bits() - 1,
     ));
-    a.emit(encode::vusra(Arr::H8, tmp, tmp, 7));
-    a.emit(encode::vusra(Arr::S4, tmp, tmp, 14));
-    a.emit(encode::vusra(Arr::D2, tmp, tmp, 28));
-    a.emit(encode::vins(0, tmp, 1, tmp, 8));
-    a.emit(encode::vumov(1, dst, tmp, 0));
+    for size in lanes.log2()..3 {
+        a.emit(encode::vusra(Arr::new(size + 1, true), tmp, tmp, 7 << size));
+    }
+    let full = matches!(lanes, Arr::B16 | Arr::H8 | Arr::S4 | Arr::D2);
+    if full {
+        a.emit(encode::vins(0, tmp, 1, tmp, 8));
+    }
+    a.emit(encode::vumov(u32::from(full), dst, tmp, 0));
+    // The sign of each lane belongs to its last byte in the x86 mask.
+    if lanes.bits() != 8 {
+        a.emit(encode::lsl_imm(
+            encode::Size::W,
+            dst,
+            dst,
+            lanes.bits() / 8 - 1,
+        ));
+    }
 }
 
 /// Narrow both sources without destroying a still-live upper half.

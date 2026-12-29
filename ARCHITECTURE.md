@@ -128,8 +128,12 @@ iteration without another permission scan.
 The AMD64 backend can reuse a register after a narrow load, a SIMD word
 extraction or a byte mask when the producer already cleared the high bits
 required by the next extension. Signed extensions still test the source
-width, and an arbitrary low word can retain stale upper bits. A loop
-branch testing for zero can use a live 32- or 64-bit counter result
+width, and an arbitrary low word can retain stale upper bits.
+When an AND keeps only the last byte sign of each word, doubleword or
+quadword, AMD64 SSA starts the NEON reduction at that lane width. Masks
+limited to the low eight bytes skip the upper-half merge. A second use
+or a fault record that needs the full mask prevents this fusion.
+A loop branch testing for zero can use a live 32- or 64-bit counter result
 directly. Exit records still recover flags from the arithmetic operands.
 When flags are needed only for recovery at the next loop head, a logical
 operation can save its result and the preceding auxiliary carry bit.
