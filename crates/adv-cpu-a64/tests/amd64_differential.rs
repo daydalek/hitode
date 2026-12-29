@@ -557,6 +557,29 @@ fn alu_partial_regs_r8_r15_and_af_preservation() {
     );
 }
 
+// spec: EXEC-AMD64-20 EXEC-AMD64-72
+#[test]
+fn memory_cmov_keeps_the_predicate_for_later_consumers() {
+    for bit in [0u32, 1] {
+        let code = assemble(CODE_BASE, |a| {
+            a.mov(eax, bit).unwrap();
+            a.test(al, 1u32).unwrap();
+            a.cmovne(r9, qword_ptr(rsi)).unwrap();
+            a.lea(rdx, ptr(rsi + 32)).unwrap();
+            a.cmovne(rdx, qword_ptr(rsi + 8)).unwrap();
+            a.sete(cl).unwrap();
+            a.ret().unwrap();
+        });
+        assert_4way(
+            &Scenario::simple("memory_cmov_flags", code, 100).with_init(|s| {
+                s.regs[6] = DATA_BASE;
+                s.regs[9] = 123;
+                s.rflags = 0x202;
+            }),
+        );
+    }
+}
+
 #[test]
 fn shifts_mul_div_bswap_cmov_setcc_and_bit_ops() {
     let code = assemble(CODE_BASE, |a| {

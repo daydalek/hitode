@@ -1508,6 +1508,32 @@ fn plan_block_spans(
     (spans, stack_slots)
 }
 
+// Pair instructions have a signed seven-bit scaled displacement. Large
+// spill areas still fit the unsigned displacement of individual transfers.
+fn transfer_borrowed_gprs(a: &mut Asm, regs: &[u8], spill_bytes: usize, restore: bool) {
+    for (index, pair) in regs.chunks(2).enumerate() {
+        let offset = (spill_bytes + 16 * index) as u32;
+        if let &[lo, hi] = pair
+            && offset <= 504
+        {
+            let transfer = if restore { encode::ldp } else { encode::stp };
+            a.emit(transfer(
+                Size::X,
+                Index::Offset,
+                gpr_reg(lo),
+                gpr_reg(hi),
+                SP,
+                offset as i32,
+            ));
+        } else {
+            let transfer = if restore { encode::ldr } else { encode::str };
+            for (i, &reg) in pair.iter().enumerate() {
+                a.emit(transfer(Size::X, gpr_reg(reg), SP, offset + i as u32 * 8));
+            }
+        }
+    }
+}
+
 struct Amd64SsaEmitter<'a> {
     unit: &'a Amd64SsaUnit,
     block_id: u32,
@@ -1739,21 +1765,7 @@ impl Amd64SsaEmitter<'_> {
     }
 
     fn emit_save_borrowed(&mut self) {
-        let mut off = self.spill_bytes as i32;
-        let mut i = 0;
-        while i < self.borrowed_gprs.len() {
-            let r0 = gpr_reg(self.borrowed_gprs[i]);
-            if i + 1 < self.borrowed_gprs.len() {
-                let r1 = gpr_reg(self.borrowed_gprs[i + 1]);
-                self.a
-                    .emit(encode::stp(Size::X, Index::Offset, r0, r1, SP, off));
-                i += 2;
-            } else {
-                self.a.emit(encode::str(Size::X, r0, SP, off as u32));
-                i += 1;
-            }
-            off += 16;
-        }
+        transfer_borrowed_gprs(&mut self.a, &self.borrowed_gprs, self.spill_bytes, false);
         let mut voff = (self.spill_bytes + self.kept_gpr_bytes) as u32;
         for &idx in &self.borrowed_xmms {
             self.a.emit(encode::str_v(VSize::Q, xmm_reg(idx), SP, voff));
@@ -1762,21 +1774,7 @@ impl Amd64SsaEmitter<'_> {
     }
 
     fn emit_restore_borrowed(&mut self) {
-        let mut off = self.spill_bytes as i32;
-        let mut i = 0;
-        while i < self.borrowed_gprs.len() {
-            let r0 = gpr_reg(self.borrowed_gprs[i]);
-            if i + 1 < self.borrowed_gprs.len() {
-                let r1 = gpr_reg(self.borrowed_gprs[i + 1]);
-                self.a
-                    .emit(encode::ldp(Size::X, Index::Offset, r0, r1, SP, off));
-                i += 2;
-            } else {
-                self.a.emit(encode::ldr(Size::X, r0, SP, off as u32));
-                i += 1;
-            }
-            off += 16;
-        }
+        transfer_borrowed_gprs(&mut self.a, &self.borrowed_gprs, self.spill_bytes, true);
         let mut voff = (self.spill_bytes + self.kept_gpr_bytes) as u32;
         for &idx in &self.borrowed_xmms {
             self.a.emit(encode::ldr_v(VSize::Q, xmm_reg(idx), SP, voff));
@@ -5347,6 +5345,26 @@ mod tests {
     };
     use crate::translate::opt::front::amd64::lower_amd64_block;
     use adv_cpu_core::amd64::{GuestAddressSpace, PAGE_SIZE, Permissions, ScalarState};
+
+    // spec: EXEC-AMD64-72
+    #[test]
+    fn borrowed_registers_cross_the_pair_displacement_limit() {
+        for restore in [false, true] {
+            let mut a = Asm::new();
+            transfer_borrowed_gprs(&mut a, &[0, 1, 2, 3, 4], 496, restore);
+            let pair = if restore { encode::ldp } else { encode::stp };
+            let single = if restore { encode::ldr } else { encode::str };
+            assert_eq!(
+                a.finish(),
+                [
+                    pair(Size::X, Index::Offset, gpr_reg(0), gpr_reg(1), SP, 496),
+                    single(Size::X, gpr_reg(2), SP, 512),
+                    single(Size::X, gpr_reg(3), SP, 520),
+                    single(Size::X, gpr_reg(4), SP, 528),
+                ]
+            );
+        }
+    }
 
     const GUEST_CODE: u64 = 0x1_4000_1000;
     const GUEST_DATA: u64 = 0x2_0000_0000;

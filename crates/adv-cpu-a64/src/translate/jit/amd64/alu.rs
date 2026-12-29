@@ -1833,6 +1833,9 @@ impl BlockCompiler<'_> {
             }
             Amd64Op::CmovRM { cc, dst, addr } => {
                 self.emit_cond_bit(cc, Reg::new(5));
+                // The address checks overwrite NZCV. CMOV preserves guest flags,
+                // including on a fault or when another condition follows.
+                self.flush_pending_flags();
                 let gs = self.new_cold(ColdKind::ZeroGs {
                     inst_idx: idx,
                     rip,
@@ -1861,8 +1864,6 @@ impl BlockCompiler<'_> {
                 self.a.emit(encode::cmp_imm(Size::W, Reg::new(5), 0, false));
                 let d = gpr_reg(dst.index);
                 self.a.emit(encode::csel(size, d, Reg::new(0), d, Cond::Ne));
-                self.nzcv = NzcvMode::None;
-                self.pending_flags_mask = 0;
             }
             Amd64Op::SetccR { cc, dst } => {
                 self.emit_cond_bit(cc, Reg::new(0));

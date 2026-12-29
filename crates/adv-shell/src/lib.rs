@@ -1616,11 +1616,10 @@ fn run(options: Options) -> Result<u8, String> {
     let dist = {
         use adv_runtime::win64::resolve_wine_dist;
         resolve_wine_dist(&root, false).ok_or_else(|| {
-            format!(
-                "Win32 Wine start needs an i386 distribution with lib/wine/i386-windows \
-                 (DIST, DIST/win32, or DIST/i386); for AMD64 use a Wine64 tree under \
-                 DIST or DIST/win64"
-            )
+            "Win32 Wine start needs an i386 distribution with lib/wine/i386-windows \
+             (DIST, DIST/win32, or DIST/i386); for AMD64 use a Wine64 tree under \
+             DIST or DIST/win64"
+                .to_string()
         })?
     };
     #[cfg(not(unix))]

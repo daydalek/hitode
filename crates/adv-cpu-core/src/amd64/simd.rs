@@ -1,4 +1,4 @@
-//! Legacy SSE/SSE2 forms for the AMD64 scalar execution slice.
+//! Legacy SSE forms for the AMD64 scalar execution slice.
 use super::{Gpr, GuestAddressSpace, ScalarState, ScalarStepError, sign_extend_bits};
 use crate::floating::{SseArithmetic, arithmetic_lane, softfloat as sf};
 use iced_x86::{Code, Instruction, OpKind, Register};
@@ -80,6 +80,10 @@ pub(super) enum Op {
     MoveUnaligned,
     HalfMove(HalfMoveOp),
     Bitwise(BitwiseOp),
+    Horizontal {
+        op: SseArithmetic,
+        width: usize,
+    },
     Arithmetic {
         op: SseArithmetic,
         width: usize,
@@ -279,6 +283,22 @@ impl Op {
                 op: SseArithmetic::Sqrt,
                 width: 4,
                 packed: true,
+            },
+            Code::Haddpd_xmm_xmmm128 => Self::Horizontal {
+                op: SseArithmetic::Add,
+                width: 8,
+            },
+            Code::Haddps_xmm_xmmm128 => Self::Horizontal {
+                op: SseArithmetic::Add,
+                width: 4,
+            },
+            Code::Hsubpd_xmm_xmmm128 => Self::Horizontal {
+                op: SseArithmetic::Sub,
+                width: 8,
+            },
+            Code::Hsubps_xmm_xmmm128 => Self::Horizontal {
+                op: SseArithmetic::Sub,
+                width: 4,
             },
             Code::Addpd_xmm_xmmm128 => Self::Arithmetic {
                 op: SseArithmetic::Add,
@@ -809,6 +829,27 @@ impl Op {
                         BitwiseOp::Xor => *a ^ b,
                     };
                 }
+                Ok(())
+            }
+            Self::Horizontal { op, width } => {
+                let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+                let input = read(state, insn, 16, true, space.as_deref())?;
+                let mut out = [0; 16];
+                let (mut pre, mut post) = (0, 0);
+                let (lo, hi) = out.split_at_mut(8);
+                for (half, src) in [lo, hi].into_iter().zip([&state.xmm[index], &input]) {
+                    for (i, dst) in half.chunks_exact_mut(width).enumerate() {
+                        let offset = 2 * i * width;
+                        let left = lane_at(src, offset, width);
+                        let right = lane_at(src, offset + width, width);
+                        let lane = arithmetic_lane(op, left, right, width, state.mxcsr);
+                        pre |= lane.pre;
+                        post |= lane.post;
+                        dst.copy_from_slice(&lane.result.to_le_bytes()[..width]);
+                    }
+                }
+                commit_mxcsr(state, pre, post)?;
+                state.xmm[index] = out;
                 Ok(())
             }
             Self::Arithmetic { op, width, packed } => {
@@ -1900,6 +1941,43 @@ mod tests {
         assert_eq!(state.xmm[15][8..], [0; 8]);
         assert_eq!(state.step(&mut space), Ok(ScalarStep::Advanced));
         assert_eq!(state.regs[0], 0x0807_0605_0403_0201);
+    }
+
+    // spec: EXEC-AMD64-24
+    #[test]
+    fn horizontal_arithmetic_pairs_each_operand_and_commits_atomically() {
+        let mut s = ScalarState::new(0);
+        let singles = |values: [f32; 4]| {
+            values
+                .map(f32::to_le_bytes)
+                .as_flattened()
+                .try_into()
+                .unwrap()
+        };
+        s.xmm[0] = singles([5., 3., 4., 8.]);
+        s.xmm[1] = singles([9., 2., 1., 6.]);
+        s.step_scalar(&[0xf2, 0x0f, 0x7d, 0xc1]).unwrap(); // hsubps
+        assert_eq!(s.xmm[0], singles([2., -4., 7., -5.]));
+        s.step_scalar(&[0xf2, 0x0f, 0x7c, 0xc0]).unwrap(); // haddps, aliased
+        assert_eq!(s.xmm[0], singles([-2., 2., -2., 2.]));
+
+        s.xmm[0][..8].copy_from_slice(&1f64.to_le_bytes());
+        s.xmm[0][8..].copy_from_slice(&0x3ca0_0000_0000_0000_u64.to_le_bytes());
+        s.xmm[1][..8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        s.xmm[1][8..].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        s.mxcsr = 0x5f80;
+        s.step_scalar(&[0x66, 0x0f, 0x7c, 0xc1]).unwrap(); // haddpd, round up
+        assert_eq!(low_lane(&s.xmm[0], 8), 1f64.to_bits() + 1);
+        assert_eq!(lane_at(&s.xmm[0], 8, 8), f64::INFINITY.to_bits());
+        assert_eq!(s.mxcsr, 0x5fa0);
+        s.mxcsr = 0x1f00; // unmask invalid operation in the second pair
+        let mut expected = s.clone();
+        expected.mxcsr |= 1;
+        assert_eq!(
+            s.step_scalar(&[0x66, 0x0f, 0x7d, 0xc1]),
+            Err(ScalarStepError::SimdException)
+        );
+        assert_eq!(s, expected);
     }
 
     // spec: EXEC-AMD64-11 EXEC-CORE-9

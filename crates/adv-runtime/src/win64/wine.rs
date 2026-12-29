@@ -4192,6 +4192,9 @@ impl Session {
             "NtUserSetWindowLongPtr" | "NtUserSetWindowLong" => {
                 return Ok(fronts.set_window_long_ptr(args[0], args[1] as i32, args[2]));
             }
+            // These calls return a Win32 error code; returning 0 promises the caller
+            // that the path and mode counts were initialized.
+            "NtUserGetDisplayConfigBufferSizes" | "NtUserQueryDisplayConfig" => return Ok(50),
             "NtUserEnumDisplaySettings" => {
                 return enum_display_settings(&mut self.memory, args[1] as u32, args[2]);
             }
@@ -8395,6 +8398,15 @@ mod tests {
         emit_mov_imm64(&mut main, 2, 0);
         emit_mov_imm64(&mut main, 8, 8);
         emit_syscall(&mut main, w32k_nr("NtUserCallTwoParam"));
+        // Unsupported display configuration queries must return ERROR_NOT_SUPPORTED (50),
+        // not ERROR_SUCCESS (0) with uninitialized counts.
+        emit_mov_imm64(&mut main, 1, 0);
+        emit_mov_imm64(&mut main, 2, 0);
+        emit_mov_imm64(&mut main, 8, 0);
+        emit_syscall(&mut main, w32k_nr("NtUserGetDisplayConfigBufferSizes"));
+        let disp_cfg_out = data_base + 0x560;
+        emit_mov_imm64(&mut main, 7, disp_cfg_out);
+        main.extend_from_slice(&[0x48, 0x89, 0x07]); // mov [rdi], rax
         emit_mov_imm64(&mut main, 1, u64::MAX);
         emit_mov_imm64(&mut main, 2, 42);
         emit_syscall(&mut main, nt_nr("NtTerminateProcess"));
@@ -8429,6 +8441,7 @@ mod tests {
         session.memory.read(vscreen, &mut rect).unwrap();
         assert_eq!(i32::from_le_bytes(rect[8..12].try_into().unwrap()), 1920);
         assert_eq!(i32::from_le_bytes(rect[12..16].try_into().unwrap()), 1080);
+        assert_eq!(read_u64(&session.memory, disp_cfg_out).unwrap(), 50);
         assert!(session.nt.missing.is_empty(), "{:?}", session.nt.missing);
     }
 

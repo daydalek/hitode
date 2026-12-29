@@ -466,7 +466,7 @@ A worker MUST be able to wait on a timer opened by another thread in the same pr
 
 **Rule**: AMD64 JIT MUST run validated blocks natively and promote hot blocks via `translate::opt`. Writes, permission changes, and `FreeLibrary` MUST invalidate affected blocks. Instruction budgets and per-instruction fallback MUST preserve `EXEC-AMD64-26`, `ScalarState`, and `RegisterJit`.
 
-Budget and fault exits MUST expose the last retired flags, including carry preserved by INC and DEC. Conditional exits sharing a publication sequence MUST keep independently patchable targets. Branches reusing host flags MUST match interpreter decisions and guest flags, including parity and carry.
+Budget and fault exits MUST expose the last retired flags, including carry preserved by INC and DEC. Conditional exits sharing a publication sequence MUST keep independently patchable targets. Branches reusing host flags MUST match interpreter decisions and guest flags, including parity and carry. A memory conditional move MUST preserve the condition for later consumers. Borrowed register saves and restores MUST address the same slots beyond the pair displacement limit.
 
 Prefetch hints MUST NOT fault on the hinted address. Non-temporal stores MUST preserve write checks and the alignment requirements of their scalar or vector forms.
 **Verification**: Test — `adv-cpu-a64 --test amd64_differential`, `adv-runtime --lib -- win64::tests::jit_`
@@ -485,6 +485,8 @@ The process and thread IDs in each TEB MUST match the server IDs used for wakeup
 ### EXEC-AMD64-74 Wine64 events, handle duplication, and Win32k calls
 
 **Rule**: Wine64 events MUST support manual-reset, auto-reset, pulse, query, and cooperative multi-object waits. `NtDuplicateObject` MUST duplicate thread, event, server sync, file, and section handles, and bootstrap images MUST record file provenance. Win32k MUST serve pattern brushes, display monitor callbacks, system parameters, window positioning, and `NtUserCallTwoParam`.
+
+Unsupported display configuration queries MUST NOT report success with untouched counts.
 **Verification**: Test — `adv-runtime --lib -- win64::wine::tests::events_dup_and_win32k`
 
 ### EXEC-AMD64-75 Wine64 memory headroom, ApiSetMap, and game paths
