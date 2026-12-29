@@ -162,8 +162,11 @@ destination spans, invariant widening bytes, permissions and the instruction
 budget before running a NEON prefix. When both interpolation coefficients
 fit in bytes and the signed product cannot wrap, widening multiply-adds
 combine two guest iterations per 16-byte vector, even on padded rows
-with just one vector and an optional 8-byte tail. Other weights retain the
-wrapping word arithmetic. For independent rows with no scalar
+with just one vector and an optional 8-byte tail. When both coefficients
+are positive, the 7-bit path can double them and use the same high-byte
+selection as the 8-bit path. The sum fits in 16 bits. Endpoint weights
+keep their original scale and out-of-range weights retain wrapping word
+arithmetic. For independent rows with no scalar
 tail, the dispatcher also validates the row advances, loop test and register
 resets, and watches those code spans for invalidation. Source and destination
 strides may differ. Each stream is checked to its own last byte, and

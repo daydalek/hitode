@@ -567,9 +567,30 @@ fn weighted<const SHIFT: i32>(
         for (s, d) in src.iter().zip(dst) {
             let x = vld1q_u8(s.as_ptr());
             let y = vld1q_u8(d.as_ptr());
-            let lower = vmlal_u8(vmull_u8(vget_low_u8(x), a), vget_low_u8(y), b);
-            let upper = vmlal_high_u8(vmull_high_u8(x, aa), y, bb);
-            let bytes = vshrn_high_n_u16::<SHIFT>(vshrn_n_u16::<SHIFT>(lower), upper);
+            let bytes;
+            if SHIFT == 8 {
+                // UZP2 takes the high byte of each sum. Keep both high
+                // multiplies on the original vectors. LLVM otherwise
+                // extracts their upper halves inside the loop.
+                // SAFETY: register-only integer NEON, no memory or flags.
+                // The two partial sums cannot alias the inputs.
+                std::arch::asm!(
+                    "umull  {lo:v}.8h, {x:v}.8b, {a:v}.8b",
+                    "umull2 {hi:v}.8h, {x:v}.16b, {a:v}.16b",
+                    "umlal  {lo:v}.8h, {y:v}.8b, {b:v}.8b",
+                    "umlal2 {hi:v}.8h, {y:v}.16b, {b:v}.16b",
+                    "uzp2   {out:v}.16b, {lo:v}.16b, {hi:v}.16b",
+                    x = in(vreg) x, y = in(vreg) y,
+                    a = in(vreg) aa, b = in(vreg) bb,
+                    lo = out(vreg) _, hi = out(vreg) _,
+                    out = lateout(vreg) bytes,
+                    options(pure, nomem, nostack, preserves_flags)
+                );
+            } else {
+                let lower = vmlal_u8(vmull_u8(vget_low_u8(x), a), vget_low_u8(y), b);
+                let upper = vmlal_high_u8(vmull_high_u8(x, aa), y, bb);
+                bytes = vshrn_high_n_u16::<SHIFT>(vshrn_n_u16::<SHIFT>(lower), upper);
+            }
             vst1q_u8(d.as_mut_ptr(), bytes);
         }
         if tail.len() == 8 && end.len() == 8 {
@@ -594,13 +615,22 @@ fn lanes(src: &[u8], dst: &mut [u8], weight: [u8; 16], shift: u8) {
         // vector is enough to pair iterations, even with an 8-byte tail.
         if src.len() >= 16 {
             let high = vmaxvq_u16(words);
+            // Doubling both 7-bit coefficients makes the sum at most
+            // 255 * 256. Its high byte gives the original floor division.
+            // At either endpoint one coefficient would need nine bits.
+            if ((shift == 7 && high < 128) || (shift == 8 && high < 256)) && vminvq_u16(words) > 0 {
+                let w = vmovn_u16(words);
+                let zero = vdup_n_u8(0);
+                let a = if shift == 7 {
+                    vsub_u8(zero, vadd_u8(w, w))
+                } else {
+                    w
+                };
+                return weighted::<8>(src, dst, a, vsub_u8(zero, a));
+            }
             if shift == 7 && high <= 128 {
                 let b = vmovn_u16(words);
                 return weighted::<7>(src, dst, vsub_u8(vdup_n_u8(128), b), b);
-            }
-            if shift == 8 && high < 256 && vminvq_u16(words) > 0 {
-                let a = vmovn_u16(words);
-                return weighted::<8>(src, dst, a, vsub_u8(vdup_n_u8(0), a));
             }
         }
         let w = vreinterpretq_s16_u16(words);
@@ -665,6 +695,48 @@ mod tests {
                     );
                     assert_eq!(&actual[len..], &dst[len..]);
                 }
+            }
+        }
+    }
+
+    // spec: EXEC-AMD64-72
+    #[test]
+    fn high_byte_blends_match_every_byte_pair_and_keep_unaligned_tails() {
+        let len = 256usize * 256 + 8;
+        let src: Vec<_> = (0..len + 3)
+            .map(|i| ((i.saturating_sub(3)) >> 8) as u8)
+            .collect();
+        let input = &src[3..];
+        for (shift, weights) in [
+            (7, [1u16, 2, 31, 63, 64, 65, 126, 127]),
+            (8, [1, 2, 85, 127, 128, 129, 254, 255]),
+        ] {
+            for rotation in 0..8 {
+                let mut w = weights;
+                w.rotate_left(rotation);
+                let mut dst = vec![0xa5; len + 10];
+                for (i, d) in dst[5..5 + len].iter_mut().enumerate() {
+                    *d = i as u8;
+                }
+                lanes(
+                    input,
+                    &mut dst[5..5 + len],
+                    w.map(u16::to_le_bytes).as_flattened().try_into().unwrap(),
+                    shift,
+                );
+                for (i, &x) in input.iter().enumerate() {
+                    let y = i as u8;
+                    let k = w[i % 8];
+                    let (a, b) = if shift == 7 {
+                        (128 - k, k)
+                    } else {
+                        (k, 256 - k)
+                    };
+                    let sum = u16::from(x) * a + u16::from(y) * b;
+                    assert_eq!(dst[i + 5], (sum >> shift) as u8);
+                }
+                assert_eq!(&dst[..5], &[0xa5; 5]);
+                assert_eq!(&dst[len + 5..], &[0xa5; 5]);
             }
         }
     }
