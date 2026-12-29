@@ -488,11 +488,11 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --exe PATH              guest executable (also accepted positionally)\n\
   --program PATH          start PATH instead, on the EXE's drives: a DOS path on a\n\
                           --cdrom disc, or a host file; the EXE may then be left out\n\
-  --arguments TEXT        the program's command line after its path\n\
-  --backend jit|interpreter   shared guest backend (default: jit; Wine64 uses the block engine when jit is requested)\n\
+  --arguments TEXT        command line after the image path (--program when set, else the EXE)\n\
+  --backend jit|interpreter   shared guest backend (default: jit on AArch64, with interpreter fallback where JIT is unavailable)\n\
   --row-workers N         additional row helpers, 0 runs batches inline (default: up to 3)\n\
   --no-row-batching       disable proven row batches for comparison\n\
-  --no-time-skip           disable startup clock-poll and Ctrl time skipping\n\
+  --no-time-skip           disable startup clock-poll and Ctrl time skipping (no-op on Wine64)\n\
   --compile fast|speed    automatic JIT region policy (default: fast)\n\
   --no-tiering            keep automatic regions at the selected compile strategy\n\
   --no-region-linking     return to the dispatcher between native regions\n\
@@ -505,7 +505,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --hidden                create a hidden host window for frontend tests\n\
   --gpu-software          select a software GPU adapter for diagnostics\n\
   --headless-gpu         opt in to a GPU frontend without a window\n\
-  --wine DIST             the Wine userland installed in DIST (required for Win32)\n\
+  --wine DIST             Wine userland in DIST (required for Win32; AMD64 uses Wine64 modules in DIST or DIST/win64)\n\
   --wine-prefix PATH      the Wine prefix games share (default: beside the data dir)\n\
   --d3d9-sm3             opt in to the SM3 capability milestone (default: off)\n\
   --d3d9-shader-cache PATH opt in to a bounded local WGSL disk cache\n\
@@ -514,7 +514,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --seconds N             stop after N seconds of host wall time\n\
   --instruction-limit N   freestanding AMD64 console only; incompatible with --wine (default: 1000000 instructions)\n\
   --data-dir PATH         guest write overlay (default: target/adv-data/<exe>)\n\
-  --no-code-cache         troubleshoot startup: bypass native cache and image precompilation\n\
+  --no-code-cache         troubleshoot startup: bypass native cache and image precompilation (no-op on Wine64)\n\
   --cdrom D=PATH          attach a read-only disc image to guest drive D (repeatable)\n\
   --install-dir DIR       back guest C:\\Program Files with DIR, written in place\n\
   --report PATH           write a JSON execution report\n\
@@ -655,6 +655,9 @@ impl Options {
         let mut arguments = None;
         let mut options = Self::with(None, PathBuf::new());
         while let Some(arg) = args.next() {
+            // Freestanding AMD64 console allowlist. `--codepage` is shared with
+            // Wine64 so it is not recorded here; freestanding still rejects it
+            // in win64::run_console when a non-auto value is set.
             #[cfg(unix)]
             if arg.starts_with('-')
                 && !matches!(
@@ -670,6 +673,7 @@ impl Options {
                         | "--wine"
                         | "--wine-prefix"
                         | "--data-dir"
+                        | "--codepage"
                 )
                 && options.win64_unsupported_option.is_none()
             {
@@ -813,11 +817,11 @@ impl Options {
         }
         options.exe = exe;
         if let Some(arguments) = arguments {
-            options
-                .program
-                .as_mut()
-                .ok_or("--arguments requires --program")?
-                .arguments = arguments;
+            if let Some(program) = options.program.as_mut() {
+                program.arguments = arguments;
+            } else {
+                options.main_arguments = arguments;
+            }
         }
         #[cfg(not(any(host_view, feature = "gpu")))]
         if options.headless_gpu || options.d3d9_sm3 || options.d3d9_shader_cache.is_some() {
@@ -884,6 +888,77 @@ mod option_tests {
         assert_eq!(console.instruction_limit, Some(12));
         let wine = parse(&["game.exe", "--wine", "dist"]).unwrap().unwrap();
         assert!(wine.wine.is_some() && wine.instruction_limit.is_none());
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn arguments_apply_to_main_exe_or_program() {
+        let parse = |args: &[&str]| Options::parse_args(args.iter().map(|s| (*s).to_owned()));
+        let main = parse(&["game.exe", "--arguments", "--safe"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(main.main_arguments, "--safe");
+        assert!(main.program.is_none());
+        let program = parse(&["game.exe", "--program", "setup.exe", "--arguments", "/S"])
+            .unwrap()
+            .unwrap();
+        assert!(program.main_arguments.is_empty());
+        assert_eq!(
+            program.program.as_ref().map(|p| p.arguments.as_str()),
+            Some("/S")
+        );
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn codepage_is_not_recorded_as_win64_unsupported() {
+        let options = Options::parse_args(
+            ["game.exe", "--wine", "dist", "--codepage", "936"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(options.codepage, Some(936));
+        #[cfg(unix)]
+        assert!(options.win64_unsupported_option.is_none());
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn invalid_codepage_is_rejected_at_the_cli() {
+        let error = Options::parse_args(
+            ["game.exe", "--codepage", "1252"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .err()
+        .expect("invalid --codepage must fail parse");
+        assert!(error.contains("--codepage"), "{error}");
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn help_marks_wine64_noop_flags() {
+        assert!(
+            super::HELP.contains("no-op on Wine64"),
+            "HELP must call out Wine64 no-ops for --no-time-skip / --no-code-cache"
+        );
+        let options = Options::parse_args(
+            [
+                "game.exe",
+                "--wine",
+                "dist",
+                "--no-time-skip",
+                "--no-code-cache",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!options.time_skip);
+        assert!(options.no_code_cache);
     }
 }
 
@@ -1534,17 +1609,41 @@ fn run(options: Options) -> Result<u8, String> {
     if options.frame_budget && !options.headless {
         return Err("--frame-budget requires headless execution".into());
     }
-    let Some(dist) = options.wine.clone() else {
+    let Some(root) = options.wine.clone() else {
         return Err(format!("--wine DIST is required\n{HELP}"));
     };
+    #[cfg(unix)]
+    let dist = {
+        use adv_runtime::win64::resolve_wine_dist;
+        resolve_wine_dist(&root, false).ok_or_else(|| {
+            format!(
+                "Win32 Wine start needs an i386 distribution with lib/wine/i386-windows \
+                 (DIST, DIST/win32, or DIST/i386); for AMD64 use a Wine64 tree under \
+                 DIST or DIST/win64"
+            )
+        })?
+    };
+    #[cfg(not(unix))]
+    let dist = root;
     #[cfg(target_os = "macos")]
     {
         if options.headless {
             return wine::run(&options, &dist);
         }
+        let mut options = options;
+        options.wine = Some(dist);
         session::run_cli(options)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = dist;
+        Err(concat!(
+            "Win32 adv-run on Linux requires the Linux host shell ",
+            "(feat/linux-support). AMD64 guests use the Wine64 path on this build."
+        )
+        .into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = dist;
         Err("this platform runs games in a host GameView and Session".into())

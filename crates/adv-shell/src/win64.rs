@@ -1,9 +1,9 @@
 //! The CLI boundary for an AMD64 image: a Wine64 session when `--wine` names a
 //! Win64 distribution, otherwise the freestanding console.
-use super::Options;
+use super::{Options, ProgramImage};
 use adv_runtime::win64::{
     Amd64Source, ConsoleResult, ConsoleStop, JitConsoleResult, WineHostBridge, WineHostEvent,
-    console_failure_reason, dist_ready, run_wine_with_capture,
+    console_failure_reason, resolve_wine_dist, run_wine_with_capture,
 };
 use std::{
     fs::{File, Metadata, OpenOptions},
@@ -37,8 +37,72 @@ fn report_without_exit_with_audio(jit: bool, reason: &str, audio: Option<&str>) 
     )
 }
 
+/// Image the AMD64 path should classify and start.
+///
+/// Guest DOS `--program` paths always stay on the Win32 Wine path (disc
+/// setups), including when an EXE is also named. Host `--program` selects
+/// that file for AMD64 classification instead of the EXE.
+fn amd64_image_path(options: &Options) -> Option<&Path> {
+    match (
+        options.exe.as_deref(),
+        options.program.as_ref().map(|program| &program.image),
+    ) {
+        (Some(exe), None) => Some(exe),
+        (_, Some(ProgramImage::Host(path))) => Some(path),
+        (_, Some(ProgramImage::Guest(_))) | (None, None) => None,
+    }
+}
+
+/// Shared options that apply to Wine64, plus explicit rejects for the rest.
+fn wine64_reject_unsupported(options: &Options) -> Result<(), String> {
+    if !options.cdroms.is_empty() {
+        return Err(
+            "Wine64 does not yet mount --cdrom disc images; use the Win32 path for disc installs"
+                .into(),
+        );
+    }
+    if options.install_dir.is_some() {
+        return Err(
+            "Wine64 does not yet redirect --install-dir; Program Files stays under the Wine64 prefix"
+                .into(),
+        );
+    }
+    if options.frames.is_some() {
+        return Err(
+            "Wine64 does not yet stop on --frames; use --seconds or omit a frame limit".into(),
+        );
+    }
+    Ok(())
+}
+
+fn wine64_warn_noops(options: &Options) {
+    if !options.time_skip {
+        eprintln!(
+            "warning: --no-time-skip has no effect on Wine64 sessions (Ctrl time-skip is not implemented there)"
+        );
+    }
+    if options.no_code_cache {
+        eprintln!(
+            "warning: --no-code-cache has no effect on Wine64 sessions (the block engine has no disk code cache)"
+        );
+    }
+}
+
+fn wine64_command_line(options: &Options) -> &str {
+    if let Some(program) = &options.program {
+        program.arguments.as_str()
+    } else {
+        options.main_arguments.as_str()
+    }
+}
+
+/// Wine64 follows the shared `--backend` default; freestanding console stays explicit.
+fn wine64_backend_jit(options: &Options) -> bool {
+    options.jit
+}
+
 pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
-    let Some(path) = options.exe.as_ref().filter(|_| options.program.is_none()) else {
+    let Some(path) = amd64_image_path(options) else {
         return Ok(None);
     };
     // Classification is not a Wine launch or a reason to block on a FIFO.
@@ -63,17 +127,19 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     if let Some(report) = &mut report {
         // Clear any older guest status before a classified startup can fail.
         report
-            .write(&report_without_exit(options.win64_jit_requested, "running"))
+            .write(&report_without_exit(wine64_backend_jit(options), "running"))
             .map_err(|e| e.to_string())?;
     }
     if options.wine.is_some() {
+        wine64_reject_unsupported(options)?;
+        wine64_warn_noops(options);
         let mut audio = None;
         let result = run_wine_session(options, path, &mut audio);
         if let Some(report) = &mut report {
             match &result {
                 Ok(outcome) => report.write(&wine_report(outcome, audio.as_deref())),
                 Err(error) => report.write(&report_without_exit_with_audio(
-                    options.win64_jit_requested,
+                    wine64_backend_jit(options),
                     console_failure_reason(error),
                     audio.as_deref(),
                 )),
@@ -116,35 +182,18 @@ fn wine_report(outcome: &adv_runtime::win64::WineOutcome, audio: Option<&str>) -
     )
 }
 
-fn run_wine_session(
-    options: &Options,
-    exe: &Path,
-    _audio: &mut Option<String>,
-) -> io::Result<adv_runtime::win64::WineOutcome> {
-    let dist = options
-        .wine
-        .as_ref()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--wine DIST is required"))?;
-    if !dist_ready(dist) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "AMD64 Wine start needs a Wine64 distribution with PE modules and Unix libraries",
-        ));
+fn wine64_host_arguments(options: &Options) -> Option<String> {
+    let arguments = wine64_command_line(options);
+    (!arguments.is_empty()).then(|| arguments.to_owned())
+}
+
+fn wine64_minimal_host(options: &Options) -> Option<WineHostBridge> {
+    let codepage = options.codepage;
+    let arguments = wine64_host_arguments(options);
+    if codepage.is_none() && arguments.is_none() && options.auto_dialog_ms.is_none() {
+        return None;
     }
-    let prefix = options
-        .wine_prefix
-        .clone()
-        .unwrap_or_else(|| options.data_dir.join("wine64-prefix"));
-    let limit = options
-        .seconds
-        .map(Duration::try_from_secs_f64)
-        .transpose()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-    #[cfg(target_os = "macos")]
-    if !options.headless {
-        return run_wine_windowed(options, exe, dist, &prefix, limit, _audio);
-    }
-    let auto_host = if let Some(ms) = options.auto_dialog_ms {
+    if let Some(ms) = options.auto_dialog_ms {
         let delay = Duration::from_millis(u64::from(ms));
         let (dialog_set_tx, dialog_set_rx) = std::sync::mpsc::channel::<adv_runtime::DialogSet>();
         let (frame_tx, _frame_rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(1);
@@ -198,38 +247,72 @@ fn run_wine_session(
                     }
                 }
             });
-        Some(WineHostBridge {
+        return Some(WineHostBridge {
             dialogs: None,
             dialog_sets: Some(dialog_set_tx),
             audio: None,
             frames: frame_tx,
             events: event_rx,
             wake: Box::new(|| {}),
-            codepage: options.codepage,
+            codepage,
+            arguments,
             display_gpu: None,
-        })
-    } else if options.codepage.is_some() {
-        let (frame_tx, _frame_rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(1);
-        let (_event_tx, event_rx) = std::sync::mpsc::channel::<WineHostEvent>();
-        Some(WineHostBridge {
-            dialogs: None,
-            dialog_sets: None,
-            audio: None,
-            frames: frame_tx,
-            events: event_rx,
-            wake: Box::new(|| {}),
-            codepage: options.codepage,
-            display_gpu: None,
-        })
-    } else {
-        None
-    };
+        });
+    }
+    let (frame_tx, _frame_rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(1);
+    let (_event_tx, event_rx) = std::sync::mpsc::channel::<WineHostEvent>();
+    Some(WineHostBridge {
+        dialogs: None,
+        dialog_sets: None,
+        audio: None,
+        frames: frame_tx,
+        events: event_rx,
+        wake: Box::new(|| {}),
+        codepage,
+        arguments,
+        display_gpu: None,
+    })
+}
+
+fn run_wine_session(
+    options: &Options,
+    exe: &Path,
+    _audio: &mut Option<String>,
+) -> io::Result<adv_runtime::win64::WineOutcome> {
+    let root = options
+        .wine
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--wine DIST is required"))?;
+    let dist = resolve_wine_dist(root, true).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            concat!(
+                "AMD64 Wine start needs a Wine64 distribution with PE modules and Unix libraries ",
+                "(DIST, DIST/win64, DIST/x86_64, or DIST/amd64)"
+            ),
+        )
+    })?;
+    let prefix = options
+        .wine_prefix
+        .clone()
+        .unwrap_or_else(|| options.data_dir.join("wine64-prefix"));
+    let limit = options
+        .seconds
+        .map(Duration::try_from_secs_f64)
+        .transpose()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let jit = wine64_backend_jit(options);
+    #[cfg(target_os = "macos")]
+    if !options.headless {
+        return run_wine_windowed(options, exe, &dist, &prefix, limit, _audio);
+    }
+    let auto_host = wine64_minimal_host(options);
     let (res, frame) = run_wine_with_capture(
         exe,
-        dist,
+        &dist,
         &prefix,
         Some(limit.unwrap_or(Duration::from_secs(30))),
-        options.win64_jit_requested,
+        jit,
         auto_host,
     );
     if let Some(path) = options.screenshot.as_deref()
@@ -369,8 +452,9 @@ fn run_wine_windowed(
     let exe_owned = exe.to_path_buf();
     let dist_owned = dist.to_path_buf();
     let prefix_owned = prefix.to_path_buf();
-    let jit = options.win64_jit_requested;
+    let jit = wine64_backend_jit(options);
     let codepage = options.codepage;
+    let arguments = wine64_host_arguments(options);
 
     let worker = std::thread::Builder::new()
         .name("win64-wine".into())
@@ -389,6 +473,7 @@ fn run_wine_windowed(
                 events: event_rx,
                 wake: Box::new(move || wake_cb.signal()),
                 codepage,
+                arguments,
                 display_gpu: Some(display_gpu),
             };
             run_wine_with_capture(
@@ -640,12 +725,20 @@ fn run_console(
             format!("AMD64 freestanding console does not support {option}"),
         ));
     }
+    if options.codepage.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "AMD64 freestanding console does not support --codepage",
+        ));
+    }
+    // Freestanding console still requires an explicit --backend (EXEC-AMD64-26).
     if !options.headless || (options.jit && !options.win64_jit_requested) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             concat!(
-                "Windows x64 game launch is not supported. ",
-                "For a freestanding AMD64 console probe, use --headless --backend interpreter.",
+                "Windows x64 game launch without --wine is not supported. ",
+                "For a freestanding AMD64 console probe, use --headless --backend interpreter ",
+                "(or --backend jit on supported AArch64 hosts).",
             ),
         ));
     }
@@ -704,6 +797,7 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adv_runtime::win64::dist_ready;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -718,6 +812,12 @@ mod tests {
                 "--headless",
                 "--seconds",
                 "3",
+                "--codepage",
+                "936",
+                "--arguments",
+                "--flag",
+                "--no-time-skip",
+                "--no-code-cache",
             ]
             .into_iter()
             .map(str::to_owned),
@@ -725,7 +825,84 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(options.wine.is_some());
-        assert!(options.win64_unsupported_option.is_none());
+        assert_eq!(options.codepage, Some(936));
+        assert_eq!(options.main_arguments, "--flag");
+        assert!(!options.time_skip);
+        assert!(options.no_code_cache);
+        // --codepage is allowlisted; other Wine64-shared flags may still be marked
+        // for freestanding rejection while Wine64 ignores that marker.
+        assert_ne!(
+            options.win64_unsupported_option.as_deref(),
+            Some("--codepage")
+        );
+        wine64_reject_unsupported(&options).unwrap();
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn wine64_rejects_disc_and_install_dir_options_explicitly() {
+        for (args, needle) in [
+            (
+                &["fixture.exe", "--wine", "d", "--cdrom", "D=disc.iso"][..],
+                "--cdrom",
+            ),
+            (
+                &["fixture.exe", "--wine", "d", "--install-dir", "/tmp/pf"][..],
+                "--install-dir",
+            ),
+            (
+                &["fixture.exe", "--wine", "d", "--frames", "3"][..],
+                "--frames",
+            ),
+        ] {
+            let options = Options::parse_args(args.iter().map(|s| (*s).to_owned()))
+                .unwrap()
+                .unwrap();
+            let err = wine64_reject_unsupported(&options).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+        }
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn win32_disc_program_with_exe_skips_the_amd64_path() {
+        let options = Options::parse_args(
+            [
+                "game.exe",
+                "--wine",
+                "dist",
+                "--cdrom",
+                "D=disc.iso",
+                "--program",
+                r"D:\SETUP.EXE", // privacy: allow authored guest path
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(amd64_image_path(&options).is_none());
+        assert!(run(&options).unwrap().is_none());
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn dual_arch_wine_dist_resolves_win64_subdir() {
+        let dir = temp_dir("dual-arch-dist");
+        let win64 = dir.join("win64");
+        for rel in [
+            "lib/wine/x86_64-windows/ntdll.dll",
+            "lib/wine/x86_64-unix/ntdll.so",
+            "lib/wine/x86_64-unix/win32u.so",
+        ] {
+            let path = win64.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"fixture").unwrap();
+        }
+        let resolved = resolve_wine_dist(&dir, true).expect("win64 subdir");
+        assert_eq!(resolved, win64);
+        assert!(resolve_wine_dist(&dir, false).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // spec: EXEC-AMD64-60
@@ -771,28 +948,26 @@ mod tests {
         };
         std::fs::write(&report, "previous-run").unwrap();
 
-        // Explicit jit now enters the normal Wine64 distribution check instead
-        // of being rejected before any session can start.
-        let err = run(&parse(Some("jit"))).unwrap_err();
-        assert!(err.contains("Wine64 distribution"), "{err}");
-        let failure = std::fs::read_to_string(&report).unwrap();
-        assert!(!failure.contains("previous-run"));
-        assert!(failure.contains("\"backend\":\"jit\""), "{failure}");
-        assert!(!failure.contains("unsupported_backend"), "{failure}");
-        assert!(!failure.contains("\"backend\":null"), "{failure}");
-
-        // Both supported spellings proceed to the normal Wine64 distribution check.
-        for backend in [None, Some("interpreter")] {
+        // Default and explicit jit both enter the Wine64 distribution check.
+        for backend in [None, Some("jit")] {
             let err = run(&parse(backend)).unwrap_err();
             assert!(err.contains("Wine64 distribution"), "{err}");
             let failure = std::fs::read_to_string(&report).unwrap();
-            assert!(failure.contains("\"backend\":\"interpreter\""));
-            assert!(!failure.contains("unsupported_backend"));
+            assert!(!failure.contains("previous-run"));
+            assert!(failure.contains("\"backend\":\"jit\""), "{failure}");
+            assert!(!failure.contains("unsupported_backend"), "{failure}");
+            assert!(!failure.contains("\"backend\":null"), "{failure}");
         }
+
+        let err = run(&parse(Some("interpreter"))).unwrap_err();
+        assert!(err.contains("Wine64 distribution"), "{err}");
+        let failure = std::fs::read_to_string(&report).unwrap();
+        assert!(failure.contains("\"backend\":\"interpreter\""));
+        assert!(!failure.contains("unsupported_backend"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec: EXEC-AMD64-26
+    // spec: EXEC-AMD64-26 EXEC-AMD64-60
     #[test]
     fn explicit_native_mode_follows_the_last_backend_option() {
         for (backends, (shared_jit, explicit_jit)) in [
@@ -811,7 +986,33 @@ mod tests {
                 (options.jit, options.win64_jit_requested),
                 (shared_jit, explicit_jit)
             );
+            assert_eq!(wine64_backend_jit(&options), shared_jit);
         }
+    }
+
+    // spec: EXEC-AMD64-26
+    #[test]
+    fn freestanding_console_rejects_explicit_codepage() {
+        let dir = temp_dir("console-codepage");
+        let exe = dir.join("probe.exe");
+        std::fs::write(&exe, importing_exe(b"fixture.dll\0")).unwrap();
+        let options = Options::parse_args(
+            [
+                exe.to_str().unwrap(),
+                "--headless",
+                "--backend",
+                "interpreter",
+                "--codepage",
+                "932",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        let err = run(&options).unwrap_err();
+        assert!(err.contains("--codepage"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // spec: EXEC-AMD64-26

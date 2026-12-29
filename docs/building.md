@@ -230,13 +230,15 @@ buffer per device, with priority-gated classic format descriptions. Secondary
 PCM uses the shared mixer for classic and extensible mono and stereo
 formats. Direct primary playback and writes remain unsupported.
 
-`adv-run --wine DIST` starts an AMD64 image when `DIST` is a Wine64
-distribution. It runs on the interpreter by default; `--backend jit` runs
-the session on the AArch64 AMD64 block engine where supported, with the
-interpreter retained for block-engine fallbacks, faults and re-entrant
-guest callbacks. Streaming stores, prefetch hints and common packed-pixel
-operations run in translated blocks. The performance counter uses the
-same monotonic origin as the shared tick counts and runs at 10 MHz.
+`adv-run --wine DIST` starts an AMD64 image when `DIST` holds a Wine64
+tree (or `DIST/win64`). The shared `--backend` default is `jit` on
+AArch64; `--backend interpreter` selects the interpreter. The block
+engine keeps the interpreter for fallbacks, faults and re-entrant guest
+callbacks. `--no-time-skip` and `--no-code-cache` are accepted and warn
+on Wine64 startup, but they have no effect there. Streaming stores,
+prefetch hints and common packed-pixel operations run in translated
+blocks. The performance counter uses the same monotonic origin as the
+shared tick counts and runs at 10 MHz.
 Guest threads share the process synchronization device and handle cache.
 SYSCALL and thunk entries still leave native slices
 through the session dispatchers. The session relocates a builtin whose preferred base is
