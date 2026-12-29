@@ -44,6 +44,10 @@ pub struct CompiledAmd64Block {
     pub body_bytes: usize,
     pub spill_cells: usize,
     pub memory_ops: usize,
+    /// Block identifier baked into `words` at each `id_sites` entry.
+    pub block_id: u32,
+    /// Word indices of `block_id` immediates that a disk reload must rewrite.
+    pub id_sites: Vec<u32>,
 }
 
 /// Pack the sixteen byte sign bits into a zero-extended AMD64 register.

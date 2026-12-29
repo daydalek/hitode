@@ -480,6 +480,14 @@ Prefetch hints MUST NOT fault on the hinted address. Non-temporal stores MUST pr
 
 The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. Declined instructions fall back individually without disabling compiled execution.
 
+### EXEC-AMD64-80 Persistent AMD64 disk code cache
+
+**Rule**: The AMD64 block engine MAY reload unlinked translated blocks from `{data_dir}/artifacts/amd64-code/v1`. A disk key MUST include the entry RIP and the guest span bytes. A load MUST rewrite each stored `block_id` before the block is installed.
+
+A load MUST reject an artifact whose stored span bytes differ from guest memory. `--no-code-cache` MUST skip disk load and store. Host trampoline addresses, address-space IDs and page versions MUST NOT be persisted.
+**Applies to**: AArch64
+**Verification**: Test
+
 ### EXEC-AMD64-73 Wine64 cooperative guest threads and sleep
 
 **Rule**: Wine64 MUST create, suspend, resume, query, and exit guest threads independently. Threads MUST schedule cooperatively with true sleep, keyed events, and alert-by-id waits. Waiting on a thread handle MUST wake upon exit.

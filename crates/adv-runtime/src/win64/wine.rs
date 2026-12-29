@@ -146,11 +146,22 @@ pub const WINE64_COMMAND_LINE_WCHAR_LIMIT: usize = 1024;
         target_os = "ios"
     )
 ))]
-fn new_jit_engine(jit: bool) -> io::Result<Option<adv_cpu::amd64_jit::Amd64BlockEngine>> {
+fn new_jit_engine(
+    jit: bool,
+    options: &Wine64Options,
+) -> io::Result<Option<adv_cpu::amd64_jit::Amd64BlockEngine>> {
     if jit {
-        Ok(Some(
-            jit_console::new_block_engine()?.with_detailed_counters(false),
-        ))
+        let engine = jit_console::new_block_engine()?.with_detailed_counters(false);
+        let engine = if options.code_cache {
+            if let Some(dir) = &options.data_dir {
+                engine.with_disk_cache(dir.join("artifacts/amd64-code"))
+            } else {
+                engine
+            }
+        } else {
+            engine.with_code_cache(false)
+        };
+        Ok(Some(engine))
     } else {
         Ok(None)
     }
@@ -165,10 +176,10 @@ fn new_jit_engine(jit: bool) -> io::Result<Option<adv_cpu::amd64_jit::Amd64Block
         target_os = "ios"
     )
 )))]
-fn new_jit_engine(jit: bool) -> io::Result<Option<()>> {
+fn new_jit_engine(jit: bool, options: &Wine64Options) -> io::Result<Option<()>> {
     // Unsupported hosts keep the interpreter so the shared JIT default still
     // starts a session; reports name the backend that ran.
-    let _ = jit;
+    let _ = (jit, options);
     Ok(None)
 }
 
@@ -385,7 +396,7 @@ fn run_wine_inner(
                 target_os = "ios"
             )
         ))]
-        let jit_engine = new_jit_engine(jit)?.map(|e| {
+        let jit_engine = new_jit_engine(jit, options)?.map(|e| {
             e.with_profile(profile_enabled)
                 .with_background_compilation()
         });
@@ -398,7 +409,7 @@ fn run_wine_inner(
                 target_os = "ios"
             )
         )))]
-        let jit_engine = new_jit_engine(jit)?;
+        let jit_engine = new_jit_engine(jit, options)?;
         let backend = if jit_engine.is_some() {
             "jit"
         } else {

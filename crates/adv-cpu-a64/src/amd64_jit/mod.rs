@@ -8,6 +8,8 @@ pub use stats::Amd64Stats;
 #[cfg(native)]
 mod cache;
 #[cfg(native)]
+mod disk;
+#[cfg(native)]
 mod engine;
 #[cfg(native)]
 mod pixels;
@@ -16,6 +18,8 @@ mod register;
 
 #[cfg(native)]
 pub use cache::{Amd64BlockCache, Amd64BlockKey};
+#[cfg(native)]
+pub use disk::Amd64DiskStats;
 #[cfg(native)]
 pub use engine::{Amd64BlockEngine, Amd64SliceConfig, Amd64SliceOutcome};
 #[cfg(native)]

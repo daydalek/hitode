@@ -3,6 +3,7 @@
 //! Software TLBs, exact `EXEC-AMD64-26` accounting and precise fallback.
 
 use super::cache::{Amd64BlockCache, Amd64BlockKey};
+use super::disk::{Amd64DiskCache, collect_spans};
 use super::stats::Amd64Stats;
 use crate::translate::front::amd64::block::Amd64Op;
 use crate::translate::front::amd64::block::{
@@ -22,6 +23,7 @@ use adv_cpu_core::GuestMode;
 use adv_cpu_core::amd64::{Access, GuestAddressSpace, MemoryError, ScalarState, ScalarStepError};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -145,6 +147,7 @@ pub struct Amd64BlockEngine {
     detailed_counters: bool,
     profile: Option<JitProfile>,
     profile_entries: Vec<u64>,
+    disk: Amd64DiskCache,
 }
 
 struct BlockProfileMeta {
@@ -304,7 +307,37 @@ impl Amd64BlockEngine {
             detailed_counters: true,
             profile: None,
             profile_entries: Vec::new(),
+            disk: Amd64DiskCache::disabled(),
         })
+    }
+
+    /// Persist unlinked AMD64 blocks under `{dir}/v1`.
+    /// Wine64 passes `{data_dir}/artifacts/amd64-code`. Disk caching stays off
+    /// until this is called, so unit tests keep a cold cache.
+    pub fn with_disk_cache(mut self, dir: PathBuf) -> Self {
+        self.disk.set_root(dir);
+        self.sync_disk_options();
+        self
+    }
+
+    /// Enable or disable the persistent disk cache. `false` matches `--no-code-cache`.
+    pub fn with_code_cache(mut self, enabled: bool) -> Self {
+        self.disk.set_enabled(enabled);
+        self
+    }
+
+    /// `(hits, misses, invalidations, stores)` for the persistent disk cache.
+    pub fn disk_stats(&self) -> (u64, u64, u64, u64) {
+        let stats = self.disk.stats();
+        (stats.hits, stats.misses, stats.invalidations, stats.stores)
+    }
+
+    fn sync_disk_options(&mut self) {
+        self.disk.set_compile_options(
+            self.detailed_counters,
+            self.profile.is_some(),
+            self.config_flags,
+        );
     }
 
     pub fn with_profile(mut self, enabled: bool) -> Self {
@@ -314,6 +347,7 @@ impl Amd64BlockEngine {
             self.profile_entries.push(0);
         }
         self.profile = enabled.then(JitProfile::default);
+        self.sync_disk_options();
         self
     }
 
@@ -415,7 +449,7 @@ impl Amd64BlockEngine {
                     .iter()
                     .all(|&(page, v)| memory.page_version(page) == Some(v))
             {
-                self.finish_promotion(job, compiled, Instant::now());
+                self.finish_promotion(job, compiled, Instant::now(), memory);
             }
         }
     }
@@ -439,6 +473,7 @@ impl Amd64BlockEngine {
         } else {
             self.config_flags |= 0x2;
         }
+        self.sync_disk_options();
         self
     }
 
@@ -694,7 +729,7 @@ impl Amd64BlockEngine {
                         self.stats.block_link_misses += 1;
                     }
                     let from_id = self
-                        .maybe_sample_hot_exit(exit_block_id, retired)
+                        .maybe_sample_hot_exit(exit_block_id, retired, memory)
                         .unwrap_or(exit_block_id);
                     // Identify an unlinked outgoing site targeting `exit_rip` so we patch it on next hit.
                     if !into_thunk
@@ -708,7 +743,7 @@ impl Amd64BlockEngine {
                     if !into_thunk {
                         self.stats.block_link_misses += 1;
                     }
-                    let _ = self.maybe_sample_hot_exit(exit_block_id, retired);
+                    let _ = self.maybe_sample_hot_exit(exit_block_id, retired, memory);
                     record_indirect_rip = Some(exit_rip);
                     state.rip = exit_rip;
                 }
@@ -728,7 +763,7 @@ impl Amd64BlockEngine {
                     state.rip = exit_rip;
                 }
                 r if r == Amd64Exit::RootReturn as u32 => {
-                    self.maybe_sample_hot_exit(exit_block_id, retired);
+                    self.maybe_sample_hot_exit(exit_block_id, retired, memory);
                     self.stats.record_fallback(FallbackReason::RootReturn);
                     return Ok(Amd64SliceOutcome::RootReturn {
                         retired: total_retired,
@@ -776,7 +811,7 @@ impl Amd64BlockEngine {
                     });
                 }
                 r if r == Amd64Exit::Budget as u32 => {
-                    let _ = self.maybe_sample_hot_exit(exit_block_id, retired);
+                    let _ = self.maybe_sample_hot_exit(exit_block_id, retired, memory);
                     if remaining <= 0 {
                         return Ok(Amd64SliceOutcome::BudgetExhausted {
                             retired: total_retired,
@@ -798,7 +833,12 @@ impl Amd64BlockEngine {
         })
     }
 
-    fn maybe_sample_hot_exit(&mut self, exit_block_id: u32, retired: u64) -> Option<u32> {
+    fn maybe_sample_hot_exit(
+        &mut self,
+        exit_block_id: u32,
+        retired: u64,
+        memory: &GuestAddressSpace,
+    ) -> Option<u32> {
         if !self.tier2_enabled || retired < 256 {
             return None;
         }
@@ -807,16 +847,16 @@ impl Amd64BlockEngine {
             let v = self.visits.entry(exit_block_id).or_default();
             *v = v.saturating_add(8);
         }
-        if let Some(new_id) = self.sample_for_promotion(exit_block_id) {
+        if let Some(new_id) = self.sample_for_promotion(exit_block_id, memory) {
             return Some(new_id);
         }
-        self.sample_linked_chain(exit_block_id);
+        self.sample_linked_chain(exit_block_id, memory);
         None
     }
 
     // Linked entries bypass lookup. Sample incoming predecessors via bounded BFS
     // on long native runs, outside generated code, with at most one promotion per exit.
-    fn sample_linked_chain(&mut self, exit: u32) {
+    fn sample_linked_chain(&mut self, exit: u32, memory: &GuestAddressSpace) {
         // The queue doubles as the visited set. Bound the scan before
         // collecting predecessors so a high fan-in join never allocates.
         const LIMIT: usize = 8;
@@ -835,7 +875,7 @@ impl Amd64BlockEngine {
                 }
             }
             for &prev in &queue[start..len] {
-                if self.sample_for_promotion(prev).is_some() {
+                if self.sample_for_promotion(prev, memory).is_some() {
                     return;
                 }
             }
@@ -843,7 +883,7 @@ impl Amd64BlockEngine {
         }
     }
 
-    fn sample_for_promotion(&mut self, hit_id: u32) -> Option<u32> {
+    fn sample_for_promotion(&mut self, hit_id: u32, memory: &GuestAddressSpace) -> Option<u32> {
         self.decoded.get(&hit_id)?;
         let visits = self.visits.entry(hit_id).or_default();
         *visits = visits.saturating_add(1);
@@ -875,7 +915,7 @@ impl Amd64BlockEngine {
             job
         };
         let (job, code) = job.compile();
-        self.finish_promotion(job, code, promote_start)
+        self.finish_promotion(job, code, promote_start, memory)
     }
 
     fn finish_promotion(
@@ -883,6 +923,7 @@ impl Amd64BlockEngine {
         job: Promotion,
         compiled: Option<CompiledAmd64Block>,
         promote_start: Instant,
+        memory: &GuestAddressSpace,
     ) -> Option<u32> {
         let hit_id = job.old;
         let decoded_block = &job.block;
@@ -904,6 +945,10 @@ impl Amd64BlockEngine {
                 compiled.spill_cells,
                 compiled.memory_ops,
             );
+            if let Some(spans) = collect_spans(memory, &decoded_block.spans) {
+                self.disk
+                    .store(decoded_block.entry_rip, &spans, &compiled, &spans);
+            }
             let (new_id, evicted) = self
                 .cache
                 .promote_block(hit_id, job.reserved, compiled, &mut self.runtime)
@@ -964,7 +1009,7 @@ impl Amd64BlockEngine {
 
             if self.tier2_enabled
                 && !hit_optimized
-                && let Some(id) = self.sample_for_promotion(hit_id)
+                && let Some(id) = self.sample_for_promotion(hit_id, memory)
             {
                 let entry = self.cache.get(id).unwrap();
                 return Ok(BlockLookup::Native {
@@ -1008,6 +1053,13 @@ impl Amd64BlockEngine {
                     .insert(rip, (memory.id(), page_ver, reason));
             }
             return Ok(BlockLookup::Fallback(reason));
+        }
+
+        let key_spans = collect_spans(memory, &block.spans);
+        if let Some(ref spans) = key_spans
+            && let Some(lookup) = self.install_disk_hit(rip, spans, memory, &block)
+        {
+            return Ok(lookup);
         }
 
         // Compile speculative regions before installing watches. A declined
@@ -1164,6 +1216,19 @@ impl Amd64BlockEngine {
                 op_sig: summarize_block_ops(&block),
             }
         });
+        if let Some(ref spans) = key_spans {
+            let watched = collect_spans(
+                memory,
+                &block
+                    .spans
+                    .iter()
+                    .chain(&row_spans)
+                    .copied()
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap_or_else(|| spans.clone());
+            self.disk.store(rip, spans, &compiled, &watched);
+        }
         let (id, evicted) = self
             .cache
             .insert(key, compiled, &mut self.runtime)
@@ -1192,6 +1257,55 @@ impl Amd64BlockEngine {
         self.stats.jit_compile_time += compile_start.elapsed();
         let entry = self.cache.get(id).unwrap();
         Ok(BlockLookup::Native {
+            id,
+            blend: entry.blend,
+            exec_addr: entry.exec_addr,
+            inst_count: entry.inst_count,
+        })
+    }
+
+    fn install_disk_hit(
+        &mut self,
+        rip: u64,
+        key_spans: &[super::disk::DiskSpan],
+        memory: &mut GuestAddressSpace,
+        decoded: &Amd64Block,
+    ) -> Option<BlockLookup> {
+        let next_id = self.cache.next_id();
+        let (compiled, watched) = self.disk.load(rip, key_spans, memory, next_id)?;
+        let mut page_versions = Vec::new();
+        for span in &watched {
+            for dep in memory.watch_code(span.addr, span.bytes.len()) {
+                if !page_versions.contains(&dep) {
+                    page_versions.push(dep);
+                }
+            }
+        }
+        self.runtime.write_tlb.fill(Default::default());
+        self.runtime.sync_memory_generations(memory);
+        let key = Amd64BlockKey {
+            rip,
+            guest_mode: GuestMode::Amd64,
+            address_space_id: memory.id(),
+            page_versions,
+            config_flags: self.config_flags,
+        };
+        let is_optimized = compiled.optimized;
+        let try_ssa = self.tier2_enabled && (decoded.is_self_loop || self.tier2_threshold == 0);
+        let (id, evicted) = self
+            .cache
+            .insert(key, compiled, &mut self.runtime)
+            .expect("AMD64 block insertion");
+        if evicted {
+            self.stats.code_invalidations += 1;
+            self.decoded.clear();
+            self.visits.clear();
+        }
+        if !is_optimized && self.tier2_enabled && !try_ssa {
+            self.decoded.insert(id, decoded.clone());
+        }
+        let entry = self.cache.get(id).unwrap();
+        Some(BlockLookup::Native {
             id,
             blend: entry.blend,
             exec_addr: entry.exec_addr,

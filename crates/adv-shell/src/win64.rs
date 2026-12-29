@@ -69,15 +69,6 @@ fn wine64_session_options(options: &Options) -> Wine64Options {
     }
 }
 
-/// Disk code cache warns until the AMD64 artifact cache is wired through.
-fn wine64_warn_noops(options: &Options) {
-    if options.no_code_cache {
-        eprintln!(
-            "warning: --no-code-cache has no effect on Wine64 sessions until the AMD64 disk code cache is enabled"
-        );
-    }
-}
-
 fn wine64_command_line(options: &Options) -> &str {
     if let Some(program) = &options.program {
         program.arguments.as_str()
@@ -122,7 +113,6 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     }
     if options.wine.is_some() {
         wine64_reject_unsupported(options)?;
-        wine64_warn_noops(options);
         let mut audio = None;
         let result = run_wine_session(options, path, &mut audio);
         if let Some(report) = &mut report {
@@ -830,6 +820,9 @@ mod tests {
             Some("--codepage")
         );
         wine64_reject_unsupported(&options).unwrap();
+        let session = wine64_session_options(&options);
+        assert!(!session.code_cache);
+        assert!(session.data_dir.is_some());
     }
 
     // spec: EXEC-AMD64-60
