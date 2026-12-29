@@ -515,6 +515,7 @@ pub(crate) enum Amd64Op {
         addr: Option<Amd64Addr>,
         reverse: bool,
         tzcnt: bool,
+        lzcnt: bool,
     },
     StringOp {
         kind: Amd64StringKind,
@@ -1490,7 +1491,11 @@ fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
             true,
         ),
         Amd64Op::BitScan {
-            dst, addr, tzcnt, ..
+            dst,
+            addr,
+            tzcnt,
+            lzcnt,
+            ..
         } => (
             if addr.is_some() {
                 CheckedRead
@@ -1498,7 +1503,11 @@ fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
                 PureNative
             },
             0,
-            if *tzcnt { FLAG_ZF | FLAG_CF } else { FLAG_ZF },
+            if *tzcnt || *lzcnt {
+                FLAG_ZF | FLAG_CF
+            } else {
+                FLAG_ZF
+            },
             rsp_eq(dst),
             addr.is_some(),
         ),
@@ -2389,7 +2398,7 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
                 _ => None,
             }
         }
-        Mnemonic::Bsf | Mnemonic::Bsr | Mnemonic::Tzcnt => {
+        Mnemonic::Bsf | Mnemonic::Bsr | Mnemonic::Tzcnt | Mnemonic::Lzcnt => {
             if insn.op0_kind() != OpKind::Register {
                 return None;
             }
@@ -2397,8 +2406,9 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
             if dst.width == OperandWidth::Bits8 {
                 return None;
             }
-            let reverse = insn.mnemonic() == Mnemonic::Bsr;
+            let reverse = matches!(insn.mnemonic(), Mnemonic::Bsr | Mnemonic::Lzcnt);
             let tzcnt = insn.mnemonic() == Mnemonic::Tzcnt;
+            let lzcnt = insn.mnemonic() == Mnemonic::Lzcnt;
             match insn.op1_kind() {
                 OpKind::Register => Some(Amd64Op::BitScan {
                     dst,
@@ -2406,6 +2416,7 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
                     addr: None,
                     reverse,
                     tzcnt,
+                    lzcnt,
                 }),
                 OpKind::Memory => Some(Amd64Op::BitScan {
                     dst,
@@ -2413,11 +2424,11 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
                     addr: Some(mem_addr(insn, false)?),
                     reverse,
                     tzcnt,
+                    lzcnt,
                 }),
                 _ => None,
             }
         }
-
         Mnemonic::Push => match insn.op0_kind() {
             OpKind::Register => {
                 let reg = gpr_info(insn.op0_register())?;

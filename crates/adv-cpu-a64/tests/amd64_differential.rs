@@ -3183,3 +3183,42 @@ fn cfg_loop_multi_branch_alpha_skip_opaque_blend_faults_smc_and_budgets() {
     };
     assert_4way(&smc_s);
 }
+
+// spec: EXEC-AMD64-79
+#[test]
+fn ssse3_sse41_sse42_and_bitcount_forms() {
+    let code = assemble(CODE_BASE, |a| {
+        a.popcnt(eax, ecx).unwrap();
+        a.lzcnt(edx, r8d).unwrap();
+        a.crc32(r9d, bl).unwrap();
+        a.pshufb(xmm1, xmm2).unwrap();
+        a.palignr(xmm3, xmm4, 5u32).unwrap();
+        a.pblendvb(xmm5, xmm6).unwrap();
+        a.ptest(xmm7, xmm8).unwrap();
+        a.pcmpeqq(xmm9, xmm10).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("ssse3_sse4_bitcount", code, 1000).with_init(|s| {
+            // xmm0 is the PBLENDVB mask.
+            s.xmm[0] = [0x80, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            s.xmm[1] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+            s.xmm[2] = [3, 0x80, 1, 0, 15, 14, 0x8f, 2, 4, 5, 6, 7, 8, 9, 10, 11];
+            s.xmm[3] = [0x10; 16];
+            s.xmm[4] = [0x20; 16];
+            s.xmm[5] = [1; 16];
+            s.xmm[6] = [9; 16];
+            s.xmm[7] = [0xff; 16];
+            s.xmm[8] = [0; 16];
+            s.xmm[9] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            s.xmm[10] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            s.regs[0] = 0;
+            s.regs[1] = 0x00f0;
+            s.regs[2] = 0;
+            s.regs[8] = 0x0000_8000;
+            s.regs[3] = 0x31;
+            s.regs[9] = 0xffff_ffff;
+            s.rflags = 0x8d5;
+        }),
+    );
+}

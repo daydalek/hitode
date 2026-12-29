@@ -2647,6 +2647,7 @@ impl BlockCompiler<'_> {
                 addr,
                 reverse,
                 tzcnt,
+                lzcnt,
             } => {
                 self.flush_pending_flags();
                 if let Some(src_reg) = src {
@@ -2681,31 +2682,38 @@ impl BlockCompiler<'_> {
                 };
                 self.a.cbz(Size::X, false, Reg::new(0), zero);
                 self.a.emit(encode::bfi(Size::X, RFLAGS_REG, Reg::ZR, 6, 1));
-                if tzcnt {
+                if tzcnt || lzcnt {
                     self.a.emit(encode::bfi(Size::X, RFLAGS_REG, Reg::ZR, 0, 1));
                 }
                 if reverse {
+                    if lzcnt && dst.width == OperandWidth::Bits16 {
+                        // Align the 16-bit value to the top of a 32-bit word for CLZ.
+                        self.a
+                            .emit(encode::lsl_imm(Size::W, Reg::new(0), Reg::new(0), 16));
+                    }
                     self.a.emit(encode::clz(size, Reg::new(1), Reg::new(0)));
-                    let top = if dst.width == OperandWidth::Bits64 {
-                        63
-                    } else {
-                        31
-                    };
-                    emit_mov_imm64(&mut self.a, Reg::new(2), top);
-                    self.a.emit(encode::sub(
-                        Size::W,
-                        Reg::new(1),
-                        Reg::new(2),
-                        Reg::new(1),
-                        Shift::Lsl,
-                        0,
-                    ));
+                    if !lzcnt {
+                        let top = if dst.width == OperandWidth::Bits64 {
+                            63
+                        } else {
+                            31
+                        };
+                        emit_mov_imm64(&mut self.a, Reg::new(2), top);
+                        self.a.emit(encode::sub(
+                            Size::W,
+                            Reg::new(1),
+                            Reg::new(2),
+                            Reg::new(1),
+                            Shift::Lsl,
+                            0,
+                        ));
+                    }
                 } else {
                     self.a.emit(encode::rbit(size, Reg::new(1), Reg::new(0)));
                     self.a.emit(encode::clz(size, Reg::new(1), Reg::new(1)));
                 }
                 self.write_reg(dst, Reg::new(1));
-                if tzcnt {
+                if tzcnt || lzcnt {
                     let nz_idx = self.a.label();
                     self.a.cbz(Size::X, true, Reg::new(1), nz_idx);
                     self.a
@@ -2714,13 +2722,15 @@ impl BlockCompiler<'_> {
                 }
                 self.a.b(done);
                 self.a.bind(zero);
-                if tzcnt {
+                if tzcnt || lzcnt {
                     emit_mov_imm64(&mut self.a, Reg::new(1), u64::from(dst.width.bytes()) * 8);
                     self.write_reg(dst, Reg::new(1));
                     self.a
                         .emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_CF));
-                    self.a
-                        .emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_ZF));
+                    if tzcnt {
+                        self.a
+                            .emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_ZF));
+                    }
                 } else {
                     self.a
                         .emit(encode::orr_imm(Size::X, RFLAGS_REG, RFLAGS_REG, RFLAGS_ZF));
