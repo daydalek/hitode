@@ -396,7 +396,7 @@ impl Fronts {
         let channels = voice.channels as usize;
         let mut bytes = vec![0u8; audio_bytes as usize];
         m.read(data_ptr, &mut bytes).map_err(|e| format!("{e:?}"))?;
-        if audio_bytes as usize % usize::from(format.align) != 0 {
+        if !(audio_bytes as usize).is_multiple_of(usize::from(format.align)) {
             return Ok(E_INVALIDARG);
         }
         let mut samples = Vec::new();
@@ -502,7 +502,7 @@ mod tests {
 
         let pcm = 0x2300u64;
         let mut samples = vec![0u8; 512];
-        for (i, pair) in samples.chunks_exact_mut(2).enumerate() {
+        for (i, pair) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let s = ((i as i16) % 64) * 500;
             pair.copy_from_slice(&s.to_le_bytes());
         }

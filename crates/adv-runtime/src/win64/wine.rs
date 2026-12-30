@@ -347,14 +347,21 @@ pub fn run_wine_with_options(
     options: &Wine64Options,
 ) -> (io::Result<WineOutcome>, Option<CapturedFrame>) {
     let mut captured = None;
-    let res = run_wine_inner(exe, dist, prefix, limit, jit, host, options, &mut captured);
+    let res = run_wine_inner(
+        exe,
+        (dist, prefix),
+        limit,
+        jit,
+        host,
+        options,
+        &mut captured,
+    );
     (res, captured)
 }
 
 fn run_wine_inner(
     exe: &Path,
-    dist: &Path,
-    prefix: &Path,
+    (dist, prefix): (&Path, &Path),
     limit: Option<Duration>,
     jit: bool,
     mut host: Option<WineHostBridge>,
