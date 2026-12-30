@@ -1,10 +1,11 @@
-# Builds only the artifacts Maltoria consumes for its Hitode (adv-run) backend:
+# Builds the artifacts Maltoria consumes for its Hitode (adv-run) backend:
 #   1. Hitode-<version>-adv-run-macos-arm64.tar.gz  (standalone Apple Silicon CLI)
 #   2. wine11-sse-strip.tar.xz                      (patched Wine 11.0 i386 userland + OpenAL)
 #   3. adv-run-manifest.json & SHA256SUMS.txt
 #
+#   3. wine11-win64.tar.xz (AMD64 Wine userland)
 # Publishes the GitHub Release for tag `adv-run-v<version>` and updates
-# `adv-run-manifest.json` on the static `runtime-channel` branch so Maltoria
+# `adv-run-manifest.json` on the v2 or beta channel so Maltoria
 # can check for and download updates without GitHub API rate-limit issues.
 name: Maltoria Hitode Runtime
 
@@ -54,7 +55,7 @@ jobs:
 
       - name: Validate tag against workspace version
         run: |
-          if [[ "$TAG" != adv-run-v* ]]; then
+          if [[ ! "$TAG" =~ ^adv-run-v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
             echo "Tag must start with adv-run-v (got: $TAG)"
             exit 1
           fi
@@ -252,9 +253,72 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-wine64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex libfreetype-dev mingw-w64
+          python3 -m unittest discover -s tools/release -p test_publish_adv_run_channel.py
+          python3 -m unittest discover -s tools/wine -p 'test_win64*.py'
+          python3 tools/wine/win64_startup.py build "$RUNNER_TEMP/probes"
+          python3 tools/wine/cross_arch.py build "$RUNNER_TEMP/probes"
+      - uses: actions/cache@v4
+        id: wine64
+        with:
+          path: ${{ runner.temp }}/dist/wine11-win64.tar.xz
+          key: wine64-1-${{ hashFiles('tools/wine/build-win64.sh', 'tools/wine/win64_dist.py', 'tools/release/wine.json') }}
+      - if: steps.wine64.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          curl -fL --retry 3 "$WINE_SOURCE_URL" -o "$RUNNER_TEMP/wine.tar.xz"
+          sh tools/wine/build-win64.sh "$RUNNER_TEMP/wine.tar.xz" "$RUNNER_TEMP/work64" "$RUNNER_TEMP/wine64-dist" "$(nproc)"
+          tar -cJf "$RUNNER_TEMP/dist/wine11-win64.tar.xz" -C "$RUNNER_TEMP" wine64-dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wine64-runtime
+          path: ${{ runner.temp }}/dist/wine11-win64.tar.xz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: probes
+          path: ${{ runner.temp }}/probes
+          if-no-files-found: error
+
+  acceptance:
+    needs: [build-cli, build-wine, build-wine64]
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: ${{ runner.temp }}/artifacts
+      - run: |
+          dist="$RUNNER_TEMP/dual"
+          assets="$RUNNER_TEMP/artifacts"
+          mkdir "$dist"
+          tar -xf "$assets"/adv-run-cli/*.tar.gz -C "$dist"
+          tar -xf "$assets/wine-runtime/wine11-sse-strip.tar.xz" -C "$dist"
+          tar -xf "$assets/wine64-runtime/wine11-win64.tar.xz" -C "$dist"
+          codesign --verify --strict "$dist/adv-run"
+          python3 tools/wine/win64_dist.py verify "$dist/wine64-dist"
+          test -f "$dist/wine64-dist/share/wine/nls/l_intl.nls"
+          python3 tools/wine/win64_startup.py run "$assets/probes" --wine "$dist" --adv-run "$dist/adv-run"
+          python3 tools/wine/cross_arch.py run "$assets/probes" --wine "$dist" --adv-run "$dist/adv-run"
+          cargo test --locked -p adv-cpu-a64 --test amd64_differential
+
   publish:
     name: publish release and runtime-channel
-    needs: [build-cli, build-wine]
+    needs: acceptance
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -276,6 +340,7 @@ jobs:
           mkdir -p "$out"
           cp "$RUNNER_TEMP"/artifacts/adv-run-cli/* "$out/"
           cp "$RUNNER_TEMP"/artifacts/wine-runtime/* "$out/"
+          cp "$RUNNER_TEMP"/artifacts/wine64-runtime/* "$out/"
 
           cli_name="Hitode-$version-adv-run-macos-arm64.tar.gz"
           wine_name="wine11-sse-strip.tar.xz"
@@ -288,18 +353,20 @@ jobs:
 
           python3 - "$out/adv-run-manifest.json" "$GITHUB_REPOSITORY" "$TAG" "$version" \
             "$cli_name" "$cli_sha" "$wine_name" "$wine_sha" "$published_at" <<'PY'
-          import json, sys, urllib.parse
+          import hashlib, json, pathlib, sys, urllib.parse
           out_path, repo, tag, version, cli_name, cli_sha, wine_name, wine_sha, published_at = sys.argv[1:]
           quoted_tag = urllib.parse.quote(tag, safe="")
           base = f"https://github.com/{repo}/releases/download/{quoted_tag}"
           manifest = {
-              "schemaVersion": 1,
+              "schemaVersion": 2,
               "version": version,
               "tag": tag,
               "cliDownloadURL": f"{base}/{cli_name}",
               "cliSHA256": cli_sha,
               "wineRuntimeDownloadURL": f"{base}/{wine_name}",
               "wineRuntimeSHA256": wine_sha,
+              "wine64RuntimeDownloadURL": f"{base}/wine11-win64.tar.xz",
+              "wine64RuntimeSHA256": hashlib.sha256(pathlib.Path(out_path).with_name("wine11-win64.tar.xz").read_bytes()).hexdigest(),
               "publishedAt": published_at,
           }
           with open(out_path, "w", encoding="utf-8") as f:
@@ -307,7 +374,7 @@ jobs:
               f.write("\n")
           PY
 
-          (cd "$out" && sha256sum "$cli_name" "$wine_name" adv-run-manifest.json > SHA256SUMS.txt)
+          (cd "$out" && sha256sum "$cli_name" "$wine_name" wine11-win64.tar.xz adv-run-manifest.json > SHA256SUMS.txt)
           cat "$out/adv-run-manifest.json"
           cat "$out/SHA256SUMS.txt"
 
@@ -318,7 +385,9 @@ jobs:
 
           - \`$cli_name\` — standalone Apple Silicon \`adv-run\` CLI (static FFmpeg, GPU + Media, ad-hoc signed with Hardened Runtime + \`allow-jit\`)
           - \`$wine_name\` — patched Wine 11.0 i386 userland + OpenAL Soft 1.19.1 + prefix template + code identity tables
-          - \`adv-run-manifest.json\` — machine-readable manifest published to the \`runtime-channel\` branch
+          - \`wine11-win64.tar.xz\` — optional Wine 11 AMD64 guest modules
+          - \`adv-run-manifest.json\` — machine-readable v2 manifest
+          - [Build recipes, licenses and pinned sources](https://github.com/$GITHUB_REPOSITORY/tree/$TAG/tools)
           - \`SHA256SUMS.txt\` — SHA-256 checksums for all assets
           EOF
 
@@ -328,25 +397,16 @@ jobs:
         run: |
           version="${TAG#adv-run-v}"
           out="$RUNNER_TEMP/release"
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
-              "$out/Hitode-$version-adv-run-macos-arm64.tar.gz" \
-              "$out/wine11-sse-strip.tar.xz" \
-              "$out/adv-run-manifest.json" \
-              "$out/SHA256SUMS.txt"
-            if [[ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == "true" ]]; then
-              gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
-            fi
-          else
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --title "Hitode adv-run $version" \
-              --notes-file "$RUNNER_TEMP/notes.md" \
-              "$out/Hitode-$version-adv-run-macos-arm64.tar.gz" \
-              "$out/wine11-sse-strip.tar.xz" \
-              "$out/adv-run-manifest.json" \
-              "$out/SHA256SUMS.txt"
-            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
-          fi
+          flags=()
+          if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --verify-tag --draft "${flags[@]}" \
+            --title "Hitode adv-run $version" --notes-file "$RUNNER_TEMP/notes.md" "$out"/*
+          id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id" \
+            --jq '{assets, isDraft:.draft, tagName:.tag_name}' > "$RUNNER_TEMP/draft.json"
+          python3 tools/release/publish_adv_run_channel.py --tag "$TAG" \
+            --verify-draft "$RUNNER_TEMP/draft.json" --directory "$out"
+          gh release edit "$TAG" --draft=false
 
       - name: Update static runtime-channel branch
         env:

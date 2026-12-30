@@ -683,13 +683,10 @@ fn execute_string_cmp(
     match aggregation {
         0 => {
             // Equal any: each b[j] compared against all a[i]
-            for j in 0..max_len {
-                if j >= len_b {
-                    break;
-                }
+            for (j, hit) in int_res1[..len_b].iter_mut().enumerate() {
                 for i in 0..len_a {
                     if elements_equal(&a, &src, i, j, element, signed) {
-                        int_res1[j] = true;
+                        *hit = true;
                         break;
                     }
                 }
@@ -697,17 +694,14 @@ fn execute_string_cmp(
         }
         1 => {
             // Ranges: pairs (a[i], a[i+1]) define inclusive ranges for each b[j]
-            for j in 0..max_len {
-                if j >= len_b {
-                    break;
-                }
+            for (j, hit) in int_res1[..len_b].iter_mut().enumerate() {
                 let mut i = 0;
                 while i + 1 < len_a {
                     let lo = element_signed(&a, i, element, signed);
                     let hi = element_signed(&a, i + 1, element, signed);
                     let v = element_signed(&src, j, element, signed);
                     if v >= lo.min(hi) && v <= lo.max(hi) {
-                        int_res1[j] = true;
+                        *hit = true;
                         break;
                     }
                     i += 2;
@@ -716,99 +710,63 @@ fn execute_string_cmp(
         }
         2 => {
             // Equal each: compare a[i] with b[i]
-            for i in 0..max_len {
-                int_res1[i] = bool_res(&a, &src, i, i, len_a, len_b, element, signed);
+            for (i, hit) in int_res1[..max_len].iter_mut().enumerate() {
+                *hit = bool_res(&a, &src, i, i, (len_a, len_b), element, signed);
             }
         }
         _ => {
             // Equal ordered: IntRes1[j] = AND_i BoolRes[i, j+i] (SDM Table 4-4).
-            for j in 0..max_len {
+            for (j, hit) in int_res1[..max_len].iter_mut().enumerate() {
                 let mut ok = true;
                 for i in 0..(max_len - j) {
-                    if !bool_res_ordered(&a, &src, i, j + i, len_a, len_b, element, signed) {
+                    if !bool_res_ordered(&a, &src, i, j + i, (len_a, len_b), element, signed) {
                         ok = false;
                         break;
                     }
                 }
-                int_res1[j] = ok;
+                *hit = ok;
             }
         }
     }
 
-    let mut int_res2 = [false; 16];
-    for i in 0..max_len {
-        let bit = int_res1[i];
-        int_res2[i] = match polarity {
-            0 => bit,
-            1 => !bit,
-            2 => {
-                if i < len_b {
-                    bit
-                } else {
-                    false
-                }
-            }
-            _ => {
-                if i < len_b {
-                    !bit
-                } else {
-                    false
-                }
-            }
+    let int_res2 = &mut int_res1[..max_len];
+    for (i, bit) in int_res2.iter_mut().enumerate() {
+        *bit = match polarity {
+            0 => *bit,
+            1 => !*bit,
+            2 => i < len_b && *bit,
+            _ => i < len_b && !*bit,
         };
     }
 
-    let mut ecx = max_len as u64;
     if index_out {
-        if output_mode == 0 {
-            for i in 0..max_len {
-                if int_res2[i] {
-                    ecx = i as u64;
-                    break;
-                }
-            }
+        let index = if output_mode == 0 {
+            int_res2.iter().position(|&hit| hit)
         } else {
-            for i in (0..max_len).rev() {
-                if int_res2[i] {
-                    ecx = i as u64;
-                    break;
-                }
-            }
-        }
-        // ECX is written; a 32-bit GPR write zero-extends into RCX.
+            int_res2.iter().rposition(|&hit| hit)
+        };
         Gpr::decode(Register::ECX)
             .ok_or(unsupported)?
-            .write(&mut state.regs, ecx);
+            .write(&mut state.regs, index.unwrap_or(max_len) as u64);
     } else {
         let mut out = [0u8; 16];
         if output_mode == 0 {
             let mut bits = 0u16;
-            for i in 0..max_len {
-                if int_res2[i] {
-                    bits |= 1 << i;
-                }
+            for (i, &hit) in int_res2.iter().enumerate() {
+                bits |= u16::from(hit) << i;
             }
-            out[0..2].copy_from_slice(&bits.to_le_bytes());
+            out[..2].copy_from_slice(&bits.to_le_bytes());
         } else {
-            for i in 0..max_len {
-                if int_res2[i] {
-                    let fill = if element == 1 { 0xffu8 } else { 0xff };
-                    for b in 0..element {
-                        out[i * element + b] = fill;
-                    }
+            for (lane, &hit) in out.chunks_exact_mut(element).zip(int_res2.iter()) {
+                if hit {
+                    lane.fill(0xff);
                 }
             }
         }
         state.xmm[0] = out;
     }
 
-    let mut cf = false;
-    for i in 0..max_len {
-        if int_res2[i] {
-            cf = true;
-            break;
-        }
-    }
+    let cf = int_res2.contains(&true);
     let zf = len_b < max_len;
     let sf = len_a < max_len;
     let of = int_res2[0];
@@ -821,7 +779,7 @@ fn truncate_len(raw: u64, max: usize, wide: bool) -> usize {
     // SDM: take the absolute value of EAX/RAX (or EDX/RDX), then saturate to MaxSize.
     // unsigned_abs avoids overflow on i32::MIN / i64::MIN.
     let abs = if wide {
-        u64::from((raw as i64).unsigned_abs())
+        (raw as i64).unsigned_abs()
     } else {
         u64::from((raw as i32).unsigned_abs())
     };
@@ -833,8 +791,7 @@ fn bool_res(
     b: &[u8; 16],
     ia: usize,
     ib: usize,
-    len_a: usize,
-    len_b: usize,
+    (len_a, len_b): (usize, usize),
     element: usize,
     signed: bool,
 ) -> bool {
@@ -851,8 +808,7 @@ fn bool_res_ordered(
     b: &[u8; 16],
     ia: usize,
     ib: usize,
-    len_a: usize,
-    len_b: usize,
+    (len_a, len_b): (usize, usize),
     element: usize,
     signed: bool,
 ) -> bool {

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"A64AMD64";
 /// On-disk artifact version; bump when the header or body layout changes.
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 /// Explicit epoch for AArch64 codegen/ABI; bump on incompatible emit changes.
 const CODEGEN_EPOCH: u32 = 1;
 const MAX_ARTIFACT_BYTES: u64 = 8 << 20;
@@ -111,96 +111,75 @@ impl Amd64DiskCache {
         key_spans: &[DiskSpan],
         memory: &GuestAddressSpace,
         new_id: u32,
+        optimized: bool,
     ) -> Option<(CompiledAmd64Block, Vec<DiskSpan>)> {
         if !self.active() {
             return None;
         }
-        let hash = artifact_hash(
-            rip,
-            self.config_flags,
-            self.detailed_counters,
-            self.profile,
-            key_spans,
-        );
-        self.invalidate_stale_rip(rip, &hash);
-        for tier in [2u8, 1u8] {
-            match self.load_tier(&hash, tier, rip, memory, new_id) {
-                LoadResult::Hit(block, spans) => {
-                    self.stats.hits += 1;
-                    return Some((block, spans));
-                }
-                LoadResult::Invalid => {
-                    self.stats.invalidations += 1;
-                }
-                LoadResult::Miss => {}
+        let tier = if optimized { 2 } else { 1 };
+        let path = self.cache_dir()?.join(format!("{rip:016x}.t{tier}"));
+        match self.load_tier(&path, tier, rip, key_spans, memory, new_id) {
+            LoadResult::Hit(block, spans) => {
+                self.stats.hits += 1;
+                return Some((block, spans));
             }
+            LoadResult::Invalid => self.stats.invalidations += 1,
+            LoadResult::Miss => {}
         }
         self.stats.misses += 1;
         None
     }
 
-    fn invalidate_stale_rip(&mut self, rip: u64, hash: &str) {
-        let Some(dir) = self.cache_dir() else {
-            return;
-        };
-        let idx = dir.join(format!("{rip:016x}.idx"));
-        let Ok(prev) = fs::read_to_string(&idx) else {
-            return;
-        };
-        let prev = prev.trim();
-        if prev == hash {
-            return;
-        }
-        for tier in [1u8, 2u8] {
-            let _ = fs::remove_file(dir.join(format!("{prev}.t{tier}")));
-        }
-        let _ = fs::remove_file(&idx);
-        self.stats.invalidations += 1;
-    }
-
     fn load_tier(
         &self,
-        hash: &str,
+        path: &Path,
         tier: u8,
         rip: u64,
+        key_spans: &[DiskSpan],
         memory: &GuestAddressSpace,
         new_id: u32,
     ) -> LoadResult {
-        let Some(path) = self.artifact_path(hash, tier) else {
-            return LoadResult::Miss;
-        };
-        let bytes = match fs::read(&path) {
+        let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return LoadResult::Miss,
             Err(_) => return LoadResult::Invalid,
         };
         if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
             return LoadResult::Invalid;
         }
         let Some(artifact) = decode_artifact(&bytes) else {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
             return LoadResult::Invalid;
         };
         if artifact.tier != tier
+            || artifact.compiled.optimized != (tier == 2)
+            || artifact.key
+                != artifact_hash(
+                    rip,
+                    self.config_flags,
+                    self.detailed_counters,
+                    self.profile,
+                    key_spans,
+                )
             || artifact.rip != rip
             || artifact.config_flags != self.config_flags
             || artifact.detailed_counters != self.detailed_counters
             || artifact.profile != self.profile
             || artifact.fingerprint != codegen_fingerprint()
         {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
             return LoadResult::Invalid;
         }
         if !spans_match(memory, &artifact.spans) {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
             return LoadResult::Invalid;
         }
         let mut compiled = artifact.compiled;
         if !rewrite_block_id(&mut compiled, new_id) {
             // Corrupt or ABI-mismatched id sites: drop the entry so the next
             // miss recompiles instead of thrashing the same bad file.
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
             return LoadResult::Invalid;
         }
         LoadResult::Hit(compiled, artifact.spans)
@@ -230,12 +209,13 @@ impl Amd64DiskCache {
             key_spans,
         );
         let tier = if compiled.optimized { 2 } else { 1 };
-        let Some(path) = self.artifact_path(&hash, tier) else {
-            return;
-        };
+        // The slot is only a locator. The complete key lives inside the
+        // checksummed record, so one rename publishes both atomically.
+        let path = dir.join(format!("{rip:016x}.t{tier}"));
         let artifact = Artifact {
             tier,
             rip,
+            key: hash,
             fingerprint: codegen_fingerprint(),
             config_flags: self.config_flags,
             detailed_counters: self.detailed_counters,
@@ -245,15 +225,8 @@ impl Amd64DiskCache {
         };
         let bytes = encode_artifact(&artifact);
         if write_atomic(&path, &bytes).is_ok() {
-            let idx = dir.join(format!("{rip:016x}.idx"));
-            let _ = write_atomic(&idx, hash.as_bytes());
             self.stats.stores += 1;
         }
-    }
-
-    fn artifact_path(&self, hash: &str, tier: u8) -> Option<PathBuf> {
-        let dir = self.cache_dir()?;
-        Some(dir.join(format!("{hash}.t{tier}")))
     }
 }
 
@@ -321,7 +294,7 @@ fn artifact_hash(
     detailed_counters: bool,
     profile: bool,
     spans: &[DiskSpan],
-) -> String {
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(MAGIC);
     hasher.update(FORMAT_VERSION.to_le_bytes());
@@ -335,17 +308,7 @@ fn artifact_hash(
         hasher.update((span.bytes.len() as u32).to_le_bytes());
         hasher.update(&span.bytes);
     }
-    hex_encode(&hasher.finalize())
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
-    }
-    out
+    hasher.finalize().into()
 }
 
 fn rewrite_block_id(compiled: &mut CompiledAmd64Block, new_id: u32) -> bool {
@@ -400,6 +363,7 @@ fn encode_imm64(rd: Reg, value: u64) -> Vec<u32> {
 }
 
 struct Artifact {
+    key: [u8; 32],
     tier: u8,
     rip: u64,
     fingerprint: [u8; FINGERPRINT_LEN],
@@ -412,6 +376,7 @@ struct Artifact {
 
 fn encode_payload(artifact: &Artifact) -> Vec<u8> {
     let mut body = Vec::new();
+    body.extend_from_slice(&artifact.key);
     body.push(artifact.tier);
     body.push(u8::from(artifact.detailed_counters));
     body.push(u8::from(artifact.profile));
@@ -481,6 +446,7 @@ fn decode_artifact(bytes: &[u8]) -> Option<Artifact> {
         return None;
     }
     let mut cur = Cursor { bytes: body, at: 0 };
+    let key = cur.take(32)?.try_into().ok()?;
     let tier = cur.u8()?;
     if tier != 1 && tier != 2 {
         return None;
@@ -548,6 +514,7 @@ fn decode_artifact(bytes: &[u8]) -> Option<Artifact> {
         return None;
     }
     Some(Artifact {
+        key,
         tier,
         rip,
         fingerprint,
@@ -592,14 +559,21 @@ fn link_kind_from_byte(byte: u8) -> Option<Amd64LinkKind> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Regenerable cache: atomic visibility matters, crash durability does
+    // not. Never force the guest thread to wait for a disk flush per block.
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = file.write_all(bytes).and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    result
 }
 
 fn put_u32(out: &mut Vec<u8>, value: u32) {
@@ -699,6 +673,34 @@ mod tests {
                     .is_some_and(|e| e == "t1" || e == "t2")
             })
             .collect()
+    }
+
+    // spec: EXEC-AMD64-83
+    #[test]
+    fn tiered_cache_skips_cold_blocks_and_reloads_optimized_code() {
+        const CODE: u64 = 0x1_4000_1000;
+        let dir = temp_dir("tiered");
+        let mut mem = GuestAddressSpace::new(4);
+        map_rx(&mut mem, CODE, &[0xb8, 42, 0, 0, 0, 0xc3]);
+        let engine = || {
+            Amd64BlockEngine::new()
+                .unwrap()
+                .with_disk_cache(dir.clone())
+        };
+        let mut cold = engine();
+        assert_eq!(run_ret(&mut cold, &mut mem, CODE), 42);
+        assert_eq!(cold.disk_stats().3, 0);
+        assert!(cache_files(&dir).is_empty());
+        let mut hot = engine().with_tier2_threshold(0);
+        assert_eq!(run_ret(&mut hot, &mut mem, CODE), 42);
+        assert_eq!(hot.disk_stats().3, 1);
+        let files = cache_files(&dir);
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::read_dir(files[0].parent().unwrap()).unwrap().count(), 1);
+        let mut warm = engine();
+        assert_eq!(run_ret(&mut warm, &mut mem, CODE), 42);
+        assert_eq!(warm.disk_stats().0, 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     // spec: EXEC-AMD64-83

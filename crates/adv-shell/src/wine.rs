@@ -498,8 +498,19 @@ fn display_timings_requested(options: &Options) -> bool {
         || super::debug::requested(options.debug)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(super) fn run(options: &Options, dist: &Path) -> Result<u8, String> {
+    match run_with_handoff(options, dist)? {
+        super::CliOutcome::Exit(code) => Ok(code),
+        super::CliOutcome::Handoff(_) => Ok(0),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn run_with_handoff(
+    options: &Options,
+    dist: &Path,
+) -> Result<super::CliOutcome, String> {
     crate::execution::raise_open_file_limit();
     let wake = WakeEvent::new().map_err(|e| e.to_string())?;
     let mut background =
@@ -539,16 +550,17 @@ pub(super) fn run(options: &Options, dist: &Path) -> Result<u8, String> {
         let debugger = super::debug::start(options, false, wake.clone(), debug_display);
         let keys = Arc::new(KeyState::default());
         let started = Instant::now();
-        let ((code, frames), registry) = watching_registry::<_, String>(
+        let ((code, frames, handoff), registry) = watching_registry::<_, String>(
             &mut WineHost::default(),
             options,
             dist,
             |environment| {
                 let session = start(environment, options, dist, wake.clone(), &keys, host)?;
-                let (code, session, _) =
+                let (code, mut session, _) =
                     drive(options, session, None, &keys, &wake, debugger, started)
                         .map_err(|e| e.message)?;
-                Ok((code, session.presented_frames()))
+                let handoff = session.take_cross_arch_handoff();
+                Ok((code, session.presented_frames(), handoff))
             },
         )?;
         eprintln!(
@@ -561,7 +573,10 @@ pub(super) fn run(options: &Options, dist: &Path) -> Result<u8, String> {
                 registry.entries, registry.normalized_wow64
             );
         }
-        Ok(code)
+        Ok(match handoff {
+            Some(launch) => super::CliOutcome::Handoff(launch),
+            None => super::CliOutcome::Exit(code),
+        })
     })();
     service.shutdown();
     result
@@ -614,7 +629,7 @@ pub(super) fn run_execution(
         pacer: Some(pacer),
     };
     let debugger = super::debug::start(options, true, wake.clone(), debug_display);
-    let ((exit_code, summary, pending_saves, missing_fonts), registry) =
+    let ((exit_code, summary, pending_saves, missing_fonts, cross_arch_handoff), registry) =
         watching_registry::<_, RunError>(environment, options, dist, |environment| {
             let session = start(environment, options, dist, wake.clone(), &keys, host)
                 .map_err(|e| RunError::from_message(e, started.elapsed()))?;
@@ -630,8 +645,18 @@ pub(super) fn run_execution(
             )?;
             let pending_saves = session.take_save_journal();
             let missing_fonts = session.unresolved_fonts();
+            #[cfg(unix)]
+            let cross_arch_handoff = session.take_cross_arch_handoff();
+            #[cfg(not(unix))]
+            let cross_arch_handoff = ();
             drop(session);
-            Ok((exit_code, summary, pending_saves, missing_fonts))
+            Ok((
+                exit_code,
+                summary,
+                pending_saves,
+                missing_fonts,
+                cross_arch_handoff,
+            ))
         })?;
     let saves =
         pending_saves.and_then(|pending| settle_saves(environment, options, dist, &pending));
@@ -641,6 +666,8 @@ pub(super) fn run_execution(
         registry,
         saves,
         missing_fonts,
+        #[cfg(unix)]
+        cross_arch_handoff,
     })
 }
 

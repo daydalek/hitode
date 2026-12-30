@@ -104,8 +104,11 @@ pub fn build_environment_block(extras: &[(String, String)]) -> io::Result<Vec<u8
 /// Parse a UTF-16LE environment block into `(name, value)` pairs.
 pub fn parse_environment_block(bytes: &[u8]) -> Vec<(String, String)> {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
     let mut out = Vec::new();
     let mut start = 0;

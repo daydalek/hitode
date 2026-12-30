@@ -236,7 +236,18 @@ AArch64; `--backend interpreter` selects the interpreter. The block
 engine keeps the interpreter for fallbacks, faults and re-entrant guest
 callbacks. `--frames` stops after N presented frames. `--no-time-skip`
 disables Wine64 startup and Ctrl time skip. `--no-code-cache` bypasses
-the AMD64 disk code cache under `--data-dir/artifacts/amd64-code/v2`.
+the AMD64 disk code cache under `--data-dir/artifacts/amd64-code/v3`.
+The tiered engine persists optimized blocks only. Older cache versions are ignored.
+
+For Maltoria, pass the directory containing `wine11-sse-strip/` and
+`wine64-dist/` as `--wine`. The CLI also accepts `win32/` and `win64/`.
+Cross-architecture child launch replaces the runner in place and preserves
+the common root and PID. The two guest architectures keep separate prefixes.
+Build both MinGW fixtures with `python3 tools/wine/cross_arch.py build DIR`
+and run `python3 tools/wine/cross_arch.py run DIR --wine DIST --adv-run RUNNER`.
+The `adv-run-vX.Y.Z` workflow verifies the signed CLI and both archives before
+publishing the v2 manifest on `runtime-channel-v2`. Prerelease tags go to
+`runtime-channel-beta`; the legacy `runtime-channel` is reserved for v1.
 `--env NAME=VALUE` adds allowlisted Wine64 guest environment extras.
 `--cdrom` mounts read-only disc images on Wine64; `--install-dir`
 redirects `C:\Program Files` to a host folder. Streaming stores,

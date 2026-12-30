@@ -10,7 +10,7 @@
 mod creation;
 pub mod signals;
 pub(crate) use creation::respawn;
-pub use creation::{Child, Children};
+pub use creation::{Child, Children, CrossArchChild};
 
 use std::collections::HashMap;
 use std::path::Path;

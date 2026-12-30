@@ -311,7 +311,7 @@ impl Amd64BlockEngine {
         })
     }
 
-    /// Persist unlinked AMD64 blocks under `{dir}/v1`.
+    /// Persist optimized blocks, or baseline blocks in a Tier-1-only engine.
     /// Wine64 passes `{data_dir}/artifacts/amd64-code`. Disk caching stays off
     /// until this is called, so unit tests keep a cold cache.
     pub fn with_disk_cache(mut self, dir: PathBuf) -> Self {
@@ -945,7 +945,9 @@ impl Amd64BlockEngine {
                 compiled.spill_cells,
                 compiled.memory_ops,
             );
-            if let Some(spans) = collect_spans(memory, &decoded_block.spans) {
+            if self.disk.active()
+                && let Some(spans) = collect_spans(memory, &decoded_block.spans)
+            {
                 self.disk
                     .store(decoded_block.entry_rip, &spans, &compiled, &spans);
             }
@@ -1055,7 +1057,11 @@ impl Amd64BlockEngine {
             return Ok(BlockLookup::Fallback(reason));
         }
 
-        let key_spans = collect_spans(memory, &block.spans);
+        let key_spans = self
+            .disk
+            .active()
+            .then(|| collect_spans(memory, &block.spans))
+            .flatten();
         if let Some(ref spans) = key_spans
             && let Some(lookup) = self.install_disk_hit(rip, spans, memory, &block)
         {
@@ -1216,8 +1222,11 @@ impl Amd64BlockEngine {
                 op_sig: summarize_block_ops(&block),
             }
         });
-        if let Some(ref spans) = key_spans {
-            let watched = collect_spans(
+        // Leave short-lived baseline code in memory. Promotion persists
+        // hot blocks, and joined regions can already be optimized here.
+        if (is_optimized || !self.tier2_enabled)
+            && let Some(ref spans) = key_spans
+            && let Some(watched) = collect_spans(
                 memory,
                 &block
                     .spans
@@ -1226,7 +1235,7 @@ impl Amd64BlockEngine {
                     .copied()
                     .collect::<Vec<_>>(),
             )
-            .unwrap_or_else(|| spans.clone());
+        {
             self.disk.store(rip, spans, &compiled, &watched);
         }
         let (id, evicted) = self
@@ -1272,7 +1281,9 @@ impl Amd64BlockEngine {
         decoded: &Amd64Block,
     ) -> Option<BlockLookup> {
         let next_id = self.cache.next_id();
-        let (compiled, watched) = self.disk.load(rip, key_spans, memory, next_id)?;
+        let (compiled, watched) =
+            self.disk
+                .load(rip, key_spans, memory, next_id, self.tier2_enabled)?;
         let mut page_versions = Vec::new();
         for span in &watched {
             for dep in memory.watch_code(span.addr, span.bytes.len()) {

@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Publish a verified Hitode adv-run runtime release to the runtime-channel branch.
-
-Validates the uploaded GitHub Release assets (`Hitode-<version>-adv-run-macos-arm64.tar.gz`,
-`wine11-sse-strip.tar.xz`, `adv-run-manifest.json`, and `SHA256SUMS.txt`), checks their
-URLs and SHA-256 digests, and atomically updates `adv-run-manifest.json` on the
-`runtime-channel` branch so Maltoria can discover and verify updates without hitting
-GitHub API rate limits.
-"""
+"""Check release assets and publish Maltoria's legacy, stable v2 or beta manifest."""
 from __future__ import annotations
 
 import argparse
@@ -14,6 +7,7 @@ import base64
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import urllib.parse
@@ -22,6 +16,7 @@ import urllib.request
 CHANNEL_BRANCH = "runtime-channel"
 MANIFEST_NAME = "adv-run-manifest.json"
 WINE_ASSET_NAME = "wine11-sse-strip.tar.xz"
+WINE64_ASSET_NAME = "wine11-win64.tar.xz"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 PRIVATE_DATA_RE = re.compile(
@@ -104,6 +99,9 @@ def validate_manifest(repo: str, tag: str, info: dict) -> dict:
     if not isinstance(version, str):
         raise ValueError("Manifest missing string version")
     parse_version(version)
+    schema = info.get("schemaVersion", 1)
+    if type(schema) is not int or schema not in (1, 2) or tag != f"adv-run-v{version}" or info.get("tag", tag) != tag:
+        raise ValueError("Unexpected runtime schema or tag")
 
     quoted_tag = urllib.parse.quote(tag, safe="")
     prefix = f"https://github.com/{repo}/releases/download/{quoted_tag}/"
@@ -125,7 +123,7 @@ def validate_manifest(repo: str, tag: str, info: dict) -> dict:
         raise ValueError("Manifest wineRuntimeSHA256 must be 64 lowercase hex characters")
 
     public: dict[str, object] = {
-        "schemaVersion": 1,
+        "schemaVersion": schema,
         "version": version,
         "tag": tag,
         "cliDownloadURL": expected_cli,
@@ -136,6 +134,14 @@ def validate_manifest(repo: str, tag: str, info: dict) -> dict:
     if isinstance(info.get("publishedAt"), str) and info["publishedAt"]:
         public["publishedAt"] = info["publishedAt"]
 
+    if schema == 2:
+        sha = info.get("wine64RuntimeSHA256")
+        url = prefix + WINE64_ASSET_NAME
+        if info.get("wine64RuntimeDownloadURL") != url or not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
+            raise ValueError("Invalid Wine64 archive")
+        public.update(wine64RuntimeDownloadURL=url, wine64RuntimeSHA256=sha)
+    elif "wine64RuntimeDownloadURL" in info or "wine64RuntimeSHA256" in info:
+        raise ValueError("Wine64 requires schema 2")
     encoded = (json.dumps(public, indent=2, sort_keys=False) + "\n").encode("utf-8")
     if PRIVATE_DATA_RE.search(encoded):
         raise ValueError("Private data pattern in manifest")
@@ -171,10 +177,16 @@ def manifest_for_release(repo: str, release: dict) -> dict | None:
 
     verify_asset_digest(cli_asset, str(public["cliSHA256"]))
     verify_asset_digest(wine_asset, str(public["wineRuntimeSHA256"]))
+    if public["schemaVersion"] == 2:
+        asset = assets.get(WINE64_ASSET_NAME)
+        if not asset or asset["browser_download_url"] != public["wine64RuntimeDownloadURL"]:
+            raise ValueError("Missing or unexpected Wine64 asset")
+        verify_asset_digest(asset, public["wine64RuntimeSHA256"])
     return public
 
 
 def publish(repo: str, info: dict) -> None:
+    CHANNEL_BRANCH = channel_for(info)
     ref = gh("api", f"repos/{repo}/git/ref/heads/{CHANNEL_BRANCH}", allow_missing=True)
     previous = (
         gh(
@@ -195,6 +207,7 @@ def publish(repo: str, info: dict) -> None:
         if new_ver == old_ver and (
             info.get("cliSHA256") != old.get("cliSHA256")
             or info.get("wineRuntimeSHA256") != old.get("wineRuntimeSHA256")
+            or info.get("wine64RuntimeSHA256") != old.get("wine64RuntimeSHA256")
         ):
             raise ValueError("Changed runtime archives require a bumped version/tag")
         if info == old:
@@ -260,6 +273,37 @@ def publish(repo: str, info: dict) -> None:
     print(f"Published https://raw.githubusercontent.com/{repo}/{CHANNEL_BRANCH}/{MANIFEST_NAME}")
 
 
+def channel_for(info: dict) -> str:
+    if info["schemaVersion"] == 1:
+        return CHANNEL_BRANCH
+    return "runtime-channel-beta" if "-" in info["version"] else "runtime-channel-v2"
+
+
+def verify_draft(repo: str, tag: str, draft: dict, directory: Path) -> None:
+    if not draft.get("isDraft") or draft["tagName"] != tag:
+        raise ValueError("Expected a draft matching the requested tag")
+    info = validate_manifest(repo, tag, json.loads((directory / MANIFEST_NAME).read_bytes()))
+    if info["schemaVersion"] != 2:
+        raise ValueError("New releases require schema 2")
+    expected = {
+        cli_archive_name(info["version"]): info["cliSHA256"],
+        WINE_ASSET_NAME: info["wineRuntimeSHA256"],
+        WINE64_ASSET_NAME: info["wine64RuntimeSHA256"],
+        MANIFEST_NAME: hashlib.sha256((directory / MANIFEST_NAME).read_bytes()).hexdigest(),
+    }
+    sums = "".join(f"{digest}  {name}\n" for name, digest in expected.items()).encode()
+    if (directory / "SHA256SUMS.txt").read_bytes() != sums:
+        raise ValueError("Checksum inventory mismatch")
+    expected["SHA256SUMS.txt"] = hashlib.sha256(sums).hexdigest()
+    if sorted(a["name"] for a in draft["assets"]) != sorted(expected):
+        raise ValueError("Draft inventory mismatch")
+    for asset in draft["assets"]:
+        name = asset["name"]
+        if (asset["size"] != (directory / name).stat().st_size
+                or asset.get("digest") != "sha256:" + expected[name]):
+            raise ValueError(f"Draft size or digest mismatch: {name}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -272,11 +316,18 @@ def main() -> int:
         help="Specific release tag; empty selects the newest compatible published release",
     )
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--verify-draft", type=Path)
+    parser.add_argument("--directory", type=Path)
     args = parser.parse_args()
 
     if not args.repo or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
         parser.error("Provide owner/repository")
 
+    if args.verify_draft:
+        if not args.tag or not args.directory:
+            parser.error("Draft verification needs --tag and --directory")
+        verify_draft(args.repo, args.tag, json.loads(args.verify_draft.read_bytes()), args.directory)
+        return 0
     if args.tag:
         quoted = urllib.parse.quote(args.tag, safe="")
         releases = [gh("api", f"repos/{args.repo}/releases/tags/{quoted}")]
