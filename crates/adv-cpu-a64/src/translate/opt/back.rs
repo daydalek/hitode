@@ -3568,6 +3568,38 @@ impl<'a> Emitter<'a> {
                             ]);
                         }
                     }
+                    VecOp::MulAddBytes => {
+                        crate::translate::lower::amd64::emit_mul_add_bytes(
+                            &mut self.asm,
+                            q,
+                            a,
+                            b,
+                            C,
+                            D,
+                        );
+                    }
+                    VecOp::MulHighRound => {
+                        crate::translate::lower::amd64::emit_mul_high_round(
+                            &mut self.asm,
+                            q,
+                            a,
+                            b,
+                            C,
+                            D,
+                        );
+                    }
+                    VecOp::ShuffleBytes => {
+                        crate::translate::lower::amd64::emit_shuffle_bytes(
+                            &mut self.asm,
+                            q,
+                            a,
+                            b,
+                            C,
+                        );
+                    }
+                    VecOp::Align(imm) => {
+                        crate::translate::lower::amd64::emit_align(&mut self.asm, q, a, b, imm, C);
+                    }
                     VecOp::Shift(shift_op, log2, full) => {
                         let arr = Arr::new(u32::from(log2), full);
                         self.asm.emit_all(&[
@@ -4012,7 +4044,9 @@ impl<'a> Emitter<'a> {
             Op::ScopeWritten(mask) => {
                 crate::translate::lower::access::scope_written(&mut self.asm, RT, T, U, mask)
             }
-            Op::Amd64ExitIf { .. } | Op::Amd64RefundIf { .. } => unreachable!("AMD64-only charge"),
+            Op::Amd64ExitIf { .. } | Op::Amd64RefundIf { .. } | Op::Amd64StackGuard { .. } => {
+                unreachable!("AMD64-only charge")
+            }
             Op::Validate => {}
         }
         if let Some(loc) = loc
