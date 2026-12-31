@@ -1785,6 +1785,7 @@ impl Session {
             | threads::ThreadStatus::WaitingMsgWait { wait, .. } => {
                 wait.handles.iter().any(|&h| self.nt.has_sync_object(h))
             }
+            threads::ThreadStatus::WaitingModern { .. } => true,
             _ => false,
         }) {
             return false;
@@ -1932,7 +1933,7 @@ impl Session {
                     // Allow a full 1 MiB pixel strip when no other thread is runnable.
                     (2_000_000u64, 2_000_000u64)
                 } else {
-                    (65_536u64, 65_536u64)
+                    (262_144u64, 262_144u64)
                 }
             } else {
                 (threads::QUANTUM_INSTRUCTIONS, 0u64)
@@ -3530,18 +3531,84 @@ impl Session {
 
     fn poll_waiting_threads(&mut self, threads: &mut threads::ThreadTable) -> io::Result<()> {
         self.media.pump();
-        let now_us = self.nt.started.elapsed().as_micros() as u64;
-        if let Some(fronts) = self.fronts.as_mut() {
-            for event in self.audio.pump_periods(&mut fronts.audio_out, now_us) {
-                fronts.pending_event_signals.push(event);
-            }
-        }
+        let now = Instant::now();
         for idx in 0..threads.slots.len() {
             if threads.slots[idx].suspend_count != 0 {
                 continue;
             }
-            match threads.slots[idx].status.clone() {
+            match &threads.slots[idx].status {
+                threads::ThreadStatus::Ready
+                | threads::ThreadStatus::Sleeping { .. }
+                | threads::ThreadStatus::WaitingModern { .. }
+                | threads::ThreadStatus::WaitingKeyed { .. }
+                | threads::ThreadStatus::WaitingAlertById { .. }
+                | threads::ThreadStatus::Exited(_) => continue,
+                threads::ThreadStatus::Waiting(w) => {
+                    let server_state = self.nt.server_wait_poll_state(&w.handles);
+                    if let Some((token, periodic)) = server_state
+                        && w.server_poll_token == Some(token)
+                        && ((!periodic && !self.family_has_child)
+                            || w.server_poll_at.is_some_and(|t| {
+                                now.saturating_duration_since(t) < Duration::from_millis(1)
+                            }))
+                    {
+                        continue;
+                    }
+                    let w = w.clone();
+                    if let Some(status) = self.evaluate_wait(threads, idx, &w)? {
+                        threads.slots[idx].state.regs[0] = u64::from(status);
+                        threads.slots[idx].status = threads::ThreadStatus::Ready;
+                    } else if let Some((token, _)) = server_state
+                        && let threads::ThreadStatus::Waiting(slot_wait) =
+                            &mut threads.slots[idx].status
+                    {
+                        slot_wait.server_poll_token = Some(token);
+                        slot_wait.server_poll_at = Some(now);
+                    }
+                }
+                threads::ThreadStatus::WaitingMsgWait {
+                    wait,
+                    wake_mask,
+                    tid,
+                } => {
+                    let wake_mask = *wake_mask;
+                    let tid = *tid;
+                    let handle_count = wait.handles.len() as u64;
+                    let server_state = self.nt.server_wait_poll_state(&wait.handles);
+                    let skip_server_poll = server_state.is_some_and(|(token, periodic)| {
+                        wait.server_poll_token == Some(token)
+                            && ((!periodic && !self.family_has_child)
+                                || wait.server_poll_at.is_some_and(|t| {
+                                    now.saturating_duration_since(t) < Duration::from_millis(1)
+                                }))
+                    });
+                    if !wait.handles.is_empty() && !skip_server_poll {
+                        let w = wait.clone();
+                        if let Some(status) = self.evaluate_wait(threads, idx, &w)? {
+                            threads.slots[idx].state.regs[0] = u64::from(status);
+                            threads.slots[idx].status = threads::ThreadStatus::Ready;
+                            continue;
+                        }
+                        if let Some((token, _)) = server_state
+                            && let threads::ThreadStatus::WaitingMsgWait {
+                                wait: slot_wait, ..
+                            } = &mut threads.slots[idx].status
+                        {
+                            slot_wait.server_poll_token = Some(token);
+                            slot_wait.server_poll_at = Some(now);
+                        }
+                    }
+                    if self
+                        .fronts
+                        .as_ref()
+                        .is_some_and(|f| f.has_pending_message_for_tid(tid, wake_mask))
+                    {
+                        threads.slots[idx].state.regs[0] = handle_count;
+                        threads.slots[idx].status = threads::ThreadStatus::Ready;
+                    }
+                }
                 threads::ThreadStatus::WaitingUnixMedia { code, args } => {
+                    let (code, args) = (*code, *args);
                     if let super::wine_media::MediaCall::Ready(status) = self
                         .media
                         .dispatch_after_pump(&mut self.memory, code, args)
@@ -3552,6 +3619,7 @@ impl Session {
                     }
                 }
                 threads::ThreadStatus::WaitingUnixAudio { code, args } => {
+                    let (code, args) = (*code, *args);
                     let now_us = self.nt.started.elapsed().as_micros() as u64;
                     if let super::wine_audio::AudioCall::Ready(status) =
                         self.dispatch_audio_unix(code, args, now_us)?
@@ -3565,7 +3633,8 @@ impl Session {
                     args,
                     deadline,
                 } => {
-                    let expired = deadline.is_some_and(|d| Instant::now() >= d);
+                    let (method, args, deadline) = (*method, *args, *deadline);
+                    let expired = deadline.is_some_and(|d| now >= d);
                     if let Some(hr) = self.fronts.as_mut().unwrap().poll_media_event(
                         &mut self.memory,
                         &mut self.nt,
@@ -3577,12 +3646,6 @@ impl Session {
                         threads.slots[idx].status = threads::ThreadStatus::Ready;
                     }
                 }
-                threads::ThreadStatus::Waiting(w) => {
-                    if let Some(status) = self.evaluate_wait(threads, idx, &w)? {
-                        threads.slots[idx].state.regs[0] = u64::from(status);
-                        threads.slots[idx].status = threads::ThreadStatus::Ready;
-                    }
-                }
                 threads::ThreadStatus::WaitingMessage {
                     msg_ptr,
                     hwnd,
@@ -3590,6 +3653,7 @@ impl Session {
                     max,
                     tid,
                 } => {
+                    let (msg_ptr, hwnd, min, max, tid) = (*msg_ptr, *hwnd, *min, *max, *tid);
                     let Some(fronts) = self.fronts.as_mut() else {
                         continue;
                     };
@@ -3601,26 +3665,6 @@ impl Session {
                         threads.slots[idx].status = threads::ThreadStatus::Ready;
                     }
                 }
-                threads::ThreadStatus::WaitingMsgWait {
-                    wait,
-                    wake_mask,
-                    tid,
-                } => {
-                    if !wait.handles.is_empty()
-                        && let Some(status) = self.evaluate_wait(threads, idx, &wait)?
-                    {
-                        threads.slots[idx].state.regs[0] = u64::from(status);
-                        threads.slots[idx].status = threads::ThreadStatus::Ready;
-                    } else if self
-                        .fronts
-                        .as_ref()
-                        .is_some_and(|f| f.has_pending_message_for_tid(tid, wake_mask))
-                    {
-                        threads.slots[idx].state.regs[0] = wait.handles.len() as u64;
-                        threads.slots[idx].status = threads::ThreadStatus::Ready;
-                    }
-                }
-                _ => {}
             }
         }
         Ok(())
@@ -4011,14 +4055,25 @@ impl Session {
                                 threads.current().state.xmm[i][..4].try_into().unwrap(),
                             )
                         });
-                        let res = fronts.modern_call(
+                        let res = match fronts.modern_call_cooperative(
                             &mut self.memory,
                             face,
                             method,
                             &full,
                             &xmm,
                             caller.as_deref(),
-                        );
+                        ) {
+                            Ok(super::wine_fronts::ModernOutcome::YieldUntil(until)) => {
+                                if let (Some(t0), Some(prof)) = (t0, self.profile.as_mut()) {
+                                    prof.record_front(call, t0.elapsed());
+                                }
+                                threads.current_mut().status =
+                                    threads::ThreadStatus::WaitingModern { until };
+                                return Ok(DispatchStep::Yield);
+                            }
+                            Ok(super::wine_fronts::ModernOutcome::Return(hr)) => Ok(hr),
+                            Err(e) => Err(e),
+                        };
                         if super::wine_fronts::input_trace_enabled()
                             && let Ok(hr) = res
                             && (hr as u32) >= 0x8000_0000
@@ -4159,8 +4214,12 @@ impl Session {
             }
             ThreadOp::TerminateThread { handle, exit_code } => {
                 match threads.terminate_thread(&mut self.memory, handle, exit_code)? {
-                    Ok(Some(code)) => return Ok(DispatchStep::Exit(code)),
+                    Ok(Some(code)) => {
+                        self.nt.note_sync_global_change();
+                        return Ok(DispatchStep::Exit(code));
+                    }
                     Ok(None) => {
+                        self.nt.note_sync_global_change();
                         if !threads.current().is_alive() {
                             return Ok(DispatchStep::Yield);
                         }
@@ -4885,23 +4944,29 @@ impl Session {
         } else {
             Some(now + Duration::from_millis(u64::from(timeout_ms)))
         };
-        let pending = threads::PendingWait {
+        let mut pending = threads::PendingWait {
             handles,
             wait_all,
             alertable,
             deadline,
+            server_poll_token: None,
+            server_poll_at: None,
         };
         let cur = threads.current;
         let tid = threads.current().tid;
-        if !pending.handles.is_empty()
-            && let Some(status) = self.evaluate_wait(threads, cur, &pending)?
-        {
-            finish(
-                &self.memory,
-                &mut threads.current_mut().state,
-                u64::from(status),
-            );
-            return Ok(DispatchStep::Continue);
+        if !pending.handles.is_empty() {
+            if let Some(status) = self.evaluate_wait(threads, cur, &pending)? {
+                finish(
+                    &self.memory,
+                    &mut threads.current_mut().state,
+                    u64::from(status),
+                );
+                return Ok(DispatchStep::Continue);
+            }
+            if let Some((token, _)) = self.nt.server_wait_poll_state(&pending.handles) {
+                pending.server_poll_token = Some(token);
+                pending.server_poll_at = Some(now);
+            }
         }
         if self
             .fronts
@@ -5522,17 +5587,23 @@ impl Session {
             advance_after_syscall(&self.memory, &mut threads.current_mut().state);
             return Ok(DispatchStep::Continue);
         }
-        let pending = threads::PendingWait {
+        let mut pending = threads::PendingWait {
             handles,
             wait_all,
             alertable,
             deadline,
+            server_poll_token: None,
+            server_poll_at: None,
         };
         let cur = threads.current;
         if let Some(status) = self.evaluate_wait(threads, cur, &pending)? {
             threads.current_mut().state.regs[0] = u64::from(status);
             advance_after_syscall(&self.memory, &mut threads.current_mut().state);
             return Ok(DispatchStep::Continue);
+        }
+        if let Some((token, _)) = self.nt.server_wait_poll_state(&pending.handles) {
+            pending.server_poll_token = Some(token);
+            pending.server_poll_at = Some(now_inst);
         }
         if deadline.is_some_and(|d| now_inst >= d) {
             threads.current_mut().state.regs[0] = u64::from(threads::STATUS_TIMEOUT);
