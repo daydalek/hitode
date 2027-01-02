@@ -37,6 +37,22 @@ impl BlitMapping {
         }
     }
 
+    /// The source texels, which lie inside their image.
+    pub fn source_rect(self) -> Rect {
+        let [left, top, right, bottom] = self.source.map(|edge| edge as u32);
+        Rect {
+            x: left,
+            y: top,
+            w: right.saturating_sub(left),
+            h: bottom.saturating_sub(top),
+        }
+    }
+
+    /// Whether `region` is the whole destination, with nothing clipped off.
+    pub fn fills(self, region: Rect) -> bool {
+        self.destination == Self::between(region, region).destination
+    }
+
     /// Map destination pixel coordinates to source texels for both rendering
     /// and consumers tracking which texels a subregion will read.
     pub fn sampling(self, filter: Filter, extent: [u32; 2]) -> ([f64; 2], [f64; 2]) {
@@ -201,10 +217,15 @@ impl Clips {
         }
     }
     fn areas(&self, target: &Target, state: &DrawState, vertices: Option<&[Vertex]>) -> Areas {
+        let single_color = target.extra_colors().is_empty();
         let make = |clip: Option<Rect>| {
             let area = draw_area(target, state, clip);
-            (area.w > 0 && area.h > 0)
-                .then(|| (area, vertices.and_then(|v| opaque_quad(v, state, area))))
+            (area.w > 0 && area.h > 0).then(|| {
+                let opaque = single_color
+                    .then(|| vertices.and_then(|v| opaque_quad(v, state, area)))
+                    .flatten();
+                (area, opaque)
+            })
         };
         match self {
             Self::None => {
@@ -396,7 +417,7 @@ pub(super) enum WorkerItem {
         reply: mpsc::SyncSender<Stats>,
     },
     Drain {
-        reply: mpsc::SyncSender<()>,
+        reply: Option<mpsc::SyncSender<()>>,
     },
     #[cfg(test)]
     InspectPipelines {
@@ -526,6 +547,7 @@ impl WorkerShared {
 
 pub(super) struct WorkerHandle {
     shared: Arc<WorkerShared>,
+    pub(super) publication: std::cell::Cell<Option<u64>>,
     batch: RefCell<Vec<WorkerItemEntry>>,
     next_facade: AtomicU64,
     join: Option<std::thread::JoinHandle<()>>,
@@ -547,6 +569,7 @@ impl WorkerHandle {
             .map_err(|error| Error::Unavailable(error.to_string()))?;
         Ok(Self {
             shared,
+            publication: std::cell::Cell::new(None),
             batch: RefCell::new(Vec::with_capacity(WORKER_BATCH)),
             next_facade: AtomicU64::new(1),
             join: Some(join),
@@ -701,6 +724,8 @@ impl WorkerHandle {
     }
 
     pub(super) fn push_present(&self, item: WorkerItem) {
+        self.publication
+            .set(self.publication.get().and_then(|n| n.checked_add(1)));
         self.shared.in_flight_frames.fetch_add(1, Ordering::AcqRel);
         self.push_boundary(item, 0);
     }
@@ -767,7 +792,7 @@ impl WorkerHandle {
 
     pub(super) fn drain(&self) {
         let (reply, rx) = mpsc::sync_channel(1);
-        self.push_boundary(WorkerItem::Drain { reply }, 0);
+        self.push_boundary(WorkerItem::Drain { reply: Some(reply) }, 0);
         let _ = rx.recv();
     }
 
@@ -840,10 +865,12 @@ struct CachedPsUniform {
     bytes: Bytes,
 }
 
+type ColorTargetKey = (ImageId, gpu::AlphaMode);
+
 struct WorkerState {
     device: adv_gpu::Device,
     stream: Producer,
-    target: Option<(smallvec::SmallVec<[ImageId; 1]>, Option<Depth>)>,
+    target: Option<(smallvec::SmallVec<[ColorTargetKey; 1]>, Option<Depth>)>,
     /// Looked up several times per command, so it uses a fast hasher.
     facades: rustc_hash::FxHashMap<u64, FacadeState>,
     shared: Arc<WorkerShared>,
@@ -852,6 +879,7 @@ struct WorkerState {
     pending_bytes: usize,
     last_vs_uniform: Option<CachedVsUniform>,
     last_ps_uniform: Option<CachedPsUniform>,
+    spare_readback: Arc<Mutex<Option<adv_gpu::Buffer>>>,
 }
 
 fn worker_loop(
@@ -872,6 +900,7 @@ fn worker_loop(
         pending_bytes: 0,
         last_vs_uniform: None,
         last_ps_uniform: None,
+        spare_readback: Arc::default(),
     };
     loop {
         let batch = {
@@ -1192,6 +1221,7 @@ impl WorkerState {
                             out[d..d + row as usize].copy_from_slice(&src[s..s + row as usize]);
                         }
                     }
+                    guest_order_to_storage(&image, out);
                 });
                 if let UploadPayload::Owned(buf) = bytes {
                     self.shared.recycle_bytes(buf);
@@ -1214,12 +1244,22 @@ impl WorkerState {
                     return Ok(());
                 }
                 let pitch = staged.pitch();
-                self.record_upload(
-                    &image,
-                    rectangle,
-                    pitch,
-                    super::stream::UploadSource::Staged(staged),
-                );
+                // A staged buffer is shared, so another channel order needs its
+                // own copy.
+                let source = if color_format(&image) == adv_gpu::Format::Rgba8Unorm {
+                    let bytes = self.stream.bytes(staged.len() as u32, 256, |out| {
+                        // The producer filled the mapping before it was staged.
+                        let mapping = staged.buffer().mapped().expect("staged mapping");
+                        out.copy_from_slice(&unsafe { mapping.as_ref() }[..staged.len()]);
+                        guest_order_to_storage(&image, out);
+                    });
+                    super::stream::UploadSource::Ring(
+                        bytes.map_err(|error| (facade, gpu_error(error)))?,
+                    )
+                } else {
+                    super::stream::UploadSource::Staged(staged)
+                };
+                self.record_upload(&image, rectangle, pitch, source);
             }
             WorkerItem::DiscardDepth(depth) => {
                 self.stream.push(Command::DiscardDepth(depth));
@@ -1352,7 +1392,9 @@ impl WorkerState {
             WorkerItem::Drain { reply } => {
                 self.stream.flush_chunk();
                 self.release_queued();
-                let _ = reply.send(());
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                }
             }
             #[cfg(test)]
             WorkerItem::InspectPipelines { facade, f, reply } => {
@@ -1381,17 +1423,17 @@ impl WorkerState {
                 && images
                     .iter()
                     .zip(target.colors())
-                    .all(|(a, b)| *a == b.id())
+                    .all(|(a, b)| *a == (b.id(), b.alpha_mode()))
                 && super::resources::same_depth(depth.as_ref(), target.depth.as_ref())
         });
         if !same {
             let colors: super::stream::Colors = target.colors().cloned().collect();
-            let ids: smallvec::SmallVec<[ImageId; 1]> = colors.iter().map(Image::id).collect();
+            let keys = colors.iter().map(|i| (i.id(), i.alpha_mode())).collect();
             self.stream.push(Command::Target {
                 colors,
                 depth: target.depth.clone(),
             });
-            self.target = Some((ids, target.depth.clone()));
+            self.target = Some((keys, target.depth.clone()));
         }
     }
 
@@ -1467,8 +1509,10 @@ impl WorkerState {
             return Ok(());
         }
         self.select(facade, target);
-        let colors: smallvec::SmallVec<[adv_gpu::Format; 1]> =
-            target.colors().map(color_format).collect();
+        let colors: arrayvec::ArrayVec<_, { adv_gpu::pipeline::MAX_COLOR_TARGETS }> = target
+            .colors()
+            .map(|i| (color_format(i), i.alpha_mode()))
+            .collect();
         let depth = target
             .depth
             .as_ref()
@@ -1634,8 +1678,10 @@ impl WorkerState {
             .depth
             .as_ref()
             .map(|d| backing::depth_format(d.format()));
-        let colors: smallvec::SmallVec<[adv_gpu::Format; 1]> =
-            target.colors().map(color_format).collect();
+        let colors: arrayvec::ArrayVec<_, { adv_gpu::pipeline::MAX_COLOR_TARGETS }> = target
+            .colors()
+            .map(|i| (color_format(i), i.alpha_mode()))
+            .collect();
         let pipelines = &mut self.facades.get_mut(&facade).unwrap().pipelines;
         let pipeline =
             pipelines.programmable(&self.device, draw, state, &colors, depth, &sampling)?;
@@ -2033,12 +2079,18 @@ impl WorkerState {
             .iter()
             .map(|r| u64::from(r.w) * u64::from(r.h) * 4)
             .sum();
-        let buffer = match self.device.create_buffer(&BufferDesc {
-            size,
-            usage: BufferUsage::COPY_DST,
-            memory: Memory::Readback,
-            label: "guest readback",
-        }) {
+        let spare = self.spare_readback.lock().unwrap().take();
+        let buffer = match spare.filter(|b| b.desc().size >= size).map_or_else(
+            || {
+                self.device.create_buffer(&BufferDesc {
+                    size,
+                    usage: BufferUsage::COPY_DST,
+                    memory: Memory::Readback,
+                    label: "guest readback",
+                })
+            },
+            Ok,
+        ) {
             Ok(buffer) => buffer,
             Err(error) => {
                 transfer.finish(Err(gpu_error(error)));
@@ -2046,6 +2098,8 @@ impl WorkerState {
             }
         };
         let mut mapping = MappedPixels {
+            len: size as usize,
+            spare: self.spare_readback.clone(),
             buffer: buffer.clone(),
             format: color_format(image),
             opaque: image.alpha_mode() == gpu::AlphaMode::Opaque,
@@ -2078,6 +2132,16 @@ impl WorkerState {
     }
 }
 
+/// Uploads carry guest BGRA texels. Android presents from RGBA storage, so its
+/// images take the channels in that order, as readbacks return them.
+fn guest_order_to_storage(image: &Image, bytes: &mut [u8]) {
+    if color_format(image) == adv_gpu::Format::Rgba8Unorm {
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+    }
+}
+
 fn image_row_bytes(image: &Image, r: Rect) -> u32 {
     let bpp = match color_format(image) {
         adv_gpu::Format::R8Unorm => 1,
@@ -2102,27 +2166,43 @@ enum ReadPixels {
     Mapping(MappedPixels),
 }
 struct MappedPixels {
+    len: usize,
+    spare: Arc<Mutex<Option<adv_gpu::Buffer>>>,
     buffer: adv_gpu::Buffer,
     format: adv_gpu::Format,
     opaque: bool,
     reservation: Option<Reservation>,
 }
 impl MappedPixels {
+    fn consume<T>(self, read: impl FnOnce(&[u8]) -> T) -> T {
+        // SAFETY: only a completed GPU copy exposes a mapping. The borrowed
+        // bytes cannot escape the consumer or overlap the next submission.
+        let mapping = self
+            .buffer
+            .mapped_prefix(self.len as u64)
+            .expect("readback mapping");
+        let result = read(unsafe { mapping.as_ref() });
+        *self.spare.lock().unwrap() = Some(self.buffer);
+        result
+    }
+
     fn copy(self) -> Vec<u8> {
-        // The driver-owned mapping is read only after its copy completed.
-        let mapping = self.buffer.mapped().expect("readback mapping");
-        let mut pixels = unsafe { mapping.as_ref() }.to_vec();
-        if self.format == adv_gpu::Format::Rgba8Unorm {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
+        let swap = self.format == adv_gpu::Format::Rgba8Unorm;
+        let opaque = self.opaque;
+        self.consume(|src| {
+            if !swap && !opaque {
+                return src.to_vec();
             }
-        }
-        if self.opaque {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel[3] = 255;
-            }
-        }
-        pixels
+            src.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[b, g, r, a]| {
+                    let a = if opaque { 255 } else { a };
+                    if swap { [r, g, b, a] } else { [b, g, r, a] }
+                })
+                .collect::<Vec<_>>()
+                .into_flattened()
+        })
     }
 }
 /// An explicitly requested image transfer. Completion owns the mapped buffer
@@ -2132,23 +2212,45 @@ pub struct Readback {
     pub height: u32,
     completion: Arc<Completion>,
     job_taken: bool,
+    native_bgra: bool,
     worker_wake: Option<Arc<adv_sync::WakeEvent>>,
 }
 impl Readback {
     pub fn cancel(&self) {
         self.completion.cancelled.store(true, Ordering::Release);
     }
-    pub fn poll(&mut self) -> Option<Result<Vec<u8>, Error>> {
+    /// A BGRA consumer can borrow the completed mapping directly. Taking a
+    /// conversion job transfers ownership to the worker instead.
+    pub fn native_bgra(&self) -> bool {
+        self.native_bgra && !self.job_taken
+    }
+
+    /// The GPU has released the staging buffer. A conversion can now run
+    /// without parking a worker on the submission token.
+    pub fn copy_finished(&self) -> bool {
+        self.completion.finished.load(Ordering::Acquire)
+    }
+
+    pub fn poll_with<T>(
+        &self,
+        consume: impl FnOnce(std::borrow::Cow<'_, [u8]>) -> T,
+    ) -> Option<Result<T, Error>> {
         let mut result = self.completion.result.lock().unwrap();
-        if matches!(*result, Some(Ok(ReadPixels::Mapping(_)))) {
+        if matches!(*result, Some(Ok(ReadPixels::Mapping(_)))) && !self.native_bgra() {
             return None;
         }
-        result.take().map(|r| {
-            r.map(|pixels| match pixels {
-                ReadPixels::Bytes(bytes) => bytes,
-                ReadPixels::Mapping(_) => unreachable!(),
-            })
-        })
+        let ready = result.take()?;
+        drop(result);
+        Some(ready.map(|pixels| match pixels {
+            ReadPixels::Bytes(bytes) => consume(std::borrow::Cow::Owned(bytes)),
+            ReadPixels::Mapping(mapping) => {
+                mapping.consume(|bytes| consume(std::borrow::Cow::Borrowed(bytes)))
+            }
+        }))
+    }
+
+    pub fn poll(&mut self) -> Option<Result<Vec<u8>, Error>> {
+        self.poll_with(|bytes| bytes.into_owned())
     }
     pub fn take_completion_job(&mut self) -> Option<Box<dyn FnOnce() + Send + 'static>> {
         self.take_completion_job_with(Ok)
@@ -2203,7 +2305,7 @@ impl Gpu {
         &mut self,
         target: &Target,
         rectangle: Rect,
-        mut color: Option<[f64; 4]>,
+        color: Option<[f64; 4]>,
         depth: Option<f32>,
         stencil: Option<u32>,
     ) -> Result<(), Error> {
@@ -2225,11 +2327,6 @@ impl Gpu {
         let area = self.clip.map_or(rectangle, |clip| rectangle.clipped(clip));
         if area.empty() {
             return Ok(());
-        }
-        if target.image.alpha_mode() == gpu::AlphaMode::Opaque
-            && let Some(color) = &mut color
-        {
-            color[3] = 1.;
         }
         self.check()?;
         self.execution.worker.admit_cmd(0, self.wake.get())?;
@@ -2305,7 +2402,7 @@ impl Gpu {
         if image.is_some_and(|image| target.colors().any(|c| image.shares_storage(c))) {
             return Err(invalid("render target cannot sample itself"));
         }
-        normalize(target, &mut state);
+        normalize(&mut state);
         let inclusive = gpu::line::prepare(vertices, image, &state)?;
         let clips = Clips::from_slice(clips, self.clip);
         let clip_count = clips.areas(target, &state, None).as_slice().len() as u64;
@@ -2486,7 +2583,7 @@ impl Gpu {
             }
         }
         let mut state = *state;
-        normalize(target, &mut state);
+        normalize(&mut state);
         let clips = Clips::from_slice(clips, self.clip);
         let clip_count = clips.areas(target, &state, None).as_slice().len() as u64;
         if clip_count == 0 {
@@ -2526,7 +2623,11 @@ impl Gpu {
         self.stream.0.borrow().admit()?;
         rectangle_in(source, rectangle)?;
         rectangle_in(destination, region)?;
-        if source.shares_storage(destination) {
+        if source.shares_storage(destination)
+            && (source.mip_levels() != 1
+                || destination.mip_levels() != 1
+                || source.base_mip() == destination.base_mip())
+        {
             return Err(invalid("image cannot blit onto itself"));
         }
         if (rectangle.w, rectangle.h) == (region.w, region.h) {
@@ -2697,6 +2798,36 @@ impl Gpu {
         destination: &Image,
         region: Rect,
     ) -> Result<(), Error> {
+        // A guest destination or execution clip can cut a swap tile. A point
+        // draw lets the render pass preserve the rest of the tile without
+        // reading outside the source rectangle.
+        if let Storage::Swap(swap) = &destination.storage
+            && self.device.caps().swap_copy_granularity != (1, 1)
+        {
+            let granularity = self.device.caps().swap_copy_granularity;
+            let area = self.clip.map_or(region, |clip| region.clipped(clip)).into();
+            if adv_gpu::region::align_rect(area, granularity, swap.size) != area
+                && match &source.storage {
+                    Storage::Swap(_) => true,
+                    Storage::Fixed { image, .. } => image
+                        .desc()
+                        .usage
+                        .contains(adv_gpu::resource::Usage::SAMPLED),
+                }
+            {
+                // A same-format copy transfers the stored alpha bits even
+                // when ordinary sampling would force opaque alpha.
+                let mut raw = source.clone();
+                raw.alpha = gpu::AlphaMode::Stored;
+                return self.enqueue_blit(
+                    &raw,
+                    BlitMapping::between(rectangle, region),
+                    destination,
+                    region,
+                    Filter::Nearest,
+                );
+            }
+        }
         self.check()?;
         self.execution.worker.admit_cmd(0, self.wake.get())?;
         self.execution.worker.push(
@@ -2785,6 +2916,16 @@ impl Gpu {
         self.execution.worker.push_boundary(WorkerItem::Flush, 0);
         Ok(())
     }
+    /// Hand a batch through both graphics queues without closing the pass,
+    /// submitting the encoder or waiting for either queue.
+    pub fn hand_off(&self) {
+        self.execution
+            .worker
+            .push_boundary(WorkerItem::Drain { reply: None }, 0);
+    }
+
+    pub const RECORDING_BATCH: usize = WORKER_BATCH;
+
     pub fn readback(
         &mut self,
         image: &Image,
@@ -2860,6 +3001,9 @@ impl Gpu {
             height: image.height(),
             completion,
             job_taken: false,
+            native_bgra: worker
+                && color_format(image) == adv_gpu::Format::Bgra8Unorm
+                && image.alpha_mode() == gpu::AlphaMode::Stored,
             worker_wake: wake.filter(|_| worker),
         })
     }
@@ -2939,11 +3083,11 @@ impl Transfer {
         let mut output = self.completion.result.lock().unwrap();
         *output = Some(result);
         self.reservation.take();
+        self.completion.finished.store(true, Ordering::Release);
+        drop(output);
         if let Some(wake) = &self.wake {
             wake.signal();
         }
-        self.completion.finished.store(true, Ordering::Release);
-        drop(output);
         self.completion.ready.notify_all();
     }
 }
@@ -3050,23 +3194,10 @@ fn validate_state(target: &Target, state: &DrawState) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(super) fn normalize(target: &Target, state: &mut DrawState) {
+pub(super) fn normalize(state: &mut DrawState) {
     if let Some(s) = &mut state.stencil {
         s.read_mask &= 255;
         s.write_mask &= 255;
-    }
-    if target.image.alpha_mode() == gpu::AlphaMode::Opaque
-        && let Some(blend) = &mut state.blend
-    {
-        let factor = |f| match f {
-            gpu::Factor::DestinationAlpha => gpu::Factor::One,
-            gpu::Factor::OneMinusDestinationAlpha | gpu::Factor::SourceAlphaSaturated => {
-                gpu::Factor::Zero
-            }
-            f => f,
-        };
-        blend.source = factor(blend.source);
-        blend.destination = factor(blend.destination);
     }
 }
 fn draw_area(target: &Target, state: &DrawState, clip: Option<Rect>) -> adv_gpu::Rect {
@@ -3292,7 +3423,7 @@ mod tests {
     // spec: GFX-REC-1
     #[test]
     fn invalid_program_is_rejected_before_reaching_the_worker() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let peer = gpu.fork().unwrap();
         let target = gpu.target(4, 4, false).unwrap();
         let mut draw = program();
@@ -3310,7 +3441,7 @@ mod tests {
     // spec: GFX-BUFFER-2, GFX-CACHE-1
     #[test]
     fn facade_fixed_and_programmable_share_ordered_uploads() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(3, 1, false).unwrap();
         gpu.clear(&target, Some([0.; 4]), None).unwrap();
         let mut state = DrawState::new(3, 1);
@@ -3368,12 +3499,134 @@ mod tests {
         );
     }
 
+    // spec: GFX-REC-5, GFX-SWAP-1
+    #[test]
+    #[cfg(not(target_vendor = "apple"))]
+    fn clipped_swap_copy_preserves_border_mapping_and_stored_alpha() {
+        let mut gpu = super::super::owner::tests::swap_gpu();
+        let src = gpu.presentation_target(80, 48, false).unwrap();
+        let dst = gpu.presentation_target(72, 48, false).unwrap();
+        gpu.clear(&src, Some([1., 0., 0., 0.25]), None).unwrap();
+        gpu.set_clip(Some(Rect {
+            x: 32,
+            y: 0,
+            w: 48,
+            h: 48,
+        }));
+        gpu.clear(&src, Some([0., 1., 0., 0.5]), None).unwrap();
+        gpu.set_clip(None);
+        let pixels = read(&mut gpu, &src.image);
+        let src = src.with_alpha_mode(gpu::AlphaMode::Opaque);
+        gpu.clear(&dst, Some([0., 0., 1., 1.]), None).unwrap();
+        let mut expected = read(&mut gpu, &dst.image);
+        let draws = gpu.draw_count();
+        let from = Rect {
+            x: 8,
+            y: 0,
+            w: 64,
+            h: 32,
+        };
+        gpu.set_clip(Some(Rect {
+            x: 13,
+            y: 7,
+            w: 30,
+            h: 22,
+        }));
+        gpu.copy(&src.image, from, &dst.image, 0, 0).unwrap();
+        gpu.set_clip(None);
+        assert_eq!(gpu.draw_count(), draws + 1);
+        for y in 7..29 {
+            let start = (y * 80 + 21) * 4;
+            let dest = (y * 72 + 13) * 4;
+            expected[dest..dest + 120].copy_from_slice(&pixels[start..start + 120]);
+        }
+        let actual = read(&mut gpu, &dst.image);
+        assert_eq!(actual.len(), expected.len());
+        for (i, pixel) in actual.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                pixel,
+                &expected[i * 4..][..4],
+                "pixel {},{}",
+                i % 72,
+                i / 72
+            );
+        }
+        gpu.copy(&src.image, from, &dst.image, 0, 0).unwrap();
+        assert_eq!(gpu.draw_count(), draws + 1, "aligned copy stays native");
+    }
+
+    // spec: GFX-REC-5, GFX-SWAP-1
+    #[test]
+    #[cfg(not(target_vendor = "apple"))]
+    fn partial_swap_uploads_survive_rotation_without_extra_draws() {
+        let mut gpu = super::super::owner::tests::swap_gpu();
+        let target = gpu.presentation_target(97, 111, false).unwrap();
+        let image = &target.image;
+        gpu.clear(&target, Some([1., 0., 0., 1.]), None).unwrap();
+        let mut expected = read(&mut gpu, image);
+        gpu.present(
+            image,
+            Region::whole((97, 111)),
+            1,
+            Arc::from([]),
+            Arc::from([]),
+        )
+        .unwrap();
+        let draws = gpu.draw_count();
+        let mut damage = Region::empty((97, 111));
+        for (y, color) in [(40, [3, 71, 109, 137]), (103, [201, 13, 83, 99])] {
+            let r = Rect {
+                x: 13,
+                y,
+                w: 69,
+                h: 8,
+            };
+            let row = color.repeat(69);
+            if y == 40 {
+                let mut padded = row.clone();
+                padded.resize(288, 0);
+                gpu.upload_arc(image, r, 288, Arc::new(padded.repeat(8)))
+                    .unwrap();
+            } else {
+                let staged = gpu
+                    .stage(276, 8, |write| {
+                        for j in 0..8 {
+                            write(j, &row);
+                        }
+                        Ok::<(), ()>(())
+                    })
+                    .unwrap()
+                    .unwrap();
+                gpu.upload_staged(image, r, &staged).unwrap();
+            }
+            damage.add(r.into());
+            for j in y..y + 8 {
+                let start = (j as usize * 97 + 13) * 4;
+                expected[start..start + row.len()].copy_from_slice(&row);
+            }
+        }
+        assert_eq!(gpu.draw_count(), draws);
+        gpu.present(image, damage, 2, Arc::from([]), Arc::from([]))
+            .unwrap();
+        let actual = read(&mut gpu, image);
+        assert_eq!(actual.len(), expected.len());
+        for (i, pixel) in actual.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                pixel,
+                &expected[i * 4..][..4],
+                "pixel {},{}",
+                i % 97,
+                i / 97
+            );
+        }
+    }
+
     // Authored padded 2x2 texture with exact nearest pixels.
     // Exercise both blit pipelines with the same authored colors.
     // spec: GFX-SAMPLER-4, GFX-REC-1
     #[test]
     fn facade_textured_draw_and_blits_preserve_exact_pixels() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(2, 2, false).unwrap();
         let image = gpu.image(2, 2).unwrap();
         gpu.upload(
@@ -3431,7 +3684,7 @@ mod tests {
     // spec: GFX-SAMPLER-1, GFX-SAMPLER-4, GFX-CACHE-1
     #[test]
     fn facade_sampling_flags_follow_each_bound_image() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(1, 1, false).unwrap();
         let mut state = DrawState::new(1, 1);
         state.texture_op = gpu::TextureOp::Texture;
@@ -3491,7 +3744,7 @@ mod tests {
     // spec: GFX-SAMPLER-1, GFX-SAMPLER-4
     #[test]
     fn facade_programmable_samplers_and_adapters_follow_both_stages() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(1, 1, false).unwrap();
         let alpha = gpu.texture(1, 1, 1, gpu::TexelFormat::A8).unwrap();
         let opaque = gpu.texture(1, 1, 1, gpu::TexelFormat::Bgrx8).unwrap();
@@ -3535,12 +3788,6 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         let mut gpu = match Gpu::request(!cfg!(any(target_vendor = "apple", target_os = "android")))
         {
             Ok(gpu) => gpu,
-            Err(Error::Unavailable(reason))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                eprintln!("skipped: {reason}");
-                return;
-            }
             Err(error) => panic!("device: {error}"),
         };
         let make_image = |gpu: &Gpu| {
@@ -3630,6 +3877,45 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         );
         assert!(transfer.poll().is_none());
         assert!(wake.wait(Some(std::time::Duration::ZERO)).unwrap());
+
+        // spec: GFX-REC-10
+        // An unconverted transfer can publish and retire the mapping in one
+        // visit, with no conversion job or owned pixel buffer.
+        let native_wake = Arc::new(adv_sync::WakeEvent::new().unwrap());
+        let native = gpu
+            .readback_regions(
+                &destination,
+                &[whole(&destination)],
+                Some(native_wake.clone()),
+            )
+            .unwrap();
+        assert!(native.native_bgra());
+        assert!(
+            native_wake
+                .wait(Some(std::time::Duration::from_secs(10)))
+                .unwrap()
+        );
+        native
+            .poll_with(|bytes| {
+                assert!(matches!(bytes, std::borrow::Cow::Borrowed(_)));
+                assert_eq!(&*bytes, pixels.as_slice());
+            })
+            .unwrap()
+            .unwrap();
+        assert!(native.poll_with(|_| ()).is_none());
+        // A smaller read can reuse the allocation but must not expose its tail.
+        let one = Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        };
+        let mut single = gpu
+            .readback_regions(&destination, &[one], Some(wake))
+            .unwrap();
+        single.take_completion_job().unwrap()();
+        assert_eq!(single.poll().unwrap().unwrap(), pixels[..4]);
+
         let image = make_image(&gpu);
         let target = Target {
             image: image.clone(),
@@ -3699,7 +3985,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
                 .all(|p| *p == [0, 0, 255, 255])
         );
         let mut surfaces =
-            crate::surface::Surfaces::new(4, 4, 0, 4096, crate::surface::Snapshot::default())
+            crate::surface::Surfaces::new(4, 4, 16, 4096, crate::surface::Snapshot::default())
                 .unwrap();
         let id = surfaces.insert_native(target).unwrap();
         surfaces.present_native(id, None, &mut gpu).unwrap();
@@ -3757,9 +4043,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-5
     #[test]
     fn multi_clip_draws_share_ring_data_and_render_exact_disjoint_regions() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let target = gpu.target(4, 4, false).unwrap();
         gpu.clear(&target, Some([0., 0., 0., 1.]), None).unwrap();
         let clips = [
@@ -3848,9 +4132,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-1
     #[test]
     fn vertex_and_upload_slices_snapshot_before_caller_mutation() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let target = gpu.target(2, 2, false).unwrap();
         let image = gpu.image(2, 2).unwrap();
         let whole = Rect {
@@ -3897,11 +4179,6 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             ..Default::default()
         }) {
             Ok(opened) => opened,
-            Err(adv_gpu::Error::Unavailable(_))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                return;
-            }
             Err(error) => panic!("open device: {error}"),
         };
         let (tx, rx) = mpsc::channel();
@@ -4009,11 +4286,6 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             ..Default::default()
         }) {
             Ok(opened) => opened,
-            Err(adv_gpu::Error::Unavailable(_))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                return;
-            }
             Err(error) => panic!("open device: {error}"),
         };
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -4114,9 +4386,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-5
     #[test]
     fn multi_clip_draws_handle_more_than_eight_clips() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let target = gpu.target(8, 8, false).unwrap();
         gpu.clear(&target, Some([0., 0., 0., 1.]), None).unwrap();
         // 16 disjoint 1x1 clips in a checkerboard pattern (> 8 inline SmallVec capacity).
@@ -4149,9 +4419,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-1
     #[test]
     fn worker_failure_is_per_facade_skips_queued_work_and_clears_on_reset() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let mut peer = gpu.fork().unwrap();
         let target = gpu.target(2, 2, false).unwrap();
         gpu.clear(&target, Some([0., 1., 0., 1.]), None).unwrap();
@@ -4175,9 +4443,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-1
     #[test]
     fn set_wake_backpressure_is_scoped_per_facade_and_blit_tracks_draw_count() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let peer = gpu.fork().unwrap();
         let wake = Arc::new(adv_sync::WakeEvent::new().unwrap());
         gpu.set_wake(Some(wake));
@@ -4218,9 +4484,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-1
     #[test]
     fn drain_worker_releases_queued_counters_before_returning() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let target = gpu.target(2, 2, false).unwrap();
         for _ in 0..200 {
             gpu.clear(&target, Some([0., 0., 0., 1.]), None).unwrap();
@@ -4266,11 +4530,6 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             ..Default::default()
         }) {
             Ok(opened) => opened,
-            Err(adv_gpu::Error::Unavailable(_))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                return;
-            }
             Err(error) => panic!("open device: {error}"),
         };
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -4347,7 +4606,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-BUFFER-2, GFX-REC-7
     #[test]
     fn adjacent_programmable_draws_reuse_identical_constant_ring_offsets() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(4, 1, false).unwrap();
         gpu.clear(&target, Some([0.; 4]), None).unwrap();
 
@@ -4409,7 +4668,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-SAMPLER-1
     #[test]
     fn unmipped_sampler_uses_min_filter_on_minification_and_mag_filter_on_magnification() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         // 4x4 texture with 2 mip levels:
         // - level 0: alternating black/white vertical columns
         // - level 1 (2x2): solid red (BGRA = 0, 0, 255, 255) to detect accidental mip selection
@@ -4520,5 +4779,40 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             "magnified draw with min=Nearest, mag=Linear, mip=None must linearly filter mip 0, got BGRA {:?}",
             &rev_mag_px[4..8]
         );
+    }
+
+    // spec: GFX-PASS-1, GFX-SHADER-3
+    #[test]
+    fn mrt_fixed_opaque_quad_preserves_secondary_target() {
+        let mut gpu = executor();
+        let rt0 = gpu.target(4, 4, false).unwrap();
+        let rt1 = gpu.target(4, 4, false).unwrap();
+        let mrt = rt0
+            .clone()
+            .with_extra_colors(vec![rt1.image.clone()])
+            .unwrap();
+        gpu.clear(&mrt, Some([0., 1., 0., 1.]), None).unwrap();
+        let state = DrawState::new(4, 4);
+        gpu.draw(&mrt, &quad([1., 0., 0., 1.]), None, state)
+            .unwrap();
+        assert_eq!(read(&mut gpu, &rt0.image), [0, 0, 255, 255].repeat(16));
+        assert_eq!(read(&mut gpu, &rt1.image), [0, 255, 0, 255].repeat(16));
+    }
+
+    // spec: GFX-CAP-1
+    #[test]
+    fn target_with_extra_colors_rejects_aliased_storage() {
+        let gpu = executor();
+        let rt0 = gpu.target(4, 4, false).unwrap();
+        let rt1 = gpu.target(4, 4, false).unwrap();
+        assert!(matches!(
+            rt0.clone().with_extra_colors(vec![rt0.image.clone()]),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            rt0.clone()
+                .with_extra_colors(vec![rt1.image.clone(), rt1.image.clone()]),
+            Err(Error::Invalid(_))
+        ));
     }
 }

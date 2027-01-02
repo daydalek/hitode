@@ -1,4 +1,5 @@
 //! On-device JIT extension (IOS-JIT-2).
+use crate::jit_wireguard::{HelperConfig, Keys, Usage, failed_port};
 use objc2::{
     msg_send,
     rc::Retained,
@@ -56,6 +57,65 @@ thread_local! {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CodePoolDiagnostics {
+    /// Observed pool lifecycle state: `"pending"`, `"ready"`, or `"failed"`.
+    status: &'static str,
+    /// Prepared executable pool size in MiB from an authoritative allocator snapshot.
+    prepared_mib: Option<usize>,
+    /// Effective adaptive size ceiling in MiB (`min(va_cap_mib, txm_cap_mib)`).
+    adaptive_cap_mib: Option<usize>,
+    /// Virtual-address-derived size cap in MiB observed by the allocator.
+    va_cap_mib: Option<usize>,
+    /// TXM physical-memory-derived size cap in MiB (`None` before TXM / iOS 26).
+    txm_cap_mib: Option<usize>,
+    /// Available Jetsam process memory in MiB observed by the allocator at preparation time.
+    available_memory_mib: Option<u64>,
+    /// Whether the process held the jumbo virtual address map at preparation time.
+    jumbo_va: Option<bool>,
+    /// Whether TXM upfront page preparation applied.
+    txm_mode: Option<bool>,
+    /// Explicit `ADV_A64_CODE_POOL_MIB` override observed by the allocator.
+    requested_mib: Option<usize>,
+    /// Structured failure category (`insufficient_headroom`, `helper_timeout`, `debugger_detach`, ...).
+    failure_kind: Option<&'static str>,
+}
+
+impl CodePoolDiagnostics {
+    fn from_telemetry(
+        telemetry: &adv_shell::CodePoolTelemetry,
+        effective_error: Option<&str>,
+    ) -> Option<Self> {
+        if telemetry.status == adv_shell::CodePoolStatus::Pending && effective_error.is_none() {
+            return None;
+        }
+        let failure_kind = if telemetry.status == adv_shell::CodePoolStatus::Ready {
+            None
+        } else {
+            effective_error
+                .map(|error| adv_shell::CodePoolFailure::classify(error).as_str())
+                .or_else(|| {
+                    telemetry
+                        .failure_kind
+                        .map(adv_shell::CodePoolFailure::as_str)
+                })
+        };
+        Some(Self {
+            status: telemetry.status.as_str(),
+            prepared_mib: telemetry.prepared_mib,
+            adaptive_cap_mib: telemetry.adaptive_cap_mib(),
+            va_cap_mib: telemetry.va_cap_mib(),
+            txm_cap_mib: telemetry.txm_cap_mib(),
+            available_memory_mib: telemetry.available_memory_mib(),
+            jumbo_va: telemetry.jumbo_va(),
+            txm_mode: telemetry.txm_mode(),
+            requested_mib: telemetry.requested_mib(),
+            failure_kind,
+        })
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JitStatus {
     ready: bool,
     debuggable: bool,
@@ -69,6 +129,9 @@ pub struct JitStatus {
     pairing_file: bool,
     /// Whether the developer disk image is downloaded; `None` until checked.
     ddi: Option<bool>,
+    /// Adaptive code pool size, VA/TXM headroom caps, and structured failure classification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_pool: Option<CodePoolDiagnostics>,
 }
 
 #[link(name = "Security", kind = "framework")]
@@ -87,29 +150,50 @@ unsafe extern "C" {
     fn CFRelease(value: *const c_void);
 }
 
-/// Whether the running host's signature grants `key`, including inside
-/// LiveContainer, where the host process carries LiveContainer's signature.
-fn entitled(key: &str) -> bool {
+/// Reads `key` from the running host's signature, which inside LiveContainer
+/// is LiveContainer's own; `read` gets null when the signature lacks it.
+fn entitlement<T>(key: &str, read: impl FnOnce(*const c_void) -> T) -> T {
     let key = NSString::from_str(key);
     // SAFETY: NSString bridges to CFString; both Copy/Create results are
     // released after use. This is the Security SPI used by StikJIT's preflight.
     unsafe {
         let task = SecTaskCreateFromSelf(std::ptr::null());
         if task.is_null() {
-            return false;
+            return read(std::ptr::null());
         }
         let value = SecTaskCopyValueForEntitlement(
             task,
             Retained::as_ptr(&key).cast(),
             std::ptr::null_mut(),
         );
-        let allowed = value == kCFBooleanTrue;
+        let result = read(value);
         if !value.is_null() {
             CFRelease(value);
         }
         CFRelease(task);
-        allowed
+        result
     }
+}
+
+fn entitled(key: &str) -> bool {
+    // SAFETY: CoreFoundation defines the constant for the life of the process.
+    entitlement(key, |value| value == unsafe { kCFBooleanTrue })
+}
+
+/// Whether the app is signed for another bundle identifier than its own, as
+/// some resigning tools leave it. Files may then ignore its folder picks.
+pub fn signed_for_another_app() -> bool {
+    entitlement("application-identifier", |value| {
+        // SAFETY: the value is null or a CF object that outlives this call.
+        let signed = unsafe { value.cast::<AnyObject>().as_ref() }
+            .and_then(|value| value.downcast_ref::<NSString>())
+            .map(|value| value.to_string());
+        let own = NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|id| id.to_string());
+        // The value is the team's prefix, a dot and the bundle identifier.
+        signed.is_some_and(|signed| signed.split_once('.').map(|(_, id)| id) != own.as_deref())
+    })
 }
 
 fn signing_allows_debugging() -> bool {
@@ -145,23 +229,27 @@ fn external_only() -> bool {
 #[tauri::command]
 pub async fn jit_status(app: AppHandle) -> JitStatus {
     let external_only = external_only();
-    let mut state = adv_shell::code_pool_state();
-    if external_only && state.is_none() {
+    let mut telemetry = adv_shell::CodePoolTelemetry::from_runtime_snapshot();
+    if external_only && telemetry.status == adv_shell::CodePoolStatus::Pending {
         // External tools can attach after the launch-time wait has ended.
         // Preparing may wait for the debugger to detach.
         let _ =
             tauri::async_runtime::spawn_blocking(adv_shell::prepare_code_pool_if_debugged).await;
-        state = adv_shell::code_pool_state();
+        telemetry = adv_shell::CodePoolTelemetry::from_runtime_snapshot();
     }
+    let ready = telemetry.status == adv_shell::CodePoolStatus::Ready;
     let request = REQUEST.lock().unwrap();
+    let error = if ready {
+        None
+    } else {
+        request.error.clone().or_else(|| telemetry.error.clone())
+    };
+    let code_pool = CodePoolDiagnostics::from_telemetry(&telemetry, error.as_deref());
     JitStatus {
-        ready: matches!(state, Some(Ok(()))),
+        ready,
         debuggable: signing_allows_debugging(),
         increased_memory_limit: increased_memory_limit(),
-        error: request
-            .error
-            .clone()
-            .or_else(|| state.and_then(Result::err)),
+        error,
         waiting: request.waiting,
         task: request.task,
         stage: request.stage.clone(),
@@ -169,6 +257,7 @@ pub async fn jit_status(app: AppHandle) -> JitStatus {
         external_only,
         pairing_file: pairing_path(&app).is_ok_and(|path| path.is_file()),
         ddi: *DDI.lock().unwrap(),
+        code_pool,
     }
 }
 
@@ -219,12 +308,13 @@ fn run_helper(app: AppHandle, task: Task, pairing: Vec<u8>) -> Result<(), String
     if state.waiting {
         return Ok(());
     }
-    *state = RequestState {
-        waiting: true,
-        task: Some(task.name()),
-        stage: Some("starting".into()),
-        error: None,
-    };
+    state.waiting = true;
+    state.task = Some(task.name());
+    state.stage = Some("starting".into());
+    // The automatic DDI check must not hide instructions to re-export.
+    if task != Task::DdiStatus || state.error.as_deref().and_then(failed_port).is_none() {
+        state.error = None;
+    }
     drop(state);
     let handle = app.clone();
     let result = app
@@ -236,6 +326,29 @@ fn run_helper(app: AppHandle, task: Task, pairing: Vec<u8>) -> Result<(), String
         .map_err(|e| e.to_string());
     if let Err(error) = &result {
         finish(&app, Err(error.clone()));
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn export_wireguard_config(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_storage::StorageExt;
+    require_embedded_helper()?;
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    static EXPORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_guard) = EXPORT.try_lock() else {
+        return Ok(());
+    };
+    let path = std::env::temp_dir().join("Hitode.conf");
+    let config = Keys::load(&dir, Usage::Export)
+        .map_err(|e| e.to_string())?
+        .export();
+    crate::credentials::replace(&path, config.as_bytes()).map_err(|e| e.to_string())?;
+    drop(config);
+    let result = app.storage().share_temporary_file(&path).await;
+    if result.is_err() {
+        // The plugin may have been unreachable before presentation.
+        let _ = std::fs::remove_file(&path);
     }
     result
 }
@@ -290,9 +403,13 @@ fn extension_unavailable(error: String) -> String {
 
 fn finish(app: &AppHandle, result: Result<(), String>) {
     let error = result.err();
+    let telemetry = adv_shell::CodePoolTelemetry::from_runtime_snapshot();
     match &error {
-        Some(error) => log::warn!("JIT request: {error}"),
-        None => log::info!("JIT request finished"),
+        Some(error) => {
+            let kind = adv_shell::CodePoolFailure::classify(error).as_str();
+            log::warn!("JIT request [{kind}] ({telemetry}): {error}");
+        }
+        None => log::info!("JIT request finished ({telemetry})"),
     }
     // Cancel the completed extension request on its owning thread.
     let _ = app.run_on_main_thread(move || {
@@ -313,12 +430,11 @@ fn finish(app: &AppHandle, result: Result<(), String>) {
                 }
             }
         });
-        *REQUEST.lock().unwrap() = RequestState {
-            waiting: false,
-            task: None,
-            stage: None,
-            error,
-        };
+        let mut state = REQUEST.lock().unwrap();
+        state.waiting = false;
+        state.task = None;
+        state.stage = None;
+        state.error = error.or_else(|| state.error.take());
     });
 }
 
@@ -369,14 +485,15 @@ fn start_helper(app: &AppHandle, task: Task, pairing: Vec<u8>) -> Result<(), Str
         (extension, request)
     };
     EXTENSION.with(|slot| *slot.borrow_mut() = Some((extension, request)));
-    let last_port = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("remote-pairing-port");
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let app = app.clone();
     std::thread::spawn(move || {
-        let result = listen(listener, &token, task, pairing, &last_port);
+        let result = listen(listener, &token, task, pairing, &dir);
+        if task == Task::Enable
+            && let Err(error) = Keys::record_enable(&dir, &result)
+        {
+            log::warn!("Cannot save WireGuard port status: {error}");
+        }
         finish(&app, result);
     });
     Ok(())
@@ -415,7 +532,7 @@ fn listen(
     token: &str,
     task: Task,
     pairing: Vec<u8>,
-    last_port: &Path,
+    dir: &Path,
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let (stream, _) = loop {
@@ -449,17 +566,42 @@ fn listen(
     if line.trim_end() != token {
         return Err("JIT extension authentication failed".into());
     }
-    let mut request = serde_json::json!({
-        "mode": task.name(),
-        "pid": std::process::id(),
-        "pairing": pairing,
-    });
-    if task == Task::Enable {
-        let ports = remote_pairing_ports(last_port);
-        log::info!("JIT helper: RemotePairing ports {ports:?}");
-        request["remotePairingPorts"] = ports.into();
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request<'a> {
+        mode: &'static str,
+        pid: u32,
+        pairing: &'a [u8],
+        remote_pairing_ports: Vec<u16>,
+        wireguard: Option<HelperConfig<'a>>,
     }
-    writeln!(reader.get_mut(), "{request}").map_err(|e| e.to_string())?;
+    let last_port = dir.join("remote-pairing-port");
+    {
+        let (ports, keys) = if task == Task::Enable {
+            let ports = remote_pairing_ports(&last_port);
+            log::info!("JIT helper: RemotePairing ports {ports:?}");
+            let keys = Keys::load(dir, Usage::Enable)
+                .inspect_err(|e| log::warn!("WireGuard loopback unavailable: {e}"))
+                .ok();
+            (ports, keys)
+        } else {
+            (Vec::new(), None)
+        };
+        let request = Request {
+            mode: task.name(),
+            pid: std::process::id(),
+            pairing: &pairing,
+            remote_pairing_ports: ports,
+            wireguard: keys.as_ref().map(Keys::helper),
+        };
+        let mut bytes =
+            zeroize::Zeroizing::new(serde_json::to_vec(&request).map_err(|e| e.to_string())?);
+        bytes.push(b'\n');
+        reader
+            .get_mut()
+            .write_all(&bytes)
+            .map_err(|e| e.to_string())?;
+    }
     reader
         .get_ref()
         // Above the helper's 240 s enable limit and its 300 s per-file download.
@@ -481,8 +623,8 @@ fn listen(
                     }
                     if let Some(port) = progress.port {
                         // Only a cache: a stale port costs one refused connection.
-                        let _ = std::fs::create_dir_all(last_port.parent().unwrap_or(last_port));
-                        let _ = std::fs::write(last_port, port.to_string());
+                        let _ = std::fs::create_dir_all(dir);
+                        let _ = std::fs::write(&last_port, port.to_string());
                     }
                     return progress.error.map_or(Ok(()), Err);
                 }
@@ -505,8 +647,12 @@ fn listen(
         let prepared = thread
             .join()
             .map_err(|_| "JIT preparation thread failed".to_string())?;
-        result?;
-        prepared
+        if let (Err(helper_err), Err(pool_err)) = (&result, &prepared) {
+            log::warn!(
+                "JIT enable failed in both helper ({helper_err}) and pool preparation ({pool_err})"
+            );
+        }
+        adv_shell::merge_helper_and_pool_errors(result, prepared)
     } else {
         result.and(Err("JIT extension did not attach".into()))
     }

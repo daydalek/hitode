@@ -1,11 +1,23 @@
 //! Backend-free host compilation and the binding lowering shared by runtime shaders.
-use crate::pipeline::{Binding, BindingKind, Stages};
-use crate::{Error, Result};
-use naga::back::msl;
+#[cfg(any(test, feature = "precompile", target_vendor = "apple"))]
+mod msl;
+#[cfg(any(test, feature = "precompile", target_vendor = "apple"))]
+pub(crate) use msl::*;
+
+use crate::Error;
+#[cfg(any(test, feature = "precompile", not(target_vendor = "apple")))]
+use crate::Result;
+#[cfg(any(test, feature = "precompile"))]
+use crate::pipeline::Binding;
+#[cfg(test)]
+use crate::pipeline::{BindingKind, Stages};
+#[cfg(any(test, feature = "precompile", not(target_vendor = "apple")))]
 use std::collections::HashMap;
+#[cfg(any(test, feature = "precompile"))]
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Portable host shader outputs. No device or driver is involved.
+#[cfg(any(test, feature = "precompile"))]
 pub struct Precompiled {
     pub spirv: Vec<u32>,
     pub metal: String,
@@ -15,9 +27,47 @@ pub struct Precompiled {
     pub entries: Vec<(String, String, [u32; 3], Vec<u32>)>,
 }
 
+/// Options controlling code-generation safety polyfills for trusted host
+/// shaders compiled via [`precompile_with`].
+#[derive(Clone, Copy, Debug)]
+#[cfg(any(test, feature = "precompile"))]
+pub struct PrecompileOptions {
+    /// Emit workgroup-memory zero-initialization at entry-point start.
+    /// Set `false` only when every workgroup variable is initialized before read.
+    pub zero_initialize_workgroup_memory: bool,
+    /// Inject artificial loop bounds into generated MSL loops.
+    pub force_loop_bounding: bool,
+    /// Wrap integer division and modulo with zero/overflow guards in MSL.
+    pub emit_int_div_checks: bool,
+}
+
+#[cfg(any(test, feature = "precompile"))]
+impl Default for PrecompileOptions {
+    fn default() -> Self {
+        Self {
+            zero_initialize_workgroup_memory: true,
+            force_loop_bounding: true,
+            emit_int_div_checks: true,
+        }
+    }
+}
+
 /// Compile a host shader using the GPU binding convention. Host stages admit
 /// their buffer ranges before encoding, so their generated accesses are unchecked.
+#[cfg(any(test, feature = "precompile"))]
 pub fn precompile(wgsl: &str, bindings: &[Binding]) -> Result<Precompiled> {
+    precompile_with(wgsl, bindings, PrecompileOptions::default())
+}
+
+/// Like [`precompile`], with explicit MSL polyfill options for trusted host
+/// compute kernels whose loops are statically bounded and whose workgroup
+/// scratch memory is overwritten before any read.
+#[cfg(any(test, feature = "precompile"))]
+pub fn precompile_with(
+    wgsl: &str,
+    bindings: &[Binding],
+    precompile_opts: PrecompileOptions,
+) -> Result<Precompiled> {
     let module = naga::front::wgsl::parse_str(wgsl)
         .map_err(|e| compile_error("WGSL", e.emit_to_string(wgsl)))?;
     let info = naga::valid::Validator::new(
@@ -57,6 +107,9 @@ pub fn precompile(wgsl: &str, bindings: &[Binding]) -> Result<Precompiled> {
                 buffer: naga::proc::BoundsCheckPolicy::Unchecked,
                 ..Default::default()
             },
+            zero_initialize_workgroup_memory: precompile_opts.zero_initialize_workgroup_memory,
+            force_loop_bounding: precompile_opts.force_loop_bounding,
+            emit_int_div_checks: precompile_opts.emit_int_div_checks,
         },
     )?;
     let entries = module
@@ -78,525 +131,8 @@ pub fn precompile(wgsl: &str, bindings: &[Binding]) -> Result<Precompiled> {
     })
 }
 
-pub(crate) struct Options {
-    pub version: (u8, u8),
-    pub textures: u32,
-    pub compact: bool,
-    pub argument_buffers: bool,
-    pub bounds: naga::proc::BoundsCheckPolicies,
-}
-pub(crate) struct Metal {
-    pub source: String,
-    /// MSL function names, in entry point order.
-    pub names: Vec<String>,
-    /// Bytes of each entry's threadgroup arguments, which naga declares
-    /// without indices in global variable order; encoders set the lengths.
-    pub threadgroup: Vec<Vec<u32>>,
-    #[cfg(all(feature = "backend", target_vendor = "apple"))]
-    pub entries: Vec<MetalEntry>,
-}
-#[cfg(all(feature = "backend", target_vendor = "apple"))]
-pub(crate) struct MetalEntry {
-    pub name: String,
-    pub used: Used,
-    pub sizes: Option<Box<[Option<u8>]>>,
-    pub remap: Option<Remap>,
-}
-
-/// The byte-size table occupies the last Metal buffer argument.
-pub(crate) const SIZES: usize = 30;
-
-/// The last ordinary buffer slot becomes the argument buffer on overflow.
-pub(crate) const ARGUMENTS: usize = SIZES - 1;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Location {
-    Direct(u8),
-    Argument(u32),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Register {
-    pub group: u32,
-    pub slot: u32,
-    pub buffer: bool,
-}
-
-#[cfg(all(feature = "backend", target_vendor = "apple"))]
-pub(crate) struct Remap {
-    pub registers: HashMap<Register, Location>,
-    pub argument_writes: Box<[bool]>,
-    pub sizes: Box<[Option<Location>]>,
-}
-
-struct Resource {
-    binding: naga::ResourceBinding,
-    register: Register,
-    writable: bool,
-}
-
-/// Legacy indices also describe precompiled shaders. Modern shaders can reassign
-/// the used buffers and spill sampled images that intersect the storage indices.
-fn metal_locations(resources: &[Resource], options: &Options) -> Result<(Used, Vec<Location>)> {
-    let mut used = Used::default();
-    let direct = resources
-        .iter()
-        .map(|resource| {
-            let Register {
-                group,
-                slot,
-                buffer,
-            } = resource.register;
-            Ok(Location::Direct(
-                used.add(group, slot, buffer, options.textures)? as u8,
-            ))
-        })
-        .collect::<Result<Vec<_>>>();
-    let fixed_images = resources
-        .iter()
-        .filter(|resource| resource.register.group == 3 && !resource.register.buffer)
-        .enumerate()
-        .all(|(ordinal, resource)| resource.register.slot as usize == ordinal);
-    if !options.compact || (direct.is_ok() && fixed_images) {
-        used.check_samplers()?;
-        return Ok((used, direct?));
-    }
-
-    let images = resources
-        .iter()
-        .filter(|r| r.register.group == 3 && !r.register.buffer)
-        .count();
-    let Some(first_image) = 96u32.checked_sub(images as u32) else {
-        return Err(Error::Invalid("Metal storage image table is full".into()));
-    };
-    let buffers = resources.iter().filter(|r| r.register.buffer).count();
-    let image_collision = resources.iter().any(|r| {
-        let Register { group, slot, .. } = r.register;
-        group == 1 && (slot >= options.textures || (first_image..96).contains(&slot))
-    });
-    let spill = buffers > SIZES || image_collision;
-    if spill && !options.argument_buffers {
-        return Err(Error::Invalid(
-            "Metal binding overflow requires Tier 2 argument buffers".into(),
-        ));
-    }
-
-    let mut used = Used::default();
-    let mut low_buffer = 0;
-    let mut high_buffer = (SIZES - usize::from(spill)) as u32;
-    let mut storage_image = 96;
-    let mut locations = vec![Location::Direct(0); resources.len()];
-    // Place constant buffers before storage buffers, which grow from the top.
-    for (i, resource) in resources
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.register.group == 0)
-        .chain(
-            resources
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.register.group != 0),
-        )
-    {
-        let Register {
-            group,
-            slot,
-            buffer,
-        } = resource.register;
-        let index = match (group, buffer) {
-            (0, true) if low_buffer < high_buffer => {
-                let index = low_buffer;
-                low_buffer += 1;
-                Some(index)
-            }
-            (3, true) if low_buffer < high_buffer => {
-                high_buffer -= 1;
-                Some(high_buffer)
-            }
-            (0 | 3, true) => None,
-            (3, false) => {
-                storage_image -= 1;
-                Some(storage_image)
-            }
-            (1, false) if slot >= options.textures || (first_image..96).contains(&slot) => None,
-            _ => Some(slot),
-        };
-        locations[i] = match index {
-            Some(index) => {
-                match (group, buffer) {
-                    (_, true) => used.buffers |= 1 << index,
-                    (2, false) => used.samplers |= 1 << index,
-                    _ => used.textures |= 1 << index,
-                }
-                Location::Direct(if group == 2 {
-                    sampler_index(index)
-                } else {
-                    index
-                } as u8)
-            }
-            None => Location::Argument(0),
-        };
-    }
-    // Argument buffer ids must increase in the order the writer emits members.
-    let mut id = 0;
-    for location in &mut locations {
-        if matches!(location, Location::Argument(_)) {
-            *location = Location::Argument(id);
-            id += 1;
-        }
-    }
-    used.check_samplers()?;
-    Ok((used, locations))
-}
-
-/// The one mapping from portable slots to Metal argument tables and indices.
-/// Encoding calls this for admitted slots; shader creation checks the limits.
-pub(crate) fn index(group: u32, slot: u32, buffer: bool) -> (usize, u32) {
-    match (group, buffer) {
-        (0, true) => (0, slot),
-        (3, true) => (0, (SIZES as u32 - 1).wrapping_sub(slot)),
-        (1, false) => (1, slot),
-        (3, false) => (1, 95u32.wrapping_sub(slot)),
-        (2, false) => (2, slot),
-        _ => panic!("invalid Metal binding group"),
-    }
-}
-pub(crate) fn stage_slot(stage: Stages, group: u32, slot: u32) -> u32 {
-    if stage == Stages::VERTEX && group < 4 {
-        let base = crate::pipeline::VERTEX_BINDING_BASES[group as usize];
-        if slot >= base {
-            return slot - base;
-        }
-    }
-    slot
-}
-
-pub(crate) fn native(group: u32, slot: u32, buffer: bool, textures: u32) -> Result<(usize, u32)> {
-    let limit = match (group, buffer) {
-        (0 | 3, true) => SIZES as u32,
-        (1, false) => textures,
-        (3, false) => 96,
-        (2, false) => 32,
-        _ => return Err(Error::Invalid("Metal binding group".into())),
-    };
-    let (table, index) = index(group, slot, buffer);
-    if index >= limit {
-        return Err(Error::Invalid(format!(
-            "Metal binding {group}:{slot} exceeds its table"
-        )));
-    }
-    Ok((table, index))
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Used {
-    pub buffers: u32,
-    pub textures: u128,
-    pub samplers: u32,
-}
-pub(crate) fn sampler_index(slot: u32) -> u32 {
-    slot % 16
-}
-impl Used {
-    pub fn check_samplers(self) -> Result<()> {
-        if self.samplers as u16 & (self.samplers >> 16) as u16 != 0 {
-            return Err(Error::Invalid(
-                "sampler slots collide modulo 16 in one stage".into(),
-            ));
-        }
-        Ok(())
-    }
-    pub fn add(&mut self, group: u32, slot: u32, buffer: bool, textures: u32) -> Result<u32> {
-        let (table, index) = native(group, slot, buffer, textures)?;
-        let fresh = match table {
-            0 => {
-                let fresh = self.buffers & 1 << index == 0;
-                self.buffers |= 1 << index;
-                fresh
-            }
-            1 => {
-                let fresh = self.textures & 1 << index == 0;
-                self.textures |= 1 << index;
-                fresh
-            }
-            _ => {
-                let fresh = self.samplers & 1 << index == 0;
-                self.samplers |= 1 << index;
-                fresh
-            }
-        };
-        if !fresh {
-            return Err(Error::Invalid(format!(
-                "Metal binding {group}:{slot} shares index {index} with another kind"
-            )));
-        }
-        Ok(if table == 2 {
-            sampler_index(index)
-        } else {
-            index
-        })
-    }
-    #[cfg(all(feature = "backend", target_vendor = "apple"))]
-    pub fn contains(self, other: Used) -> bool {
-        other.buffers & !self.buffers == 0
-            && other.textures & !self.textures == 0
-            && other.samplers & !self.samplers == 0
-    }
-}
-pub(crate) fn binding_group(kind: BindingKind) -> (u32, bool) {
-    match kind {
-        BindingKind::UniformBuffer => (0, true),
-        BindingKind::SampledImage { .. } => (1, false),
-        BindingKind::Sampler { .. } => (2, false),
-        BindingKind::StorageImage { .. } => (3, false),
-        BindingKind::StorageBuffer { .. } => (3, true),
-    }
-}
 pub(crate) fn compile_error(stage: impl std::fmt::Display, error: impl std::fmt::Display) -> Error {
     Error::Compile(format!("{stage}: {error}"))
-}
-
-pub(crate) fn metal(
-    module: &naga::Module,
-    info: &naga::valid::ModuleInfo,
-    bindings: Option<&[Binding]>,
-    options: Options,
-) -> Result<Metal> {
-    let mut msl_options = msl::Options {
-        lang_version: options.version,
-        fake_missing_bindings: false,
-        bounds_check_policies: options.bounds,
-        ..Default::default()
-    };
-    #[cfg(all(feature = "backend", target_vendor = "apple"))]
-    let mut entries = Vec::new();
-    let mut layouter = naga::proc::Layouter::default();
-    layouter
-        .update(module.to_ctx())
-        .map_err(|e| compile_error("MSL", e))?;
-    let mut threadgroup = Vec::new();
-    for (i, ep) in module.entry_points.iter().enumerate() {
-        let stage = match ep.stage {
-            naga::ShaderStage::Vertex => Stages::VERTEX,
-            naga::ShaderStage::Fragment => Stages::FRAGMENT,
-            naga::ShaderStage::Compute => Stages::COMPUTE,
-            _ => return Err(compile_error(&ep.name, "unsupported stage")),
-        };
-        let entry_info = info.get_entry_point(i);
-        threadgroup.push(
-            module
-                .global_variables
-                .iter()
-                .filter(|&(handle, var)| {
-                    var.space == naga::AddressSpace::WorkGroup && !entry_info[handle].is_empty()
-                })
-                .map(|(_, var)| layouter[var.ty].size.next_multiple_of(16))
-                .collect(),
-        );
-        let mut resources = msl::EntryPointResources::default();
-        let mut registers = Vec::new();
-        let mut sizes = Vec::new();
-        for (handle, var) in module.global_variables.iter() {
-            if module.types[var.ty]
-                .inner
-                .needs_host_buffer_byte_size(&module.types)
-            {
-                sizes.push(if entry_info[handle].is_empty() {
-                    None
-                } else {
-                    Some(
-                        var.binding
-                            .ok_or_else(|| compile_error(&ep.name, "unbound runtime array"))?,
-                    )
-                });
-            }
-            if entry_info[handle].is_empty() {
-                continue;
-            }
-            let Some(binding) = var.binding else {
-                continue;
-            };
-            let portable = match (binding.group, binding.binding) {
-                (4, 0) => naga::ResourceBinding {
-                    group: 1,
-                    binding: 0,
-                },
-                (4, 1) => naga::ResourceBinding {
-                    group: 2,
-                    binding: 0,
-                },
-                _ => binding,
-            };
-            let buffer = match (portable.group, var.space, &module.types[var.ty].inner) {
-                (0, naga::AddressSpace::Uniform, _)
-                | (3, naga::AddressSpace::Storage { .. }, _) => true,
-                (
-                    1,
-                    _,
-                    naga::TypeInner::Image {
-                        class: naga::ImageClass::Sampled { .. } | naga::ImageClass::Depth { .. },
-                        ..
-                    },
-                )
-                | (
-                    3,
-                    _,
-                    naga::TypeInner::Image {
-                        class: naga::ImageClass::Storage { .. },
-                        ..
-                    },
-                )
-                | (2, _, naga::TypeInner::Sampler { .. }) => false,
-                _ => {
-                    return Err(compile_error(
-                        &ep.name,
-                        "resource does not follow the binding convention",
-                    ));
-                }
-            };
-            if let Some(bindings) = bindings
-                && binding.group != 4
-                && !bindings.iter().any(|b| {
-                    b.slot == binding.binding
-                        && b.stages.contains(stage)
-                        && binding_group(b.kind) == (binding.group, buffer)
-                })
-            {
-                return Err(compile_error(
-                    &ep.name,
-                    format!("undeclared binding {}:{}", binding.group, binding.binding),
-                ));
-            }
-            registers.push(Resource {
-                binding,
-                register: Register {
-                    group: portable.group,
-                    slot: stage_slot(stage, portable.group, portable.binding),
-                    buffer,
-                },
-                writable: matches!(var.space, naga::AddressSpace::Storage { access }
-                    if access.contains(naga::StorageAccess::STORE))
-                    || entry_info[handle]
-                        .intersects(naga::valid::GlobalUse::WRITE | naga::valid::GlobalUse::ATOMIC),
-            });
-        }
-        let (used, locations) = metal_locations(&registers, &options)?;
-        let mut remapped = false;
-        for (resource, &location) in registers.iter().zip(&locations) {
-            let Register {
-                group,
-                slot,
-                buffer,
-            } = resource.register;
-            let mut target = msl::BindTarget {
-                mutable: resource.writable,
-                ..Default::default()
-            };
-            match location {
-                Location::Argument(id) => {
-                    resources.argument_buffer = Some(ARGUMENTS as u8);
-                    target.argument_buffer_index = Some(id);
-                    remapped = true;
-                }
-                Location::Direct(native) => {
-                    let original = if group == 2 {
-                        sampler_index(slot)
-                    } else {
-                        index(group, slot, buffer).1
-                    };
-                    remapped |= original != u32::from(native);
-                    match (buffer, group) {
-                        (true, _) => target.buffer = Some(native),
-                        (false, 2) => {
-                            target.sampler = Some(msl::BindSamplerTarget::Resource(native))
-                        }
-                        _ => target.texture = Some(native),
-                    }
-                }
-            }
-            resources.resources.insert(resource.binding, target);
-        }
-        if !sizes.is_empty() {
-            resources.sizes_buffer = Some(SIZES as u8);
-        }
-        let reads_sizes = sizes.iter().any(Option::is_some);
-        if reads_sizes && sizes.len() > SIZES && !options.compact {
-            return Err(compile_error(&ep.name, "too many runtime arrays"));
-        }
-        remapped |= reads_sizes && sizes.len() > SIZES;
-        #[cfg(not(all(feature = "backend", target_vendor = "apple")))]
-        let _ = (used, remapped);
-        #[cfg(all(feature = "backend", target_vendor = "apple"))]
-        {
-            let size_locations = || {
-                sizes.iter().map(|binding| {
-                    binding
-                        .and_then(|binding| registers.iter().position(|r| r.binding == binding))
-                        .map(|i| locations[i])
-                })
-            };
-            let direct_sizes = reads_sizes
-                && sizes.len() <= SIZES
-                && size_locations()
-                    .all(|location| !matches!(location, Some(Location::Argument(_))));
-            entries.push(MetalEntry {
-                name: String::new(),
-                used,
-                sizes: direct_sizes.then(|| {
-                    size_locations()
-                        .map(|location| match location {
-                            Some(Location::Direct(index)) => Some(index),
-                            _ => None,
-                        })
-                        .collect()
-                }),
-                remap: remapped.then(|| Remap {
-                    registers: registers
-                        .iter()
-                        .zip(&locations)
-                        .map(|(r, &location)| (r.register, location))
-                        .collect(),
-                    argument_writes: registers
-                        .iter()
-                        .zip(&locations)
-                        .filter_map(|(r, location)| {
-                            matches!(location, Location::Argument(_)).then_some(r.writable)
-                        })
-                        .collect(),
-                    sizes: if direct_sizes || !reads_sizes {
-                        Box::new([])
-                    } else {
-                        size_locations().collect()
-                    },
-                }),
-            });
-        }
-        msl_options
-            .per_entry_point_map
-            .insert(ep.name.clone(), resources);
-    }
-    let pipeline = msl::PipelineOptions {
-        allow_and_force_point_size: true,
-        ..Default::default()
-    };
-    let (source, translation) = msl::write_string(module, info, &msl_options, &pipeline)
-        .map_err(|e| compile_error("MSL", e))?;
-    let names = translation
-        .entry_point_names
-        .into_iter()
-        .enumerate()
-        .map(|(i, name)| name.map_err(|e| compile_error(&module.entry_points[i].name, e)))
-        .collect::<Result<Vec<_>>>()?;
-    #[cfg(all(feature = "backend", target_vendor = "apple"))]
-    for (entry, name) in entries.iter_mut().zip(&names) {
-        entry.name = name.clone();
-    }
-    Ok(Metal {
-        source,
-        names,
-        threadgroup,
-        #[cfg(all(feature = "backend", target_vendor = "apple"))]
-        entries,
-    })
 }
 
 /// Naga has no combined-image global in its IR. Restore the reserved video
@@ -688,6 +224,7 @@ pub(crate) fn parse_spirv(words: &[u32]) -> Result<naga::Module> {
         .map_err(|e| compile_error("SPIR-V", e))
 }
 
+#[cfg(any(test, feature = "precompile", not(target_vendor = "apple")))]
 pub(super) fn instructions(words: &[u32]) -> impl Iterator<Item = &[u32]> {
     let mut rest = &words[5..];
     std::iter::from_fn(move || {
@@ -705,6 +242,7 @@ pub(super) fn instructions(words: &[u32]) -> impl Iterator<Item = &[u32]> {
 ///   `SHADER_F16` covers arithmetic only and phones lack the access features.
 /// - It gives every array an `ArrayStride`, which is invalid on arrays that
 ///   only workgroup, private or function variables hold.
+#[cfg(any(test, feature = "precompile", not(target_vendor = "apple")))]
 pub(crate) fn legalize(words: &mut Vec<u32>, ieee_f32: bool) {
     const STORAGE_BUFFER_16: u32 = 4433;
     const UNIFORM_AND_STORAGE_BUFFER_16: u32 = 4434;
@@ -772,9 +310,135 @@ pub(crate) fn legalize(words: &mut Vec<u32>, ieee_f32: bool) {
     *words = kept;
 }
 
+/// Replace the lanes extracted from constant vectors with their scalar constants.
+/// Adreno's compiler crashes when such a lane is the comparator of an atomic
+/// compare-exchange.
+#[cfg(any(test, all(feature = "backend", not(target_vendor = "apple"))))]
+pub(crate) fn fold_constant_lanes(words: &mut Vec<u32>) {
+    let mut lanes = HashMap::<u32, Vec<u32>>::new();
+    let mut vectors = HashMap::new();
+    let mut next = words[3];
+    let mut output = Vec::with_capacity(words.len());
+    output.extend_from_slice(&words[..5]);
+    for i in instructions(words) {
+        match *i {
+            // OpTypeVector
+            [op, id, scalar, count] if op & 0xffff == 23 => {
+                vectors.insert(id, (scalar, count));
+            }
+            // OpConstantNull
+            [op, ty, id] if op & 0xffff == 46 => {
+                if let Some(&(scalar, count)) = vectors.get(&ty) {
+                    output.extend([op, scalar, next]);
+                    lanes.insert(id, vec![next; count as usize]);
+                    next += 1;
+                }
+            }
+            // OpConstantComposite
+            [op, _, id, ref parts @ ..] if op & 0xffff == 44 => {
+                lanes.insert(id, parts.to_vec());
+            }
+            // OpVectorShuffle
+            [op, _, id, a, b, ref picks @ ..] if op & 0xffff == 79 => {
+                if let (Some(a), Some(b)) = (lanes.get(&a), lanes.get(&b)) {
+                    let source = [&a[..], b].concat();
+                    let picked = picks.iter().map(|&at| source.get(at as usize).copied());
+                    if let Some(picked) = picked.collect() {
+                        lanes.insert(id, picked);
+                    }
+                }
+            }
+            // OpCompositeExtract with one index -> OpCopyObject
+            [op, ty, id, source, at] if op & 0xffff == 81 => {
+                if let Some(&lane) = lanes.get(&source).and_then(|lanes| lanes.get(at as usize)) {
+                    output.extend([(4 << 16) | 83, ty, id, lane]);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        output.extend_from_slice(i);
+    }
+    output[3] = next;
+    *words = output;
+}
+
+/// Move the clip distance output into a built-in block, as `gl_PerVertex` does.
+/// Adreno ignores a clip distance declared as a separate variable.
+#[cfg(any(test, all(feature = "backend", not(target_vendor = "apple"))))]
+pub(crate) fn clip_distance_block(words: &mut Vec<u32>) {
+    const DECORATE: u32 = (4 << 16) | 71;
+    const VARIABLE: u32 = (4 << 16) | 59;
+    const POINTER: u32 = (4 << 16) | 32;
+    const INT: u32 = (4 << 16) | 21;
+    let find = |matches: &dyn Fn(&[u32]) -> Option<u32>| instructions(words).find_map(matches);
+    let Some(variable) = find(&|i| match *i {
+        [DECORATE, id, 11, 3] => Some(id), // BuiltIn ClipDistance
+        _ => None,
+    }) else {
+        return;
+    };
+    let Some(pointer) = find(&|i| match *i {
+        [VARIABLE, ty, id, 3] if id == variable => Some(ty),
+        _ => None,
+    }) else {
+        return; // Only an output needs the block.
+    };
+    let array = find(&|i| match *i {
+        [POINTER, id, _, ty] if id == pointer => Some(ty),
+        _ => None,
+    })
+    .unwrap();
+    // The array's length constant has this type.
+    let uint = find(&|i| match *i {
+        [INT, id, 32, 0] => Some(id),
+        _ => None,
+    })
+    .unwrap();
+    let mut id = || {
+        words[3] += 1;
+        words[3] - 1
+    };
+    let (block, block_pointer, zero) = (id(), id(), id());
+    let mut next = words[3];
+    let mut output = words[..5].to_vec();
+    for i in instructions(words) {
+        match i[0] & 0xffff {
+            71 if i == [DECORATE, variable, 11, 3] => {
+                output.extend([(3 << 16) | 71, block, 2]); // OpDecorate Block
+                output.extend([(5 << 16) | 72, block, 0, 11, 3]); // OpMemberDecorate
+            }
+            59 if i[2] == variable => {
+                output.extend([(3 << 16) | 30, block, array]); // OpTypeStruct
+                output.extend([(4 << 16) | 32, block_pointer, 3, block]); // OpTypePointer
+                output.extend([(4 << 16) | 43, uint, zero, 0]); // OpConstant
+                output.extend([(4 << 16) | 59, block_pointer, variable, 3]);
+            }
+            // OpLoad, OpStore, OpAccessChain and OpInBoundsAccessChain must
+            // still address the original array. Preserve memory operands.
+            op @ (61 | 62 | 65 | 66) => {
+                let operand = if op == 62 { 1 } else { 3 };
+                if i[operand] == variable {
+                    output.extend([(5 << 16) | 65, pointer, next, variable, zero]);
+                    output.extend_from_slice(&i[..operand]);
+                    output.push(next);
+                    output.extend_from_slice(&i[operand + 1..]);
+                    next += 1;
+                } else {
+                    output.extend_from_slice(i);
+                }
+            }
+            _ => output.extend_from_slice(i),
+        }
+    }
+    output[3] = next;
+    *words = output;
+}
+
 /// Naga emits separate WGSL textures and samplers. External-format sampling
 /// requires an OpTypeSampledImage variable in one combined descriptor instead.
 /// Only the reserved video pair is rewritten; the binding tiers are unchanged.
+#[cfg(any(test, feature = "precompile", not(target_vendor = "apple")))]
 pub(crate) fn combine_video_sampler(words: &mut Vec<u32>, set: u32) {
     let mut sets = HashMap::new();
     let mut bindings = HashMap::new();
@@ -843,6 +507,93 @@ pub(crate) fn combine_video_sampler(words: &mut Vec<u32>, set: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: GFX-CAP-4
+    #[test]
+    fn constant_vector_lanes_fold_to_scalar_constants() {
+        let op = |code: u32, operands: &[u32]| {
+            let mut words = vec![((operands.len() as u32 + 1) << 16) | code];
+            words.extend(operands);
+            words
+        };
+        let declarations = [
+            op(21, &[1, 32, 0]),          // %1 = OpTypeInt 32 0
+            op(23, &[2, 1, 2]),           // %2 = OpTypeVector %1 2
+            op(43, &[1, 3, 7]),           // %3 = OpConstant %1 7
+            op(43, &[1, 4, 8]),           // %4 = OpConstant %1 8
+            op(44, &[2, 5, 3, 4]),        // %5 = OpConstantComposite %2 %3 %4
+            op(46, &[2, 6]),              // %6 = OpConstantNull %2
+            op(79, &[2, 7, 5, 6, 1, 2]),  // %7 = OpVectorShuffle %2 %5 %6 1 2
+            op(79, &[2, 8, 5, 5, 0, !0]), // One lane is undefined.
+        ];
+        let extracts = [[9, 5, 1], [10, 6, 1], [11, 7, 0], [12, 7, 1], [13, 8, 0]];
+        let mut words = vec![0x0723_0203, 0x0001_0300, 0, 14, 0];
+        words.extend(declarations.concat());
+        for [id, source, at] in extracts {
+            words.extend(op(81, &[1, id, source, at]));
+        }
+        fold_constant_lanes(&mut words);
+        assert_eq!(words[3], 15);
+        let found: Vec<_> = instructions(&words).map(<[u32]>::to_vec).collect();
+        assert_eq!(found[5], op(46, &[1, 14]));
+        assert_eq!(
+            found[found.len() - 5..],
+            [
+                op(83, &[1, 9, 4]),
+                op(83, &[1, 10, 14]),
+                op(83, &[1, 11, 4]),
+                op(83, &[1, 12, 14]),
+                op(81, &[1, 13, 8, 0]),
+            ]
+        );
+    }
+
+    // spec: GFX-CAP-4
+    #[cfg(feature = "backend")]
+    #[test]
+    fn clip_distances_are_members_of_a_built_in_block() {
+        let source = "
+            enable clip_distances;
+            struct Out {
+                @builtin(position) position: vec4<f32>,
+                @builtin(clip_distances) distances: array<f32, 2>,
+            }
+            @vertex fn main() -> Out {
+                var out: Out;
+                out.position = vec4(1.0);
+                out.distances = array(0.5, -0.5);
+                return out;
+            }";
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::CLIP_DISTANCES,
+        );
+        let info = validator.validate(&module).unwrap();
+        let options = naga::back::spv::Options::default();
+        let mut words = naga::back::spv::write_vec(&module, &info, &options, None).unwrap();
+        let find = |words: &[u32], prefix: &[u32]| {
+            let found = instructions(words).find(|i| i.starts_with(prefix));
+            found.map(<[u32]>::to_vec)
+        };
+        let variable = instructions(&words)
+            .find(|i| i[0] & 0xffff == 71 && i[2..] == [11, 3])
+            .unwrap()[1];
+        clip_distance_block(&mut words);
+        assert!(instructions(&words).all(|i| i[0] & 0xffff != 71 || i[2..] != [11, 3]));
+        let member = instructions(&words)
+            .find(|i| i[0] & 0xffff == 72 && i[2..] == [0, 11, 3])
+            .unwrap()[1];
+        assert!(find(&words, &[(3 << 16) | 71, member, 2]).is_some());
+        // The variable points at the block, and stores reach its first member.
+        let pointer = instructions(&words)
+            .find(|i| i[0] == (4 << 16) | 59 && i[2] == variable)
+            .unwrap()[1];
+        assert!(find(&words, &[(4 << 16) | 32, pointer, 3, member]).is_some());
+        assert!(instructions(&words).all(|i| i[0] & 0xffff != 62 || i[1] != variable));
+        assert!(instructions(&words).any(|i| i[0] & 0xffff == 65 && i[3] == variable));
+    }
+
     #[test]
     fn metal_depth_test_modes() {
         let source = "

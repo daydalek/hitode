@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { storageSize } from "../lib/storage";
   import { t } from "../lib/i18n.svelte";
   import { formatSaveTime, formatSetName } from "../lib/saves.svelte";
   import type {
@@ -12,6 +13,7 @@
     conflict = null,
     compat = null,
     forLaunch = false,
+    oneOnly = false,
     busy = false,
     error = "",
     onResolveConflict,
@@ -22,6 +24,8 @@
     compat?: CompatMismatch | null;
     /** When true, action buttons explicitly say "启动" (e.g. "使用本机存档启动"). */
     forLaunch?: boolean;
+    /** The other side is the game's server, which holds one save set. */
+    oneOnly?: boolean;
     busy?: boolean;
     error?: string;
     onResolveConflict?: (resolution: ConflictResolution) => void | Promise<void>;
@@ -30,20 +34,38 @@
   } = $props();
 
   let choosingKeepBoth = $state(false);
-  let selectedRemoteId = $state<string | null>(null);
+  /** The revision that the player picked, or `null` for the save of this device. */
+  let picked = $state<string | null>(null);
 
   $effect(() => {
-    void conflict;
     void compat;
     choosingKeepBoth = false;
-    selectedRemoteId = conflict?.remoteBranches[0]?.revId ?? null;
+    picked = conflict?.local ? null : (conflict?.remoteBranches[0]?.revId ?? null);
   });
 
-  const primaryRemote = $derived(
-    conflict?.remoteBranches.find((b) => b.revId === selectedRemoteId) ??
-      conflict?.remoteBranches[0] ??
-      null,
-  );
+  /** With more than two saves the rows are the choice, however many devices there are. */
+  const many = $derived((conflict?.remoteBranches.length ?? 0) > 1);
+  /** Tells apart devices with the same name. */
+  const branchName = (branch: SyncConflict["remoteBranches"][number]) =>
+    conflict?.remoteBranches.some((other) => other !== branch && other.deviceName === branch.deviceName)
+      ? `${branch.deviceName} (${branch.revId.slice(-4).toUpperCase()})`
+      : branch.deviceName;
+  const primaryRemote = $derived(conflict?.remoteBranches[0] ?? null);
+
+  const usePicked = () =>
+    onResolveConflict?.(picked === null ? { choice: "keepLocal" } : { choice: "useRemote", revId: picked });
+
+  function keepAll() {
+    if (conflict?.kind === "remoteDivergence") {
+      if (picked !== null) void onResolveConflict?.({ choice: "keepAllRemote", launchRevId: picked });
+    } else {
+      void onResolveConflict?.({
+        choice: "keepBoth",
+        launchSide: picked === null ? "local" : "remote",
+        remoteRevId: picked,
+      });
+    }
+  }
 </script>
 
 {#if conflict}
@@ -57,24 +79,42 @@
     </div>
     <p class="desc">
       {#if conflict.kind === "localVsRemote"}
-        {t("被覆盖的存档会先自动备份，你可以选择任一方或保留两份。")}
+        {t(
+          oneOnly
+            ? "被覆盖的存档会先自动备份。"
+            : many
+              ? "被覆盖的存档会先自动备份，你可以选择一份，或全部保留为独立存档集。"
+              : "被覆盖的存档会先自动备份，你可以选择任一方或保留两份。",
+        )}
       {:else}
         {t("本机存档已落后，请从以下远端设备的存档中选择一份，或全部保留为独立存档集。")}
       {/if}
     </p>
 
-    <div class="branches">
-      {#if conflict.kind === "localVsRemote" && conflict.local}
+    {#snippet row(revId: string | null, name: string, branch: { updatedAt: number; fileCount?: number; totalBytes?: number })}
+      {@const details = [formatSaveTime(branch.updatedAt),
+        branch.fileCount == null ? "" : t("{0} 个文件", branch.fileCount),
+        branch.totalBytes == null ? "" : storageSize(branch.totalBytes)].filter(Boolean).join(" · ")}
+      {#if many}
+        <label class="branch pick">
+          <input type="radio" name="save-side" checked={picked === revId} disabled={busy} onchange={() => (picked = revId)} />
+          <span class="b-name">{name}</span>
+          <span class="b-time">{details}</span>
+        </label>
+      {:else}
         <div class="branch">
-          <span class="b-name">{t("本机存档")}</span>
-          <span class="b-time">{formatSaveTime(conflict.local.updatedAt)}</span>
+          <span class="b-name">{name}</span>
+          <span class="b-time">{details}</span>
         </div>
       {/if}
+    {/snippet}
+
+    <div class="branches" role={many ? "radiogroup" : undefined} aria-label={many ? t("存档") : undefined}>
+      {#if conflict.local}
+        {@render row(null, t("本机存档"), conflict.local)}
+      {/if}
       {#each conflict.remoteBranches as branch (branch.revId)}
-        <div class="branch">
-          <span class="b-name">{t("{0} 的存档", branch.deviceName)}</span>
-          <span class="b-time">{formatSaveTime(branch.updatedAt)}</span>
-        </div>
+        {@render row(branch.revId, t("{0} 的存档", branchName(branch)), branch)}
       {/each}
     </div>
 
@@ -82,8 +122,18 @@
       <div class="err">{error}</div>
     {/if}
 
-    {#if conflict.kind === "localVsRemote"}
-      {#if choosingKeepBoth && primaryRemote}
+    {#if many}
+      <div class="acts">
+        <button class="btn primary" disabled={busy} onclick={usePicked}>
+          {forLaunch ? t("使用所选存档启动") : t("使用所选存档")}
+        </button>
+        <button class="btn quiet" disabled={busy} onclick={keepAll}>{t("全部保留")}</button>
+        {#if onCancel}
+          <button class="btn quiet" disabled={busy} onclick={onCancel}>{t("取消")}</button>
+        {/if}
+      </div>
+    {:else if primaryRemote}
+      {#if choosingKeepBoth}
         <div class="sub-ask">
           <div class="sub-label">
             {t("两份存档都会保留（另一份将另存为独立存档集）。接下来要使用哪份存档？")}
@@ -133,19 +183,19 @@
           >
             {forLaunch ? t("使用本机存档启动") : t("使用本机存档")}
           </button>
-          {#each conflict.remoteBranches as branch (branch.revId)}
-            <button
-              class="btn quiet"
-              disabled={busy}
-              onclick={() =>
-                onResolveConflict?.({ choice: "useRemote", revId: branch.revId })}
-            >
-              {forLaunch
-                ? t("使用 {0} 的存档启动", branch.deviceName)
-                : t("使用 {0} 的存档", branch.deviceName)}
-            </button>
-          {/each}
-          {#if primaryRemote}
+          <button
+            class="btn quiet"
+            disabled={busy}
+            onclick={() =>
+              onResolveConflict?.({ choice: "useRemote", revId: primaryRemote.revId })}
+          >
+            {oneOnly
+              ? t("使用服务器存档启动")
+              : forLaunch
+                ? t("使用 {0} 的存档启动", primaryRemote.deviceName)
+                : t("使用 {0} 的存档", primaryRemote.deviceName)}
+          </button>
+          {#if !oneOnly}
             <button
               class="btn quiet"
               disabled={busy}
@@ -159,42 +209,6 @@
           {/if}
         </div>
       {/if}
-    {:else}
-      <!-- RemoteDivergence: NEVER offer KeepLocal (would roll back peers). -->
-      <div class="acts">
-        {#each conflict.remoteBranches as branch, i (branch.revId)}
-          <button
-            class="btn"
-            class:primary={i === 0}
-            class:quiet={i > 0}
-            disabled={busy}
-            onclick={() =>
-              onResolveConflict?.({ choice: "useRemote", revId: branch.revId })}
-          >
-            {forLaunch
-              ? t("使用 {0} 的存档启动", branch.deviceName)
-              : t("使用 {0} 的存档", branch.deviceName)}
-          </button>
-        {/each}
-        {#if primaryRemote}
-          <button
-            class="btn quiet"
-            disabled={busy}
-            onclick={() =>
-              onResolveConflict?.({
-                choice: "keepAllRemote",
-                launchRevId: primaryRemote.revId,
-              })}
-          >
-            {forLaunch
-              ? t("全部保留并使用 {0} 的存档启动", primaryRemote.deviceName)
-              : t("全部保留为独立存档集")}
-          </button>
-        {/if}
-        {#if onCancel}
-          <button class="btn quiet" disabled={busy} onclick={onCancel}>{t("取消")}</button>
-        {/if}
-      </div>
     {/if}
   </div>
 {:else if compat}
@@ -203,7 +217,7 @@
       {t("{0} 上的主程序版本与本机不同", compat.remoteDeviceName)}
     </div>
     <p class="desc">
-      {t("不同版本的存档格式可能不兼容。建议将远端存档另存为独立存档集，以免覆盖本机进度。")}
+      {compat.isActive ? t("直接同步前会备份本机存档。") : t("此存档集未启用。")}
     </p>
     {#if error}
       <div class="err">{error}</div>
@@ -212,16 +226,16 @@
       <button
         class="btn primary"
         disabled={busy}
-        onclick={() => onResolveCompat?.({ choice: "forkRemote" })}
+        onclick={() => onResolveCompat?.({ choice: "acceptIntoSet" })}
       >
-        {forLaunch ? t("另存为新存档集并启动") : t("另存为新存档集")}
+        {forLaunch ? t("直接同步并启动") : compat.isActive ? t("直接同步到当前存档集") : t("同步到对应存档集")}
       </button>
       <button
         class="btn quiet"
         disabled={busy}
-        onclick={() => onResolveCompat?.({ choice: "acceptIntoSet" })}
+        onclick={() => onResolveCompat?.({ choice: "forkRemote" })}
       >
-        {forLaunch ? t("仍覆盖并启动") : t("仍覆盖到当前存档集")}
+        {forLaunch ? t("另存为新存档集并启动") : t("另存为新存档集")}
       </button>
       {#if onCancel}
         <button class="btn quiet" disabled={busy} onclick={onCancel}>{t("取消")}</button>
@@ -260,21 +274,43 @@
     display: flex;
     flex-direction: column;
     border-top: 1px solid var(--line);
+    max-height: 40vh;
+    overflow-y: auto;
   }
   .branch {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 4px 12px;
     padding: 8px 0;
     border-bottom: 1px solid var(--line);
     font-size: 13px;
   }
+  .pick {
+    cursor: pointer;
+  }
+  .pick input {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin: 0 0 0 2px;
+    accent-color: var(--accent);
+  }
+  :global(:root[data-device="phone"]) .pick {
+    min-height: 44px;
+  }
   .b-name {
+    flex: 1 1 9rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
     font-weight: 500;
     color: var(--fg);
   }
   .b-time {
+    text-align: end;
+    overflow-wrap: anywhere;
     font-size: 12px;
     color: var(--fg3);
     font-variant-numeric: tabular-nums;
@@ -300,18 +336,21 @@
   }
   .btn {
     box-sizing: border-box;
-    height: 34px;
-    padding: 0 14px;
-    border-radius: 17px;
-    font-size: 13px;
+    max-width: 100%;
+    min-height: var(--action-height);
+    padding: 5px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--action-size);
+    line-height: 1.25;
+    text-align: center;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   :global(:root[data-device="phone"]) .btn {
-    height: 38px;
-    border-radius: 19px;
-    font-size: 14px;
+    min-height: var(--action-height-lg);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-lead);
   }
 </style>

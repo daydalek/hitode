@@ -54,7 +54,7 @@ fn target(gpu: &Gpu, width: u32, height: u32, format: Format) -> Image {
         format,
         1,
         1,
-        Usage::COLOR | Usage::COPY_SRC,
+        Usage::COLOR | Usage::COPY_SRC | Usage::COPY_DST,
     )
 }
 
@@ -172,9 +172,7 @@ fn read_image(gpu: &mut Gpu, image: &Image, mip: u32, bpp: u32) -> Vec<u8> {
 fn modern_runs_stop_at_attachment_changes_clears_and_queries() {
     use crate::gpu::native::{pass, resources::tests::open, stream};
 
-    let Some((mut gpu, _queue, consumer)) = open() else {
-        return;
-    };
+    let (mut gpu, _queue, consumer) = open();
     let texture = image(&gpu, 4, 4, Format::Rgba8Unorm, 1, 2, Usage::COLOR);
     let view = |mip| {
         texture
@@ -234,7 +232,7 @@ fn modern_runs_stop_at_attachment_changes_clears_and_queries() {
 // spec: GFX-REC-7 GFX-CAP-4
 #[test]
 fn modern_run_rebinds_captured_storage_ranges_and_scissors() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let image = target(&gpu, 2, 1, Format::Rgba8Unorm);
     let fragment = shader(
         "
@@ -278,7 +276,7 @@ fn modern_run_rebinds_captured_storage_ranges_and_scissors() {
 // spec: GFX-CAP-5
 #[test]
 fn image_filter_downsamples_and_resolves_with_point_loads() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let format = Format::R32Float;
     let texture = image(
         &gpu,
@@ -405,7 +403,7 @@ fn quad_shader(quads: &[[f32; 4]], width: f32, height: f32) -> Arc<ModernShader>
 
 #[test]
 fn pixel_probe_fill_and_viewport() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let image = target(&gpu, 32, 32, Format::Rgba8Unorm);
     let white = shader(WHITE, Stage::Fragment);
     for (name, quad) in [
@@ -480,7 +478,7 @@ fn compare_coverage(gpu: &mut Gpu, image: &Image, name: &str, width: usize, heig
 
 #[test]
 fn pixel_probe_standard_multisample_resolve_and_load() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let resolved = target(&gpu, 17, 19, Format::Rgba8Unorm);
     let mut quads = Vec::new();
     for k in 0..17 {
@@ -501,7 +499,7 @@ fn pixel_probe_standard_multisample_resolve_and_load() {
             Format::Rgba8Unorm,
             samples,
             1,
-            Usage::COLOR | Usage::SAMPLED,
+            Usage::COLOR | Usage::SAMPLED | Usage::COPY_SRC,
         );
         let mut draw_msaa = draw(
             17,
@@ -572,7 +570,7 @@ fn pixel_probe_standard_multisample_resolve_and_load() {
 #[test]
 #[cfg(target_vendor = "apple")]
 fn native_multisample_values_match_the_standard_positions() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let format = Format::Rgba8Unorm;
     let caps = gpu.device().caps();
     let sample_counts = caps.format_sample_counts(format);
@@ -700,7 +698,7 @@ struct Pixel {
 #[test]
 #[cfg(target_vendor = "apple")]
 fn metal_sample_mask_output_reduces_input_coverage() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let format = Format::Rgba8Unorm;
     let msaa = image(&gpu, 1, 1, format, 4, 1, Usage::COLOR | Usage::SAMPLED);
     let sampled = target(&gpu, 4, 1, format);
@@ -773,7 +771,7 @@ fn metal_sample_mask_output_reduces_input_coverage() {
 // spec: GFX-PASS-1 GFX-PASS-3
 #[test]
 fn mrt_compute_boundaries_predication_and_queries() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let storage = image(
         &gpu,
         2,
@@ -1028,11 +1026,27 @@ fn sample(
         .collect()
 }
 
+fn srgb_code(linear: f32) -> f32 {
+    255. * if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1. / 2.4) - 0.055
+    }
+}
+
 fn compare_samples(name: &str, actual: &[f32], tolerance: f32) {
     for (p, values) in oracle(name, 0).enumerate() {
         for (c, expected) in values.split(',').enumerate() {
             let expected = f32::from_bits(bits(expected));
             let got = actual[p * 4 + c];
+            if name.starts_with("srgb-") && c < 3 {
+                // The decoding tolerance is half a code before decoding.
+                assert!(
+                    (srgb_code(got) - srgb_code(expected)).abs() <= 0.5,
+                    "{name}[{p}][{c}] = {got}; expected {expected}"
+                );
+                continue;
+            }
             if tolerance == 0. && name.starts_with("bc") {
                 // Compare the decoded UNORM8 code. Division by 255 and
                 // multiplication by its reciprocal can differ by one float ULP.
@@ -1054,7 +1068,7 @@ fn compare_samples(name: &str, actual: &[f32], tolerance: f32) {
 #[test]
 fn sampling_probe_address_srgb_and_compression() {
     use adv_gpu::resource::{Address, Filter};
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let texels = image(
         &gpu,
         4,
@@ -1134,7 +1148,7 @@ fn sampling_probe_address_srgb_and_compression() {
         } else {
             format!("+{phase}")
         };
-        compare_samples(&format!("srgb-decode-texel-4i{phase}"), &actual, 0.5 / 255.);
+        compare_samples(&format!("srgb-decode-texel-4i{phase}"), &actual, 0.);
     }
     let two = image(
         &gpu,
@@ -1255,13 +1269,19 @@ fn sampling_probe_address_srgb_and_compression() {
     return textureLoad(tex, vec2(i%4, i/4), 0);
 }";
         let actual = sample(&mut gpu, tex.image().view().clone(), None, source, 16);
+        // Adreno interpolates BC1 endpoints with an error of up to two codes.
+        let tolerance = if cfg!(target_os = "android") && format == Format::Bc1Unorm {
+            2.1 / 255.
+        } else {
+            tolerance
+        };
         compare_samples(name, &actual, tolerance);
     }
 }
 
 #[test]
 fn alpha_swizzle_vertex_and_fragment_banks_and_generate_mips() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let alpha = image(
         &gpu,
         2,
@@ -1387,7 +1407,7 @@ struct Output { @builtin(position) p: vec4<f32>, @location(0) alpha: vec4<f32> }
 
 #[test]
 fn pixel_probe_render_target_conversions() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let vertex = shader(TRIANGLE, Stage::Vertex);
     let fragment = shader(
         "
@@ -1524,7 +1544,7 @@ fn sample_aspect(image: &Image, plane: u32) -> ImageView {
 fn sampling_probe_comparison_depth_and_stencil() {
     use adv_gpu::pipeline::{StencilFace, StencilOp};
     use adv_gpu::resource::{Address, Filter};
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let vertex = shader(TRIANGLE, Stage::Vertex);
     let depth = image(
         &gpu,
@@ -1551,16 +1571,16 @@ fn sampling_probe_comparison_depth_and_stencil() {
             Filter::Nearest,
             Compare::Less,
             33,
-            "0.25",
-            "floor(p.x)/32.",
+            "min(p.x, 0.25)",
+            "floor(p.x) * 0.03125",
         ),
         (
             "cmp-point-lessequal-ref=i/32-at-texel0",
             Filter::Nearest,
             Compare::LessEqual,
             33,
-            "0.25",
-            "floor(p.x)/32.",
+            "min(p.x, 0.25)",
+            "floor(p.x) * 0.03125",
         ),
         (
             "cmp-linear-less-ref0.5-u=(i)/64",
@@ -1571,6 +1591,8 @@ fn sampling_probe_comparison_depth_and_stencil() {
             "0.5",
         ),
     ] {
+        // The point coordinate depends on the pixel: Adreno evaluates the
+        // comparison once when every coordinate is a constant.
         let lookup = if filter == Filter::Linear {
             // The Metal comparison sampler quantizes the filtered result to
             // UNORM8. Point comparisons and linear weights reproduce D3D's
@@ -1783,7 +1805,7 @@ fn sampling_probe_comparison_depth_and_stencil() {
 #[test]
 fn sampling_probe_mip_selection_and_clamp() {
     use adv_gpu::resource::{Address, BorderColor, Filter, SamplerDesc};
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let mips = image(
         &gpu,
         64,
@@ -1885,7 +1907,13 @@ fn sampling_probe_mip_selection_and_clamp() {
         let actual = sample(&mut gpu, mips.view().clone(), Some(sampler), &source, 56);
         let epsilon = if filter == Filter::Linear {
             // D3D11.3 §7.18.16.2 allows filtering at the format's precision.
-            1. / 255.
+            // Adreno rounds the level fraction of a gradient to a quarter,
+            // an eighth of the 32 codes between levels.
+            if cfg!(target_os = "android") {
+                5. / 255.
+            } else {
+                1. / 255.
+            }
         } else {
             f32::EPSILON
         };
@@ -1896,7 +1924,7 @@ fn sampling_probe_mip_selection_and_clamp() {
 #[test]
 fn pixel_probe_texel_mapping_and_filter_weights() {
     use adv_gpu::resource::{Address, Filter};
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let pattern = image(
         &gpu,
         4,
@@ -2072,7 +2100,7 @@ fn pixel_probe_texel_mapping_and_filter_weights() {
 #[test]
 fn pixel_probe_output_merger() {
     use adv_gpu::pipeline::{BlendComponent, BlendOp, Factor};
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let blend = |src, dst| BlendComponent {
         src,
         dst,
@@ -2190,7 +2218,7 @@ fn pixel_probe_output_merger() {
 
 #[test]
 fn pixel_probe_line_and_point_coverage() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let target = target(&gpu, 32, 32, Format::Rgba8Unorm);
     let fragment = shader(WHITE, Stage::Fragment);
     for (name, topology, points, edge) in [
@@ -2243,7 +2271,7 @@ fn pixel_probe_line_and_point_coverage() {
 
 #[test]
 fn sampling_probe_custom_border() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let texels = image(
         &gpu,
         4,
@@ -2291,7 +2319,7 @@ fn tap(x: i32) -> vec4<f32> {
 
 #[test]
 fn sampling_probe_depth_bias_clip_and_viewport_depth() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let fragment = shader("@fragment fn main() {}", Stage::Fragment);
     let load = "
 @group(1) @binding(0) var dep: texture_depth_2d;
@@ -2387,7 +2415,7 @@ fn maximum_textures_samplers_constants_and_uavs_execute_together() {
     use adv_gpu::resource::{Address, Filter};
     use std::fmt::Write;
 
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let constants = buffer(&gpu, 14 * 65536, BufferUsage::UNIFORM, Memory::Upload);
     let mut slots = SlotBindings::default();
     let mut source = String::new();
@@ -2500,7 +2528,7 @@ fn maximum_textures_samplers_constants_and_uavs_execute_together() {
 fn vertex_streams_buffer_srvs_and_constant_buffers_keep_their_offsets_and_lengths() {
     use std::fmt::Write;
 
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let stride = u64::from(gpu.device().caps().limits.storage_offset_alignment).max(256);
     const CONSTANTS: u64 = 14;
     const STREAMS: u64 = 32;
@@ -2617,9 +2645,7 @@ fn slot_tables_hold_a_draws_registers_inline_in_register_order() {
 // spec: GFX-CACHE-1
 #[test]
 fn prepare_dispatch_caches_compute_pipelines_and_prevents_identity_aliasing() {
-    let Some(gpu) = executor() else {
-        return;
-    };
+    let gpu = executor();
     let cs_a = Arc::new(
         ModernShader::wgsl(
             1,

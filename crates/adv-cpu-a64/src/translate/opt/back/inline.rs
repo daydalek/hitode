@@ -4,13 +4,13 @@ use super::super::recovery::{
     self, FlagExpr, FlagGroup, FlagSelect, IrRecord, Location, Recipe, X87,
 };
 use super::{
-    A, ALIAS, Assumed, B, C, Cond, D, E, Emitter, Extend, FlagKind, FlagRecipe, Float, FpOp, Host,
-    Index, IntOp, Label, Lsl, Narrow, Op, RT, Record, RecordId, Reg, Runtime, Source, T, Type, U,
-    Unary, VMem, Value, W, WINDOW, X, add, add_ext, add_imm, and, and_imm, bfi, bic, clz, cmp,
-    cmp_imm, csel, cset, dfloat, eor, fcmp, fcmp_zero, fmov_from_v, fmsub, fnmsub, int_immediate,
-    ldp, ldr, ldr_narrow, ldr_reg, ldrh, ldur, lsl_imm, lsr_imm, mov, movz, mrs_nzcv, msr_nzcv,
-    offset_of, orr, orr_imm, runtime, shiftv, stp, str, str_narrow, str_reg, strh, stur, sub, ubfx,
-    unary, vfneg2d, vldr, vldur, vstur,
+    A, ALIAS, Assumed, B, C, Cond, D, E, Emitter, Extend, FlagKind, FlagRecipe, Float, FpOp, Held,
+    Host, Index, IntOp, Label, Leave, Lsl, Narrow, Op, RT, Record, RecordId, Reg, Runtime, Source,
+    T, Type, U, Unary, VMem, Value, W, WINDOW, X, add, add_ext, add_imm, and, and_imm, bfi, bic,
+    clz, cmp, cmp_imm, csel, cset, dfloat, eor, fcmp, fcmp_zero, fmov_from_v, fmsub, fnmsub,
+    int_immediate, ldp, ldr, ldr_narrow, ldr_reg, ldrh, ldur, lsl_imm, lsr_imm, mov, movz,
+    mrs_nzcv, msr_nzcv, offset_of, orr, orr_imm, runtime, shiftv, stp, str, str_narrow, str_reg,
+    strh, stur, sub, ubfx, unary, vfneg2d, vldr, vldur, vstur,
 };
 use crate::translate::lower::fp_state;
 use crate::translate::lower::stubs;
@@ -79,7 +79,7 @@ impl Emitter<'_> {
         self.body = self.asm.offset();
         if let Some((domain, offer)) = self.domain {
             let prices = (self.asm.label(), self.asm.label());
-            let head = self.func.records[0].eip;
+            let head = super::pc32(self.func.records[0].eip);
             if domain.target().is_none() {
                 self.count(head, super::Counter::RowArrival);
             }
@@ -126,11 +126,12 @@ impl Emitter<'_> {
                 crate::translate::lower::resident::split_sensor(
                     &mut self.asm,
                     Reg::new(7),
+                    Reg::new(14),
                     threshold,
                     leave,
                 );
                 self.split = Some((sensor, threshold, leave));
-                words += 3;
+                words += crate::translate::lower::resident::SPLIT_WORDS;
             }
             self.count(head, super::Counter::RowEntry);
             if let Some(target) = domain.target() {
@@ -215,6 +216,7 @@ impl Emitter<'_> {
                     self.asm.emit(ldr(W, out, CPU, runtime::FS_BASE));
                     Host::Register(out)
                 }
+                Source::GsBase => unreachable!("i386 forms have no GS base"),
                 Source::Mxcsr => {
                     let out = self.rd(param);
                     self.asm.emit(ldr(W, out, CPU, runtime::MXCSR));
@@ -482,6 +484,39 @@ impl Emitter<'_> {
         ]);
     }
 
+    /// The current value of `held`, in T unless a register has it. Nothing if
+    /// frame cells of other shapes hold it.
+    pub(super) fn held(&mut self, record: &Record<Host>, held: Held) -> Option<Reg> {
+        let entry = |r: u8| ENTRY + ENTRY_REGS + 4 * u32::from(r);
+        match held {
+            Held::Reg(r) => match record.regs[usize::from(r)] {
+                Some(value) => Some(self.gp_at(numeric(value), T)),
+                None => {
+                    self.asm.emit(ldr(W, T, RT, entry(r)));
+                    Some(T)
+                }
+            },
+            Held::Cell(offset) => {
+                let end = offset + 4;
+                let mut cells = record.frame.iter();
+                match cells.find(|&&(at, width, _)| at < end && offset < at + i32::from(width)) {
+                    Some(&(at, 4, value)) if at == offset => Some(self.gp_at(numeric(value), T)),
+                    Some(_) => None,
+                    None => {
+                        let step = if offset < 0 { super::sub_imm } else { add_imm };
+                        let view = self.data_view();
+                        self.asm.emit_all(&[
+                            ldr(W, T, RT, entry(4)),
+                            step(W, T, T, offset.unsigned_abs(), false),
+                            ldr_reg(W, T, view, T, false),
+                        ]);
+                        Some(T)
+                    }
+                }
+            }
+        }
+    }
+
     /// Reads or writes the little-endian bytes of a frame cell.
     fn frame_cell(&mut self, load: bool, reg: Reg, offset: i32, width: u8) {
         self.asm.emit(ldr(W, S2, RT, ENTRY + ENTRY_REGS + 4 * 4));
@@ -522,10 +557,11 @@ impl Emitter<'_> {
         ir: &IrRecord,
         assumed: &Assumed,
         bytes: u64,
-        (arrival, checkpoint): (bool, bool),
+        (arrival, leave): (bool, Leave),
     ) {
         let start = self.asm.offset();
         let record = recovery::lower_record(ir, &self.locations);
+        let eip = super::pc32(record.eip);
         self.asm.emit(ldr(X, CPU, RT, CPU_PTR));
         for &(offset, width, value) in &record.frame {
             let src = self.gp_at(numeric(value), T);
@@ -556,7 +592,7 @@ impl Emitter<'_> {
             self.keeps_unmapped_flags(ir.eflags.expect("normal exit has EFLAGS")),
         );
         for group in &record.flag_groups {
-            self.exit_flag_group(group);
+            self.exit_flag_group(group, FLAGS);
         }
         self.parallel_moves(
             record
@@ -594,17 +630,17 @@ impl Emitter<'_> {
                 if record.eip == self.func.records[0].eip {
                     Some(true)
                 } else {
-                    domain.completes_rows_at(record.eip).then_some(false)
+                    domain.completes_rows_at(eip).then_some(false)
                 }
             });
-            probation.exit(&mut self.asm, record.eip, rows);
+            probation.exit(&mut self.asm, eip, rows);
         }
-        if checkpoint {
+        if leave == Leave::Checkpoint {
             let tier1 = self.asm.label();
             self.asm.emit(ldr(W, T, RT, runtime::DEFERRED));
             self.asm.cbz(W, false, T, tier1);
             self.asm.emit(movz(W, CPU, runtime::Exit::Budget.word(), 0));
-            emit_target(&mut self.asm, record.eip);
+            emit_target(&mut self.asm, eip);
             self.asm.emit_all(&[
                 ldr(X, T, RT, runtime::RESIDENT_CHECKPOINT_EXIT),
                 crate::encode::br(T),
@@ -612,8 +648,8 @@ impl Emitter<'_> {
             self.asm.bind(tier1);
         }
         let point = self.asm.offset();
-        self.links.push((point, record.eip));
-        emit_link_point(&mut self.asm, record.eip, false);
+        self.links.push((point, eip));
+        emit_link_point(&mut self.asm, eip, false);
         self.asm.emit(0); // Bound to the Tier-1 dispatch stub on placement.
         if arrival {
             let transition = emit_link_transition(&mut self.asm, point);
@@ -673,7 +709,8 @@ impl Emitter<'_> {
         }
     }
 
-    fn exit_flag_group(&mut self, group: &FlagGroup<Host>) {
+    /// Replaces the group's bits of the EFLAGS in `flags`.
+    pub(super) fn exit_flag_group(&mut self, group: &FlagGroup<Host>, flags: Reg) {
         let done = self.asm.label();
         let mut arms = group.arms.iter().peekable();
         while let Some((tag, expr)) = arms.next() {
@@ -697,7 +734,7 @@ impl Emitter<'_> {
             for bit in [0, 2, 4, 6, 7, 11] {
                 if group.mask & (1 << bit) != 0 {
                     self.exit_flag_bit(expr, bit);
-                    self.asm.emit(bfi(W, FLAGS, T, bit, 1));
+                    self.asm.emit(bfi(W, flags, T, bit, 1));
                 }
             }
             if arms.peek().is_some() {
@@ -1022,7 +1059,7 @@ pub(super) fn guest(i: u8) -> Reg {
     Reg::new(19 + i)
 }
 
-fn numeric(location: Location<Host>) -> Host {
+pub(super) fn numeric(location: Location<Host>) -> Host {
     match location {
         Location::At(host) | Location::Recipe(Recipe::Eflags(host)) => host,
         Location::Constant(bits) => Host::Constant(u128::from(bits)),

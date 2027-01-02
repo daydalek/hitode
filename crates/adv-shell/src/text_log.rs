@@ -99,7 +99,7 @@ fn map(map: Option<Map>) -> String {
     })
 }
 
-fn binding(binding: &Binding) -> String {
+fn binding<T: std::fmt::Display>(binding: &Binding<T>) -> String {
     let at = match &binding.at {
         Ok(pc) => return format!("{{\"id\": {}, \"at\": {pc}}}", binding.id),
         Err(Unbound::NoImage) => "no image".into(),
@@ -211,6 +211,27 @@ fn line(record: &TextRecord) -> String {
                 .map(binding)
                 .collect::<Vec<_>>()
                 .join(", ")
+        ),
+        TextRecord::Probes64(installed) => format!(
+            "{{\"sequence\": {}, \"kind\": \"probes\", \"generation\": {}, \"bindings\": [{}]}}",
+            installed.sequence,
+            installed.generation,
+            installed
+                .bindings
+                .iter()
+                .map(binding)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        TextRecord::Probe64(hit) => format!(
+            "{{\"sequence\": {}, \"kind\": \"probe\", \"thread\": {}, \"probe\": {}, \
+             \"generation\": {}, \"pc\": {}, \"regs\": {:?}, \"spans\": []}}",
+            hit.sequence,
+            hit.thread,
+            hit.probe,
+            hit.generation,
+            hit.pc.map_or_else(|| "null".into(), |pc| pc.to_string()),
+            hit.regs
         ),
         TextRecord::Probe(hit) => format!(
             "{{\"sequence\": {}, \"kind\": \"probe\", \"thread\": {}, \"probe\": {}, \
@@ -338,6 +359,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("adv-probe-log-{}", std::process::id()));
         let mut log = TextLog::open(Some(&path)).unwrap();
         let hit = ProbeHit {
+            payload: None,
             sequence: 1,
             thread: 9,
             probe: 3,

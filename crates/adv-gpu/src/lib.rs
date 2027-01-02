@@ -26,8 +26,8 @@
 //! ([`present::Export`]) and compositor fences ([`queue::Fence`], Android).
 //!
 //! Build scripts use `default-features = false, features = ["precompile"]` to
-//! call [`shader::precompile`] without a backend or driver dependencies. The
-//! default `backend` feature provides the runtime API. Host compilation and
+//! call `shader::precompile` without a backend or driver dependencies. The
+//! default `backend` feature provides only the target's runtime compiler. Host compilation and
 //! runtime shaders share Metal argument-index rules and the converted-video
 //! SPIR-V binding rewrite.
 //!
@@ -114,20 +114,12 @@
 //! stored, and no scratch targets are needed. Adreno 750 behaves the same
 //! with either `renderArea` or the scissor.
 
-/// Opens a device for a backend's internal tests, or returns from the test
-/// where the target has none, unless `ADV_GPU_REQUIRE_BACKEND` is set (the
-/// conformance suite's rule).
+/// Opens a device for a backend's internal tests, which fail without one.
 #[cfg(all(test, feature = "backend"))]
 macro_rules! test_device {
     ($options:expr) => {
         match crate::Device::open(&$options) {
             Ok(opened) => opened,
-            Err(crate::Error::Unavailable(reason))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                eprintln!("skipped: {reason}");
-                return;
-            }
             Err(error) => panic!("open device: {error}"),
         }
     };

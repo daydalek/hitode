@@ -1,5 +1,7 @@
 //! Device layer: the audio engine (with execution/audio ownership transfer) and the
-//! software surfaces every graphics front draws into.
+//! software surfaces every graphics front draws into. Surface pixels are named
+//! by guest addresses that are not limited to 32 bits, so every guest
+//! architecture uses this same store.
 mod actor;
 #[cfg(target_os = "android")]
 pub mod android_asset;
@@ -12,6 +14,7 @@ pub mod codec_workers;
 pub mod constants;
 #[cfg(feature = "device")]
 mod device;
+pub mod effects;
 pub mod feed;
 #[cfg(feature = "gpu")]
 pub mod frame;

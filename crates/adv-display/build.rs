@@ -9,8 +9,9 @@ mod models;
 #[path = "src/stages/upscale/table.rs"]
 mod table;
 fn main() {
-    upscale(&PathBuf::from(env::var_os("OUT_DIR").unwrap()));
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let apple = env::var("CARGO_CFG_TARGET_VENDOR").unwrap() == "apple";
+    upscale(&out, apple);
     let read = |name: &str| {
         let path = format!("src/stages/{name}.wgsl");
         println!("cargo:rerun-if-changed={path}");
@@ -20,6 +21,12 @@ fn main() {
     let common = read("upscale_common");
     for (name, wgsl, bindings) in [
         ("damage", read("damage"), bindings::DAMAGE.to_vec()),
+        ("fdat", read("fdat"), bindings::FDAT.to_vec()),
+        (
+            "fdat_matrix",
+            read("fdat_matrix"),
+            bindings::FDAT_MATRIX.to_vec(),
+        ),
         (
             "upscale_delta",
             common.clone() + &read("upscale_delta"),
@@ -42,9 +49,10 @@ fn main() {
         ),
         (
             "output",
-            software.clone() + &read("output"),
+            software.clone() + &read("output") + &read("dedither") + &read("profile"),
             bindings::OUTPUT
                 .into_iter()
+                .chain([bindings::OUTPUT_SAMPLER])
                 .chain(bindings::INGEST)
                 .collect(),
         ),
@@ -77,25 +85,53 @@ fn main() {
                 .collect(),
         ),
     ] {
-        let compiled = adv_gpu::shader::precompile(&wgsl, &bindings).unwrap();
+        let compiled = if matches!(name, "fdat_matrix" | "fdat") {
+            adv_gpu::shader::precompile_with(
+                &wgsl,
+                &bindings,
+                adv_gpu::shader::PrecompileOptions {
+                    zero_initialize_workgroup_memory: false,
+                    force_loop_bounding: false,
+                    emit_int_div_checks: false,
+                },
+            )
+            .unwrap()
+        } else {
+            adv_gpu::shader::precompile(&wgsl, &bindings).unwrap()
+        };
+        emit(&out, name, &compiled, apple);
+    }
+}
+
+/// Keep the portable compiler's identity and validation of both outputs.
+/// Only the target's payload and entry metadata enter the player.
+fn emit(out: &std::path::Path, name: &str, compiled: &adv_gpu::shader::Precompiled, apple: bool) {
+    if apple {
+        fs::write(out.join(format!("{name}.msl")), &compiled.metal).unwrap();
+        fs::write(out.join(format!("{name}.entries.rs")), entries(compiled)).unwrap();
+    } else {
         fs::write(
             out.join(format!("{name}.spv.rs")),
             format!("{:?}", compiled.spirv),
         )
         .unwrap();
-        fs::write(out.join(format!("{name}.msl")), &compiled.metal).unwrap();
-        fs::write(
-            out.join(format!("{name}.identity.rs")),
-            compiled.identity.to_string(),
-        )
-        .unwrap();
-        fs::write(out.join(format!("{name}.entries.rs")), entries(&compiled)).unwrap();
     }
+    fs::write(
+        out.join(format!("{name}.identity.rs")),
+        compiled.identity.to_string(),
+    )
+    .unwrap();
 }
 
 /// Precompile each upscale shader once per precision, keyed by its path. The
 /// table `upscale.rs` lists them for `stages::upscale`.
-fn upscale(out: &std::path::Path) {
+fn upscale(out: &std::path::Path, apple: bool) {
+    use lzma_rust2::{XzOptions, XzReader, XzWriter};
+    use std::io::{Read, Write};
+
+    // Group variants of the same network together. A pipeline build needs
+    // just that network, and ordinary presentation needs none of them.
+    let mut groups = std::collections::BTreeMap::<&str, Vec<u8>>::new();
     let mut done: Vec<(&str, Vec<adv_gpu::pipeline::Binding>)> = vec![];
     let mut table = String::from("&[\n");
     for model in models::REFERENCE
@@ -127,23 +163,19 @@ fn upscale(out: &std::path::Path) {
                 }
                 let compiled = adv_gpu::shader::precompile(&wgsl, &layout)
                     .unwrap_or_else(|e| panic!("{}: {e}", pass.shader));
-                let stem = format!(
-                    "upscale-{}-{}",
-                    pass.shader.replace(['/', '.'], "-"),
-                    if half { "half" } else { "single" }
-                );
-                fs::write(
-                    out.join(format!("{stem}.spv.rs")),
-                    format!("{:?}", compiled.spirv),
-                )
-                .unwrap();
-                fs::write(out.join(format!("{stem}.msl")), &compiled.metal).unwrap();
+                let group = pass.shader.split_once('/').unwrap().0;
+                let data = groups.entry(group).or_default();
+                let start = data.len();
+                let metadata = if apple {
+                    data.extend_from_slice(compiled.metal.as_bytes());
+                    format!("entries: &{},", entries(&compiled))
+                } else {
+                    data.extend(compiled.spirv.iter().flat_map(|word| word.to_le_bytes()));
+                    String::new()
+                };
                 forms.push(format!(
-                    "Some(Compiled {{ spirv: &include!(concat!(env!(\"OUT_DIR\"), \"/{stem}.spv.rs\")), \
-                     metal: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{stem}.msl\")), \
-                     identity: {}, entries: &{} }})",
-                    compiled.identity,
-                    entries(&compiled)
+                    "Some(Packed {{ group: {group:?}, range: {start}..{}, identity: {}, {metadata} }})",
+                    data.len(), compiled.identity
                 ));
             }
             table += &format!("({:?}, {}, {}),\n", pass.shader, forms[0], forms[1]);
@@ -151,6 +183,22 @@ fn upscale(out: &std::path::Path) {
         }
     }
     fs::write(out.join("upscale.rs"), table + "]").unwrap();
+    let mut sources = String::from("match group {\n");
+    for (group, data) in groups {
+        let mut writer = XzWriter::new(Vec::new(), XzOptions::with_preset(1)).unwrap();
+        writer.write_all(&data).unwrap();
+        let packed = writer.finish().unwrap();
+        let mut decoded = Vec::new();
+        XzReader::new(&packed[..], false)
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(data, decoded, "{group} shader archive");
+        fs::write(out.join(format!("{group}.xz")), packed).unwrap();
+        sources += &format!(
+            "{group:?} => include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{group}.xz\")) as &[u8],\n"
+        );
+    }
+    fs::write(out.join("networks.rs"), sources + "_ => unreachable!(), }").unwrap();
 }
 
 /// The entry table of [`adv_gpu::shader::Source::Precompiled`].

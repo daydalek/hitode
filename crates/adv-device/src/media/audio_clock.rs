@@ -7,6 +7,12 @@ pub(crate) struct AudioClock {
 
 impl AudioClock {
     #[cfg(feature = "media")]
+    pub fn of(id: ffmpeg_next::codec::Id) -> Option<Self> {
+        use ffmpeg_next::codec::Id;
+        matches!(id, Id::WMAV1 | Id::WMAV2 | Id::WMAPRO | Id::WMALOSSLESS).then(Self::default)
+    }
+
+    #[cfg(feature = "media")]
     pub fn missing(&mut self, frames: usize, rate: u32) -> u64 {
         let start = self.next.unwrap_or(0.0);
         self.next = Some(start + frames as f64 * 1_000_000.0 / f64::from(rate));
@@ -24,9 +30,53 @@ impl AudioClock {
     }
 }
 
+/// FFmpeg's WMA Lossless decoder outputs the frames of a packet only when the
+/// next one arrives, stamped with the time of that next packet. Silence packs
+/// more than a second into one packet, so the sound would start that late.
+#[cfg(feature = "media")]
+#[derive(Default)]
+pub(crate) struct PacketDelay {
+    previous: Option<Option<i64>>,
+}
+
+#[cfg(feature = "media")]
+impl PacketDelay {
+    pub fn of(id: ffmpeg_next::codec::Id) -> Option<Self> {
+        (id == ffmpeg_next::codec::Id::WMALOSSLESS).then(Self::default)
+    }
+
+    /// Give `packet` the time of the frames that sending it outputs.
+    pub fn stamp(&mut self, packet: &mut ffmpeg_next::Packet) {
+        let time = packet.pts();
+        let time = self.previous.replace(time).unwrap_or(time);
+        packet.set_pts(time);
+        packet.set_dts(time);
+    }
+
+    /// Forget the held packet, as a decoder flush does.
+    pub fn reset(&mut self) {
+        self.previous = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: MEDIA-STREAM-12
+    #[cfg(feature = "media")]
+    #[test]
+    fn wma_pro_counts_unstamped_frames_between_packet_times() {
+        use ffmpeg_next::codec::Id;
+        let mut clock = AudioClock::of(Id::WMAPRO).unwrap();
+        assert_eq!(clock.missing(2048, 48_000), 0);
+        assert_eq!(clock.missing(2048, 48_000), 42_667);
+        assert_eq!(clock.stamp(160_000, 2048, 48_000), 85_333);
+        assert_eq!(clock.missing(2048, 48_000), 128_000);
+        assert_eq!(clock.stamp(192_000, 2048, 48_000), 170_667);
+        assert_eq!(clock.stamp(500_000, 2048, 48_000), 500_000);
+    }
+
     #[test]
     fn coarse_packets_do_not_insert_silence_or_trim_samples() {
         let mut clock = AudioClock::default();

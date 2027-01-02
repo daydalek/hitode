@@ -4,7 +4,7 @@
 //! AArch64 reads its monotonic counter directly, with integer scaling shared
 //! by the machine and service bodies; no guest floating-point flags change.
 
-use crate::{CtxId, Env, Outcome, Wait};
+use crate::{CtxId, Env, Outcome, ServiceEnv, ServiceOutcome, Wait};
 use std::cell::Cell;
 use std::time::Instant;
 
@@ -82,6 +82,8 @@ pub enum ClockMode {
 pub struct Clock {
     /// Added to every reading so tick counts don't start at zero (some code treats 0 as unset).
     pub epoch_us: u64,
+    /// Added to the wall clock the guest reads; elapsed time does not change.
+    pub wall_offset_us: i64,
     state: std::rc::Rc<ClockState>,
 }
 
@@ -172,6 +174,7 @@ impl Clone for Clock {
     fn clone(&self) -> Self {
         Self {
             epoch_us: self.epoch_us,
+            wall_offset_us: self.wall_offset_us,
             state: std::rc::Rc::new((*self.state).clone()),
         }
     }
@@ -196,6 +199,7 @@ impl Clock {
     fn new(mode: ClockMode) -> Self {
         Self {
             epoch_us: 1_000_000,
+            wall_offset_us: 0,
             state: std::rc::Rc::new(ClockState {
                 mode: Cell::new(mode),
                 active_skip_us: Cell::new(0),
@@ -225,6 +229,19 @@ impl Clock {
             state.mode.set(ClockMode::Virtual(time + 2));
         }
         Self::read(state, epoch_us) * 10
+    }
+
+    /// Sample the server's monotonic time in 100 ns ticks without advancing
+    /// the guest clock. Virtual time advances on NT entry, so keep that path.
+    /// # Safety
+    /// `state` must come from the live execution owner's `body_pointer`.
+    pub unsafe fn body_time(state: *const std::ffi::c_void, epoch_us: u64) -> Option<u64> {
+        // SAFETY: the owner retains this shared allocation for the run.
+        let state = unsafe { &*state.cast::<ClockState>() };
+        match state.mode.get() {
+            ClockMode::Real { .. } => Some(Self::sample(state, epoch_us).0 * 10),
+            ClockMode::Virtual(_) => None,
+        }
     }
 
     pub fn is_virtual(&self) -> bool {
@@ -283,11 +300,12 @@ impl Clock {
         )
     }
 
-    pub(crate) fn activity(&self) -> u64 {
+    /// Productive work so far, as host calls reported it.
+    pub fn activity(&self) -> u64 {
         self.state.activity.get()
     }
 
-    pub(crate) fn work(&self) {
+    pub fn work(&self) {
         self.state.work();
     }
 
@@ -332,7 +350,7 @@ impl Clock {
 
     /// Only idle host waits may defer a late wake. A runnable peer can
     /// already have observed a later timestamp and must never be rewound.
-    pub(crate) fn idle_until_poll(&mut self, deadline: u64) {
+    pub fn idle_until_poll(&mut self, deadline: u64) {
         self.begin_wait(Some(deadline));
         let mut progress = self.state.real_progress.get();
         progress.poll_deadline = Some(deadline);
@@ -385,7 +403,7 @@ impl Clock {
 
     /// The guest's UTC time as an NT system time (100 ns units since 1601).
     /// Virtual runs start at a fixed date; real runs read the host's wall
-    /// clock.
+    /// clock. Both add `wall_offset_us`.
     pub fn system_time(&mut self) -> u64 {
         let unix_us = if self.is_virtual() {
             VIRTUAL_START_UNIX * 1_000_000 + self.guest_now_us() - self.epoch_us
@@ -396,7 +414,7 @@ impl Clock {
                 .map(|d| d.as_micros() as u64)
                 .unwrap_or(0)
         };
-        UNIX_EPOCH_SYSTEM_TIME + unix_us * 10
+        (UNIX_EPOCH_SYSTEM_TIME + unix_us * 10).saturating_add_signed(self.wall_offset_us * 10)
     }
 
     /// Virtual mode: move time forward to `us` (never backwards). Real mode: no-op.
@@ -411,7 +429,7 @@ impl Clock {
     /// Explicit user-requested time skipping. The scheduler must first prove
     /// there are no runnable contexts and select an eligible timed deadline.
     /// This never changes a device clock or compensates a passive host stall.
-    pub(crate) fn skip_to(&mut self, deadline: u64) -> u64 {
+    pub fn skip_to(&mut self, deadline: u64) -> u64 {
         if matches!(
             self.state.mode.get(),
             ClockMode::Real {
@@ -497,6 +515,45 @@ impl ClockPoll {
     }
 }
 
+impl Clock {
+    /// Record one clock read by `context`: the time it observes, or the next
+    /// millisecond and the activity its wait starts from once a streak of
+    /// reads proves a busy wait.
+    fn poll_read(&mut self, context: CtxId) -> Result<u64, (u64, u64)> {
+        let now = self.guest_now_us();
+        let mut poll = self.state.poll.get();
+        let activity = self.activity();
+        // An overslept idle tick is already paid for. Advance the machine clock
+        // before returning, so QPC, deadlines and other threads see the same time.
+        let next_ms = crate::sched::next_tick(now + 1);
+        let deferred = self.state.real_progress.get().deferred_us != 0;
+        let same_tick = poll.read_us / crate::sched::TICK_US == now / crate::sched::TICK_US;
+        poll.record(context, activity, now);
+        if deferred && same_tick {
+            poll.read_us += self.state.credit_deferred(next_ms - now);
+        }
+        self.state.poll.set(poll);
+        if deferred || poll.streak < POLL_STREAK {
+            Ok(poll.read_us)
+        } else {
+            Err((next_ms, activity))
+        }
+    }
+
+    /// The time `context` observes when the wait [`Self::poll_read`] asked for ends.
+    fn poll_woke(&mut self, context: CtxId, activity: u64) -> u64 {
+        let now = self.guest_now_us();
+        let mut poll = self.state.poll.get();
+        if poll.context == Some(context) && poll.activity == activity {
+            poll.read_us = now;
+        } else {
+            poll.record(context, self.activity(), now);
+        }
+        self.state.poll.set(poll);
+        now
+    }
+}
+
 /// Read the guest clock for a polling API. A context that does nothing but reread
 /// the clock is busy-waiting; once a streak proves it, each read waits for the
 /// next millisecond, as a preempted thread would observe, so the spin idles the
@@ -506,35 +563,30 @@ pub fn poll_clock(
     finish: impl FnOnce(&mut Env<'_>, u64) -> Outcome + 'static,
 ) -> Outcome {
     env.sys.poll_observation(crate::Observation::Clock);
-    let now = env.sys.clock.guest_now_us();
-    let clock = &env.sys.clock;
-    let mut poll = clock.state.poll.get();
-    let activity = clock.activity();
-    // An overslept idle tick is already paid for. Advance the machine clock
-    // before returning, so QPC, deadlines and other threads see the same time.
-    let next_ms = crate::sched::next_tick(now + 1);
-    let deferred = clock.state.real_progress.get().deferred_us != 0;
-    let same_tick = poll.read_us / crate::sched::TICK_US == now / crate::sched::TICK_US;
-    poll.record(env.context, activity, now);
-    if deferred && same_tick {
-        poll.read_us += clock.state.credit_deferred(next_ms - now);
+    match env.sys.clock.poll_read(env.context) {
+        Ok(now) => finish(env, now),
+        Err((until, activity)) => Outcome::block_timed(Wait::ClockPoll(until), move |env, _| {
+            let now = env.sys.clock.poll_woke(env.context, activity);
+            finish(env, now)
+        }),
     }
-    clock.state.poll.set(poll);
-    if deferred || poll.streak < POLL_STREAK {
-        return finish(env, poll.read_us);
-    }
-    Outcome::block_timed(Wait::ClockPoll(next_ms), move |env, _| {
-        let now = env.sys.clock.guest_now_us();
-        let clock = &env.sys.clock;
-        let mut poll = clock.state.poll.get();
-        if poll.context == Some(env.context) && poll.activity == activity {
-            poll.read_us = now;
-        } else {
-            poll.record(env.context, clock.activity(), now);
+}
+
+/// [`poll_clock`] for a caller that owns [`crate::Services`] without a [`crate::Sys`].
+pub fn poll_clock_service(
+    env: &mut ServiceEnv<'_>,
+    finish: impl FnOnce(&mut ServiceEnv<'_>, u64) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
+    env.services.poll_observation(crate::Observation::Clock);
+    match env.services.clock.poll_read(env.context) {
+        Ok(now) => finish(env, now),
+        Err((until, activity)) => {
+            ServiceOutcome::block_timed(Wait::ClockPoll(until), move |env, _| {
+                let now = env.services.clock.poll_woke(env.context, activity);
+                finish(env, now)
+            })
         }
-        clock.state.poll.set(poll);
-        finish(env, now)
-    })
+    }
 }
 
 #[cfg(test)]
@@ -559,6 +611,21 @@ mod tests {
         assert_eq!(clock.state.poll.get().streak, 1);
         assert!(unsafe { Clock::body_poll(clock.body_pointer(), clock.epoch_us, 1) }.is_some());
         assert_eq!(clock.state.poll.get().streak, 1);
+    }
+
+    // spec: WINE-SES-4
+    #[test]
+    fn a_date_offset_moves_the_wall_clock_alone() {
+        const DAY_US: i64 = 86_400_000_000;
+        let mut clock = Clock::virtual_time();
+        let (wall, elapsed) = (clock.system_time(), clock.now_us());
+        for days in [53, -16_800] {
+            clock.wall_offset_us = days * DAY_US;
+            // Each reading moves virtual time a little, far less than a second.
+            let moved = clock.system_time().cast_signed() - wall.cast_signed();
+            assert!((0..10_000_000).contains(&(moved - days * DAY_US * 10)));
+            assert!(clock.now_us() - elapsed < 1_000_000);
+        }
     }
 
     // spec: NAT-BODY-2
@@ -720,8 +787,10 @@ mod tests {
     // spec: PROC-CLOCK-3, PROC-CLOCK-6
     #[test]
     fn late_idle_polls_advance_the_shared_clock_at_each_tick() {
-        // Freeze the host sample while injecting a deterministic late wake.
-        let mut machine = poll_machine(Clock::real());
+        // Machine setup can exceed the passive step limit on a busy host.
+        let mut clock = Clock::real();
+        clock.pause();
+        let mut machine = poll_machine(clock);
         let mut env = crate::Env {
             cpu: &mut machine.cpu,
             sys: &mut machine.sys,
@@ -729,7 +798,6 @@ mod tests {
             context: 0,
             thunk: 0,
         };
-        env.sys.clock.pause();
         let read = |env: &mut crate::Env<'_>| {
             super::poll_clock(env, |_, us| crate::Outcome::Return((us / 1000) as u32))
         };

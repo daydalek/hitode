@@ -11,6 +11,8 @@ export type CandidateReason =
   | "nonSaveDirectory"
   | "overflowedDirectory"
   | "auxProgram"
+  | "gameWrite"
+  | "sessionChange"
   | "staticProbe";
 
 export interface TrackedLocation {
@@ -42,6 +44,10 @@ export interface TrackedRegistryKey {
 }
 
 export interface TrackedCandidate {
+  resolvedPath?: string | null;
+  existingFiles?: number;
+  existingBytes?: number;
+  existingTruncated?: boolean;
   anchor: Anchor;
   path: string;
   kind: LocationKind;
@@ -55,6 +61,7 @@ export interface IgnoredRule {
 }
 
 export interface SaveProfileView {
+  discovery?: "limited" | "incomplete" | "process";
   gameId: string;
   locations: ResolvedLocationView[];
   registryKeys: TrackedRegistryKey[];
@@ -93,6 +100,7 @@ export interface PendingTransaction {
   extraRegRoots: string[];
   managedRegRoots: string[];
   removeScope: RemoveScope;
+  removed: [Anchor, string][];
   stagingDir: string;
   createdAt: number;
 }
@@ -303,6 +311,8 @@ export function formatRevisionKind(kind: RevisionKind): string {
 }
 
 export function formatBackupTitle(rev: SaveRevisionSummary): string {
+  // The Windows exit snapshot uses this fixed label on a pre-sync revision.
+  if (rev.kind === "preSync" && rev.label === "Automatic backup") return t("自动备份");
   const custom = rev.label?.trim();
   return custom ? custom : formatRevisionKind(rev.kind);
 }
@@ -334,6 +344,10 @@ export function formatCandidateReason(reason: CandidateReason): string {
       return t("较大目录");
     case "overflowedDirectory":
       return t("写入频繁的目录");
+    case "gameWrite":
+      return t("游戏进程写入");
+    case "sessionChange":
+      return t("游玩期间发生变化，写入来源未知");
     case "staticProbe":
       return t("扫描发现");
   }
@@ -636,6 +650,7 @@ function getPreviewState(gameId: string): PreviewGameState {
         extraRegRoots: [],
         managedRegRoots: [],
         removeScope: "all",
+        removed: [],
         stagingDir: "",
         createdAt: now - 600_000,
       },
@@ -1060,11 +1075,58 @@ export async function exportSavesBatch(
   );
 }
 
+function pickFailed(error: unknown): never {
+  throw String(error) === "folder_access_denied" ? t("系统未授予此文件夹的读取权限。") : error;
+}
+
+export interface BatchImportPreview {
+  items: {
+    path: string;
+    packageWorkKey: string | null;
+    packageGameTitle: string;
+    setName: string;
+    fileCount: number;
+    totalBytes: number;
+    matchedGameId: string | null;
+    confidence: "high" | "medium" | "unmatched";
+  }[];
+  failed: string[];
+}
+
+export interface BatchImportItem {
+  path: string;
+  gameId: string;
+  setName?: string | null;
+}
+
+export interface BatchImportOutcome {
+  imported: number;
+  applied: number;
+  keptAsSet: number;
+  failed: string[];
+}
+
+export function pickBatchImports() {
+  return call<string[]>("save_import_batch_pick", {}, []);
+}
+
+export function previewBatchImports(paths: string[]) {
+  return call<BatchImportPreview>("save_import_batch_preview", { paths }, { items: [], failed: [] });
+}
+
+export function executeBatchImports(items: BatchImportItem[], overwriteExisting = false) {
+  return call<BatchImportOutcome>(
+    "save_import_batch_execute",
+    { items, overwriteExisting },
+    { imported: 0, applied: 0, keptAsSet: 0, failed: [] },
+  );
+}
+
 export async function pickImportSources(folder: boolean): Promise<string[]> {
   if (!inTauri) {
     return [folder ? "/preview/all_cg_save" : "/preview/all_cg_save.zip"];
   }
-  return call<string[]>("save_pick_import_sources", { folder }, []);
+  return call<string[]>("save_pick_import_sources", { folder }, []).catch(pickFailed);
 }
 
 export async function previewImport(
@@ -1266,7 +1328,7 @@ export async function pickSaveLocation(gameId: string): Promise<ResolvedPickedLo
     void gameId;
     return { anchor: "userProfile", path: "Documents/MySaves", kind: "directory" };
   }
-  return call<ResolvedPickedLocation | null>("save_pick_location", { gameId }, null);
+  return call<ResolvedPickedLocation | null>("save_pick_location", { gameId }, null).catch(pickFailed);
 }
 
 export async function addManualSaveLocation(

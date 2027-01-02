@@ -7,14 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 fn revision() -> u64 {
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
-    {
-        adv_wineserver::names_revision()
-    }
-    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
-    {
-        0
-    }
+    adv_wineserver::names_revision()
 }
 
 /// Lookups in one directory before it is listed.

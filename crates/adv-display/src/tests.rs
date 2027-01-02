@@ -38,6 +38,8 @@ fn settings() -> Settings {
         rotation: Rotation::None,
         upscaler: Upscaler::Off,
         background: [0.0; 3],
+        dedither: false,
+        profile: Default::default(),
         damage_overlay: false,
     }
 }
@@ -77,6 +79,7 @@ fn warmed(s: &Settings, c: &CompositorCaps) -> PoolState {
 fn stage_tiles(stage: &Stage) -> Vec<&Tiles> {
     match stage {
         Stage::Ingest { tiles, .. }
+        | Stage::Dedither { tiles, .. }
         | Stage::Video { tiles, .. }
         | Stage::Upscale { tiles, .. }
         | Stage::Output { tiles, .. } => vec![tiles],
@@ -409,12 +412,14 @@ fn video_layers_or_canvas_composition() {
     assert!(matches!(p.stages[0], Stage::Video { .. }));
 }
 
-// spec: HOST-VIEW-7
+// spec: HOST-VIEW-7, HOST-VIEW-14
 #[test]
 fn hd_video_drawn_into_the_swap_image_bypasses_only_its_own_frames() {
     let settings = Settings {
         view: (2560, 1440),
         upscaler: Upscaler::Cunny,
+        dedither: true,
+        profile: DisplayProfile::Trinitron,
         ..settings()
     };
     let mut pools = PoolState::default();
@@ -422,11 +427,14 @@ fn hd_video_drawn_into_the_swap_image_bypasses_only_its_own_frames() {
         let f = FrameInfo {
             canvas: (1280, 720),
             base_video,
-            damage: Region::whole((1280, 720)),
+            damage: Region::empty((1280, 720)),
             ..frame()
         };
         let p = run(&f, &settings, &caps(), &pools);
         assert!(p.layers.video.is_empty());
+        assert_eq!(p.original.is_some(), upscale);
+        assert_eq!(p.stages.is_empty(), !upscale);
+        assert_eq!(p.damage.is_whole(), upscale);
         assert_eq!(
             p.stages.iter().any(|s| matches!(s, Stage::Upscale { .. })),
             upscale
@@ -572,6 +580,51 @@ fn upscaled_output_sizes_and_final_rotation() {
         );
         assert!(p.stages.is_empty());
     }
+}
+
+// spec: HOST-VIEW-9
+#[test]
+fn output_keeps_tile_alignment_when_fragmented_damage_exceeds_the_limit() {
+    let canvas = (960, 512);
+    let mut damage = Region::empty(canvas);
+    for y in 0..16 {
+        for x in 1..=16 {
+            if (x + y) % 2 == 0 {
+                damage.add(rect(x * 48, y * 32, 1, 1).into());
+            }
+        }
+    }
+    let f = FrameInfo {
+        base: BaseKind::Gpu { presentable: false },
+        canvas,
+        damage,
+        ..frame()
+    };
+    let p = run(
+        &f,
+        &Settings {
+            view: canvas,
+            ..settings()
+        },
+        &CompositorCaps {
+            tile: (24, 32),
+            ..caps()
+        },
+        &warm(2, canvas, Some(1)),
+    );
+    let tiles = stage_tiles(&p.stages[0])[0];
+    assert_eq!(tiles.size, (48, 32));
+    assert!(tiles.rects.len() <= 64);
+    let mut covered = Region::empty(canvas);
+    for &r in &tiles.rects {
+        assert_eq!(
+            adv_gpu::region::align_rect(r.into(), tiles.size, canvas),
+            r.into()
+        );
+        assert!(!covered.intersects(r.into()));
+        covered.add(r.into());
+    }
+    f.damage.for_each_rect(|r| assert!(covered.covers_rect(r)));
 }
 
 // spec: HOST-VIEW-10

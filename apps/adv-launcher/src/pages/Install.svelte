@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import { t } from "../lib/i18n.svelte";
+  import ExeSelect from "../components/ExeSelect.svelte";
   import Icon from "../components/Icon.svelte";
   import ImportEncoding from "../components/ImportEncoding.svelte";
   import ImportFooter from "../components/ImportFooter.svelte";
@@ -7,6 +9,7 @@
   import { device } from "../lib/device.svelte";
   import { InstallFlow } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId?: string | undefined } = $props();
   // svelte-ignore state_referenced_locally
@@ -49,11 +52,11 @@
           <div class="rw">
             <span class="k">{t("安装位置")}</span>
             <span class="v mono" style="flex: 1 1 auto; min-width: 0; text-align: right">{flow.target ?? t("Hitode 的游戏文件夹")}</span>
-            {#if !device.touch}<button class="quiet sm" style="margin-right: -12px" onclick={() => void flow.changeTarget()}>{t("更改…")}</button>{/if}
+            {#if !device.touch}<button class="quiet sm" style="margin-right: var(--outdent)" onclick={() => void flow.changeTarget()}>{t("更改…")}</button>{/if}
           </div>
           <div class="rw discs-head">
             <span class="k">{t("光盘")}</span>
-            <button class="quiet sm" style="margin-right: -12px" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
+            <button class="quiet sm" style="margin-right: var(--outdent)" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
               {flow.addingDisc ? t("正在读取光盘镜像…") : t("添加光盘…")}
             </button>
           </div>
@@ -62,11 +65,11 @@
               <div class="disc-item">
                 <span class="disc-slot mono">{flow.slotLabel(i)}</span>
                 <div class="disc-meta">
-                  <span class="mono disc-name" title={item.path}>{item.path.split(/[\\/]/).pop()}</span>
+                  <span class="mono disc-name" title={displayWinPath(item.path)}>{item.path.split(/[\\/]/).pop()}</span>
                   <span class="disc-sub">{flow.discSummary(item)}</span>
                 </div>
                 {#if i > 0}
-                  <button class="quiet sm" style="margin-right: -12px" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
+                  <button class="quiet sm" style="margin-right: var(--outdent)" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
                 {/if}
               </div>
             {/each}
@@ -94,21 +97,14 @@
             <span class="badge" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3L13 4.5"></path></svg></span>
             <span style="font-size: 13px; color: var(--fg2)">{t("安装程序已结束")}</span>
           </div>
-          <h1 lang="ja">{flow.title}</h1>
+          <h1 lang={textLang(flow.title)}>{flow.title}</h1>
           <div class="mono" lang="ja" style="margin-top: 8px">{flow.target}</div>
         </header>
         {#if flow.exes.length}
           <section class="list" aria-label={t("游戏信息")}>
             <div class="rw">
-              <span class="k" id="i-exe">{t("主程序")}</span>
-              <span class="selw">
-                <select class="mono-sel" aria-labelledby="i-exe" value={flow.exe} onchange={(e) => flow.pickExe(e.currentTarget.value)}>
-                  {#each flow.exes as item (item.value)}
-                    <option value={item.value} selected={item.value === flow.exe}>{item.label}</option>
-                  {/each}
-                </select>
-                <Icon name="chevron-down" size={12} stroke={1.6} />
-              </span>
+              <span class="k">{t("主程序")}</span>
+              <ExeSelect size="form" label={t("主程序")} options={flow.exes} value={flow.exe} onpick={(v) => flow.pickExe(v)} />
             </div>
           </section>
           <ImportEncoding choices={flow.encs} value={flow.enc} compact onpick={(v) => flow.pickEnc(v)} />
@@ -271,15 +267,15 @@
     -webkit-appearance: none;
     box-sizing: border-box;
     width: 100%;
-    height: 32px;
+    height: var(--control-height);
     min-width: 156px;
     max-width: 100%;
     padding: 0 30px 0 11px;
     border: 0;
-    border-radius: 8px;
+    border-radius: var(--radius-control);
     background: var(--field);
     color: var(--fg);
-    font-size: 13px;
+    font-size: var(--text-body);
     text-overflow: ellipsis;
     overflow: hidden;
     white-space: nowrap;
@@ -303,12 +299,12 @@
   }
   .quiet.sm {
     box-sizing: border-box;
-    height: 32px;
-    padding: 0 12px;
+    min-height: var(--action-height);
+    padding: 0 var(--action-padding);
     display: flex;
     align-items: center;
-    border-radius: 16px;
-    font-size: 13px;
+    border-radius: var(--radius-pill);
+    font-size: var(--text-body);
     white-space: nowrap;
   }
   .quiet.sm:focus-visible {
@@ -329,7 +325,7 @@
     --ok: rgba(91, 134, 232, 0.16);
   }
   .fade {
-    animation: fade 0.22s ease;
+    animation: fade var(--motion-medium) ease;
   }
   @keyframes fade {
     from {

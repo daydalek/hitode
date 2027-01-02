@@ -15,6 +15,7 @@ use adv_cpu_core::{CpuState, Memory};
 use adv_sync::WakeEvent;
 use rustc_hash::FxHashMap;
 
+use super::diagnostics::{FpDiagnostics, RegionSpeculation};
 use super::plan::{Arbiter, JobPlan, REOFFER};
 #[cfg(test)]
 use super::plan::{WAKE_NS, helpers};
@@ -24,10 +25,10 @@ use crate::runtime::SCOPE_CELLS;
 use crate::runtime::{
     COMPUTATION_SLICE, Enter, ExecutionContext, Exit, Runtime, alias_base, record_branch,
 };
-use crate::translate::opt::Assumed;
 use crate::translate::opt::computation::{Evaluation, Plan, Proof, Range, ScopeCell};
 use crate::translate::opt::recovery;
 use crate::translate::opt::recovery::{FlagRecipe, Host, Record};
+use crate::translate::opt::{Assumed, same_inputs};
 use crate::translate::opt::{back::Lowered, front::Built, ir::Source};
 
 #[derive(Default)]
@@ -167,7 +168,7 @@ struct Done {
     /// Whether the optimized form admitted the entry state, if there is one.
     admitted: Option<bool>,
     fp: crate::runtime::FpCounters,
-    speculation: super::RegionSpeculation,
+    speculation: RegionSpeculation,
 }
 
 struct Scope {
@@ -185,12 +186,11 @@ struct ScopedBatch {
 }
 
 impl ScopedBatch {
-    fn new(rows: u32, policy: &JobPlan, sample: bool) -> Self {
+    fn new(rows: u32, policy: &JobPlan, row_work: u32, sample: bool) -> Self {
         Self {
             rows,
             size: policy
-                .per_iteration
-                .get()
+                .price(row_work)
                 .map(|(retired, _)| rows_per_slice(retired)),
             sample,
         }
@@ -310,7 +310,7 @@ fn run_scoped(
     let mut execution = Duration::ZERO;
     let (mut retired, mut optimized, mut rows, mut mmx, mut gpr) = (0, 0, 0, 0, 0);
     let mut fp = crate::runtime::FpCounters::default();
-    let mut speculation = super::RegionSpeculation::default();
+    let mut speculation = RegionSpeculation::default();
     let mut size = batch.size.unwrap_or(1);
     loop {
         let left = batch.rows - rows;
@@ -391,7 +391,7 @@ fn execute(
     optimized: Option<&Optimized>,
     scratch: &mut ExecuteScratch,
     execution: Option<&mut Duration>,
-) -> (Exit, u64, bool, super::RegionSpeculation) {
+) -> (Exit, u64, bool, RegionSpeculation) {
     let host = |addr: u32| entry.alias.wrapping_add(u64::from(addr)) as *mut u8;
     let entry_esp = cpu.regs[ESP];
     let scoped_mmx = code.scoped_mmx;
@@ -413,6 +413,7 @@ fn execute(
         capture: &scratch.capture,
     };
     let countdown = runtime.countdown;
+    let planned_head_exit = runtime.head_exit != 0;
     runtime.cpu = cpu;
     runtime.window = entry.window;
     runtime.shadow = entry.alias;
@@ -464,7 +465,7 @@ fn execute(
     }
     // An optimized form may leave with a negative countdown.
     let mut retired = countdown.wrapping_sub(returned.remaining);
-    let mut speculation = super::RegionSpeculation::default();
+    let mut speculation = RegionSpeculation::default();
     if exit == Exit::Optimized {
         let o = optimized.expect("optimized entry");
         let recovery = &runtime.recovery;
@@ -489,6 +490,8 @@ fn execute(
         // owner dispatches.
         exit = if recovery.recalled != 0 {
             Exit::Recall
+        } else if planned_head_exit && runtime.head_exit == 0 {
+            Exit::Dispatch
         } else {
             speculation.failures += 1;
             speculation.replays += 1;
@@ -557,14 +560,14 @@ struct Drained {
     execution: Duration,
     sticky: u32,
     blocks: u32,
-    /// From split setup to drain entry, recorded only if it claimed a block.
-    claimed_after: Duration,
+    /// From split setup to drain entry, even for a helper that arrived late.
+    woke_after: Duration,
     /// The last block's completion and its thread.
     last: Option<LastBlock>,
     mmx: MmxJoin,
     gpr: Option<Box<GprJoin>>,
     fp: crate::runtime::FpCounters,
-    speculation: super::RegionSpeculation,
+    speculation: RegionSpeculation,
 }
 
 impl Drained {
@@ -790,7 +793,10 @@ impl Blocks {
     fn drain(&self, runtime: &mut Runtime, scratch: &mut ExecuteScratch) -> Drained {
         let started = Instant::now();
         let thread = self.threads.fetch_add(1, Ordering::Relaxed);
-        let mut out = Drained::default();
+        let mut out = Drained {
+            woke_after: started - self.submitted,
+            ..Drained::default()
+        };
         // A block ignores recalls; a request only ends further claims.
         let quiet = Signals {
             recall: self.signals.recall.clone(),
@@ -804,9 +810,6 @@ impl Blocks {
             let index = self.next.fetch_add(1, Ordering::AcqRel);
             if index >= self.count {
                 break;
-            }
-            if out.blocks == 0 {
-                out.claimed_after = started - self.submitted;
             }
             out.blocks += 1;
             self.run_block(index, thread, runtime, scratch, &quiet, &mut out);
@@ -1004,7 +1007,6 @@ struct WorkerSlot {
 struct Pool {
     workers: Vec<WorkerSlot>,
     active: Arc<AtomicUsize>,
-    next: AtomicUsize,
     limit: usize,
 }
 
@@ -1101,7 +1103,6 @@ impl Pool {
         (started != 0).then_some(Self {
             workers,
             active,
-            next: AtomicUsize::new(0),
             limit: started,
         })
     }
@@ -1120,15 +1121,12 @@ impl Pool {
         {
             return false;
         }
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.limit;
         let idx = loop {
-            if let Some(idx) = (0..self.limit).find_map(|offset| {
-                let idx = (start + offset) % self.limit;
+            if let Some(idx) = (0..self.limit).find(|&idx| {
                 self.workers[idx]
                     .busy
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
-                    .then_some(idx)
             }) {
                 break idx;
             }
@@ -1143,67 +1141,15 @@ impl Pool {
     }
 }
 
-use crate::policy::worker::PAGE_GRANTS;
-
-struct PageGrants {
-    slots: [u64; PAGE_GRANTS],
-}
-
-impl Default for PageGrants {
-    fn default() -> Self {
-        Self {
-            slots: [0; PAGE_GRANTS],
-        }
-    }
-}
-
-impl PageGrants {
-    fn clear(&mut self) {
-        self.slots.fill(0);
-    }
-
-    #[inline]
-    fn allows(&mut self, memory: &Memory, start: u32, end: u64, write: bool) -> bool {
-        if end <= u64::from(start) {
-            return false;
-        }
-        let Ok(last_byte) = u32::try_from(end - 1) else {
-            return false;
-        };
-        let first = start >> 12;
-        let last = last_byte >> 12;
-        let need_bit = 1u64 << if write { 33 } else { 32 };
-        for page in first..=last {
-            let tag = u64::from(page) + 1;
-            let idx = ((page ^ (page >> 8)) as usize) & (PAGE_GRANTS - 1);
-            let slot = self.slots[idx];
-            if (slot & 0xffff_ffff) == tag && (slot & need_bit) != 0 {
-                continue;
-            }
-            let page_addr = page << 12;
-            if memory.computation_range(page_addr, 4096, write) {
-                let base = if (slot & 0xffff_ffff) == tag {
-                    slot
-                } else {
-                    tag
-                };
-                self.slots[idx] = base | need_bit;
-                continue;
-            }
-            let Ok(len) = usize::try_from(end - u64::from(start)) else {
-                return false;
-            };
-            return memory.computation_range(start, len, write);
-        }
-        true
-    }
+#[inline]
+fn granted(memory: &Memory, range: &Range) -> bool {
+    let len = range.end.checked_sub(u64::from(range.start));
+    len.is_some_and(|len| memory.computation_range(range.start, len as usize, range.write))
 }
 
 #[derive(Default)]
 pub(super) struct Admission {
     sites: FxHashMap<JobKey, AdmissionCache>,
-    grants: PageGrants,
-    generation: (u64, u64),
     spare: Vec<Vec<Range>>,
     pricing: Evaluation,
 }
@@ -1234,29 +1180,18 @@ impl Admission {
         memory: &Memory,
         active: &[ActiveTask],
     ) -> Option<u32> {
-        self.sync_generation(memory);
         let alias = alias_base(memory);
         proof.split_iterations(cpu, &mut self.pricing, |addr| {
-            parameter(memory, &mut self.grants, alias, active, addr)
+            parameter(memory, alias, active, addr)
         })
     }
 
     fn recheck(&mut self, key: JobKey, memory: &Memory, active: &[ActiveTask]) -> bool {
-        self.sync_generation(memory);
-        self.sites[&key].evaluation.admitted().iter().all(|range| {
-            !conflicts(range, active)
-                && self
-                    .grants
-                    .allows(memory, range.start, range.end, range.write)
-        })
-    }
-
-    fn sync_generation(&mut self, memory: &Memory) {
-        let generation = (memory.identity(), memory.map_generation());
-        if self.generation != generation {
-            self.generation = generation;
-            self.grants.clear();
-        }
+        self.sites[&key]
+            .evaluation
+            .admitted()
+            .iter()
+            .all(|range| !conflicts(range, active) && granted(memory, range))
     }
 
     fn ranges<'a>(
@@ -1266,44 +1201,32 @@ impl Admission {
         memory: &Memory,
         active: &[ActiveTask],
     ) -> Option<&'a [Range]> {
-        self.sync_generation(memory);
         let cache = self.sites.entry(key).or_default();
-        let regs = std::array::from_fn(|i| {
-            if job.entry_registers & (1 << i) != 0 {
-                cpu.regs[i]
-            } else {
-                0
-            }
-        });
         let alias = alias_base(memory);
-        let grants = &mut self.grants;
-        if cache.generation != Some(self.generation)
-            || cache.regs != regs
+        let generation = (memory.identity(), memory.map_generation());
+        if cache.generation != Some(generation)
+            || !same_inputs(&cache.regs, &cpu.regs, job.entry_registers.into())
             || !cache
                 .words
                 .iter()
-                .all(|&(addr, value)| parameter(memory, grants, alias, active, addr) == value)
+                .all(|&(addr, value)| parameter(memory, alias, active, addr) == value)
         {
             #[cfg(test)]
             {
                 cache.evaluations += 1;
             }
-            cache.generation = Some(self.generation);
-            cache.regs = regs;
+            cache.generation = Some(generation);
+            cache.regs = cpu.regs;
             cache.words.clear();
             cache.split = None;
             cache.admitted = job
                 .proof
                 .evaluate(cpu, &mut cache.evaluation, |addr| {
-                    let value = parameter(memory, grants, alias, active, addr);
+                    let value = parameter(memory, alias, active, addr);
                     cache.words.push((addr, value));
                     value
                 })
-                .is_some_and(|ranges| {
-                    ranges
-                        .iter()
-                        .all(|range| grants.allows(memory, range.start, range.end, range.write))
-                });
+                .is_some_and(|ranges| ranges.iter().all(|range| granted(memory, range)));
         }
         let ranges = cache.evaluation.admitted();
         (cache.admitted && ranges.iter().all(|range| !conflicts(range, active))).then_some(ranges)
@@ -1320,11 +1243,10 @@ impl Admission {
         active: &[ActiveTask],
     ) -> Option<Plan> {
         let alias = alias_base(memory);
-        let grants = &mut self.grants;
         let cache = self.sites.get_mut(&key).unwrap();
         *cache.split.get_or_insert_with(|| {
             proof.plan(cpu, &mut cache.evaluation, |addr| {
-                let value = parameter(memory, grants, alias, active, addr);
+                let value = parameter(memory, alias, active, addr);
                 cache.words.push((addr, value));
                 value
             })
@@ -1346,34 +1268,22 @@ impl Admission {
         let overlaps = |other: &Range| {
             u64::from(region.start) < other.end && u64::from(other.start) < region.end
         };
-        !admitted.iter().any(overlaps)
-            && !conflicts(region, active)
-            && self
-                .grants
-                .allows(memory, region.start, region.end, region.write)
+        !admitted.iter().any(overlaps) && !conflicts(region, active) && granted(memory, region)
     }
 }
 
 /// One ordinary four-byte parameter cell, after checking active write leases.
 #[inline]
-fn parameter(
-    memory: &Memory,
-    grants: &mut PageGrants,
-    alias: u64,
-    active: &[ActiveTask],
-    addr: u32,
-) -> Option<u32> {
+fn parameter(memory: &Memory, alias: u64, active: &[ActiveTask], addr: u32) -> Option<u32> {
     let range = Range {
         start: addr,
         end: u64::from(addr) + 4,
         write: false,
     };
-    if (!active.is_empty() && conflicts(&range, active))
-        || !grants.allows(memory, range.start, range.end, false)
-    {
+    if (!active.is_empty() && conflicts(&range, active)) || !granted(memory, &range) {
         return None;
     }
-    // SAFETY: `grants.allows(..., false)` verified `range` is committed,
+    // SAFETY: `granted` verified `range` is committed,
     // readable, ordinary non-shared storage within `memory`'s private alias.
     Some(u32::from_le(unsafe {
         std::ptr::read_unaligned(alias.wrapping_add(u64::from(addr)) as *const u32)
@@ -1413,6 +1323,8 @@ pub(super) struct Session<'a, U, R> {
     forms: &'a mut Option<[u64; 5]>,
     pool: &'static Pool,
     active: Vec<ActiveTask>,
+    /// Whole jobs this round has started, here or on workers.
+    started: u32,
     signals: Signals,
     wake: Option<WakeEvent>,
     send: SyncSender<Done>,
@@ -1420,8 +1332,8 @@ pub(super) struct Session<'a, U, R> {
     runtime: Runtime,
     pace: Option<Pace>,
     counts: &'a mut SplitCounts,
-    fp: &'a mut super::FpDiagnostics,
-    region_speculation: &'a mut std::collections::BTreeMap<u32, super::RegionSpeculation>,
+    fp: &'a mut FpDiagnostics,
+    region_speculation: &'a mut std::collections::BTreeMap<u32, RegionSpeculation>,
     wake_estimate: &'a mut WakeEstimate,
     scratch: &'a mut ExecuteScratch,
     scope_updates: Vec<u32>,
@@ -1442,8 +1354,8 @@ impl<'a, U, R> Session<'a, U, R> {
         (pace, counts, fp, region_speculation): (
             Option<Pace>,
             &'a mut SplitCounts,
-            &'a mut super::FpDiagnostics,
-            &'a mut std::collections::BTreeMap<u32, super::RegionSpeculation>,
+            &'a mut FpDiagnostics,
+            &'a mut std::collections::BTreeMap<u32, RegionSpeculation>,
         ),
     ) -> Option<Self> {
         let pool = Pool::get()?;
@@ -1465,6 +1377,7 @@ impl<'a, U, R> Session<'a, U, R> {
             send,
             recv,
             active: Vec::with_capacity(pool.limit),
+            started: 0,
             signals: Signals {
                 recall: Arc::new(AtomicU32::new(0)),
                 pending: notifications.pending,
@@ -1523,6 +1436,11 @@ impl<'a, U, R> Session<'a, U, R> {
             return None;
         }
         let (job, policy) = self.job(key)?;
+        if cpu.has_data_breakpoints() {
+            // Pages trap only while their thread runs on the owner.
+            policy.back_off(REOFFER);
+            return None;
+        }
         let iteration = policy.iteration();
         let Some(ranges) = self
             .admission
@@ -1643,12 +1561,14 @@ impl<'a, U, R> Session<'a, U, R> {
         self.counts.wakes += submitted as u64;
         let mut wakes = [0u64; adv_cpu_core::PROCESSORS as usize];
         let mut claimed = 0usize;
+        let mut earliest = u64::MAX;
         for _ in 0..submitted {
             let drained = recv.recv().expect("block helper");
+            let ns = drained.woke_after.as_nanos() as u64;
             if drained.blocks == 0 {
                 self.counts.idle_wakes += 1;
+                earliest = earliest.min(ns);
             } else {
-                let ns = drained.claimed_after.as_nanos() as u64;
                 self.counts.claim_ns += ns;
                 if claimed < wakes.len() {
                     wakes[claimed] = ns;
@@ -1663,11 +1583,21 @@ impl<'a, U, R> Session<'a, U, R> {
             let wakes = &mut wakes[..claimed];
             wakes.sort_unstable();
             self.wake_estimate.record(wakes[claimed / 2]);
+        } else if !blocks.stop.load(Ordering::Acquire) {
+            // If even the first helper missed every block, ignoring that
+            // observation would keep offering the same unprofitable split.
+            self.wake_estimate.record(earliest);
         }
         self.counts.blocks += u64::from(total.blocks);
         let execution = total.execution;
         let fp = total.fp;
         let speculation = total.speculation;
+        let row_work = context.scoped_offer().map_or(0, |offer| offer.row_work);
+        if scoped && claimed > 0 {
+            // A recall may complete only a prefix. The entry sensor saw
+            // the full offer, so retain its size for future measurements.
+            policy.shared(plan.iterations, row_work);
+        }
         let (mut completion, iterations) = blocks.finish(id, total);
         self.counts.split_retired += completion.retired;
         completion.elapsed = started.elapsed();
@@ -1676,6 +1606,7 @@ impl<'a, U, R> Session<'a, U, R> {
             policy,
             &completion,
             iterations,
+            row_work,
             execution,
             self.wake_estimate.ns as f64,
         );
@@ -1703,7 +1634,7 @@ impl<'a, U, R> Session<'a, U, R> {
             self.region_speculation
                 .entry(eip)
                 .or_default()
-                .merge(super::RegionSpeculation {
+                .merge(RegionSpeculation {
                     failures: done.fp.strip_bails,
                     replays: done.fp.strip_bails,
                     replayed_instructions: done.fp.strip_replays,
@@ -1718,8 +1649,11 @@ impl<'a, U, R> Session<'a, U, R> {
                 .merge(done.speculation);
         }
         if let Some(version) = version {
-            self.code.resident(eip).unwrap().versions[usize::from(version)]
-                .account_rows(done.rows, row_work);
+            self.code.resident(eip).unwrap().versions[usize::from(version)].account_rows(
+                done.rows,
+                row_work,
+                done.completion.retired,
+            );
         }
         let (_, policy) = self.job(key).unwrap();
         policy.observe(
@@ -1727,7 +1661,7 @@ impl<'a, U, R> Session<'a, U, R> {
             iteration,
             done.deadline_recall,
             &done.completion,
-            COMPUTATION_SLICE,
+            self.started,
         );
         if let Some(admitted) = done.admitted {
             policy.admitted(admitted);
@@ -1740,7 +1674,7 @@ impl<'a, U, R> Session<'a, U, R> {
         done.completion
     }
 
-    fn finish_scope(&mut self, key: JobKey, start: &CpuState, done: &mut Done) {
+    fn finish_scope(&mut self, key: JobKey, start: &CpuState, row_work: u32, done: &mut Done) {
         let (job, policy) = self.job(key).unwrap();
         let scope = done.scope.take().unwrap();
         let cpu = done.completion.context.as_mut().unwrap().cpu_mut();
@@ -1751,6 +1685,7 @@ impl<'a, U, R> Session<'a, U, R> {
             policy,
             &done.completion,
             done.rows,
+            row_work,
             scope.execution,
             self.wake_estimate.ns as f64,
         );
@@ -1765,7 +1700,7 @@ impl<'a, U, R> Session<'a, U, R> {
             .expect("active computation");
         let (key, start) = (self.active[index].entry, self.active[index].start.take());
         if let Some(start) = start {
-            self.finish_scope(key, &start, &mut done);
+            self.finish_scope(key, &start, self.active[index].row_work, &mut done);
         }
         let job = self.active.swap_remove(index);
         self.admission.spare.push(job.ranges);
@@ -1803,6 +1738,7 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
             return false;
         };
         grant.extend_from_slice(ranges);
+        let row_work = context.scoped_offer().map_or(0, |offer| offer.row_work);
         let scoped = if policy.scoped {
             let Some(plan) =
                 self.admission
@@ -1811,7 +1747,11 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
                 self.admission.spare.push(grant);
                 return false;
             };
-            Some(ScopedBatch::new(plan.iterations, policy, false))
+            if policy.needs_sample(plan.iterations, row_work) {
+                self.admission.spare.push(grant);
+                return false;
+            }
+            Some(ScopedBatch::new(plan.iterations, policy, row_work, false))
         } else {
             None
         };
@@ -1827,11 +1767,12 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
             done: self.send.clone(),
             wake: self.wake.clone(),
         }))) {
+            self.started += 1;
             self.active.push(ActiveTask {
                 id,
                 entry: key,
                 iteration,
-                row_work: context.scoped_offer().map_or(0, |offer| offer.row_work),
+                row_work,
                 ranges: grant,
                 start: scoped.map(|_| Box::new(context.cpu().clone())),
             });
@@ -1861,7 +1802,10 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
         let row_work = context.scoped_offer().map_or(0, |offer| offer.row_work);
         if policy.scoped {
             let plan = plan?;
-            if !self.active.is_empty() || policy.per_iteration.get().is_none() {
+            if !self.active.is_empty()
+                || policy.per_iteration.get().is_none()
+                || policy.needs_sample(plan.iterations, row_work)
+            {
                 let mut done = run_scoped(
                     &mut self.runtime,
                     id,
@@ -1869,18 +1813,18 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
                     self.entry,
                     (
                         code,
-                        ScopedBatch::new(plan.iterations, policy, self.active.is_empty()),
+                        ScopedBatch::new(plan.iterations, policy, row_work, self.active.is_empty()),
                     ),
                     &self.signals,
                     self.scratch,
                 );
-                self.finish_scope(key, context.cpu(), &mut done);
+                self.finish_scope(key, context.cpu(), row_work, &mut done);
                 return Some(self.account(key, false, row_work, done));
             }
         }
         if let Some(plan) = plan
             && let Some(pace) = self.pace
-            && let Some(per_iteration) = policy.per_iteration.get()
+            && let Some(per_iteration) = policy.price(row_work)
             && let Some(done) =
                 self.split(id, context, (key, code, policy), plan, per_iteration, pace)
         {
@@ -1892,6 +1836,7 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
         if policy.scoped {
             return None;
         }
+        self.started += 1;
         let mut execution = Duration::ZERO;
         let timing = if plan.is_some() {
             Timing::Sample(&mut execution)
@@ -1927,6 +1872,7 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
                 policy,
                 &done.completion,
                 iterations,
+                0,
                 execution,
                 self.wake_estimate.ns as f64,
             );
@@ -2157,20 +2103,26 @@ mod tests {
     // spec: A64-OPT-9, A64-TR-9
     #[test]
     fn scoped_rows_split_under_the_lease_and_match_serial() {
-        scoped_split(false, false, false);
+        scoped_split(false, false, false, None);
     }
 
     // spec: A64-OPT-9
     #[test]
     fn scoped_rows_use_host_frame_cells_and_preserve_guest_bytes() {
-        scoped_split(true, false, false);
+        scoped_split(true, false, false, None);
     }
 
     // spec: A64-OPT-9
     #[test]
     fn scoped_rows_join_the_latest_actual_mmx_writers_before_the_tail() {
-        scoped_split(true, true, false);
-        scoped_split(true, true, true);
+        scoped_split(true, true, false, None);
+        scoped_split(true, true, true, None);
+    }
+
+    // spec: A64-OPT-10, A64-TR-9
+    #[test]
+    fn scoped_rows_batch_conditional_stores_under_a_sign_latch() {
+        scoped_split(false, false, false, Some(0x39));
     }
 
     const ROW_SLOT: u32 = 0x8_0000;
@@ -2551,7 +2503,7 @@ mod tests {
         assert_eq!(snapshot(memory), offered_memory);
     }
 
-    // spec: A64-OPT-9
+    // spec: A64-OPT-8 A64-OPT-9
     #[test]
     fn split_heavy_row_ledger_keeps_the_driver() {
         row_ledger(16);
@@ -2593,6 +2545,7 @@ mod tests {
         let costs = native.code.resident(CODE).unwrap().versions[0]
             .row_price
             .unwrap();
+        let mut retired = 0;
         let rows = (0..splits)
             .map(|_| {
                 let policy = &native.scoped_jobs[&(CODE, 0)].policy;
@@ -2615,7 +2568,7 @@ mod tests {
                 });
                 native.with_computation(
                     memory,
-                    &mut 0,
+                    &mut retired,
                     (Arc::new(AtomicU32::new(0)), 0),
                     None,
                     &mut |session| assert!(session.run_local(1, &context).is_some()),
@@ -2647,12 +2600,19 @@ mod tests {
             "{splits} admissions, {rows} rows, {failures} failures, guard and savings costs {costs:?}"
         );
         assert_eq!(native.plans.resident(CODE).unwrap().declined(), splits == 0);
+        if let Some(version) = site.versions.first() {
+            let expected = (
+                version.slot.entries.get() + splits,
+                version.slot.countdown[1].get() + retired,
+            );
+            assert_eq!(native.code.finish_probation(CODE, 0), expected);
+        }
     }
 
-    fn scoped_split(frame: bool, conditional_mmx: bool, raw: bool) {
+    fn scoped_split(frame: bool, conditional_mmx: bool, raw: bool, shuffle: Option<u8>) {
         let _pool = exclusive_pool();
         const ROWS: u32 = 128;
-        const WIDTH: u32 = 8;
+        let width = if shuffle.is_some() { 65u32 } else { 8 };
         const FRAME_PAGE: u32 = 0x8_0000;
         let original_frame = [0xa6; 0x4000];
         let mut a = CodeAssembler::new(32).unwrap();
@@ -2674,13 +2634,23 @@ mod tests {
             a.set_label(&mut skip).unwrap();
         }
         let step = if conditional_mmx { 16 } else { 8 };
-        a.mov(ecx, WIDTH).unwrap();
+        a.mov(ecx, width - u32::from(shuffle.is_some())).unwrap();
         let mut pixel = a.create_label();
         a.set_label(&mut pixel).unwrap();
         if conditional_mmx {
             a.movdqu(xmm0, xmmword_ptr(esi)).unwrap();
             a.por(xmm0, xmm7).unwrap();
             a.movdqu(xmmword_ptr(edi), xmm0).unwrap();
+        } else if let Some(order) = shuffle {
+            let mut skip = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.movq(mm0, qword_ptr(esi)).unwrap();
+            a.test(eax, 16).unwrap();
+            a.jz(skip).unwrap();
+            a.pshufw(mm1, mm0, i32::from(order)).unwrap();
+            a.paddusb(mm1, mm7).unwrap();
+            a.movq(qword_ptr(edi), mm1).unwrap();
+            a.set_label(&mut skip).unwrap();
         } else {
             a.movq(mm0, qword_ptr(esi)).unwrap();
             a.por(mm0, mm7).unwrap();
@@ -2689,7 +2659,11 @@ mod tests {
         a.add(esi, step).unwrap();
         a.add(edi, step).unwrap();
         a.dec(ecx).unwrap();
-        a.jnz(pixel).unwrap();
+        if shuffle.is_some() {
+            a.jns(pixel).unwrap();
+        } else {
+            a.jnz(pixel).unwrap();
+        }
         a.dec(edx).unwrap();
         a.jnz(row).unwrap();
         if conditional_mmx {
@@ -2707,7 +2681,7 @@ mod tests {
         let (mut executor, mut native) = fixture(&mut a);
         let stop = CODE + a.assemble(u64::from(CODE)).unwrap().len() as u32 - 1;
         let head = CODE + 1;
-        let len = (ROWS * WIDTH * step as u32) as usize;
+        let len = (ROWS * width * step as u32) as usize;
         let input: Vec<u8> = (0..len as u32).map(|n| n.wrapping_mul(37) as u8).collect();
         {
             let memory = executor.memory_mut();
@@ -2739,7 +2713,8 @@ mod tests {
             ],
             ..CpuState::default()
         };
-        cpu.mmx[7] = 0xff00_0000_ff00_0000;
+        cpu.x87.regs[7] = adv_cpu_core::X87Register::from_parts(0xff00_0000_ff00_0000, 0x3fff);
+        cpu.refresh_mmx();
         if conditional_mmx {
             cpu.x87.set_top(3);
         }
@@ -2768,7 +2743,7 @@ mod tests {
         assert!(job.scoped);
         assert_eq!(code.frame.len(), usize::from(frame) * 3);
         job.per_iteration
-            .set(Some((u64::from(WIDTH) * 7 + 3, 20_000.0)));
+            .set(Some((u64::from(width) * 7 + 3, 20_000.0)));
         native.pace.set(Some(Pace::default()));
         native.set_computation_offer(true, None);
         let start = cpu.clone();
@@ -3361,14 +3336,45 @@ mod tests {
             for _ in 0..10 {
                 wake.record(12_000);
             }
-            JobPlan::learn(&job, &done, rows, execution, wake.ns as f64);
+            JobPlan::learn(&job, &done, rows, 0, execution, wake.ns as f64);
             assert_eq!(job.cost(), 115_200);
             assert_eq!(job.per_iteration.get(), Some((100, 480.0)));
             assert_eq!(job.split_minimum.get(), 225);
             assert!(job.split_minimum.get() <= u64::from(rows));
-            let serial = job.estimated_cost(rows) as f64;
+            let serial = job.estimated_cost(rows, 0) as f64;
             assert_eq!(helpers(serial, (wake.ns as f64, serial), 10_000.0, 1), 1);
         }
+        // A narrow strip must neither offer itself again nor suppress
+        // wider work at the same head, even with the same row count.
+        JobPlan::learn(&job, &done, rows, 3, execution, 32_000.0);
+        let minimum = job.split_minimum.get();
+        assert!(u64::from(rows) * 4 < minimum);
+        assert!(u64::from(rows) * 16 >= minimum);
+        assert_eq!(job.price(15), Some((400, 1920.0)));
+        assert_eq!(job.estimated_cost(rows, 15), 460_800);
+
+        // A fast pass over the same range can fall below break-even. Keep
+        // a route to time a later pass on the owner without a helper wake.
+        assert_eq!(job.scope_threshold(true), Some(minimum));
+        job.shared(rows, 3);
+        assert_eq!(job.scope_threshold(true), Some(u64::from(rows) * 4));
+        assert!(job.needs_sample(rows, 3));
+        assert!(!job.needs_sample(rows, 15));
+        assert!(job.sample_offer());
+        assert!(!(1..REOFFER).any(|_| job.sample_offer()));
+        assert!(job.sample_offer());
+        JobPlan::learn(&job, &done, rows, 3, Duration::from_millis(1), 32_000.0);
+        assert!(!job.needs_sample(rows, 3));
+
+        // Slow wakes in a row price a split out, but the loop is still offered
+        // for the estimate to decay.
+        JobPlan::learn(&job, &done, 1080, 0, Duration::from_millis(7), 1_600_000.0);
+        assert!(job.split_minimum.get() <= 1080);
+        assert_eq!(
+            helpers(7e6, (1_600_000.0, 7e6), 10_000.0, 1),
+            0,
+            "a wake this slow does not pay"
+        );
     }
 
     const SRC: u32 = 0x100_0000;
@@ -3619,6 +3625,37 @@ mod tests {
         );
         assert_eq!(retired, u64::from(N) * 8);
         assert_eq!(executor.memory().read(DST, len).unwrap(), expected);
+        // The head can still run vector strips before its scalar exit.
+        // Check tails on either side of a strip and the first untouched word.
+        for size in [255u32, 256, 257] {
+            reset(executor.memory_mut());
+            let mut blocks = stopped_blocks(&executor, &native, &start, 1);
+            blocks.size = size;
+            let mut runtime = Runtime::new(std::ptr::null_mut(), blocks.entry.window);
+            let mut drained = Drained::default();
+            blocks.run_block(
+                0,
+                0,
+                &mut runtime,
+                &mut ExecuteScratch::default(),
+                &blocks.signals,
+                &mut drained,
+            );
+            let (prefix, _) = blocks.finish(1, drained);
+            assert_eq!(prefix.retired, u64::from(size) * 8);
+            assert_eq!(prefix.context.unwrap().cpu().regs[1], N - size);
+            let end = size as usize * 4;
+            assert_eq!(executor.memory().read(DST, end).unwrap(), &expected[..end]);
+            assert_eq!(
+                executor.memory().read(DST + size * 4, 4).unwrap(),
+                &dst[end..end + 4]
+            );
+            assert!(
+                (1..=3).contains(&runtime.vector_regions),
+                "{}",
+                runtime.vector_regions
+            );
+        }
     }
 
     // spec: A64-OPT-1 A64-OPT-6
@@ -4772,7 +4809,7 @@ mod tests {
 
     // spec: A64-OPT-1 A64-OPT-14
     #[test]
-    fn page_grant_cache_invalidates_on_protection_and_watch_code() {
+    fn page_grants_follow_protection_and_watch_code() {
         let _pool = exclusive_pool();
         let mut a = CodeAssembler::new(32).unwrap();
         a.nop().unwrap();
@@ -4811,7 +4848,7 @@ mod tests {
         let memory = executor.memory();
 
         // Initial check and sliding pointers inside the first page and across
-        // the second page must all be admitted via PageGrants.
+        // the second page must all be admitted.
         cpu.eip = head;
         cpu.regs[1] = 4;
         cpu.regs[6] = INPUT;
@@ -5268,13 +5305,7 @@ mod tests {
                 (&mut ExecuteScratch::default(), Timing::Whole),
             );
             assert!(done.deadline_recall);
-            prepared.observe(
-                CODE,
-                false,
-                done.deadline_recall,
-                &done.completion,
-                COMPUTATION_SLICE,
-            );
+            prepared.observe(CODE, false, done.deadline_recall, &done.completion, 1);
         }
         assert!(prepared.mode.get() == Mode::Trial);
 
@@ -5343,31 +5374,13 @@ mod tests {
             fp: crate::runtime::FpCounters::default(),
             speculation: crate::native::RegionSpeculation::default(),
         };
-        prepared.observe(
-            CODE,
-            false,
-            sample.deadline_recall,
-            &sample.completion,
-            COMPUTATION_SLICE,
-        );
+        prepared.observe(CODE, false, sample.deadline_recall, &sample.completion, 1);
         assert!(prepared.mode.get() == Mode::Trial);
-        prepared.observe(
-            CODE,
-            true,
-            sample.deadline_recall,
-            &sample.completion,
-            COMPUTATION_SLICE,
-        );
+        prepared.observe(CODE, true, sample.deadline_recall, &sample.completion, 1);
         assert!(prepared.mode.get() == Mode::WholeOnly);
         prepared.mode.set(Mode::Trial);
         sample.completion.elapsed = Duration::from_micros(100);
-        prepared.observe(
-            CODE,
-            true,
-            sample.deadline_recall,
-            &sample.completion,
-            COMPUTATION_SLICE,
-        );
+        prepared.observe(CODE, true, sample.deadline_recall, &sample.completion, 1);
         assert!(prepared.mode.get() == Mode::Iteration);
     }
 

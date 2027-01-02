@@ -6,7 +6,8 @@ use super::resources::Storage;
 use super::stream::{Binding, Bytes, Chunk, Command, Consumer, Draw, UploadSource, Waker};
 use super::{Depth, Image, backing, modern, pass};
 use crate::frame::{Base, Frame, Presenter, SwapImage};
-use adv_gpu::encode::{Bind, BufferCopy, ColorAttachment, DepthAttachment, ImageCopy};
+use crate::gpu::AlphaMode;
+use adv_gpu::encode::{Bind, BufferCopy, ColorAttachment, DepthAttachment, ImageCopy, Load};
 use adv_gpu::resource::BufferSlice;
 use adv_gpu::{Encoder, Extent, Queue, Rect, RenderPassDesc, Span, Token};
 use std::collections::VecDeque;
@@ -124,7 +125,7 @@ struct State {
     expansion: super::expand::Ring,
     uniforms: Vec<super::UniformWindow>,
     timestamp_pipeline: Option<adv_gpu::ComputePipeline>,
-    depths: Vec<Depth>,
+    depths: Vec<std::sync::Weak<backing::DepthBuffer>>,
     run: Run,
     chunks: VecDeque<Chunk>,
     cursor: (usize, usize),
@@ -520,6 +521,7 @@ impl State {
                 view,
                 depth,
                 stencil,
+                area,
             } => {
                 let size = view.size();
                 drop(encoder.render_pass(&RenderPassDesc {
@@ -530,12 +532,12 @@ impl State {
                         stencil: (stencil.map_or(Load::Load, Load::Clear), Store::Store),
                         read_only: false,
                     }),
-                    area: adv_gpu::Rect {
+                    area: area.unwrap_or(adv_gpu::Rect {
                         x: 0,
                         y: 0,
                         w: size.width,
                         h: size.height,
-                    },
+                    }),
                     timestamps: None,
                     label: "clear modern depth and stencil",
                 }));
@@ -648,17 +650,10 @@ impl State {
             }
 
             Command::ModernTransfer(transfer) => self.transfer(*transfer),
-            Command::Complete(send, wake) => {
+            Command::Complete(completion) => {
                 let token = self.submit(None)?;
-                self.queue.on_complete(
-                    token,
-                    Box::new(move || {
-                        let _ = send.send(());
-                        if let Some(wake) = wake {
-                            wake.signal();
-                        }
-                    }),
-                );
+                self.queue
+                    .on_complete(token, Box::new(move || completion.finish()));
             }
             Command::Timestamp(slot) => self.timestamp(slot)?,
             Command::ReadQuery {
@@ -746,7 +741,7 @@ impl State {
                     extent(rect),
                 );
             }
-            Command::DiscardDepth(depth) => depth.0.owner.lock().unwrap().discard(),
+            Command::DiscardDepth(depth) => self.track_depth(&depth).discard(),
             Command::Readback {
                 image,
                 regions,
@@ -986,10 +981,23 @@ impl State {
             .write_timestamp(&slot.set, slot.index, &pipeline)
     }
 
-    fn end_frame(&mut self) {
-        for depth in self.depths.drain(..) {
-            depth.0.owner.lock().unwrap().end_frame();
+    fn track_depth<'a>(
+        &mut self,
+        depth: &'a Depth,
+    ) -> std::sync::MutexGuard<'a, backing::DepthBacking> {
+        let mut backing = depth.0.owner.lock().unwrap();
+        if !backing.tracked {
+            self.depths.push(Arc::downgrade(&depth.0));
+            backing.tracked = true;
         }
+        backing
+    }
+    fn end_frame(&mut self) {
+        self.depths.retain(|depth| {
+            depth
+                .upgrade()
+                .is_some_and(|depth| depth.owner.lock().unwrap().end_frame())
+        });
     }
     fn submit(&mut self, image: Option<&mut adv_gpu::PresentImage>) -> adv_gpu::Result<Token> {
         let encoder = self
@@ -1025,18 +1033,7 @@ impl State {
         let depth_image = depth
             .as_ref()
             .map(|depth| {
-                if !self
-                    .depths
-                    .iter()
-                    .any(|other| Arc::ptr_eq(&other.0, &depth.0))
-                {
-                    self.depths.push(depth.clone());
-                }
-                depth
-                    .0
-                    .owner
-                    .lock()
-                    .unwrap()
+                self.track_depth(depth)
                     .attachment(depth, self.queue.device(), &run.passes)
             })
             .transpose()?;
@@ -1060,11 +1057,29 @@ impl State {
             let desc = RenderPassDesc {
                 colors: colors
                     .iter()
-                    .map(|view| ColorAttachment {
-                        view,
-                        load: plan.color.0,
-                        store: plan.color.1,
-                        resolve: None,
+                    .zip(&targets)
+                    .map(|(view, image)| {
+                        let mut load = plan.color.0;
+                        if let Load::Clear(color) = &mut load {
+                            if view.format() == adv_gpu::Format::B5g6r5Unorm {
+                                let quantize = |value: f64, shift: u32, max: f64| {
+                                    let channel = (value.clamp(0., 1.) * 255.).round() as u8;
+                                    f64::from(channel >> shift) / max
+                                };
+                                color[0] = quantize(color[0], 3, 31.);
+                                color[1] = quantize(color[1], 2, 63.);
+                                color[2] = quantize(color[2], 3, 31.);
+                                color[3] = 1.;
+                            } else if image.alpha_mode() == AlphaMode::Opaque {
+                                color[3] = 1.;
+                            }
+                        }
+                        ColorAttachment {
+                            view,
+                            load,
+                            store: plan.color.1,
+                            resolve: None,
+                        }
                     })
                     .collect(),
                 depth_stencil: depth_image.as_ref().map(|image| DepthAttachment {
@@ -1369,7 +1384,7 @@ impl Presenter for Headless {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::super::{AlphaMode, DepthFormat};
     use super::*;
     use adv_gpu::encode::{Load, Store};
@@ -1386,9 +1401,7 @@ mod tests {
     // spec: GFX-SAMPLER-4
     #[test]
     fn staged_uploads_are_retained_until_their_submission_completes() {
-        let Some((mut gpu, queue, consumer)) = super::super::resources::tests::open() else {
-            return;
-        };
+        let (mut gpu, queue, consumer) = super::super::resources::tests::open();
         let image = gpu.image(1, 1).unwrap();
         let staged = gpu
             .stage(4, 1, |write| {
@@ -1421,20 +1434,18 @@ mod tests {
         assert!(state.uploads.is_empty());
     }
 
-    fn open() -> Option<(Device, Queue)> {
+    fn open() -> (Device, Queue) {
+        open_with_granularity(None)
+    }
+    fn open_with_granularity(render_area_granularity: Option<(u32, u32)>) -> (Device, Queue) {
         match Device::open(&adv_gpu::queue::DeviceOptions {
+            render_area_granularity,
             software: !cfg!(any(target_vendor = "apple", target_os = "android")),
             validation: !cfg!(target_os = "android"),
             label: "owner test",
             ..Default::default()
         }) {
-            Ok(gpu) => Some(gpu),
-            Err(adv_gpu::Error::Unavailable(reason))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                eprintln!("skipped: {reason}");
-                None
-            }
+            Ok(gpu) => gpu,
             Err(error) => panic!("device: {error}"),
         }
     }
@@ -1512,6 +1523,19 @@ mod tests {
     struct RecordingPresenter {
         display: Arc<Display>,
         notify: Option<mpsc::Sender<u64>>,
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    pub(in crate::gpu::native) fn swap_gpu() -> super::super::Gpu {
+        let (device, queue) = open_with_granularity(Some((32, 32)));
+        let display = Arc::new(Display::default());
+        display
+            .presentable
+            .store(cfg!(target_os = "android"), Ordering::Release);
+        let presenter = RecordingPresenter {
+            display,
+            notify: None,
+        };
+        super::super::Gpu::request_with_presenter(device, queue, Box::new(presenter)).unwrap()
     }
     impl Presenter for RecordingPresenter {
         fn presentable(&self, _: u32, _: u32) -> bool {
@@ -1694,9 +1718,7 @@ struct Color {rgba:vec4<f32>}
     // spec: GFX-PASS-1, GFX-PASS-2, GFX-REC-1
     #[test]
     fn chunks_encode_clear_draw_copy_readback_and_present() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+        let (device, queue) = open();
         let mut h = Harness::new(device, queue);
         let source = image(&h.device, 4, 4);
         let destination = image(&h.device, 4, 4);
@@ -1782,9 +1804,7 @@ struct Color {rgba:vec4<f32>}
     // spec: GFX-PASS-1
     #[test]
     fn a_run_crosses_chunks_and_small_clears_have_their_own_area() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+        let (device, queue) = open();
         let mut h = Harness::new(device, queue);
         let image = image(&h.device, 4, 4);
         h.producer.push(color(&image));
@@ -1834,9 +1854,7 @@ struct Color {rgba:vec4<f32>}
     // spec: GFX-REC-1
     #[test]
     fn software_and_d3d9_presents_keep_one_stream_order_and_video() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+        let (device, queue) = open();
         let mut h = Harness::new(device, queue);
         let image = image(&h.device, 4, 4);
         let video: Arc<[crate::frame::VideoPlane]> = Arc::from([]);
@@ -1885,9 +1903,7 @@ struct Color {rgba:vec4<f32>}
     // spec: GFX-REC-1
     #[test]
     fn a_full_ring_waits_for_owner_submission_then_completes() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+        let (device, queue) = open();
         let image = image(&device, 256, 128);
         let (mut producer, consumer) =
             super::super::stream::channel(device.ring(128 << 10).unwrap());
@@ -1924,9 +1940,7 @@ struct Color {rgba:vec4<f32>}
     // spec: DEV-FRAME-4
     #[test]
     fn flush_retires_without_more_commands() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+        let (device, queue) = open();
         let image = image(&device, 256, 128);
         let (mut producer, consumer) =
             super::super::stream::channel(device.ring(128 << 10).unwrap());
@@ -1958,9 +1972,7 @@ struct Color {rgba:vec4<f32>}
     // spec: DEV-FRAME-4
     #[test]
     fn canceling_retirement_notification_wakes_the_owner() {
-        let Some((device, _)) = open() else {
-            return;
-        };
+        let (device, _) = open();
         let (producer, consumer) = super::super::stream::channel(device.ring(128 << 10).unwrap());
         drop(retirement_wake(consumer.waker()));
         drop(producer);
@@ -1974,9 +1986,7 @@ struct Color {rgba:vec4<f32>}
         ignore = "presentable pools exist only on Apple and Android"
     )]
     fn swap_age_repair_and_role_changes_preserve_exact_content() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+        let (device, queue) = open();
         let mut h = Harness::new(device, queue);
         let image = swap(4, 4);
         h.display.presentable.store(true, Ordering::Release);
@@ -2034,10 +2044,58 @@ struct Color {rgba:vec4<f32>}
 
     // spec: GFX-REC-5
     #[test]
+    fn swap_repair_preserves_split_bands_and_their_neighbours() {
+        let (device, queue) = open_with_granularity(Some((32, 32)));
+        let mut h = Harness::new(device, queue);
+        h.display
+            .presentable
+            .store(cfg!(target_os = "android"), Ordering::Release);
+        let image = swap(320, 180);
+        h.producer.push(color(&image));
+        h.producer
+            .push(clear(rect(0, 0, 320, 180), [1., 0., 0., 1.]));
+        h.producer.push(present(&image, whole(&image), 1));
+        let bands = [
+            rect(0, 0, 320, 40),
+            rect(56, 40, 80, 8),
+            rect(0, 128, 320, 8),
+            rect(240, 136, 48, 8),
+        ];
+        for &band in &bands {
+            h.producer.push(clear(band, [0., 1., 0., 1.]));
+        }
+        h.producer.push(present(&image, damage(&image, &bands), 2));
+        h.drain();
+        let first = h.frame_image(0).id();
+        drop(h.display.frames.lock().unwrap().pop_front());
+        // Reuse frame one's buffer without repainting either band.
+        let patch = rect(8, 80, 8, 8);
+        h.producer.push(clear(patch, [0., 0., 1., 1.]));
+        h.producer
+            .push(present(&image, damage(&image, &[patch]), 3));
+        h.drain();
+        let current = h.frame_image(1);
+        assert_eq!(current.id(), first);
+        let bytes = h.read(&fixed(current));
+        assert_eq!(bytes.len(), 320 * 180 * 4);
+        for (i, &pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i as u32 % 320, i as u32 / 320);
+            let inside = |r: &Rect| (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y);
+            let expected = if inside(&patch) {
+                [255, 0, 0, 255]
+            } else if bands.iter().any(inside) {
+                [0, 255, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            assert_eq!(pixel, expected, "pixel {x},{y}");
+        }
+    }
+
+    // spec: GFX-REC-5
+    #[test]
     fn private_swaps_alternate_so_the_latest_frame_survives_the_next() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+        let (device, queue) = open();
         let mut h = Harness::new(device, queue);
         let image = swap(4, 4);
         let (red, green, blue) = ([0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255]);
@@ -2080,9 +2138,7 @@ struct Color {rgba:vec4<f32>}
         ignore = "presentable pools exist only on Apple and Android"
     )]
     fn an_exhausted_swap_pool_services_pokes_and_waits_for_compositor_release() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+        let (device, queue) = open();
         let image = swap(4, 4);
         let (mut producer, consumer) = super::super::stream::channel(device.ring(1 << 20).unwrap());
         let wake = consumer.waker();
@@ -2126,10 +2182,8 @@ struct Color {rgba:vec4<f32>}
 
     // spec: GFX-PASS-2
     #[test]
-    fn depth_is_transient_until_stored_and_becomes_transient_again() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+    fn depth_is_transient_until_stored_and_a_discard_keeps_its_image() {
+        let (device, queue) = open();
         let mut h = Harness::new(device, queue);
         let image = image(&h.device, 4, 4);
         let depth = Depth(Arc::new(backing::DepthBuffer::new(
@@ -2168,18 +2222,30 @@ struct Color {rgba:vec4<f32>}
             Some((Load::Clear(1.), Store::Store))
         );
         h.producer.push(clear_depth());
-        h.producer.push(Command::DiscardDepth(depth));
+        h.producer.push(Command::DiscardDepth(depth.clone()));
         h.producer.push(present(&image, whole(&image), 3));
         h.drain();
-        assert!(h.state.passes[2].transient);
+        assert!(!h.state.passes[2].transient);
+        assert_eq!(h.state.depths.len(), 1);
+        for _ in 0..backing::DEPTH_IDLE_FRAMES {
+            h.state.end_frame();
+        }
+        assert!(h.state.depths.is_empty());
+        h.producer.push(clear_depth());
+        h.producer.push(Command::DiscardDepth(depth));
+        h.producer.push(present(&image, whole(&image), 4));
+        h.drain();
+        assert!(h.state.passes[3].transient);
+        assert_eq!(
+            h.state.passes[2].depth,
+            Some((Load::Clear(1.), Store::DontCare))
+        );
     }
 
     // spec: GFX-INPUT-7, GFX-INPUT-1
     #[test]
     fn indexed_and_nonindexed_draws_fetch_each_instances_stream_data() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+        let (device, queue) = open();
         let mut h = Harness::new(device, queue);
         let pipeline = pipeline_source(
             &h.device,
@@ -2265,9 +2331,7 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) color:vec4<f32
     // spec: GFX-PASS-2
     #[test]
     fn a_queued_depth_clear_avoids_storing_the_preceding_chunk() {
-        let Some((device, queue)) = open() else {
-            return;
-        };
+        let (device, queue) = open();
         let mut h = Harness::new(device, queue);
         let image = image(&h.device, 4, 4);
         let depth = Depth(Arc::new(backing::DepthBuffer::new(

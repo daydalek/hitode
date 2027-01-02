@@ -2,7 +2,7 @@
 //! member. Until one is set explicitly, leaving Stopped picks the default as
 //! quartz does: the newest member's own clock, else the system clock.
 use super::*;
-use crate::dshow::host::create_wine;
+use crate::dshow::host::{WINE_QUARTZ, create_wine};
 
 const IID_IREFERENCECLOCK: Iid = quartz(0x56a8_6897);
 const CLSID_SYSTEMCLOCK: Iid = amovie(0xe436_ebb1);
@@ -73,7 +73,7 @@ pub(super) fn set_default(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome 
 /// Before `next`, choose the default clock if the graph still has none.
 pub(super) fn ensure_default(env: &mut Env<'_>, graph: u32, next: Then) -> Outcome {
     let entry = g(env, graph);
-    if entry.default_clock && entry.clock == 0 {
+    if entry.default_clock && entry.clock == 0 && entry.media_session.is_none() {
         set_default(env, graph, next)
     } else {
         next(env, Vec::new())
@@ -94,6 +94,7 @@ fn member_clock(env: &mut Env<'_>, graph: u32, mut filters: VecDeque<u32>, then:
     let Some(filter) = filters.pop_front() else {
         return create_wine(
             env,
+            WINE_QUARTZ,
             CLSID_SYSTEMCLOCK,
             0,
             IID_IREFERENCECLOCK,

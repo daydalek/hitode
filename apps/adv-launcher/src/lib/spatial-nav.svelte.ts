@@ -1,5 +1,6 @@
 import { tick } from "svelte";
 import { inTauri, onHostEvent } from "./bridge";
+import { lastGame } from "./last-game.svelte";
 import { nav } from "./nav.svelte";
 import { onOverlayInput } from "./overlay";
 import { selectSheet } from "./select-sheet.svelte";
@@ -44,6 +45,7 @@ interface SavedLayerFocus {
 function isVisible(el: Element): el is HTMLElement {
   if (!(el instanceof HTMLElement) || !el.isConnected) return false;
   if (el.closest('[inert], [aria-hidden="true"], .occluded, .gamepad-hint-bar')) return false;
+  if (el.getClientRects().length === 0) return false;
   const style = getComputedStyle(el);
   if (style.display === "none" || style.visibility === "hidden") return false;
   const rect = el.getBoundingClientRect();
@@ -134,6 +136,18 @@ function findByFocusKey(focusables: readonly HTMLElement[], key: string | null):
   return null;
 }
 
+/**
+ * Where the focus goes when the library comes back: to a control of the game
+ * that led away, else to the game itself, not to the button that opened the
+ * other page.
+ */
+function findReturn(focusables: readonly HTMLElement[], key: string | null): HTMLElement | null {
+  const from = findByFocusKey(focusables, key);
+  if (nav.route.name !== "library" || !lastGame.id) return from;
+  if (from && !from.closest("nav, header")) return from;
+  return focusables.find((el) => el.dataset.id === lastGame.id) ?? focusables.find((el) => el.hasAttribute("data-pad-default")) ?? from;
+}
+
 function pickDefaultFocus(layer: HTMLElement, focusables: readonly HTMLElement[]): HTMLElement | null {
   if (focusables.length === 0) return null;
   return (
@@ -176,7 +190,7 @@ function findScrollContainer(layer: HTMLElement): HTMLElement | null {
     }
   };
   check(layer);
-  for (const el of layer.querySelectorAll<HTMLElement>(".scroll, main, .middle, .items, .grid, .detail-body, .list")) {
+  for (const el of layer.querySelectorAll<HTMLElement>(".scroll, main, .middle, .items, .grid, .detail-body, .list, .intro.open p")) {
     check(el);
   }
   return best;
@@ -226,6 +240,7 @@ class SpatialNav {
   #scrollY = 0;
   #scrollRaf = 0;
   #lastScrollTs = 0;
+  #scrollTarget: HTMLElement | null = null;
   #mouseOrigin: { x: number; y: number } | null = null;
   #lastLayer: HTMLElement | null = null;
   #layerStack: SavedLayerFocus[] = [];
@@ -257,16 +272,20 @@ class SpatialNav {
 
   /** Captures a lightweight key for the currently focused element before a route change. */
   captureFocusKey(): string | null {
-    if (!this.active) return null;
     const el = document.activeElement;
+    if (!this.active && !el?.matches(":focus-visible")) return null;
     return el instanceof HTMLElement ? focusKeyOf(el) : null;
   }
 
   /** Restores focus after a route change finishes mounting. */
   onRouteCommitted(restoredKey: string | null): void {
-    if (!this.active) return;
+    if (!this.active) {
+      if (restoredKey) void tick().then(() => this.#returnKeyboardFocus(restoredKey));
+      return;
+    }
     this.#layerStack = [];
     this.#lastLayer = null;
+    this.#scrollTarget = null;
     void tick().then(() => {
       if (!this.active) return;
       const layer = findActiveLayer();
@@ -276,10 +295,19 @@ class SpatialNav {
       }
       this.#lastLayer = layer;
       const focusables = getFocusables(layer);
-      const target = findByFocusKey(focusables, restoredKey) ?? pickDefaultFocus(layer, focusables);
+      const target = findReturn(focusables, restoredKey) ?? pickDefaultFocus(layer, focusables);
       this.#focus(target, false);
       this.#refreshHints(layer);
     });
+  }
+
+  /** Back by keyboard lands on the control that led away, or on the last game, unless the page chose one. */
+  #returnKeyboardFocus(key: string): void {
+    const active = document.activeElement;
+    // The sidebar stays through the change and keeps the button that led away.
+    const stayed = nav.route.name === "library" && !!lastGame.id && !!active?.closest("nav");
+    if (active && active !== document.body && !stayed) return;
+    findReturn(getFocusables(findActiveLayer()), key)?.focus({ preventScroll: true });
   }
 
   /** Installs global host and pointer listeners; call once from App.svelte. */
@@ -426,6 +454,7 @@ class SpatialNav {
 
   #syncLayerFocus(): void {
     const layer = findActiveLayer();
+    if (layer !== this.#lastLayer) this.#scrollTarget = null;
     if (nav.route.name === "game" && layer === document.body && !this.#overlayClaims) {
       this.exitPadMode();
       return;
@@ -665,7 +694,10 @@ class SpatialNav {
     const dt = Math.max(0, (now - this.#lastScrollTs) / 1000);
     this.#lastScrollTs = now;
     const { dx, dy } = scrollDelta(this.#scrollX, this.#scrollY, dt);
-    const scroller = findScrollContainer(findActiveLayer());
+    if (!this.#scrollTarget || !this.#scrollTarget.isConnected) {
+      this.#scrollTarget = findScrollContainer(findActiveLayer());
+    }
+    const scroller = this.#scrollTarget;
     if (scroller) {
       if (Math.abs(dy) > 0.1) scroller.scrollTop += dy;
       if (Math.abs(dx) > 0.1) scroller.scrollLeft += dx;
@@ -676,6 +708,7 @@ class SpatialNav {
   #stopScroll(): void {
     this.#scrollX = 0;
     this.#scrollY = 0;
+    this.#scrollTarget = null;
     if (this.#scrollRaf) {
       cancelAnimationFrame(this.#scrollRaf);
       this.#scrollRaf = 0;

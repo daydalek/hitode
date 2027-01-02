@@ -1,4 +1,5 @@
 //! Wine's wait_suspend and abort_thread at machine scheduling boundaries.
+use crate::host::Caller;
 use crate::{
     context, protocol, server,
     status::{self, Error},
@@ -16,6 +17,7 @@ struct Suspended {
     state: ArchitecturalState,
     initial: Option<(u32, u32)>,
     sent: bool,
+    wait: Option<crate::ntsync::Waiter>,
 }
 #[derive(Default)]
 struct Signals(BTreeMap<CtxId, Suspended>);
@@ -26,9 +28,9 @@ pub(crate) fn queue(env: &mut Env<'_>, id: CtxId) {
     env.sys.suspend_context(id);
 }
 
-pub(crate) fn forget(env: &mut Env<'_>, id: CtxId) {
-    env.ext.get_or_default::<Signals>().0.remove(&id);
-    env.ext
+pub(crate) fn forget(env: &mut impl Caller, id: CtxId) {
+    env.ext_mut().get_or_default::<Signals>().0.remove(&id);
+    env.ext_mut()
         .get_or_default::<Pending>()
         .0
         .retain(|&context| context != id);
@@ -64,6 +66,7 @@ pub fn suspend(env: &mut Env<'_>) -> Result<(), Error> {
             .read(at, &mut image)
             .map_err(|_| status::ACCESS_VIOLATION)?;
     }
+    let wait = crate::ntsync::suspend_wait(server::current_tid(env)?);
     env.ext.get_mut::<Signals>().0.insert(
         env.context,
         Suspended {
@@ -71,6 +74,7 @@ pub fn suspend(env: &mut Env<'_>) -> Result<(), Error> {
             state,
             initial,
             sent: false,
+            wait,
         },
     );
     select(env)
@@ -151,7 +155,13 @@ fn select(env: &mut Env<'_>) -> Result<(), Error> {
     let mut result = [0; 40];
     loop {
         let wire = context::to_server(&suspended.image);
-        let data = if suspended.sent { &[][..] } else { &wire[..] };
+        // An AnyCPU process has no i386 context slot on a native server.
+        // Its register image stays with the suspended machine context.
+        let data = if suspended.sent || env.ext.try_get::<crate::section::AnyCpu>().is_some() {
+            &[][..]
+        } else {
+            &wire[..]
+        };
         let mut request = protocol::SelectRequest {
             prev_apc: previous,
             flags: 2,
@@ -163,7 +173,7 @@ fn select(env: &mut Env<'_>) -> Result<(), Error> {
         let (reply, size) = server::request(env, &mut request, &[&result, data], &mut reply_data)?;
         suspended.sent = true;
         if reply.header.error == 0x100 {
-            result = crate::apc::invoke(env, &reply_data[..64], false)?;
+            result = crate::apc::serve(env, reply_data[..64].try_into().unwrap())?;
             previous = reply.apc_handle;
             continue;
         }
@@ -174,8 +184,8 @@ fn select(env: &mut Env<'_>) -> Result<(), Error> {
             }
             env.ext.get_mut::<Signals>().0.insert(context, suspended);
         } else {
-            if size >= 64 + 1720 {
-                context::from_server(&reply_data[64..], &mut suspended.image);
+            if let Some(wire) = reply_data.get(64..size).and_then(context::i386_of) {
+                context::from_server(wire, &mut suspended.image);
             }
             if let Some((_, return_address)) = suspended.initial {
                 resume_initial_frame(env, context, &suspended.image, return_address)?;
@@ -187,6 +197,10 @@ fn select(env: &mut Env<'_>) -> Result<(), Error> {
                 env.cpu
                     .restore_architecture(&suspended.state)
                     .map_err(|e| Error::Unsupported(e.to_string()))?;
+            }
+            if let Some(wait) = suspended.wait {
+                wait.resume();
+                crate::sync::deliver_inproc(env);
             }
             if env.sys.contexts[context as usize].suspend_count != 0 {
                 env.sys.resume_context(context);

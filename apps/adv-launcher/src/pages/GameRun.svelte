@@ -1,15 +1,18 @@
 <script lang="ts">
+  import { acceptsProgram } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
+  import ArchTag from "../components/ArchTag.svelte";
   import GameSheetHeader from "../components/GameSheetHeader.svelte";
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import { call, inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
-  import { fakeRegistryFiles, loadGameSetup } from "../lib/fake-settings";
+  import { fakeArch, fakeRegistryFiles, loadGameSetup } from "../lib/fake-settings";
   import { importRegistry, libraryInspect, scriptInput, type ExeCandidate } from "../lib/host";
   import { runs } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId: string } = $props();
 
@@ -17,6 +20,7 @@
   const hidden = $derived(!!game && game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
 
   let exes = $state<string[]>([]);
+  let archs = $state<Record<string, ExeCandidate["arch"]>>({});
   let scripts = $state<string[]>([]);
   let loading = $state(true);
   let busy = $state<string | null>(null);
@@ -75,6 +79,7 @@
     if (!inTauri) {
       const setup = loadGameSetup(current.id, current.codepage);
       exes = [...setup.exes];
+      archs = Object.fromEntries(setup.exes.map((name) => [name.toLowerCase(), fakeArch(name)]));
       scripts = [...(fakeRegistryFiles[current.id] ?? [])];
       loading = false;
       return;
@@ -84,9 +89,10 @@
     void libraryInspect(current.path)
       .then((found) => {
         if (!alive) return;
-        const candidates: ExeCandidate[] = found?.exes.filter((e) => e.arch === "x86") ?? [];
+        const candidates: ExeCandidate[] = found?.exes.filter((e) => acceptsProgram(e.arch, device.windowsNative)) ?? [];
         exes = candidates.map((e) => e.path);
-        scripts = found?.registryFiles ?? [];
+        archs = Object.fromEntries(candidates.map((e) => [e.path.toLowerCase(), e.arch]));
+        scripts = device.nativeLaunch ? [] : found?.registryFiles ?? [];
       })
       .catch((e) => {
         if (alive) error = String(e);
@@ -164,7 +170,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape" && !e.defaultPrevented && !device.phone) {
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && !device.phone) {
       e.preventDefault();
       nav.back();
     }
@@ -197,7 +203,7 @@
           : t("已运行 {0}", notice.file)}
       </p>
     {/if}
-    <p class="lead">{t("在此游戏的环境中运行程序、脚本或导入注册表。")}</p>
+    <p class="lead">{device.nativeLaunch ? t("在此游戏的目录中运行其他程序。") : t("在此游戏的环境中运行程序、脚本或导入注册表。")}</p>
 
     <section class="sec" aria-labelledby="gr-exes">
       <h2 id="gr-exes">{t("程序")}</h2>
@@ -207,8 +213,13 @@
         {#each orderedExes as exe (exe)}
           {@const isMain = exe.toLowerCase() === mainExe.toLowerCase()}
           <div class="row sm">
-            <span class="name ellipsis">{exe}</span>
-            {#if isMain}<span class="tag">{t("主程序")}</span>{/if}
+            <span class="program">
+              <span class="ellipsis">{exe}</span>
+              <span class="tags">
+                <ArchTag arch={archs[exe.toLowerCase()]} />
+                {#if isMain}<span class="tag">{t("主程序")}</span>{/if}
+              </span>
+            </span>
             <button
               class="quiet act"
               disabled={busy !== null}
@@ -257,6 +268,7 @@
       </div>
     {/if}
 
+    {#if device.embedded}
     <section class="sec" aria-labelledby="gr-other">
       <h2 id="gr-other">{t("其他文件")}</h2>
       <div class="row">
@@ -272,6 +284,7 @@
         <span class="hint">.exe / .bat / .reg</span>
       </div>
     </section>
+    {/if}
   {/if}
 {/snippet}
 
@@ -299,7 +312,7 @@
               class:blur={hidden}
             ></span>
           </span>
-          <span lang="ja" class="ellipsis">{game.title}</span>
+          <span lang={textLang(game.title)} class="ellipsis">{game.title}</span>
         </div>
       </div>
       {@render content()}
@@ -378,7 +391,7 @@
     background: var(--pop);
     box-shadow: 0 0 0 1px var(--line), 0 12px 40px rgba(0, 0, 0, 0.08);
   }
-  :global(:root[data-theme="dark"]) .sheet {
+  :global(:root[data-theme="dark"][data-panels="plain"]) .sheet {
     --pop: #222224;
     box-shadow: 0 0 0 1px var(--line), 0 12px 40px rgba(0, 0, 0, 0.3);
   }
@@ -402,7 +415,7 @@
     flex-direction: column;
     gap: 28px;
   }
-  .foot .quiet { margin-left: -10px; }
+  .foot .quiet { margin-left: var(--outdent); }
   .foot {
     position: sticky;
     bottom: 0;
@@ -485,11 +498,27 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    min-height: 48px;
+    min-height: var(--row-height-sm);
     border-bottom: 1px solid var(--line);
   }
-  .row.sm {
-    min-height: 44px;
+  /* The tags go below a name that leaves them no room. */
+  .program {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 10px;
+    padding: 6px 0;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--fg);
+  }
+  .tags {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
   .name {
     flex: 1;
@@ -503,6 +532,7 @@
     padding: 2px 7px;
     border-radius: 6px;
     background: var(--field);
+    font-family: var(--font-ui);
     font-size: 11px;
     color: var(--fg3);
   }
@@ -517,11 +547,11 @@
     color: var(--fg3);
   }
   .act {
-    margin-right: -10px;
+    margin-right: var(--outdent);
     flex: 0 0 auto;
   }
   .pick {
-    margin-left: -10px;
+    margin-left: var(--outdent);
   }
   .ellipsis {
     white-space: nowrap;

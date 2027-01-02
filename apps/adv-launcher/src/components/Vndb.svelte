@@ -1,19 +1,27 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { slide } from "svelte/transition";
-  import { t } from "../lib/i18n.svelte";
+  import { dialogFocus } from "../lib/dialog-focus";
+  import { locale, t } from "../lib/i18n.svelte";
   import CoverEditor from "./CoverEditor.svelte";
-  import { prepareCover, searchNovels, type Candidates, type CoverDraft } from "../lib/cover-art";
+  import { prepareCover, type Candidates, type CoverDraft } from "../lib/cover-art";
   import Icon from "./Icon.svelte";
   import { call, inTauri } from "../lib/bridge";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { portal } from "../lib/portal";
+  import Portal from "./Portal.svelte";
+  import { pop, veil } from "../lib/transitions";
   import { prefs } from "../lib/prefs.svelte";
-  import type { LibraryGame, Novel } from "../lib/host";
+  import type { LibraryGame } from "../lib/host";
+  import { SOURCES, fromNovel, introductions, plainText, workKey, type Candidate, type Source } from "../lib/metadata";
+  import { WorkSearch, enrich, enrichAllowed, explainMetadata, linkWork, refreshPreview, unlink } from "../lib/metadata-link.svelte";
+  import AdultGap from "./AdultGap.svelte";
+  import SettingsSeg from "./SettingsSeg.svelte";
   import type { Game } from "../lib/types";
+  import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
 
-  let { game, onclose, initial, onapplied }: { game: Game; onclose: () => void; initial?: Candidates | undefined; onapplied?: () => void } = $props();
+  let { game, onclose, initial, initialSource, onapplied }: { game: Game; initialSource?: Source; onclose: () => void; initial?: Candidates | undefined; onapplied?: () => void } = $props();
   const candidates = untrack(() => initial);
   let editing = $state(false);
   // Undefined keeps an existing override. Explicitly choosing the default clears it.
@@ -21,17 +29,21 @@
   let searchInput = $state<HTMLInputElement>();
   onMount(() => { if (!candidates) searchInput?.focus({ preventScroll: true }); });
 
+  const key = $derived(workKey(game));
+  const works = $derived(game.works ?? []);
+  let note = $state("");
   let query = $state(untrack(() => game.vndb?.title || game.title));
   let title = $state(untrack(() => game.title));
-  let selected = $state<Novel | null>(untrack(() => game.vndb ?? null));
-  let results = $state<Novel[]>(candidates?.results ?? []);
-  let more = $state(candidates?.more ?? false);
-  let page = $state(candidates ? 1 : 0);
-  let searched = $state(!!candidates);
-  let activeQuery = untrack(() => query);
-  let busy = $state(false);
+  let selected = $state.raw<Candidate | null>(untrack(() => (game.vndb && (!initialSource || initialSource === "vndb") ? fromNovel(game.vndb) : null)));
+  const lookup = new WorkSearch(
+    untrack(() => (candidates ? "vndb" : initialSource ?? workKey(game)?.source ?? "vndb")),
+    candidates ? { results: candidates.results.map(fromNovel), more: candidates.more } : undefined,
+    untrack(() => query),
+  );
   let saving = $state(false);
-  let error = $state("");
+  let saveError = $state("");
+  const busy = $derived(lookup.busy || saving);
+  const error = $derived(saveError || lookup.error);
 
   /** A search first lists its best few; after a pick only the choice stays. */
   const FIRST = 5;
@@ -39,113 +51,100 @@
   let collapsed = $state(false);
   const shown = $derived(
     collapsed && selected
-      ? results.filter((vn) => vn.id === selected!.id)
+      ? lookup.results.filter((vn) => vn.id === selected!.id)
       : expanded
-        ? results
-        : results.slice(0, FIRST),
+        ? lookup.results
+        : lookup.results.slice(0, FIRST),
   );
 
   function dismiss() {
     if (!saving) onclose();
   }
 
-  $effect(() => nav.onBack(() => { dismiss(); return true; }));
+  let dialog = $state<HTMLElement>();
+  $effect(() => nav.onBack(() => { dismiss(); return true; }, () => dialog));
 
   async function search(next = false) {
     if (!query.trim() || busy) return;
-    busy = true;
-    error = "";
-    const text = next ? activeQuery : query.trim();
-    const number = next ? page + 1 : 1;
+    saveError = "";
+    note = "";
     collapsed = false;
     if (!next) {
-      results = [];
       selected = null;
       draft = undefined;
-      more = false;
-      searched = false;
       expanded = false;
     }
-    try {
-      const found = await searchNovels(text, number);
-      results = next ? [...results, ...found.results] : found.results;
-      more = found.more;
-      page = number;
-      activeQuery = text;
-      searched = true;
-      if (!next) selected = found.results.length === 1 ? found.results[0]! : null;
-    } catch (e) {
-      error = String(e);
-    } finally {
-      busy = false;
-      saving = false;
-    }
+    const found = await lookup.search(query, next);
+    if (found && !next) selected = found.results.length === 1 ? found.results[0]! : null;
+  }
+
+  /** Another source starts a new search, which only a click sends. */
+  function pickSource(next: Source) {
+    if (busy || next === lookup.source) return;
+    lookup.select(next);
+    selected = null;
+    draft = undefined;
+    expanded = collapsed = false;
+    saveError = note = "";
   }
 
   async function save() {
     if (!selected || busy || !title.trim()) return;
-    busy = true;
     saving = true;
-    error = "";
+    saveError = "";
     try {
-      const custom = draft ? await prepareCover(selected, draft) : null;
+      const novel = selected.novel;
+      if (!novel) {
+        await linkWork(game.id, selected, title.trim());
+        enrichAllowed(game.id);
+        onapplied?.();
+        onclose();
+        return;
+      }
+      const custom = draft ? await prepareCover(novel, draft) : null;
       const useDefault = draft === null;
       if (!inTauri) {
         const target = library.get(game.id);
         if (!target) return;
-        target.vndb = selected;
+        if (target.vndb?.id !== novel.id) target.works = [];
+        target.vndb = novel;
         target.title = title.trim();
-        target.brand = selected.developers.map((d) => d.name).join(" / ");
-        target.year = Number(selected.released?.slice(0, 4)) || 0;
         if (custom || useDefault) target.customCover = custom?.data ?? null;
         target.nsfw ||= custom?.adult ?? false;
         delete library.revealed[target.id];
-        target.coverUrl = target.customCover ?? selected.cover ?? selected.image?.thumbnail;
+        refreshPreview(target);
+        target.coverUrl ??= selected.image?.thumbnail;
         target.nsfw ||= (selected.image?.sexual ?? 0) >= 1;
+        enrichAllowed(target.id);
         onapplied?.();
         onclose();
         return;
       }
       const entry = await call<LibraryGame | null>("vndb_apply", {
-        id: game.id, vn: selected.id, title: title.trim(), custom, useDefault,
+        id: game.id, vn: selected.id, title: title.trim(), custom, useDefault, quality: prefs.coverQuality,
       }, null);
       if (!entry) throw Error(t("请在桌面启动器中使用 VNDB"));
       library.put(entry);
       delete library.revealed[game.id];
+      enrichAllowed(game.id);
       onapplied?.();
       onclose();
     } catch (e) {
-      error = String(e);
+      saveError = explainMetadata(e);
     } finally {
-      busy = false;
       saving = false;
     }
   }
 
-  async function unlink() {
-    busy = true;
+  /** Runs a change to the present link; the dialog stays open to show it. */
+  async function change(apply: () => Promise<void>) {
     saving = true;
-    error = "";
+    saveError = note = "";
     try {
-      if (!inTauri) {
-        const target = library.get(game.id);
-        if (!target) return;
-        target.vndb = null;
-        target.brand = "";
-        target.year = 0;
-        target.coverUrl = target.customCover ?? undefined;
-        onclose();
-        return;
-      }
-      const entry = await call<LibraryGame | null>("vndb_unlink", { id: game.id }, null);
-      if (entry) {
-        library.put(entry);
-        onclose();
-      }
+      await apply();
     } catch (e) {
-      error = String(e);
+      saveError = explainMetadata(e);
     } finally {
-      busy = false;
       saving = false;
     }
   }
@@ -153,7 +152,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (!editing && e.key === "Escape") {
+    if (!editing && e.key === "Escape" && !e.isComposing && !dialog?.inert) {
       e.preventDefault();
       e.stopPropagation();
       dismiss();
@@ -161,28 +160,31 @@
   }}
 />
 
-{#if editing && selected}
-  <CoverEditor novel={selected} draft={draft ?? null} onpick={(value) => (draft = value)} onclose={() => (editing = false)} />
+{#if editing && selected?.novel}
+  <CoverEditor novel={selected.novel} draft={draft ?? null} onpick={(value) => (draft = value)} onclose={() => (editing = false)} />
 {/if}
-<div class="backdrop" use:portal>
-  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="vndb-heading">
+<Portal>
+  <div class="backdrop">
+  <button type="button" class="scrim" transition:veil aria-label={t("关闭")} onclick={dismiss}></button>
+  <div class="dialog" bind:this={dialog} transition:pop role="dialog" aria-modal="true" aria-labelledby="vndb-heading" {@attach dialogFocus}>
     <header class="head">
-      <h2 id="vndb-heading">{t("VNDB 资料")}</h2>
+      <h2 id="vndb-heading">{t("作品资料")}</h2>
       <button type="button" class="icon-btn" aria-label={t("关闭")} onclick={dismiss} disabled={saving}>
         <Icon name="close" stroke={1.5} />
       </button>
     </header>
 
     <div class="body scroll">
+      <SettingsSeg label={t("资料来源")} variant="sheet" value={lookup.source} onpick={pickSource}
+        options={(["vndb", "nextmoe", "bangumi"] as const).map((value) => ({ value, label: SOURCES[value].name }))} />
       <form class="search-form" onsubmit={(e) => { e.preventDefault(); void search(); }}>
         <label class="field search-field">
           <Icon name="search" size={15} stroke={1.5} />
-          <span class="sr">{t("名称或 VNDB 链接")}</span>
+          <span class="sr">{lookup.placeholder}</span>
           <input
             bind:this={searchInput}
             lang="ja"
-            placeholder={t("名称或 VNDB 链接")}
+            placeholder={lookup.placeholder}
             bind:value={query}
             maxlength="200"
             disabled={busy}
@@ -191,16 +193,38 @@
         <button class="primary search-btn" disabled={busy || !query.trim()}>{t("搜索")}</button>
       </form>
 
-      {#if game.vndb}
+      {#if key}
         <div class="linked-bar">
-          <a class="ext-link mono" href="https://vndb.org/{game.vndb.id}" target="_blank" rel="noreferrer">
-            VNDB · {game.vndb.id}
-          </a>
+          <div class="links">
+            <a class="ext-link mono" href={SOURCES[key.source].page(key.id)} target="_blank" rel="noreferrer">
+              {SOURCES[key.source].name} · {key.id}
+            </a>
+            {#each works.filter((work) => work.source !== key.source) as work (work.source)}
+              <span class="also">
+                <a class="ext-link mono" href={SOURCES[work.source].page(work.id)} target="_blank" rel="noreferrer">
+                  {SOURCES[work.source].name} · {work.id}
+                </a>
+                <button type="button" class="drop" disabled={busy} aria-label={t("移除 {0} 的资料", SOURCES[work.source].name)}
+                  onclick={() => change(() => unlink(game.id, work.source))}><Icon name="close" size={12} stroke={1.6} /></button>
+              </span>
+            {/each}
+          </div>
           <div class="linked-acts">
-            <button type="button" class="quiet sm" disabled={busy} onclick={() => { query = game.vndb!.id; void search(); }}>
-              {t("刷新当前资料")}
+            {#if game.vndb}
+              <button type="button" class="quiet sm" disabled={busy} onclick={() => { pickSource("vndb"); query = game.vndb!.id; void search(); }}>
+                {t("刷新当前资料")}
+              </button>
+            {/if}
+            <button type="button" class="quiet sm" disabled={busy} onclick={() => change(async () => {
+              await enrich(game.id, ["nextmoe", "bangumi"]);
+              if (!library.get(game.id)?.works?.length) note = t("没有找到更多资料");
+            })}>
+              {t("从 NextMoe 和 Bangumi 补充")}
             </button>
-            <button type="button" class="quiet sm danger" disabled={busy} onclick={unlink}>
+            <button type="button" class="quiet sm danger" disabled={busy} onclick={() => change(async () => {
+              await unlink(game.id);
+              onclose();
+            })}>
               {t("解除关联")}
             </button>
           </div>
@@ -213,6 +237,9 @@
       {#if error}
         <p class="err-note" role="alert">{error}</p>
       {/if}
+      {#if note}
+        <p class="status-note" role="status">{note}</p>
+      {/if}
 
       {#if shown.length > 0}
         <div class="results">
@@ -220,7 +247,7 @@
             <button
               type="button"
               class="result"
-              transition:slide={{ duration: 180 }}
+              transition:slide={{ duration: motionMs("base") }}
               class:on={selected?.id === vn.id}
               disabled={busy}
               onclick={() => {
@@ -241,12 +268,12 @@
                 </span>
               {/if}
               <span class="info">
-                <strong class="vn-title" lang="ja">{vn.alttitle || vn.title}</strong>
-                {#if vn.alttitle && vn.alttitle !== vn.title}
-                  <span class="vn-orig">{vn.title}</span>
+                <strong class="vn-title" lang={textLang(vn.title)}>{vn.title}</strong>
+                {#if vn.translated}
+                  <span class="vn-orig">{vn.translated}</span>
                 {/if}
                 <span class="vn-meta">
-                  <span class="mono">{vn.id}</span>
+                  <span class="mono">{vn.source === "vndb" ? vn.id : `${SOURCES[vn.source].name} ${vn.id}`}</span>
                   <span>· {vn.released ?? "—"}</span>
                   {#if vn.developers.length}<span>· {vn.developers.map((d) => d.name).join(" / ")}</span>{/if}
                 </span>
@@ -256,23 +283,27 @@
         </div>
       {/if}
 
-      {#if searched && results.length === 0}
+      {#if lookup.searched && lookup.results.length === 0}
         <p class="empty-note">{t("没有找到作品")}</p>
       {/if}
+      {#if !collapsed}
+        <AdultGap {lookup} onswitch={() => { pickSource("vndb"); void search(); }} />
+      {/if}
 
-      {#if (collapsed && selected) || (!expanded && results.length > FIRST) || more}
+      {#if (collapsed && selected) || (!expanded && lookup.results.length > FIRST) || lookup.more}
         <div class="list-acts">
           {#if collapsed && selected}
             <button type="button" class="quiet sm" disabled={busy} onclick={() => (collapsed = false)}>{t("更换作品")}</button>
-          {:else if !expanded && results.length > FIRST}
-            <button type="button" class="quiet sm" onclick={() => (expanded = true)}>{t("显示全部 {0} 个结果", results.length)}</button>
-          {:else if more}
+          {:else if !expanded && lookup.results.length > FIRST}
+            <button type="button" class="quiet sm" onclick={() => (expanded = true)}>{t("显示全部 {0} 个结果", lookup.results.length)}</button>
+          {:else if lookup.more}
             <button type="button" class="quiet sm" disabled={busy} onclick={() => search(true)}>{t("加载更多")}</button>
           {/if}
         </div>
       {/if}
 
       {#if selected}
+        {@const text = game.vndb?.id === selected.id && !lookup.searched ? introductions(game, locale(), prefs.sourceOrder)[0] : plainText(selected.intros.find((intro) => intro.lang.startsWith(locale()))?.text ?? selected.intros[0]?.text ?? "")}
         <section class="detail">
           {#if draft}
             <div class="preview" style:--ratio={draft.ratio}>
@@ -283,26 +314,31 @@
             </div>
           {/if}
           <div class="detail-head">
-            <h3 lang="ja">{selected.alttitle || selected.title}</h3>
-            <a class="ext-link mono" href="https://vndb.org/{selected.id}" target="_blank" rel="noreferrer">
-              vndb.org/{selected.id}
+            <h3 lang={textLang(selected.title)}>{selected.title}</h3>
+            <a class="ext-link mono" href={SOURCES[selected.source].page(selected.id)} target="_blank" rel="noreferrer">
+              {SOURCES[selected.source].name} · {selected.id}
             </a>
           </div>
-          {#if selected.description}
-            <p class="description scroll">{selected.description}</p>
+          {#if selected.source !== "vndb"}
+            <p class="mapped">{selected.vndb ? t("对应 VNDB 条目 {0}", selected.vndb)
+              : game.vndb ? t("将补充到已关联的 VNDB 条目 {0}；如果是另一部作品，请先解除关联", game.vndb.id)
+              : t("VNDB 没有这部作品，将以 {0} 编号关联", SOURCES[selected.source].name)}</p>
+          {/if}
+          {#if text?.text}
+            <p class="description scroll">{text.text}</p>
           {/if}
           <div class="name-row">
             <label class="name-label">
               <span>{t("游戏库显示名称")}</span>
               <span class="field name-field">
-                <input lang="ja" bind:value={title} disabled={busy} />
+                <input lang={textLang(title)} bind:value={title} disabled={busy} />
               </span>
             </label>
             <button
               type="button"
               class="quiet sm"
               disabled={busy}
-              onclick={() => (title = selected!.alttitle || selected!.title)}
+              onclick={() => (title = selected!.title)}
             >
               {t("使用作品原名")}
             </button>
@@ -312,7 +348,7 @@
     </div>
 
     <footer class="foot">
-      {#if selected}
+      {#if selected?.novel}
         <button type="button" class="quiet art" disabled={busy} onclick={() => editing = true}>{t("选择封面")}</button>
       {/if}
       <button type="button" class="quiet" onclick={dismiss} disabled={saving}>{t("关闭")}</button>
@@ -322,6 +358,7 @@
     </footer>
   </div>
 </div>
+</Portal>
 
 <style>
   .backdrop {
@@ -337,7 +374,6 @@
     position: absolute;
     inset: 0;
     background: rgba(0, 0, 0, 0.44);
-    animation: fade 0.16s ease;
   }
   .dialog {
     position: relative;
@@ -351,7 +387,6 @@
     border: 1px solid var(--line);
     box-shadow: 0 28px 76px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.08);
     overflow: hidden;
-    animation: pop 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .head {
     flex: 0 0 auto;
@@ -411,7 +446,23 @@
     border-radius: 10px;
     background: var(--field);
   }
+  .links { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; }
+  .also { display: inline-flex; align-items: center; gap: 2px; }
+  .drop {
+    all: unset;
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    color: var(--fg3);
+    cursor: pointer;
+  }
+  .drop:hover { background: var(--hover); color: var(--fg); }
+  .drop:focus-visible { outline: 2px solid var(--accent); }
+  .mapped { margin: 0; font-size: 12px; color: var(--fg3); }
   .linked-acts {
+    flex-wrap: wrap;
     display: flex;
     align-items: center;
     gap: 4px;
@@ -468,7 +519,7 @@
     background: var(--field);
     color: var(--fg);
     cursor: pointer;
-    transition: background-color 0.14s ease, box-shadow 0.14s ease;
+    transition: background-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease;
   }
   .result:hover:not(:disabled) {
     background: var(--sel);
@@ -641,19 +692,5 @@
     .body { padding: 14px; }
     .foot { padding: 12px; gap: 4px; }
     .foot .quiet, .foot .primary { padding: 0 10px; }
-  }
-  @keyframes fade {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-  @keyframes pop {
-    from { opacity: 0; transform: translateY(6px) scale(0.985); }
-    to { opacity: 1; transform: none; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .scrim,
-    .dialog {
-      animation: none;
-    }
   }
 </style>

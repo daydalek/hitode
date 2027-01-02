@@ -11,6 +11,7 @@
 use adv_cpu::backend::GuestExt;
 use adv_machine::{CtxId, Env, Outcome};
 
+use crate::host::{Caller, Reply};
 use crate::object::{Attributes, read_u32, write_bytes, write_u32};
 use crate::process;
 use crate::protocol::{
@@ -21,7 +22,7 @@ use crate::server;
 use crate::status::{self, Error};
 
 const CURRENT_PROCESS: u32 = 0xffff_ffff;
-const CURRENT_THREAD: u32 = 0xffff_fffe;
+pub const CURRENT_THREAD: u32 = 0xffff_fffe;
 const THREAD_ALL_ACCESS: u32 = 0x1f_ffff;
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 1;
 pub const THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH: u32 = 2;
@@ -66,7 +67,8 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     else {
         unreachable!()
     };
-    status::finish((|| {
+    let mut started = false;
+    let result = status::finish((|| {
         crate::information::current_process(env, process)?;
         let supported = THREAD_CREATE_FLAGS_CREATE_SUSPENDED
             | THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH
@@ -110,6 +112,9 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             write_u32(env, handle, reply.handle)?;
             if suspended {
                 process::signals::queue(env, id);
+            } else {
+                env.sys.start_after_current(id);
+                started = true;
             }
             Ok(())
         })();
@@ -122,7 +127,12 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             server::close(env, reply.handle)?;
         }
         initialized
-    })())
+    })());
+    if started {
+        // Ends the creator's quantum for its shorter head start.
+        return Outcome::host_request(move |_| result);
+    }
+    result
 }
 
 /// Marks the loader work the new thread skips, as Wine's `NtCreateThreadEx`.
@@ -174,7 +184,7 @@ fn update_attribute_list(env: &mut Env<'_>, list: u32, tid: u32, teb: u32) -> Re
 }
 
 /// The context of the thread `handle` names, if it is one of ours.
-fn context_of(env: &mut Env<'_>, handle: u32) -> Result<Option<CtxId>, Error> {
+pub(crate) fn context_of(env: &mut impl Caller, handle: u32) -> Result<Option<CtxId>, Error> {
     let mut request = GetThreadInfoRequest {
         handle,
         ..Default::default()
@@ -220,28 +230,37 @@ pub fn suspend(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtResumeThread(thread, *previous_count)
+///
+/// kernelbase creates every thread suspended and resumes it here, so this is
+/// where a new thread starts. The server's wake reaches its context between
+/// slices: return the execution lease now, or the thread would wait for the
+/// rest of the slice while its creator keeps running (PROC-MACH-14).
 pub fn resume(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[thread, previous] = args else {
         unreachable!()
     };
-    let result = (|| {
+    let mut resumed = false;
+    let result = status::finish((|| {
         let mut request = ResumeThreadRequest {
             handle: thread,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
         status::check(reply.header.error)?;
+        resumed = reply.count == 1;
         if previous != 0 {
             write_u32(env, previous, reply.count as u32)?;
         }
-        Ok(reply.count)
-    })();
-    match result {
-        // A final resume writes a select wake, not a signal. Return to the
-        // session so signals::wake can run before the next suspend or idle wait.
-        Ok(1) => Outcome::host_request(|_| Outcome::Return(status::SUCCESS)),
-        other => status::finish(other.map(|_| ())),
+        Ok(())
+    })());
+    if !resumed {
+        return result;
     }
+    // A thread of another process has no context here.
+    if let Ok(Some(context)) = context_of(env, thread) {
+        env.sys.start_after_current(context);
+    }
+    Outcome::host_request(move |_| result)
 }
 
 /// NtTerminateThread(thread, exit_code)
@@ -249,23 +268,23 @@ pub fn terminate(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[thread, exit_code] = args else {
         unreachable!()
     };
-    let mut current = thread == CURRENT_THREAD;
-    if !current || exit_code != 0 {
-        let mut request = TerminateThreadRequest {
-            handle: thread,
-            exit_code: exit_code as i32,
-            ..Default::default()
-        };
-        let reply = match server::request(env, &mut request, &[], &mut []) {
-            Ok((reply, _)) => reply,
-            Err(error) => return status::finish(Err(error)),
-        };
-        if reply.header.error != status::SUCCESS {
-            return Outcome::Return(reply.header.error);
-        }
-        current = reply.self_ != 0;
+    let mut request = TerminateThreadRequest {
+        handle: thread,
+        exit_code: exit_code as i32,
+        ..Default::default()
+    };
+    let reply = match server::request(env, &mut request, &[], &mut []) {
+        Ok((reply, _)) => reply,
+        Err(error) => return status::finish(Err(error)),
+    };
+    if reply.header.error != status::SUCCESS {
+        return Outcome::Return(reply.header.error);
     }
-    if !current {
+    // The server has cancelled the thread's requests.
+    if let Err(error) = crate::file::device::serve(env) {
+        return status::finish(Err(error));
+    }
+    if reply.self_ == 0 {
         // The server has killed the thread; its context ends where it stands.
         return status::finish((|| {
             if let Some(context) = context_of(env, thread)? {
@@ -279,9 +298,13 @@ pub fn terminate(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     Outcome::ExitThread(exit_code)
 }
 
-fn context_target(env: &mut Env<'_>, thread: u32, access: u32) -> Result<CtxId, Error> {
+pub(crate) fn context_target(
+    env: &mut impl Caller,
+    thread: u32,
+    access: u32,
+) -> Result<CtxId, Error> {
     let target = if thread == CURRENT_THREAD {
-        Some(env.context)
+        Some(env.context())
     } else {
         let mut info = GetObjectInfoRequest {
             handle: thread,
@@ -393,12 +416,20 @@ pub fn set_context(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         let flags = u32::from_le_bytes(image[..4].try_into().unwrap()) | 0x10000;
         image[..4].copy_from_slice(&flags.to_le_bytes());
         let wire = crate::context::to_server(&image);
+        // A win64 server takes the native registers first, of which a 32-bit
+        // caller sets none.
+        let native = crate::context::empty(crate::section::MACHINE_AMD64);
+        let native = if env.ext.try_get::<process::Wow64>().is_some() {
+            &native[..]
+        } else {
+            &[]
+        };
         let mut request = crate::protocol::SetThreadContextRequest {
             handle: args[0],
             ..Default::default()
         };
         return status::finish(
-            server::request(env, &mut request, &[&wire], &mut [])
+            server::request(env, &mut request, &[native, &wire], &mut [])
                 .and_then(|(reply, _)| status::check(reply.header.error)),
         );
     }
@@ -484,16 +515,16 @@ pub fn not_implemented(_: &mut Env<'_>, _: &[u32]) -> Outcome {
 }
 
 /// The owner runs a context on its lowest allowed virtual processor.
-pub fn processor_number(env: &mut Env<'_>, _: &[u32]) -> Outcome {
+pub fn processor_number<H: Caller>(env: &mut H, _: &[u64]) -> Reply<H> {
     let mut request = GetThreadInfoRequest {
         handle: CURRENT_THREAD,
         ..Default::default()
     };
     match server::request(env, &mut request, &[], &mut []) {
         Ok((reply, _)) if reply.header.error == 0 => {
-            Outcome::Return((reply.affinity as u32 & adv_cpu::PROCESSOR_MASK).trailing_zeros())
+            status::done((reply.affinity as u32 & adv_cpu::PROCESSOR_MASK).trailing_zeros())
         }
-        Ok((reply, _)) => Outcome::Return(reply.header.error),
+        Ok((reply, _)) => status::done(reply.header.error),
         Err(error) => status::finish(Err(error)),
     }
 }

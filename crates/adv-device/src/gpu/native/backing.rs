@@ -14,8 +14,8 @@
 //! - Presentable: a pool from `Device::create_present_pool`. After each
 //!   `Present` the owner acquires the next buffer and, before the next pass
 //!   on it, copies from the buffer just presented what is not current in it:
-//!   the damage of the presents since its age, everything when its content is
-//!   undefined (a new buffer, or a change of role). The frame then goes to
+//!   whole tiles covering the damage since its age, everything when its content
+//!   is undefined (a new buffer, or a change of role). The frame then goes to
 //!   the presenter as `SwapImage::Presentable`, with no copy.
 //!
 //! The guest's damage therefore always describes one frame ago (the
@@ -28,11 +28,9 @@
 //!
 //! A depth buffer starts without memory. A pass whose plan stores depth
 //! ([`super::pass::Pass::depth`] or `stencil` with `Store::Store`) gives it a
-//! real allocation first; until then, and again after a frame in which no
-//! pass stored it, it is transient (`Usage::TRANSIENT`: memoryless on Apple,
-//! lazily allocated on Vulkan) and the real allocation is freed. A pass that
-//! loads depth always follows one that stored it, so transient memory is
-//! never loaded.
+//! real allocation first. After discard, a real allocation can be reused
+//! until it has been idle for 120 frames, including frames that never bind
+//! it. Stored contents stay live until consumed or explicitly discarded.
 
 /// Shared by the images of one swap buffer.
 pub(crate) struct Swap {
@@ -56,6 +54,9 @@ pub(super) struct SwapBacking {
     role: Option<bool>,
     /// Presents of this swap by serial, oldest first.
     history: std::collections::VecDeque<(u64, Region)>,
+    /// Reused only by the owner. Age two borrows the last delta directly.
+    repair_damage: Region,
+    repair_copies: Vec<ImageCopyRegion>,
     /// While private: the latest presented image, and the one before it,
     /// which the next frame writes.
     private: Option<adv_gpu::Image>,
@@ -70,12 +71,21 @@ pub(crate) struct DepthBuffer {
     pub(super) owner: std::sync::Mutex<DepthBacking>,
 }
 
-/// Transient or real, and whether the current frame stored it.
+/// Transient or real, whether the frame stored it, whether it holds contents
+/// from before, whether the frame needed a real image, and the frames
+/// in a row that did not.
 #[derive(Default)]
 pub(super) struct DepthBacking {
     image: Option<adv_gpu::Image>,
     stored: bool,
+    kept: bool,
+    needed: bool,
+    idle: u32,
+    pub(super) tracked: bool,
 }
+/// Frames that keep an unneeded real depth image. A driver takes milliseconds
+/// to allocate one, so a target whose use alternates keeps its image.
+pub(super) const DEPTH_IDLE_FRAMES: u32 = 120;
 
 use super::resources::Storage;
 use super::{Depth, Image};
@@ -190,35 +200,23 @@ impl SwapBacking {
             ))?)
         };
         let image = raw(&current);
-        if let Some(previous) = &self.previous {
-            let damage = if changed {
-                Region::whole(swap.size)
-            } else {
-                stale(&self.history, swap.size, age)
-            };
+        if let Some(previous) = &self.previous
+            && raw(previous).id() != image.id()
+        {
+            let damage = stale(
+                &self.history,
+                swap.size,
+                if changed { None } else { age },
+                &mut self.repair_damage,
+            );
             if !damage.is_empty() {
-                let source = raw(previous);
-                if source.id() != image.id() {
-                    let encoder = encoder.get_or_insert_with(|| queue.encoder("guest commands"));
-                    let regions: Vec<ImageCopyRegion> = damage
-                        .rects()
-                        .into_iter()
-                        .map(|rect| ImageCopyRegion {
-                            src_mip: 0,
-                            src_layer: 0,
-                            src_origin: (rect.x, rect.y, 0),
-                            dst_mip: 0,
-                            dst_layer: 0,
-                            dst_origin: (rect.x, rect.y, 0),
-                            size: Extent {
-                                width: rect.w,
-                                height: rect.h,
-                                depth_or_layers: 1,
-                            },
-                        })
-                        .collect();
-                    encoder.copy_image_regions(source, image, &regions);
-                }
+                repair_regions(
+                    damage,
+                    queue.device().caps().swap_copy_granularity,
+                    &mut self.repair_copies,
+                );
+                let encoder = encoder.get_or_insert_with(|| queue.encoder("guest commands"));
+                encoder.copy_image_regions(raw(previous), image, &self.repair_copies);
             }
         }
         self.current = Some(current);
@@ -296,10 +294,7 @@ impl DepthBacking {
         });
         // A pass over part of a real image keeps the contents outside it.
         let (width, height) = depth.0.size;
-        let keeps = self
-            .image
-            .as_ref()
-            .is_some_and(|image| !image.desc().usage.contains(Usage::TRANSIENT))
+        let keeps = self.kept
             && plans
                 .iter()
                 .any(|p| p.area.x != 0 || p.area.y != 0 || p.area.w < width || p.area.h < height);
@@ -308,7 +303,7 @@ impl DepthBacking {
         if self
             .image
             .as_ref()
-            .is_none_or(|image| image.desc().usage.contains(Usage::TRANSIENT) == real)
+            .is_none_or(|image| real && image.desc().usage.contains(Usage::TRANSIENT))
         {
             let usage = Usage::DEPTH_STENCIL
                 | if real {
@@ -323,11 +318,15 @@ impl DepthBacking {
             ))?);
         }
         self.stored |= stores;
+        self.kept |= stores;
+        self.needed |= real;
         Ok(self.image.as_ref().unwrap().clone())
     }
 
-    pub fn end_frame(&mut self) {
-        if !self.stored
+    /// Keep aging unneeded allocations even after the last attachment.
+    pub fn end_frame(&mut self) -> bool {
+        self.idle = if self.needed { 0 } else { self.idle + 1 };
+        if self.idle >= DEPTH_IDLE_FRAMES
             && self
                 .image
                 .as_ref()
@@ -335,11 +334,21 @@ impl DepthBacking {
         {
             self.image = None;
         }
+        // A frame that attached the image without storing ended its contents.
+        self.kept = self.stored;
         self.stored = false;
+        self.needed = false;
+        self.tracked = !self.kept
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|image| !image.desc().usage.contains(Usage::TRANSIENT));
+        self.tracked
     }
 
+    /// The contents end; the image stays for the frames after.
     pub fn discard(&mut self) {
-        self.image = None;
+        self.kept = false;
         self.stored = false;
     }
 }
@@ -348,18 +357,41 @@ pub(super) fn swap_format() -> Format {
     adv_gpu::present::COLOR_FORMAT
 }
 
+/// The last publication holds every pixel, so a repair can safely include
+/// unchanged neighbours. Native image transfers bypass render-pass alignment.
+fn repair_regions(damage: &Region, granularity: (u32, u32), out: &mut Vec<ImageCopyRegion>) {
+    out.clear();
+    damage.for_each_aligned_rect(granularity, |rect| {
+        out.push(ImageCopyRegion {
+            src_mip: 0,
+            src_layer: 0,
+            src_origin: (rect.x, rect.y, 0),
+            dst_mip: 0,
+            dst_layer: 0,
+            dst_origin: (rect.x, rect.y, 0),
+            size: Extent {
+                width: rect.w,
+                height: rect.h,
+                depth_or_layers: 1,
+            },
+        });
+    });
+}
+
 /// What a buffer of `age` misses: the damage of this swap's presents since
 /// the one it holds. Each damage is against the producer's previous frame, so
 /// it describes this swap's own history only while no other present came
 /// between, as when guest targets rotate (GFX-REC-4, GFX-REC-5); otherwise
 /// everything.
-fn stale(
-    history: &std::collections::VecDeque<(u64, Region)>,
+fn stale<'a>(
+    history: &'a std::collections::VecDeque<(u64, Region)>,
     size: (u32, u32),
     age: Option<u32>,
-) -> Region {
+    scratch: &'a mut Region,
+) -> &'a Region {
     let Some(age) = age.map(|age| age as usize).filter(|&age| age > 0) else {
-        return Region::whole(size);
+        scratch.reset(size, true);
+        return scratch;
     };
     let held = history.len().checked_sub(age);
     if held.is_none_or(|held| {
@@ -368,13 +400,20 @@ fn stale(
             .zip(history.range(held + 1..))
             .any(|((a, _), (b, _))| *b != a + 1)
     }) {
-        return Region::whole(size);
+        scratch.reset(size, true);
+        return scratch;
     }
-    let mut damage = Region::empty(size);
+    if age == 2
+        && let Some((_, last)) = history.back()
+        && last.size() == size
+    {
+        return last;
+    }
+    scratch.reset(size, false);
     for (_, old) in history.iter().rev().take(age - 1) {
-        damage.union(old);
+        scratch.union(old);
     }
-    damage
+    scratch
 }
 
 #[cfg(test)]
@@ -392,11 +431,6 @@ mod tests {
             ..Default::default()
         }) {
             Ok((device, _)) => device,
-            Err(adv_gpu::Error::Unavailable(_))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                return;
-            }
             Err(error) => panic!("device: {error}"),
         };
         let depth = Depth(std::sync::Arc::new(DepthBuffer::new(
@@ -427,11 +461,70 @@ mod tests {
                 .as_ref()
                 .is_some_and(|image| !image.desc().usage.contains(Usage::TRANSIENT))
         );
+
+        // Frames that load without storing, or do neither, reuse the image
+        // until it has been unneeded for a while.
+        let mut passes = [pass(rect(0, 0, 8, 8), Store::DontCare)];
+        let transient = |backing: &DepthBacking| {
+            backing
+                .image
+                .as_ref()
+                .map(|image| image.desc().usage.contains(Usage::TRANSIENT))
+        };
+        for load in [Load::Load, Load::Clear(1.), Load::Load] {
+            passes[0].depth.0 = load;
+            backing.attachment(&depth, &device, &passes).unwrap();
+            assert_eq!(transient(&backing), Some(false));
+            backing.end_frame();
+        }
+        passes[0].depth.0 = Load::Clear(1.);
+        for _ in 0..DEPTH_IDLE_FRAMES {
+            backing.attachment(&depth, &device, &passes).unwrap();
+            assert_eq!(transient(&backing), Some(false));
+            backing.end_frame();
+        }
+        backing.attachment(&depth, &device, &passes).unwrap();
+        assert_eq!(transient(&backing), Some(true));
     }
 
     fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
         Rect { x, y, w, h }
     }
+
+    // spec: GFX-REC-5
+    #[test]
+    fn repair_combines_adjacent_rows_across_presents_before_copying_tiles() {
+        let size = (320, 180);
+        let mut band = Region::empty(size);
+        band.add(rect(0, 0, 320, 40));
+        let mut changes = Region::empty(size);
+        changes.add(rect(56, 40, 80, 8));
+        changes.add(rect(312, 170, 8, 10));
+        let history = [(1, Region::whole(size)), (2, band), (3, changes)].into();
+        let mut scratch = Region::default();
+        let damage = stale(&history, size, Some(3), &mut scratch);
+        let mut copies = Vec::new();
+        repair_regions(damage, (32, 32), &mut copies);
+        assert_eq!(copies.len(), 2);
+        for (copy, r) in copies
+            .iter()
+            .zip([rect(0, 0, 320, 64), rect(288, 160, 32, 20)])
+        {
+            assert_eq!(copy.src_origin, (r.x, r.y, 0));
+            assert_eq!(copy.dst_origin, copy.src_origin);
+            assert_eq!((copy.size.width, copy.size.height), (r.w, r.h));
+        }
+        repair_regions(damage, (1, 1), &mut copies);
+        assert_eq!(copies.len(), 3);
+        assert!(!damage.intersects(rect(0, 40, 8, 8)));
+        repair_regions(
+            stale(&history, size, Some(1), &mut scratch),
+            (32, 32),
+            &mut copies,
+        );
+        assert!(copies.is_empty());
+    }
+
     // spec: GFX-REC-4, GFX-REC-5
     #[test]
     fn repair_keeps_each_present_since_the_age_apart_and_unknown_content_whole() {
@@ -451,19 +544,24 @@ mod tests {
             (5, rect(0, 0, 3, 3)),
             (6, rect(40, 0, 2, 2)),
         ]);
+        let mut scratch = Region::default();
+        assert!(std::ptr::eq(
+            stale(&every, size, Some(2), &mut scratch),
+            &every.back().unwrap().1
+        ));
         // Age three misses the last two presents, not the oldest, and the
         // distant regions stay apart.
         assert_eq!(
-            stale(&every, size, Some(3)).rects(),
+            stale(&every, size, Some(3), &mut scratch).rects(),
             [rect(0, 0, 8, 8), rect(40, 0, 8, 8)]
         );
-        assert!(stale(&every, size, Some(1)).is_empty());
-        assert!(stale(&every, size, Some(4)).is_whole());
-        assert!(stale(&every, size, None).is_whole());
+        assert!(stale(&every, size, Some(1), &mut scratch).is_empty());
+        assert!(stale(&every, size, Some(4), &mut scratch).is_whole());
+        assert!(stale(&every, size, None, &mut scratch).is_whole());
         // Rotating with another target: the damage is against frames this
         // swap never held.
         let rotating = history(&[(2, rect(0, 0, 1, 1)), (4, rect(0, 0, 1, 1))]);
-        assert!(stale(&rotating, size, Some(2)).is_whole());
-        assert!(stale(&rotating, size, Some(1)).is_empty());
+        assert!(stale(&rotating, size, Some(2), &mut scratch).is_whole());
+        assert!(stale(&rotating, size, Some(1), &mut scratch).is_empty());
     }
 }

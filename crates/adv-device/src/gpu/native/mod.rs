@@ -68,7 +68,7 @@ pub use modern::{
     Slots, StorageBinding, TimestampDisjoint, TransferBuffer,
 };
 pub use record::{BlitMapping, Readback};
-pub use resources::{Depth, Image, ImageId, Staged, Target};
+pub use resources::{Depth, Image, ImageId, SharedRows, Staged, Target};
 pub use uniform::{BufferWindow, CapturedWindow, UniformWindow};
 
 use super::{Error, Rect, Stats};
@@ -94,7 +94,7 @@ pub struct Gpu {
     base_video: Option<(u32, u32)>,
     readbacks: Arc<std::sync::atomic::AtomicUsize>,
     readback_limit: usize,
-    staging: std::cell::RefCell<resources::StagingPool>,
+    staging: Arc<std::sync::Mutex<resources::StagingPool>>,
     execution: std::rc::Rc<Execution>,
 }
 
@@ -128,6 +128,7 @@ impl Gpu {
         Self::start(fallback, None)
     }
     /// Clone the active execution's GPU device on this thread, if one is running.
+    #[cfg(feature = "media")]
     pub(crate) fn current_device() -> Option<adv_gpu::Device> {
         EXECUTION.with(|cached| cached.borrow().upgrade().map(|e| e.device.clone()))
     }
@@ -148,6 +149,7 @@ impl Gpu {
                 }
                 return Ok(execution);
             }
+            let shared_output = presenter.is_some();
             let (device, queue, presenter) = if let Some((device, queue, presenter)) = presenter {
                 (device, queue, presenter)
             } else {
@@ -184,6 +186,7 @@ impl Gpu {
                 worker_shared,
                 owner.wake.clone(),
             )?;
+            worker.publication.set(shared_output.then_some(0));
             let execution = std::rc::Rc::new(Execution {
                 device,
                 stream: stream::ExecutionStream(std::rc::Rc::new(std::cell::RefCell::new(gate))),
@@ -284,14 +287,16 @@ impl Gpu {
     pub(crate) fn software_slots(
         &self,
         surface: &crate::surface::Surface,
+        pixels: crate::surface::GuestAddr,
     ) -> Result<crate::surface::slots::Slots, String> {
-        crate::surface::slots::Slots::new(&self.device, surface)
+        crate::surface::slots::Slots::new(&self.device, surface, pixels)
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_software(
         &mut self,
         slots: &mut crate::surface::slots::Slots,
         surface: &crate::surface::Surface,
+        pixels: crate::surface::GuestAddr,
         memory: &dyn crate::surface::SurfaceMemory,
         damage: crate::frame::Region,
         whole: bool,
@@ -308,6 +313,7 @@ impl Gpu {
                     .push_boundary(record::WorkerItem::Flush, 0);
             },
             surface,
+            pixels,
             memory,
             damage,
             whole,
@@ -321,6 +327,11 @@ impl Gpu {
                 serial,
             });
         Ok(copied)
+    }
+    /// All facades on the execution thread publish to one presenter. Guest
+    /// presentation serials alone can coincide across processes.
+    pub(crate) fn publication(&self) -> Option<u64> {
+        self.execution.worker.publication.get()
     }
     pub fn set_clip(&mut self, clip: Option<Rect>) {
         self.clip = clip;

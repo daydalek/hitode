@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installMode": "both",
+        "installerHooks": "build/observer.nsh"
+      }
+    }
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Hitode",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 720,
+        "minHeight": 560
+      }
+    ]
+  }
+}

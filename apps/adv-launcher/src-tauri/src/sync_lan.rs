@@ -29,6 +29,15 @@
 //!      writes only to `saves-sync/lan-inbox/<peer_id>/heads.json`.
 //!    - Passive peers serve only their own authenticated heads (never relaying
 //!      unsigned third-party heads) and never mutate live game directories.
+//! 5. A separate repository grant permits access to opaque encrypted objects,
+//!    including the holder's own device head. It never extends peer sync or
+//!    library grants to any other device.
+
+pub(crate) mod cloud_offer;
+mod inbox;
+mod observation;
+mod prefetch;
+mod relay;
 
 use crate::library::{self, LibraryGame};
 use crate::save_sets::{
@@ -36,9 +45,10 @@ use crate::save_sets::{
 };
 use crate::save_sync::{
     self, CompatMismatch, CompatResolution, ConflictResolution, ConflictResolutionResult,
-    DeviceHeadsDoc, GameSyncReport, HeadFetchResult, RemoteRepoMeta, RemoteRevision,
-    SYNC_SCHEMA_VERSION, SetSyncOutcome, SyncConflict, SyncTransport,
+    DeviceHeadsDoc, GameSyncReport, HeadFetchResult, HeadPut, RemoteRepoMeta, RemoteRevision,
+    SYNC_SCHEMA_VERSION, Seen, SetSyncOutcome, SyncConflict, SyncTransport,
 };
+use crate::sync_cloud::hub;
 use argon2::{
     Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
 };
@@ -90,7 +100,10 @@ const PAIR_ARGON2_PARALLELISM: u32 = 1;
 const MAX_HANDSHAKE_BYTES: usize = 32 * 1024;
 const MAX_FRAME_BYTES: usize = MAX_BLOB_BYTES + 256 * 1024;
 const MAX_HAS_BLOBS_BATCH: usize = 4096;
+const INBOX_TRANSPORT: &str = "lan:inbox";
 const MAX_CONCURRENT_CONNS: usize = 8;
+/// Addresses that are tried at a time: more than a household has.
+const MAX_PROBES: usize = 128;
 const MAX_PAIR_ATTEMPTS: u32 = 5;
 const DEFAULT_PAIR_TTL_SECS: u64 = 180;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
@@ -135,6 +148,166 @@ fn cleanup_legacy_lan_v1_files(data_dir: &Path) {
 
 fn lan_inbox_dir(data_dir: &Path) -> PathBuf {
     save_sync::sync_dir(data_dir).join("lan-inbox")
+}
+
+fn lan_pending_path(data_dir: &Path) -> PathBuf {
+    save_sync::sync_dir(data_dir).join("pending-lan.json")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingLanEntry {
+    pub game_id: String,
+    pub peer_ids: Vec<String>,
+    /// Per-peer monotonic enqueue generation so an in-flight push of an older
+    /// revision never clears a newer local save queued for the same peer.
+    #[serde(default)]
+    pub peer_generations: BTreeMap<String, u64>,
+    pub updated_at: u64,
+}
+
+fn load_pending_lan_unlocked(data_dir: &Path) -> Vec<PendingLanEntry> {
+    let path = lan_pending_path(data_dir);
+    match fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<Vec<PendingLanEntry>>(&bytes) {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("corrupt pending-lan.json ignored: {err}");
+                Vec::new()
+            }
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            eprintln!("failed to read pending-lan.json: {err}");
+            Vec::new()
+        }
+    }
+}
+
+fn save_pending_lan_unlocked(data_dir: &Path, list: &[PendingLanEntry]) {
+    let path = lan_pending_path(data_dir);
+    if list.is_empty() {
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("failed to remove pending-lan.json: {err}");
+        }
+    } else if let Err(err) = write_json_atomic(&path, &list) {
+        eprintln!("failed to persist pending-lan.json: {err}");
+    }
+}
+
+pub fn list_pending_lan(data_dir: &Path) -> Vec<PendingLanEntry> {
+    let _guard = lock_lan_state();
+    load_pending_lan_unlocked(data_dir)
+}
+
+/// A later peer can advance a save after an earlier one was acknowledged.
+/// Queue the other destinations immediately, including peers currently offline.
+fn relay_lan_pull(data: &Path, game: &str, cfg: &LanConfig, source: Option<&str>) {
+    let targets: Vec<_> = cfg
+        .peers
+        .iter()
+        .filter(|peer| Some(peer.device_id.as_str()) != source)
+        .map(|peer| peer.device_id.clone())
+        .collect();
+    mark_pending_lan(data, game, &targets);
+}
+
+pub fn mark_pending_lan(data_dir: &Path, game_id: &str, peer_ids: &[String]) {
+    if peer_ids.is_empty() {
+        return;
+    }
+    let _guard = lock_lan_state();
+    let mut list = load_pending_lan_unlocked(data_dir);
+    let now = library::now();
+    if let Some(existing) = list.iter_mut().find(|e| e.game_id == game_id) {
+        for pid in peer_ids {
+            if !existing.peer_ids.contains(pid) {
+                existing.peer_ids.push(pid.clone());
+            }
+            let previous = existing.peer_generations.get(pid).copied().unwrap_or(0);
+            existing
+                .peer_generations
+                .insert(pid.clone(), save_sync::next_delivery_generation(previous));
+        }
+        existing.updated_at = now;
+    } else {
+        let mut peer_generations = BTreeMap::new();
+        for pid in peer_ids {
+            peer_generations.insert(pid.clone(), save_sync::next_delivery_generation(0));
+        }
+        list.push(PendingLanEntry {
+            game_id: game_id.to_owned(),
+            peer_ids: peer_ids.to_vec(),
+            peer_generations,
+            updated_at: now,
+        });
+    }
+    save_pending_lan_unlocked(data_dir, &list);
+}
+
+fn current_pending_lan_gen(data_dir: &Path, game_id: &str, peer_id: &str) -> Option<u64> {
+    let _guard = lock_lan_state();
+    load_pending_lan_unlocked(data_dir)
+        .into_iter()
+        .find(|e| e.game_id == game_id)
+        .and_then(|e| {
+            e.peer_generations
+                .get(peer_id)
+                .copied()
+                .or_else(|| e.peer_ids.iter().any(|p| p == peer_id).then_some(1))
+        })
+}
+
+/// Conditionally clears `peer_id` from `game_id`'s LAN outbox ONLY when its
+/// stored generation matches `expected_gen`.
+pub fn confirm_pending_lan_for_peer(
+    data_dir: &Path,
+    game_id: &str,
+    peer_id: &str,
+    expected_gen: Option<u64>,
+) {
+    let _guard = lock_lan_state();
+    let mut list = load_pending_lan_unlocked(data_dir);
+    let mut changed = false;
+    for entry in &mut list {
+        if entry.game_id == game_id {
+            let stored_gen = entry.peer_generations.get(peer_id).copied().unwrap_or(1);
+            if let Some(exp) = expected_gen
+                && stored_gen != exp
+            {
+                continue;
+            }
+            let before = entry.peer_ids.len();
+            entry.peer_ids.retain(|p| p != peer_id);
+            entry.peer_generations.remove(peer_id);
+            if entry.peer_ids.len() != before {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        list.retain(|e| !e.peer_ids.is_empty());
+        save_pending_lan_unlocked(data_dir, &list);
+    }
+}
+
+fn clear_pending_lan_for_removed_peer(data_dir: &Path, peer_id: &str) {
+    let _guard = lock_lan_state();
+    let mut list = load_pending_lan_unlocked(data_dir);
+    let mut changed = false;
+    for entry in &mut list {
+        let before = entry.peer_ids.len();
+        entry.peer_ids.retain(|p| p != peer_id);
+        if entry.peer_ids.len() != before {
+            changed = true;
+        }
+    }
+    if changed {
+        list.retain(|e| !e.peer_ids.is_empty());
+        save_pending_lan_unlocked(data_dir, &list);
+    }
 }
 
 fn lan_inbox_head_path(data_dir: &Path, peer_id: &str) -> Result<PathBuf, String> {
@@ -205,7 +378,15 @@ impl HybridIdentityKey {
 pub(crate) fn load_or_create_signing_key(data_dir: &Path) -> Result<HybridIdentityKey, String> {
     let _guard = lock_lan_state();
     let path = lan_key_path(data_dir);
-    match fs::read(&path) {
+    #[cfg(windows)]
+    let store = crate::credentials::CredentialStore("lan-identity");
+    #[cfg(windows)]
+    let existing = store
+        .read_protected::<Vec<u8>>(&path)
+        .and_then(|seed| seed.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)));
+    #[cfg(not(windows))]
+    let existing = fs::read(&path);
+    match existing {
         Ok(bytes) => {
             let bytes = Zeroizing::new(bytes);
             if bytes.len() != 64 {
@@ -226,29 +407,36 @@ pub(crate) fn load_or_create_signing_key(data_dir: &Path) -> Result<HybridIdenti
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("key.tmp");
-    let write_res = (|| -> io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+    #[cfg(windows)]
+    store
+        .save_protected(&path, &seeds.as_slice())
+        .map_err(|err| format!("save device key: {err}"))?;
+    #[cfg(not(windows))]
+    {
+        let tmp = path.with_extension("key.tmp");
+        let write_res = (|| -> io::Result<()> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(&*seeds)?;
+            f.sync_all()?;
+            fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("save device key: {err}"));
         }
-        let mut f = opts.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        f.write_all(&*seeds)?;
-        f.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("save device key: {err}"));
     }
     cleanup_legacy_lan_v1_files(data_dir);
     let mut ed_seed = Zeroizing::new([0u8; 32]);
@@ -309,6 +497,8 @@ pub struct LanConfig {
     pub preferred_port: Option<u16>,
     #[serde(default)]
     pub peers: Vec<TrustedPeer>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    hub_peers: BTreeSet<String>,
 }
 
 impl Default for LanConfig {
@@ -318,6 +508,7 @@ impl Default for LanConfig {
             enabled: true,
             preferred_port: None,
             peers: Vec::new(),
+            hub_peers: BTreeSet::new(),
         }
     }
 }
@@ -356,6 +547,24 @@ pub fn set_lan_enabled(data_dir: &Path, enabled: bool) -> Result<LanConfig, Stri
     with_lan_config_mut(data_dir, |cfg| {
         cfg.enabled = enabled;
         Ok(cfg.clone())
+    })
+}
+
+/// The grant is stored and revoked in the same atomic update as the pairing.
+pub(crate) fn set_hub_access(data: &Path, device_id: &str, enabled: bool) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("network_unsupported".into());
+    }
+    with_lan_config_mut(data, |cfg| {
+        if enabled {
+            if !cfg.peers.iter().any(|peer| peer.device_id == device_id) {
+                return Err("network_denied".into());
+            }
+            cfg.hub_peers.insert(device_id.to_owned());
+        } else {
+            cfg.hub_peers.remove(device_id);
+        }
+        Ok(())
     })
 }
 
@@ -406,21 +615,42 @@ fn add_trusted_peer_inner(
             existing.last_seen_at = peer.last_seen_at;
             return Ok(existing.clone());
         }
+        #[cfg(windows)]
+        {
+            crate::sharing::host::forget(data_dir, &peer.device_id)?;
+            if peer.platform != "windows" {
+                crate::sharing::host::publisher(data_dir).share_library(&peer.device_id)?;
+            }
+            cfg.hub_peers.insert(peer.device_id.clone());
+        }
         cfg.peers.push(peer.clone());
         Ok(peer)
     })
+}
+
+/// The name under which the heads of a peer that answers itself are cached.
+fn peer_transport(device_id: &str) -> String {
+    format!("lan:{device_id}")
 }
 
 pub fn remove_trusted_peer(data_dir: &Path, device_id: &str) -> Result<bool, String> {
     let removed = with_lan_config_mut(data_dir, |cfg| {
         let before = cfg.peers.len();
         cfg.peers.retain(|p| p.device_id != device_id);
+        cfg.hub_peers.remove(device_id);
         Ok(cfg.peers.len() < before)
     })?;
     if valid_id(device_id) {
         let inbox = lan_inbox_dir(data_dir).join(device_id);
         let _ = fs::remove_dir_all(inbox);
+        for transport in [INBOX_TRANSPORT, &peer_transport(device_id)] {
+            save_sync::forget_device_heads(data_dir, transport, device_id)?;
+        }
     }
+    #[cfg(windows)]
+    crate::sharing::host::forget(data_dir, device_id)?;
+    cloud_offer::cancel(data_dir, Some(device_id));
+    clear_pending_lan_for_removed_peer(data_dir, device_id);
     Ok(removed)
 }
 
@@ -669,7 +899,7 @@ impl EncryptedChannel {
                 "LAN message exceeds frame limit ({total_plain} bytes)"
             ));
         }
-        let mut plain = Vec::with_capacity(total_plain);
+        let mut plain = Zeroizing::new(Vec::with_capacity(total_plain));
         plain.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
         plain.extend_from_slice(&meta_bytes);
         plain.extend_from_slice(tail);
@@ -709,6 +939,7 @@ impl EncryptedChannel {
                 },
             )
             .map_err(|_| "LAN decryption failed (tampered or mismatched session)".to_owned())?;
+        let plain = Zeroizing::new(plain);
         self.recv_seq += 1;
         if plain.len() < 4 {
             return Err("truncated LAN message header".into());
@@ -1250,6 +1481,17 @@ fn derive_session_keys(
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "op")]
 enum LanRequest {
+    Repository {
+        request: hub::Request,
+    },
+    Library {
+        request: crate::sharing::protocol::Request,
+    },
+    PreviewCloudOffer,
+    TakeCloudOffer {
+        id: String,
+    },
+    DeclineCloudOffer,
     ListDevices,
     GetHeads {
         device_id: String,
@@ -1279,13 +1521,44 @@ enum LanRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "status")]
 enum LanResponse {
+    Repository {
+        response: hub::Response,
+    },
+    Library {
+        response: crate::sharing::protocol::Response,
+    },
+    CloudPreview {
+        offer: Option<cloud_offer::Preview>,
+    },
+    CloudTaken,
+    CloudDeclined,
     Devices {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "cloudOffer"
+        )]
+        cloud_offer: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        library: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        portable: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hub: Option<u8>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "hubAvailable"
+        )]
+        hub_available: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offered: Option<bool>,
         ids: Vec<String>,
     },
     HeadsNotFound,
     HeadsNotModified,
     HeadsFetched {
-        doc: DeviceHeadsDoc,
+        doc: Box<DeviceHeadsDoc>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         etag: Option<String>,
     },
@@ -1333,7 +1606,8 @@ fn list_inbox_device_ids(data_dir: &Path, trusted_ids: &BTreeSet<String>) -> Vec
         let name = entry.file_name().to_string_lossy().to_string();
         if valid_id(&name)
             && trusted_ids.contains(&name)
-            && entry.path().join("heads.json").is_file()
+            && (entry.path().join("heads.json").is_file()
+                || entry.path().join(observation::NAME).is_file())
         {
             out.push(name);
         }
@@ -1344,24 +1618,48 @@ fn list_inbox_device_ids(data_dir: &Path, trusted_ids: &BTreeSet<String>) -> Vec
 
 fn load_inbox_heads(data_dir: &Path, peer_id: &str) -> Option<DeviceHeadsDoc> {
     let path = lan_inbox_head_path(data_dir, peer_id).ok()?;
-    let bytes = fs::read(&path).ok()?;
-    let doc = serde_json::from_slice::<DeviceHeadsDoc>(&bytes).ok()?;
-    if save_sync::validate_device_heads(&doc, peer_id).is_err() {
-        return None;
-    }
-    Some(doc)
+    inbox::Record::read(&path, peer_id)
+        .ok()
+        .flatten()
+        .map(|record| record.doc)
+}
+
+/// The documents of every device in the inbox.
+pub(crate) fn inbox_docs(data_dir: &Path) -> Vec<DeviceHeadsDoc> {
+    let Ok(entries) = fs::read_dir(lan_inbox_dir(data_dir)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| load_inbox_heads(data_dir, entry.file_name().to_str()?))
+        .collect()
 }
 
 fn store_inbox_heads(
     data_dir: &Path,
     authenticated_peer_id: &str,
     doc: &DeviceHeadsDoc,
-) -> Result<String, String> {
+    is_full_snapshot: bool,
+) -> Result<relay::Receipt, String> {
     save_sync::validate_device_heads(doc, authenticated_peer_id)?;
+    // Do not nest the settings lock inside the inbox lock.
+    let cloud = crate::sync_cloud::load_cloud_config(data_dir);
     let _guard = lock_lan_state();
     let path = lan_inbox_head_path(data_dir, authenticated_peer_id)?;
-    write_json_atomic(&path, doc).map_err(|e| e.to_string())?;
-    doc_etag(doc)
+    observation::check(data_dir, doc)?;
+    let previous = inbox::Record::read(&path, authenticated_peer_id)?;
+    let changed = relay::changed(previous.as_ref().map(|record| &record.doc), doc);
+    let mut merged = inbox::Record::merge(previous, doc, is_full_snapshot)?;
+    if cloud.enabled && cloud.auto_sync_on_exit {
+        merged.pending.extend(changed.iter().cloned());
+    }
+    write_json_atomic(&path, &merged).map_err(|e| e.to_string())?;
+    observation::delivered(data_dir, doc)?;
+    Ok(relay::Receipt {
+        etag: doc_etag(&merged.doc)?,
+        changed: changed.len(),
+        pending: merged.pending,
+    })
 }
 
 pub fn has_inbox_heads(data_dir: &Path) -> bool {
@@ -1416,7 +1714,9 @@ pub fn has_pending_inbox_for_work(data_dir: &Path, game_id: &str, work_key: Opti
             }
         }
     }
-    let sync_state = save_sync::load_sync_state(data_dir);
+    let Ok(sync_state) = save_sync::load_sync_state(data_dir) else {
+        return false;
+    };
     let wk_prefix = format!("{wk}::");
     for (key, list) in &sync_state.set_ancestors {
         if key.starts_with(&wk_prefix) {
@@ -1464,8 +1764,16 @@ impl LocalInboxTransport {
 }
 
 impl SyncTransport for LocalInboxTransport {
+    fn protected(&self) -> bool {
+        true
+    }
+
     fn transport_id(&self) -> &str {
-        "lan:inbox"
+        INBOX_TRANSPORT
+    }
+
+    fn is_local_only(&self) -> bool {
+        true
     }
 
     fn ensure_repo(&self) -> Result<RemoteRepoMeta, String> {
@@ -1495,7 +1803,7 @@ impl SyncTransport for LocalInboxTransport {
         if !cfg.enabled || !cfg.peers.iter().any(|p| p.device_id == device_id) {
             return Ok(HeadFetchResult::NotFound);
         }
-        let Some(doc) = load_inbox_heads(&self.data_dir, device_id) else {
+        let Some(doc) = observation::view(&self.data_dir, device_id)? else {
             return Ok(HeadFetchResult::NotFound);
         };
         let etag = doc_etag(&doc)?;
@@ -1503,13 +1811,13 @@ impl SyncTransport for LocalInboxTransport {
             return Ok(HeadFetchResult::NotModified);
         }
         Ok(HeadFetchResult::Fetched {
-            doc,
+            doc: Box::new(doc),
             etag: Some(etag),
         })
     }
 
-    fn put_device_heads(&self, _doc: &DeviceHeadsDoc) -> Result<Option<String>, String> {
-        Ok(None)
+    fn put_device_heads(&self, _: &DeviceHeadsDoc, _: Seen<'_>) -> Result<HeadPut, String> {
+        Ok(HeadPut::Written(None))
     }
 
     fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String> {
@@ -1548,6 +1856,18 @@ pub struct LanPeerTransport {
     peer_mldsa_pubkey_b64: String,
     peer_device_name: String,
     channel: Mutex<EncryptedChannel>,
+}
+
+impl LanResponse {
+    fn supports_portable(&self) -> bool {
+        matches!(
+            self,
+            Self::Devices {
+                portable: Some(1),
+                ..
+            }
+        )
+    }
 }
 
 impl LanPeerTransport {
@@ -1700,7 +2020,7 @@ impl LanPeerTransport {
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
-            transport_id: format!("lan:{server_id}"),
+            transport_id: peer_transport(&server_id),
             peer_device_id: server_id,
             peer_pubkey_b64: peer.pubkey_b64,
             peer_mldsa_pubkey_b64: peer.mldsa_pubkey_b64,
@@ -1715,6 +2035,136 @@ impl LanPeerTransport {
 
     pub fn peer_device_name(&self) -> &str {
         &self.peer_device_name
+    }
+
+    #[cfg(any(not(windows), test))]
+    pub(crate) fn for_library(data: &Path, peer_id: &str) -> Result<Self, String> {
+        Self::for_service(data, peer_id, |r| {
+            matches!(
+                r,
+                LanResponse::Devices {
+                    library: Some(1),
+                    ..
+                }
+            )
+        })
+    }
+
+    pub(crate) fn for_portable(data: &Path, peer_id: &str) -> Result<(Self, bool), String> {
+        let (transport, reply) = Self::connect_service(data, peer_id)?;
+        Ok((transport, reply.supports_portable()))
+    }
+
+    pub(crate) fn for_hub(data: &Path, peer_id: &str) -> Result<Self, String> {
+        Self::for_service(data, peer_id, |r| {
+            matches!(r, LanResponse::Devices { hub: Some(1), .. })
+        })
+    }
+
+    fn for_service(
+        data: &Path,
+        peer_id: &str,
+        supports: impl Fn(&LanResponse) -> bool,
+    ) -> Result<Self, String> {
+        let (transport, reply) = Self::connect_service(data, peer_id)?;
+        supports(&reply)
+            .then_some(transport)
+            .ok_or_else(|| "network_unsupported".into())
+    }
+
+    fn connect_service(data: &Path, peer_id: &str) -> Result<(Self, LanResponse), String> {
+        let cfg = load_lan_config(data)?;
+        let peer = cfg
+            .peers
+            .iter()
+            .find(|peer| cfg.enabled && peer.device_id == peer_id)
+            .ok_or("network_denied")?;
+        for timeout in [Duration::ZERO, Duration::from_millis(400)] {
+            for (_, addrs) in candidate_peer_addrs(data, std::slice::from_ref(peer), timeout) {
+                for addr in addrs {
+                    let Ok(t) = Self::connect(data, &addr, Some(peer_id), Duration::from_secs(2))
+                    else {
+                        continue;
+                    };
+                    let (reply, _) = t
+                        .rpc(&LanRequest::ListDevices, &[])
+                        .map_err(|_| "network_unreachable")?;
+                    return matches!(reply, LanResponse::Devices { .. })
+                        .then_some((t, reply))
+                        .ok_or_else(|| "network_unsupported".into());
+                }
+            }
+        }
+        Err("network_unreachable".into())
+    }
+
+    /// Read only grant hints on an authenticated session. Older companions
+    /// advertise hub support without a grant bit, so probe them read-only.
+    pub(crate) fn companion_access(&self) -> (bool, bool, bool) {
+        let Ok((
+            LanResponse::Devices {
+                library,
+                hub,
+                hub_available,
+                cloud_offer,
+                offered,
+                ..
+            },
+            tail,
+        )) = self.rpc(&LanRequest::ListDevices, &[])
+        else {
+            return (false, false, false);
+        };
+        if !tail.is_empty() {
+            return (false, false, false);
+        }
+        let available = hub == Some(1) && hub_available.unwrap_or_else(|| {
+            matches!(self.repository(hub::Request::Probe, &[]), Ok((hub::Response::Ready, body)) if body.is_empty())
+        });
+        (
+            available,
+            library == Some(1) && offered == Some(true),
+            cloud_offer == Some(true),
+        )
+    }
+
+    pub(crate) fn repository(
+        &self,
+        request: hub::Request,
+        body: &[u8],
+    ) -> Result<(hub::Response, Vec<u8>), String> {
+        let (reply, bytes) = self
+            .rpc(&LanRequest::Repository { request }, body)
+            .map_err(|_| "network_unreachable")?;
+        match reply {
+            LanResponse::Repository { response } => Ok((response, bytes)),
+            LanResponse::Err { message } if message == "network_storage" => Err(message),
+            _ => Err("network_denied".into()),
+        }
+    }
+
+    #[cfg(any(not(windows), test))]
+    pub(crate) fn library(
+        &self,
+        request: &crate::sharing::protocol::Request,
+    ) -> Result<(crate::sharing::protocol::Response, Vec<u8>), String> {
+        let (response, bytes) = self
+            .rpc(
+                &LanRequest::Library {
+                    request: request.clone(),
+                },
+                &[],
+            )
+            .map_err(|_| "network_unreachable")?;
+        match response {
+            LanResponse::Library { response } => Ok((response, bytes)),
+            LanResponse::Err { message }
+                if message.starts_with("network_") && message.len() < 64 =>
+            {
+                Err(message)
+            }
+            _ => Err("network_denied".into()),
+        }
     }
 
     fn rpc(&self, req: &LanRequest, tail: &[u8]) -> Result<(LanResponse, Vec<u8>), String> {
@@ -1739,6 +2189,14 @@ impl LanPeerTransport {
 }
 
 impl SyncTransport for LanPeerTransport {
+    fn resolution_inbox(&self) -> Option<Box<dyn SyncTransport>> {
+        Some(Box::new(LocalInboxTransport::new(self.data_dir.clone())))
+    }
+
+    fn protected(&self) -> bool {
+        true
+    }
+
     fn transport_id(&self) -> &str {
         &self.transport_id
     }
@@ -1754,7 +2212,7 @@ impl SyncTransport for LanPeerTransport {
 
     fn list_devices(&self) -> Result<Vec<String>, String> {
         match self.rpc(&LanRequest::ListDevices, &[])?.0 {
-            LanResponse::Devices { ids } => Ok(ids),
+            LanResponse::Devices { ids, .. } => Ok(ids),
             LanResponse::Err { message } => Err(message),
             _ => Err("unexpected LAN response for ListDevices".into()),
         }
@@ -1783,9 +2241,15 @@ impl SyncTransport for LanPeerTransport {
         }
     }
 
-    fn put_device_heads(&self, doc: &DeviceHeadsDoc) -> Result<Option<String>, String> {
+    // Acknowledgements cached for other works can lag the peer's passive prefetch.
+    fn incremental_heads(&self) -> bool {
+        true
+    }
+
+    /// Only this connection writes this device's document on the peer.
+    fn put_device_heads(&self, doc: &DeviceHeadsDoc, _: Seen<'_>) -> Result<HeadPut, String> {
         match self.rpc(&LanRequest::PutHeads { doc: doc.clone() }, &[])?.0 {
-            LanResponse::PutHeadsOk { etag } => Ok(etag),
+            LanResponse::PutHeadsOk { etag } => Ok(HeadPut::Written(etag)),
             LanResponse::Err { message } => Err(message),
             _ => Err("unexpected LAN response for PutHeads".into()),
         }
@@ -2202,7 +2666,9 @@ impl Drop for PairAttemptGuard<'_> {
     }
 }
 
-pub type GamesProvider = Arc<dyn Fn() -> Vec<LibraryGame> + Send + Sync>;
+/// A scoped projection avoids cloning the whole play history on every
+/// resource read. The full library is still used for heads and catalogs.
+pub type GamesProvider = Arc<dyn Fn(Option<&str>) -> Vec<LibraryGame> + Send + Sync>;
 
 pub struct LanServerHandle {
     port: u16,
@@ -2299,7 +2765,7 @@ impl LanServerHandle {
                             );
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
+                            thread::sleep(Duration::from_millis(60));
                         }
                         Err(_) => {
                             thread::sleep(Duration::from_millis(50));
@@ -2450,6 +2916,7 @@ impl Drop for LanServerHandle {
             let _ = handle.join();
         }
         if let Some(handle) = self.udp_thread.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -2752,6 +3219,8 @@ fn handle_incoming_pair(
     )
     .is_err()
     {
+        // The attempt is charged before the client hears of it and can retry.
+        drop(attempt_guard);
         let reply = PairFinalReply::Err {
             message: "invalid client signature".into(),
         };
@@ -2783,6 +3252,7 @@ fn handle_incoming_pair(
 
     // Atomically check session still active and either record failure or consume on success.
     if !mac_ok {
+        drop(attempt_guard);
         let reply = PairFinalReply::Err {
             message: "pairing code mismatch".into(),
         };
@@ -2977,16 +3447,16 @@ fn handle_incoming_sync(
         let Ok((req, tail)) = channel.recv_message::<LanRequest>() else {
             break;
         };
-        let still_authorized = !server_stop.load(Ordering::Acquire)
-            && load_lan_config(data_dir).is_ok_and(|c| {
-                c.enabled
-                    && c.peers.iter().any(|p| {
-                        p.device_id == client_id
-                            && p.pubkey_b64 == peer.pubkey_b64
-                            && p.mldsa_pubkey_b64 == peer.mldsa_pubkey_b64
-                    })
-            });
-        if !still_authorized {
+        // Check the session keys and any extra grant against one snapshot.
+        let Some(config) = load_lan_config(data_dir).ok().filter(|c| {
+            !server_stop.load(Ordering::Acquire)
+                && c.enabled
+                && c.peers.iter().any(|p| {
+                    p.device_id == client_id
+                        && p.pubkey_b64 == peer.pubkey_b64
+                        && p.mldsa_pubkey_b64 == peer.mldsa_pubkey_b64
+                })
+        }) else {
             let _ = channel.send_message(
                 &LanResponse::Err {
                     message: "LAN sync disabled or peer revoked".into(),
@@ -2994,17 +3464,28 @@ fn handle_incoming_sync(
                 &[],
             );
             break;
+        };
+        if matches!(req, LanRequest::Repository { .. }) && !config.hub_peers.contains(&client_id) {
+            channel.send_message(
+                &LanResponse::Err {
+                    message: "network_denied".into(),
+                },
+                &[],
+            )?;
+            continue;
         }
         let (resp, resp_tail) = handle_rpc_request(
             data_dir,
             &cas,
             &identity.device_id,
             &client_id,
+            config.hub_peers.contains(&client_id),
             games_provider,
             &inflight,
             req,
             &tail,
         );
+        let resp_tail = Zeroizing::new(resp_tail);
         if channel.send_message(&resp, &resp_tail).is_err() {
             break;
         }
@@ -3058,15 +3539,100 @@ fn handle_rpc_request(
     cas: &CasStore,
     self_device_id: &str,
     authenticated_peer_id: &str,
+    hub_available: bool,
     games_provider: &GamesProvider,
     inflight: &InflightBlobGuard,
     req: LanRequest,
     tail: &[u8],
 ) -> (LanResponse, Vec<u8>) {
     match req {
-        // Serve ONLY this device's own authenticated heads (never relay unsigned third-party heads).
+        #[cfg(windows)]
+        LanRequest::Repository { request } => {
+            match hub::serve(data_dir, authenticated_peer_id, request, tail) {
+                Ok((response, bytes)) => (LanResponse::Repository { response }, bytes),
+                // Never disclose server filesystem paths in a remote error.
+                Err(_) => (
+                    LanResponse::Err {
+                        message: "network_storage".into(),
+                    },
+                    Vec::new(),
+                ),
+            }
+        }
+        #[cfg(not(windows))]
+        LanRequest::Repository { .. } => (
+            LanResponse::Err {
+                message: "network_unsupported".into(),
+            },
+            Vec::new(),
+        ),
+        LanRequest::Library { request } if !tail.is_empty() || !request.valid() => (
+            LanResponse::Err {
+                message: "network_denied".into(),
+            },
+            Vec::new(),
+        ),
+        #[cfg(windows)]
+        LanRequest::Library { request } => {
+            let publisher = crate::sharing::host::publisher(data_dir);
+            use crate::sharing::protocol::Request;
+            let target = match &request {
+                Request::Catalog { .. } | Request::Cover { .. } => None,
+                Request::Read { share, .. }
+                | Request::Manifest { share, .. }
+                | Request::Accept { share, .. } => {
+                    let Ok(id) = publisher.share_game_id(authenticated_peer_id, share) else {
+                        return (
+                            LanResponse::Err {
+                                message: "network_denied".into(),
+                            },
+                            Vec::new(),
+                        );
+                    };
+                    Some(id)
+                }
+            };
+            let games = games_provider(target.as_deref());
+            match publisher.handle(authenticated_peer_id, &games, request) {
+                Ok((response, bytes)) => (LanResponse::Library { response }, bytes),
+                Err(message) => (LanResponse::Err { message }, Vec::new()),
+            }
+        }
+        #[cfg(not(windows))]
+        LanRequest::Library { .. } => (
+            LanResponse::Err {
+                message: "network_unsupported".into(),
+            },
+            Vec::new(),
+        ),
+        LanRequest::PreviewCloudOffer => (
+            LanResponse::CloudPreview {
+                offer: cloud_offer::get(data_dir, authenticated_peer_id),
+            },
+            vec![],
+        ),
+        LanRequest::TakeCloudOffer { id } => {
+            cloud_offer::take(data_dir, authenticated_peer_id, &id)
+        }
+        LanRequest::DeclineCloudOffer => {
+            cloud_offer::cancel(data_dir, Some(authenticated_peer_id));
+            (LanResponse::CloudDeclined, vec![])
+        }
+        // Serve only this device's own heads.
         LanRequest::ListDevices => (
             LanResponse::Devices {
+                cloud_offer: cloud_offer::get(data_dir, authenticated_peer_id).map(|_| true),
+                library: cfg!(windows).then_some(1),
+                portable: Some(1),
+                hub: cfg!(windows).then_some(1),
+                hub_available: cfg!(windows).then_some(hub_available),
+                #[cfg(windows)]
+                offered: crate::sharing::host::publisher(data_dir)
+                    .grants(authenticated_peer_id)
+                    .ok()
+                    .map(|grants| grants.iter().any(|g| g.offered)),
+                #[cfg(not(windows))]
+                offered: None,
                 ids: vec![self_device_id.to_owned()],
             },
             Vec::new(),
@@ -3078,7 +3644,7 @@ fn handle_rpc_request(
             if device_id != self_device_id {
                 return (LanResponse::HeadsNotFound, Vec::new());
             }
-            let games = games_provider();
+            let games = games_provider(None);
             match save_sync::build_local_device_heads_doc(data_dir, &games) {
                 Ok(doc) => match doc_etag(&doc) {
                     Ok(etag) => {
@@ -3087,7 +3653,7 @@ fn handle_rpc_request(
                         } else {
                             (
                                 LanResponse::HeadsFetched {
-                                    doc,
+                                    doc: Box::new(doc),
                                     etag: Some(etag),
                                 },
                                 Vec::new(),
@@ -3101,8 +3667,22 @@ fn handle_rpc_request(
         }
         LanRequest::PutHeads { doc } => {
             // Strictly enforce peer can ONLY write its own inbox heads, NEVER mutate live dirs.
-            match store_inbox_heads(data_dir, authenticated_peer_id, &doc) {
-                Ok(etag) => (LanResponse::PutHeadsOk { etag: Some(etag) }, Vec::new()),
+            let received =
+                relay::verify_push(data_dir, authenticated_peer_id, &doc, cas, games_provider)
+                    .and_then(|()| store_inbox_heads(data_dir, authenticated_peer_id, &doc, false));
+            match received {
+                Ok(receipt) => {
+                    // An incoming push can stage verified metadata only, never change live games.
+                    let inbox = LocalInboxTransport::new(data_dir.to_owned());
+                    let _ = save_sync::portable::stage(data_dir, &inbox, &doc);
+                    receipt.relay(data_dir, authenticated_peer_id, games_provider);
+                    (
+                        LanResponse::PutHeadsOk {
+                            etag: Some(receipt.etag),
+                        },
+                        Vec::new(),
+                    )
+                }
                 Err(message) => (LanResponse::Err { message }, Vec::new()),
             }
         }
@@ -3115,7 +3695,7 @@ fn handle_rpc_request(
                     Vec::new(),
                 );
             }
-            let games = games_provider();
+            let games = games_provider(None);
             match save_sync::load_local_remote_revision(data_dir, &games, &rev_id) {
                 Some(rev) => (LanResponse::RevFound { rev: Box::new(rev) }, Vec::new()),
                 None => (LanResponse::RevNotFound, Vec::new()),
@@ -3425,6 +4005,28 @@ mod lan_udp {
         UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
     }
 
+    fn bind_ready(port: u16) -> io::Result<UdpSocket> {
+        let sock = bind_responder_socket(port)?;
+        // Bound the wait in LanServerHandle::drop even on an idle network.
+        sock.set_read_timeout(Some(Duration::from_millis(250)))?;
+        Ok(sock)
+    }
+
+    // Two Windows installations can overlap during an upgrade. Never steal
+    // the other socket using SO_REUSEADDR or give up for the entire session.
+    fn await_port(port: u16, stop: &AtomicBool) -> Option<UdpSocket> {
+        while !stop.load(Ordering::Acquire) {
+            match bind_ready(port) {
+                Ok(sock) => return Some(sock),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    thread::park_timeout(Duration::from_secs(1));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
     pub(super) fn start_responder_on(
         tcp_port: u16,
         fingerprint_short: String,
@@ -3432,11 +4034,19 @@ mod lan_udp {
         stop: Arc<AtomicBool>,
         discovery_port: u16,
     ) -> Option<(u16, thread::JoinHandle<()>)> {
-        let sock = bind_responder_socket(discovery_port).ok()?;
-        let bound_port = sock.local_addr().ok()?.port();
-        // Fail startup rather than spawning a thread that could block forever in Drop::join.
-        sock.set_read_timeout(Some(Duration::from_millis(80)))
-            .ok()?;
+        let (sock, bound_port) = match bind_ready(discovery_port) {
+            Ok(sock) => {
+                let port = sock.local_addr().ok()?.port();
+                (Some(sock), port)
+            }
+            Err(e)
+                if cfg!(windows) && discovery_port != 0 && e.kind() == io::ErrorKind::AddrInUse =>
+            {
+                log::warn!("LAN discovery port is occupied, waiting for it to become available");
+                (None, discovery_port)
+            }
+            Err(_) => return None,
+        };
         let self_fp8 = short_fingerprint(&fingerprint_short);
         let reply_bytes = serde_json::to_vec(&UdpDiscoveryReply {
             v: LAN_PROTOCOL_VERSION,
@@ -3448,6 +4058,9 @@ mod lan_udp {
         let handle = thread::Builder::new()
             .name("hitode-lan-udp-disc".into())
             .spawn(move || {
+                let Some(sock) = sock.or_else(|| await_port(bound_port, &stop)) else {
+                    return;
+                };
                 let mut buf = [0u8; 256];
                 while !stop.load(Ordering::Acquire) {
                     match sock.recv_from(&mut buf) {
@@ -4239,15 +4852,70 @@ pub struct LanSyncSummary {
     pub synced_peers: Vec<String>,
     pub unreachable_peers: Vec<String>,
     pub applied_from_inbox: bool,
+    #[serde(default)]
+    pub incomplete_conflict: bool,
+}
+
+/// Whether the player has to choose before the set can go on.
+fn is_blocker(outcome: &SetSyncOutcome) -> bool {
+    matches!(
+        outcome,
+        SetSyncOutcome::Conflict(_) | SetSyncOutcome::CompatForkRequired(_)
+    )
 }
 
 fn report_has_blocker(report: &GameSyncReport) -> bool {
-    report.outcomes.iter().any(|o| {
-        matches!(
-            o,
-            SetSyncOutcome::Conflict(_) | SetSyncOutcome::CompatForkRequired(_)
-        )
-    })
+    report.outcomes.iter().any(is_blocker)
+}
+
+/// The addresses that accept a connection. All are tried at once, so that many
+/// absent peers cost no more time than one.
+fn reachable_addrs(targets: &[(TrustedPeer, Vec<String>)], timeout: Duration) -> BTreeSet<String> {
+    let addrs: Vec<&String> = targets.iter().flat_map(|(_, addrs)| addrs).collect();
+    let open = save_sync::in_parallel(&addrs, MAX_PROBES, |addr| {
+        resolve_socket_addr(addr).is_ok_and(|to| TcpStream::connect_timeout(&to, timeout).is_ok())
+    });
+    let open = addrs.into_iter().zip(open).filter(|(_, open)| *open);
+    open.map(|(addr, _)| addr.clone()).collect()
+}
+
+/// Puts a peer's saves of one work into the inbox, as if the peer had sent them.
+fn collect_into_inbox(
+    data_dir: &Path,
+    transport: &LanPeerTransport,
+    work_key: &str,
+) -> Result<(), String> {
+    let peer = &transport.peer_device_id;
+    let HeadFetchResult::Fetched { doc, .. } = transport.get_device_heads(peer, None)? else {
+        return Ok(());
+    };
+    let doc = *doc;
+    save_sync::validate_device_heads(&doc, peer)?;
+    save_sync::portable::stage(data_dir, transport, &doc)?;
+    let Some(sets) = doc.works.get(work_key) else {
+        if doc.subtitles.has_work(work_key) {
+            store_inbox_heads(data_dir, peer, &doc.for_work(work_key), false)?;
+        }
+        return Ok(());
+    };
+    for head in sets.values().filter(|head| head.deleted_at.is_none()) {
+        for (rev_id, digest) in inbox::revisions(head) {
+            if let Err(error) = save_sync::download_revision_and_blobs(
+                data_dir,
+                transport,
+                rev_id,
+                work_key,
+                &head.sync_set_id,
+                digest,
+            ) {
+                observation::remember(data_dir, &doc, work_key)?;
+                return Err(error);
+            }
+        }
+    }
+    // Use the sequence that supplied these heads. Merge under the inbox
+    // lock so a concurrent push to another work cannot be rolled back.
+    store_inbox_heads(data_dir, peer, &doc.for_work(work_key), false).map(|_| ())
 }
 
 fn candidate_peer_addrs(
@@ -4296,8 +4964,32 @@ pub fn sync_game_over_lan(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn sync_game_over_lan_with_activity(
+    game: &LibraryGame,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    is_game_running: &dyn Fn() -> bool,
+    activity: Option<&crate::game_storage::Activity>,
+    connect_timeout: Duration,
+    discover_timeout: Duration,
+) -> Result<LanSyncSummary, String> {
+    sync_game_over_lan_with_app(
+        None,
+        game,
+        roots,
+        reg_io,
+        is_game_running,
+        activity,
+        connect_timeout,
+        discover_timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_game_over_lan_with_app(
+    app: Option<&tauri::AppHandle>,
     game: &LibraryGame,
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
@@ -4309,6 +5001,7 @@ fn sync_game_over_lan_with_activity(
     let data_dir = roots.data_dir;
     let cfg = load_lan_config(data_dir)?;
     let mut final_report = GameSyncReport {
+        subtitles: Vec::new(),
         game_id: game.id.clone(),
         work_key: None,
         outcomes: Vec::new(),
@@ -4322,10 +5015,12 @@ fn sync_game_over_lan_with_activity(
             synced_peers: Vec::new(),
             unreachable_peers: Vec::new(),
             applied_from_inbox: false,
+            incomplete_conflict: false,
         });
     }
 
     let mut applied_from_inbox = false;
+    let mut adopted_any_remote = false;
     if has_inbox_heads(data_dir) {
         let inbox = LocalInboxTransport::new(data_dir.to_path_buf());
         if let Ok(inbox_report) = save_sync::sync_game_core_with_activity(
@@ -4336,76 +5031,111 @@ fn sync_game_over_lan_with_activity(
             is_game_running,
             activity,
         ) {
-            applied_from_inbox = inbox_report.outcomes.iter().any(|o| {
-                matches!(
-                    o,
-                    SetSyncOutcome::Pulled { .. }
-                        | SetSyncOutcome::CreatedLocalSet { .. }
-                        | SetSyncOutcome::DeletedLocalSet { .. }
-                )
-            });
-            let blocked = report_has_blocker(&inbox_report);
-            final_report = inbox_report;
-            if blocked {
-                return Ok(LanSyncSummary {
-                    report: final_report,
-                    synced_peers: Vec::new(),
-                    unreachable_peers: Vec::new(),
-                    applied_from_inbox,
-                });
+            applied_from_inbox = inbox_report.has_adopted_remote();
+            adopted_any_remote |= applied_from_inbox;
+            if applied_from_inbox {
+                relay_lan_pull(data_dir, &game.id, &cfg, None);
             }
+            final_report = inbox_report;
         }
     }
 
     if cfg.peers.is_empty() {
+        if adopted_any_remote && let Some(handle) = app {
+            let _ = crate::sync_cloud::enqueue_after_game_exit(handle, &game.id);
+        }
         return Ok(LanSyncSummary {
             report: final_report,
             synced_peers: Vec::new(),
             unreachable_peers: Vec::new(),
             applied_from_inbox,
+            incomplete_conflict: false,
         });
     }
 
     let targets = candidate_peer_addrs(data_dir, &cfg.peers, discover_timeout);
+    let open = reachable_addrs(&targets, connect_timeout);
     let mut synced_peers = Vec::new();
     let mut unreachable_peers = Vec::new();
+    // Once the player has to choose, the other peers only add their saves, so that
+    // one choice covers every device.
+    let mut blocked = report_has_blocker(&final_report);
+    let mut collected = true;
 
     for (peer, addrs) in targets {
-        let mut connected = None;
-        for addr in &addrs {
-            if let Ok(transport) =
+        let expected_gen = current_pending_lan_gen(data_dir, &game.id, &peer.device_id).or(Some(0));
+        let connected = addrs
+            .iter()
+            .filter(|addr| open.contains(*addr))
+            .find_map(|addr| {
                 LanPeerTransport::connect(data_dir, addr, Some(&peer.device_id), connect_timeout)
-            {
-                connected = Some(transport);
-                break;
-            }
-        }
-        match connected {
-            Some(transport) => match save_sync::sync_game_core_with_activity(
+                    .ok()
+            });
+        let Some(transport) = connected else {
+            unreachable_peers.push(peer.device_name);
+            continue;
+        };
+        if !blocked {
+            // One peer that fails does not keep the others from syncing.
+            let Ok(report) = save_sync::sync_game_core_with_activity(
                 game,
                 roots,
                 reg_io,
                 &transport,
                 is_game_running,
                 activity,
-            ) {
-                Ok(peer_report) => {
+            ) else {
+                unreachable_peers.push(peer.device_name);
+                continue;
+            };
+            if report.has_adopted_remote() {
+                adopted_any_remote = true;
+                relay_lan_pull(data_dir, &game.id, &cfg, Some(&peer.device_id));
+            }
+            match report.disposition() {
+                save_sync::ReportDisposition::Confirmed => {
                     synced_peers.push(transport.peer_device_name().to_owned());
-                    let blocked = report_has_blocker(&peer_report);
-                    final_report = peer_report;
-                    if blocked {
-                        break;
-                    }
+                    confirm_pending_lan_for_peer(data_dir, &game.id, &peer.device_id, expected_gen);
                 }
-                Err(_) => {
-                    // Isolate single-peer sync failure so remaining peers still sync.
+                save_sync::ReportDisposition::NeedsResolution => {
+                    synced_peers.push(transport.peer_device_name().to_owned());
+                    blocked = true;
+                }
+                save_sync::ReportDisposition::IncompleteRetryable => {
                     unreachable_peers.push(peer.device_name.clone());
                 }
-            },
-            None => {
-                unreachable_peers.push(peer.device_name.clone());
             }
+            final_report.add_later(report);
         }
+        if blocked && let Some(work_key) = final_report.work_key.as_deref() {
+            collected &= collect_into_inbox(data_dir, &transport, work_key).is_ok();
+        }
+    }
+    if blocked {
+        let inbox = LocalInboxTransport::new(data_dir.to_path_buf());
+        let everyone = save_sync::sync_game_core_with_activity(
+            game,
+            roots,
+            reg_io,
+            &inbox,
+            is_game_running,
+            activity,
+        )?;
+        // Another device may have settled it already.
+        if collected {
+            final_report.outcomes.retain(|outcome| !is_blocker(outcome));
+        }
+        if everyone.has_adopted_remote() {
+            adopted_any_remote = true;
+            relay_lan_pull(data_dir, &game.id, &cfg, None);
+        }
+        final_report.add_later(everyone);
+    }
+
+    if adopted_any_remote && let Some(handle) = app {
+        // Cross-transport propagation: when LAN adopts a newer revision, queue
+        // Cloud upload so Cloud-only devices converge cleanly.
+        let _ = crate::sync_cloud::enqueue_after_game_exit(handle, &game.id);
     }
 
     Ok(LanSyncSummary {
@@ -4413,6 +5143,7 @@ fn sync_game_over_lan_with_activity(
         synced_peers,
         unreachable_peers,
         applied_from_inbox,
+        incomplete_conflict: blocked && !collected,
     })
 }
 
@@ -4483,7 +5214,7 @@ pub fn resolve_compat_over_lan(
     let preferred: Vec<TrustedPeer> = cfg
         .peers
         .iter()
-        .filter(|p| p.device_name == mismatch.remote_device_name)
+        .filter(|p| p.device_id == mismatch.remote_device_id)
         .cloned()
         .collect();
     let candidates = if preferred.is_empty() {
@@ -4528,6 +5259,40 @@ pub fn resolve_compat_over_lan(
 // Managed Tauri LAN Runtime & Commands
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, Default)]
+struct PeerPresenceState {
+    checked_access: Option<Instant>,
+    hub_available: bool,
+    offered: bool,
+    cloud_offer: bool,
+    online: bool,
+    last_seen_at: Option<u64>,
+    addr: Option<String>,
+    last_etag: Option<String>,
+    retry_prefetch: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanPeerPresenceView {
+    pub hub_available: bool,
+    pub offered: bool,
+    pub cloud_offer: bool,
+    pub device_id: String,
+    pub online: bool,
+    pub last_seen_at: Option<u64>,
+    pub addr: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanProbeResult {
+    pub peers: Vec<LanPeerPresenceView>,
+    pub pulled_games: usize,
+    pub pushed_games: usize,
+    pub pending_games: usize,
+}
+
 #[derive(Default)]
 pub struct LanRuntime {
     server: Mutex<Option<LanServerHandle>>,
@@ -4535,6 +5300,8 @@ pub struct LanRuntime {
     in_background: AtomicBool,
     /// Set by `on_wake` or foreground return after background so stale sockets/Bonjour rebuild.
     needs_restart: AtomicBool,
+    /// Live reachability and last-fetched heads ETag per paired peer.
+    presence: Mutex<std::collections::HashMap<String, PeerPresenceState>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -4549,6 +5316,7 @@ pub struct LanStatusView {
     pub port: Option<u16>,
     pub addresses: Vec<String>,
     pub peers: Vec<TrustedPeer>,
+    pub hub_peers: BTreeSet<String>,
     pub pairing: Option<PairingSessionView>,
 }
 
@@ -4701,6 +5469,7 @@ impl LanRuntime {
             port,
             addresses,
             peers: cfg.peers,
+            hub_peers: cfg.hub_peers,
             pairing,
         })
     }
@@ -4708,10 +5477,29 @@ impl LanRuntime {
 
 fn app_games_provider(app: &tauri::AppHandle) -> GamesProvider {
     let app = app.clone();
-    Arc::new(move || {
+    Arc::new(move |target| {
         use tauri::Manager;
         let state = app.state::<Mutex<library::Library>>();
         let lib = state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = target {
+            let Some(game) = lib.games.iter().find(|g| g.id == id) else {
+                return Vec::new();
+            };
+            return lib
+                .games
+                .iter()
+                .filter(|g| {
+                    !game.folder.as_os_str().is_empty() && g.folder.starts_with(&game.folder)
+                })
+                .map(|g| LibraryGame {
+                    id: g.id.clone(),
+                    folder: g.folder.clone(),
+                    exe: g.exe.clone(),
+                    codepage: g.codepage,
+                    ..Default::default()
+                })
+                .collect();
+        }
         lib.games.clone()
     })
 }
@@ -4725,7 +5513,7 @@ pub fn init_runtime(app: &tauri::AppHandle) {
     runtime.sync_listener_state(&data_dir, app_games_provider(app));
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub fn on_background(app: &tauri::AppHandle) {
     use tauri::Manager;
     let runtime = app.state::<LanRuntime>();
@@ -4738,7 +5526,7 @@ pub fn on_background(app: &tauri::AppHandle) {
     });
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub fn on_foreground(app: &tauri::AppHandle) {
     use tauri::Manager;
     app.state::<LanRuntime>()
@@ -4772,7 +5560,9 @@ pub fn on_wake(app: &tauri::AppHandle) {
     });
 }
 
-pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
+/// Captures the local game's active save revision once after a play session ends.
+#[cfg(not(windows))]
+pub fn capture_head_after_run(app: &tauri::AppHandle, game_id: &str) {
     use tauri::Manager;
     let Ok(data_dir) = app.path().app_data_dir() else {
         return;
@@ -4784,31 +5574,341 @@ pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
     crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
         save_sync::capture_active_head_after_run(&data_dir, &drive_c, &game, reg_io);
     });
+}
+
+/// Marks all currently paired LAN peers as needing a push for `game_id` without
+/// blocking whole-app shutdown.
+pub fn mark_all_peers_pending_for_game(app: &tauri::AppHandle, game_id: &str) {
+    use tauri::Manager;
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return;
+    };
     let Ok(cfg) = load_lan_config(&data_dir) else {
         return;
     };
     if !cfg.enabled || cfg.peers.is_empty() {
         return;
     }
+    let peer_ids: Vec<String> = cfg.peers.iter().map(|p| p.device_id.clone()).collect();
+    mark_pending_lan(&data_dir, game_id, &peer_ids);
+}
+
+pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
+    use tauri::Manager;
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let Ok(game) = crate::save_sets::lookup_game(app, game_id) else {
+        return;
+    };
+    let Ok(cfg) = load_lan_config(&data_dir) else {
+        return;
+    };
+    if !cfg.enabled || cfg.peers.is_empty() {
+        return;
+    }
+    let drive_c = crate::save_sets::drive_c_for(app);
     let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
     let activity = app.state::<crate::game_storage::Activity>();
     let is_running = || activity.is_busy();
     crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
-        let _ = sync_game_over_lan_with_activity(
+        let _ = sync_game_over_lan_with_app(
+            Some(app),
             &game,
             &roots,
             reg_io,
             &is_running,
             Some(&activity),
-            Duration::from_millis(1200),
-            Duration::from_millis(600),
+            Duration::from_millis(900),
+            Duration::from_millis(500),
         );
     });
+}
+
+// A cached endpoint is only a dial candidate. Only a successful authenticated
+// connection can mark an undiscovered peer online. Check once on disappearance
+// and on explicit/full refresh, without polling every offline device forever.
+fn retry_known_lan_addr(addr: &str, full: bool, was_online: bool) -> bool {
+    (full || was_online)
+        && addr.parse::<SocketAddr>().is_ok_and(|addr| {
+            addr.port() != 0
+                && match addr.ip() {
+                    std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+                    std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+                }
+        })
+}
+
+/// Lightweight LAN presence probe and opportunistic reunion:
+/// - `full = false`: UDP with authenticated fallback on loss, no Bonjour churn.
+/// - `full = true`: UDP + platform mDNS/Bonjour/NSD (used on startup, foreground, manual refresh).
+///
+/// When an online peer transitions from offline to online, `full` is set, or
+/// LAN sends or budget-limited pulls remain pending (and no game is running),
+/// opens one authenticated session to pre-pull newer saves into `lan-inbox/`
+/// and flush pending local pushes.
+pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbeResult, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let cfg = load_lan_config(&data_dir)?;
+    let runtime = app.state::<LanRuntime>();
+    if !cfg.enabled || cfg.peers.is_empty() || runtime.in_background.load(Ordering::Acquire) {
+        return Ok(LanProbeResult {
+            peers: Vec::new(),
+            pulled_games: 0,
+            pushed_games: 0,
+            pending_games: 0,
+        });
+    }
+
+    let self_fp_prefix = load_or_create_signing_key(&data_dir)
+        .map(|sk| sk.fingerprint_128()[..8].to_owned())
+        .unwrap_or_default();
+
+    let mut discovered_addrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if full {
+        let (_, paired) = discover_lan_peer_candidates(&data_dir, Duration::from_millis(600));
+        discovered_addrs = paired;
+    } else {
+        let udp = lan_udp::probe_peers(
+            &self_fp_prefix,
+            Duration::from_millis(400),
+            LAN_DISCOVERY_UDP_PORT,
+            &[],
+        );
+        for item in udp {
+            let short_fp = short_fingerprint(&item.fingerprint);
+            if let Some(trusted) = cfg.peers.iter().find(|p| p.fingerprint == short_fp)
+                && item.addr.contains(':')
+            {
+                let list = discovered_addrs
+                    .entry(trusted.device_id.clone())
+                    .or_default();
+                if !list.contains(&item.addr) {
+                    list.push(item.addr);
+                }
+            }
+        }
+    }
+
+    let now = library::now();
+    let pending_list = list_pending_lan(&data_dir);
+    let mut to_reconcile = Vec::new();
+    let mut views: Vec<LanPeerPresenceView> = Vec::with_capacity(cfg.peers.len());
+
+    {
+        let mut map = runtime
+            .presence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for peer in &cfg.peers {
+            let addrs = discovered_addrs
+                .get(&peer.device_id)
+                .cloned()
+                .unwrap_or_default();
+            let online_now = !addrs.is_empty();
+            let prev = map.entry(peer.device_id.clone()).or_default();
+            let was_online = prev.online;
+            let became_online = online_now && !was_online;
+            prev.online = online_now;
+            if online_now {
+                prev.last_seen_at = Some(now);
+                prev.addr = addrs.first().cloned();
+            }
+            let has_pending_for_peer = pending_list
+                .iter()
+                .any(|e| e.peer_ids.contains(&peer.device_id));
+            let mut candidate_addrs = addrs;
+            if let Some(last) = &peer.last_addr
+                && !candidate_addrs.contains(last)
+                && (online_now
+                    || (full && has_pending_for_peer)
+                    || retry_known_lan_addr(last, full, was_online))
+            {
+                candidate_addrs.push(last.clone());
+            }
+            let refresh_access = full
+                || became_online
+                || prev
+                    .checked_access
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(60));
+            if !candidate_addrs.is_empty()
+                && (became_online
+                    || (online_now && refresh_access)
+                    || !online_now
+                    || full
+                    || has_pending_for_peer
+                    || prev.retry_prefetch)
+            {
+                to_reconcile.push((
+                    peer.clone(),
+                    candidate_addrs,
+                    prev.last_etag.clone(),
+                    refresh_access,
+                ));
+            }
+            views.push(LanPeerPresenceView {
+                hub_available: online_now && prev.hub_available,
+                offered: online_now && prev.offered,
+                cloud_offer: online_now && prev.cloud_offer,
+                device_id: peer.device_id.clone(),
+                online: prev.online,
+                last_seen_at: prev.last_seen_at.or(peer.last_seen_at),
+                addr: prev.addr.clone().or_else(|| peer.last_addr.clone()),
+            });
+        }
+    }
+
+    let activity = app.state::<crate::game_storage::Activity>();
+    let is_running = || activity.is_busy();
+    let mut pulled_games = 0usize;
+    let mut pushed_games = 0usize;
+
+    let games = app_games_provider(app);
+    if !is_running() {
+        relay::recover(&data_dir, &cfg, &games, full);
+    }
+    if !is_running() && !to_reconcile.is_empty() {
+        let drive_c = crate::save_sets::drive_c_for(app);
+        let sync_state = save_sync::load_sync_state(&data_dir)?;
+        let own_device = save_sync::load_or_create_device_identity(&data_dir)
+            .map(|d| d.device_id)
+            .unwrap_or_default();
+        let installed_work_keys: BTreeSet<String> = games(None)
+            .into_iter()
+            .filter_map(|g| save_sync::resolve_work_key(&g, &sync_state, &own_device, None))
+            .collect();
+        for (peer, addrs, prev_etag, refresh_access) in to_reconcile {
+            if is_running() {
+                break;
+            }
+            let mut connected = None;
+            for addr in &addrs {
+                if let Ok(t) = LanPeerTransport::connect(
+                    &data_dir,
+                    addr,
+                    Some(&peer.device_id),
+                    Duration::from_millis(850),
+                ) {
+                    connected = Some((t, addr.clone()));
+                    break;
+                }
+            }
+            let Some((transport, connected_addr)) = connected else {
+                continue;
+            };
+            let access = refresh_access.then(|| transport.companion_access());
+            // Connected successfully: ensure presence reflects online even if discovered via last_addr.
+            {
+                let mut map = runtime
+                    .presence
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let entry = map.entry(peer.device_id.clone()).or_default();
+                entry.online = true;
+                entry.last_seen_at = Some(now);
+                entry.addr = Some(connected_addr.clone());
+                if let Some((hub, offered, cloud_offer)) = access {
+                    entry.checked_access = Some(Instant::now());
+                    entry.hub_available = hub;
+                    entry.offered = offered;
+                    entry.cloud_offer = cloud_offer;
+                }
+                if let Some(v) = views.iter_mut().find(|v| v.device_id == peer.device_id) {
+                    v.online = true;
+                    v.last_seen_at = Some(now);
+                    v.addr = Some(connected_addr);
+                    v.hub_available = entry.hub_available;
+                    v.offered = entry.offered;
+                    v.cloud_offer = entry.cloud_offer;
+                }
+            }
+
+            if let Ok(pull) = prefetch::Transfer::new(&data_dir, &transport).pull(
+                &peer.device_id,
+                prev_etag.as_deref(),
+                &installed_work_keys,
+                &games,
+            ) {
+                pulled_games += pull.changed;
+                let mut map = runtime
+                    .presence
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = map.get_mut(&peer.device_id) {
+                    entry.last_etag = pull.etag;
+                    entry.retry_prefetch = pull.retry;
+                }
+            }
+
+            // Flush any locally queued LAN pushes waiting for this peer over the same session.
+            for entry in list_pending_lan(&data_dir) {
+                if !entry.peer_ids.contains(&peer.device_id) {
+                    continue;
+                }
+                if is_running() {
+                    break;
+                }
+                let expected_gen = entry
+                    .peer_generations
+                    .get(&peer.device_id)
+                    .copied()
+                    .or(Some(1));
+                let Ok(game) = crate::save_sets::lookup_game(app, &entry.game_id) else {
+                    confirm_pending_lan_for_peer(
+                        &data_dir,
+                        &entry.game_id,
+                        &peer.device_id,
+                        expected_gen,
+                    );
+                    continue;
+                };
+                let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+                let res = crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
+                    save_sync::sync_game_core_with_activity(
+                        &game,
+                        &roots,
+                        reg_io,
+                        &transport,
+                        &is_running,
+                        Some(&activity),
+                    )
+                });
+                if let Ok(report) = res
+                    && report.disposition() == save_sync::ReportDisposition::Confirmed
+                {
+                    confirm_pending_lan_for_peer(
+                        &data_dir,
+                        &game.id,
+                        &peer.device_id,
+                        expected_gen,
+                    );
+                    if report.has_adopted_remote() {
+                        relay_lan_pull(&data_dir, &game.id, &cfg, Some(&peer.device_id));
+                        let _ = crate::sync_cloud::enqueue_after_game_exit(app, &game.id);
+                    }
+                    pushed_games += 1;
+                }
+            }
+        }
+    }
+
+    if !is_running() {
+        save_sync::portable::apply_pending(app)?;
+    }
+    Ok(LanProbeResult {
+        peers: views,
+        pulled_games,
+        pushed_games,
+        pending_games: list_pending_lan(&data_dir).len(),
+    })
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameSyncInfoView {
+    pub synced_in: bool,
+    pub from_device_name: Option<String>,
     pub game_id: String,
     pub work_key: Option<String>,
     pub work_key_override: Option<String>,
@@ -4823,6 +5923,9 @@ pub struct GameSyncInfoView {
 fn cloud_backend_kind_str(cfg: &crate::sync_cloud::CloudConfig) -> &'static str {
     match cfg.backend {
         crate::sync_cloud::CloudBackendConfig::None => "none",
+        crate::sync_cloud::CloudBackendConfig::Hub { .. } => "hub",
+        crate::sync_cloud::CloudBackendConfig::Directory { .. } => "directory",
+        crate::sync_cloud::CloudBackendConfig::Smb { .. } => "smb",
         crate::sync_cloud::CloudBackendConfig::WebDav { .. } => "webdav",
         crate::sync_cloud::CloudBackendConfig::S3 { .. } => "s3",
     }
@@ -4889,6 +5992,98 @@ pub async fn save_sync_lan_stop_pairing(app: tauri::AppHandle) -> Result<(), Str
     Ok(())
 }
 
+// A single, consume-once slot also covers links received before WebView startup.
+// Never broadcast the pairing secret or enqueue unbounded input from other apps.
+static PENDING_PAIRING: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(any(mobile, test))]
+fn valid_pairing_link(uri: &str) -> bool {
+    let Some(query) = uri.strip_prefix("hitode-pair://v2?") else {
+        return false;
+    };
+    if uri.len() > 512 || !uri.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
+    let mut keys = BTreeSet::new();
+    for item in query.split('&') {
+        let Some((key, value)) = item.split_once('=') else {
+            return false;
+        };
+        if !keys.insert(key)
+            || !match key {
+                "h" => {
+                    !value.is_empty()
+                        && value
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b".:-[]".contains(&c))
+                }
+                "p" => {
+                    value.bytes().all(|c| c.is_ascii_digit())
+                        && value.parse::<u16>().is_ok_and(|p| p != 0)
+                }
+                "k" => value.len() == 8 || (value.len() == 9 && value.as_bytes()[4] == b'-'),
+                "fp" => true,
+                _ => false,
+            }
+        {
+            return false;
+        }
+    }
+    keys.len() == 4 && parse_pairing_input(uri, "").is_ok()
+}
+
+#[cfg(any(mobile, test))]
+fn queue_pairing_link(uri: &str) -> bool {
+    if !valid_pairing_link(uri) {
+        return false;
+    }
+    *PENDING_PAIRING.lock().unwrap() = Some(uri.to_owned());
+    true
+}
+
+#[cfg(mobile)]
+pub fn receive_pairing_link(app: Option<&tauri::AppHandle>, uri: &str) {
+    use tauri::Emitter;
+    if queue_pairing_link(uri)
+        && let Some(app) = app
+    {
+        let _ = app.emit("pairing_link_ready", ());
+    }
+}
+
+#[tauri::command]
+pub fn save_sync_take_pairing_link() -> Option<String> {
+    PENDING_PAIRING.lock().unwrap().take()
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn save_sync_scan_pairing_qr(
+    app: tauri::AppHandle,
+) -> Result<tauri_plugin_storage::QrScanResult, String> {
+    use tauri_plugin_storage::{QrScanResult, StorageExt};
+    let result = app.storage().scan_pairing_qr().await?;
+    if let QrScanResult::Scanned { uri } = &result
+        && !valid_pairing_link(uri)
+    {
+        return Err("Invalid pairing QR code".into());
+    }
+    Ok(result)
+}
+
+#[cfg(not(mobile))]
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum QrScanResult {
+    Unavailable,
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+pub fn save_sync_scan_pairing_qr() -> QrScanResult {
+    QrScanResult::Unavailable
+}
+
 #[tauri::command]
 pub async fn save_sync_lan_pair_peer(
     app: tauri::AppHandle,
@@ -4907,6 +6102,19 @@ pub async fn save_sync_lan_pair_peer(
     app.state::<LanRuntime>()
         .sync_listener_state(&data_dir, app_games_provider(&app));
     Ok(peer)
+}
+
+#[tauri::command]
+pub async fn save_sync_set_hub_access(
+    app: tauri::AppHandle,
+    device_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || set_hub_access(&data, &device_id, enabled))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -4941,26 +6149,34 @@ pub async fn save_sync_lan_discover(
 #[tauri::command]
 pub async fn save_sync_game_info(
     app: tauri::AppHandle,
+    launch_set_id: Option<String>,
     game_id: String,
 ) -> Result<GameSyncInfoView, String> {
     use tauri::Manager;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let game = crate::save_sets::lookup_entry(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let state = save_sync::load_sync_state(&data_dir);
-        let work_key = save_sync::resolve_work_key(&game, &state, None);
+        let state = save_sync::load_sync_state(&data_dir)?;
+        let device = save_sync::load_or_create_device_identity(&data_dir)
+            .map_err(|e| e.to_string())?
+            .device_id;
+        let work_key = save_sync::resolve_work_key(&game, &state, &device, None);
         let work_key_override = state.work_key_overrides.get(&game.id).cloned();
         let cfg = load_lan_config(&data_dir).unwrap_or_default();
         let cloud = crate::sync_cloud::load_cloud_config(&data_dir);
         let pending = has_pending_inbox_for_work(&data_dir, &game.id, work_key.as_deref());
+        let source =
+            save_sync::launch_source(&data_dir, &game.id, launch_set_id.as_deref(), &device);
         Ok(GameSyncInfoView {
+            synced_in: source.is_some(),
+            from_device_name: source.filter(|name| !name.trim().is_empty()),
             game_id: game.id,
             work_key,
             work_key_override,
             lan_enabled: cfg.enabled,
             paired_peer_count: cfg.peers.len(),
             has_pending_inbox: pending,
-            cloud_enabled: cloud.enabled,
+            cloud_enabled: crate::sync_cloud::profiles::has_active(&data_dir, &cloud),
             cloud_backend_kind: cloud_backend_kind_str(&cloud),
             cloud_auto_sync_on_launch: cloud.auto_sync_on_launch,
         })
@@ -4977,29 +6193,47 @@ pub async fn save_sync_set_work_key(
 ) -> Result<GameSyncInfoView, String> {
     use tauri::Manager;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let game = crate::save_sets::lookup_entry(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         save_sync::set_work_key_override(&data_dir, &game.id, work_key.as_deref())?;
-        let state = save_sync::load_sync_state(&data_dir);
-        let resolved = save_sync::resolve_work_key(&game, &state, None);
+        let state = save_sync::load_sync_state(&data_dir)?;
+        let device = save_sync::load_or_create_device_identity(&data_dir)
+            .map_err(|e| e.to_string())?
+            .device_id;
+        let resolved = save_sync::resolve_work_key(&game, &state, &device, None);
         let override_val = state.work_key_overrides.get(&game.id).cloned();
         let cfg = load_lan_config(&data_dir).unwrap_or_default();
         let cloud = crate::sync_cloud::load_cloud_config(&data_dir);
         let pending = has_pending_inbox_for_work(&data_dir, &game.id, resolved.as_deref());
+        let source = save_sync::launch_source(&data_dir, &game.id, None, &device);
         Ok(GameSyncInfoView {
+            synced_in: source.is_some(),
+            from_device_name: source.filter(|name| !name.trim().is_empty()),
             game_id: game.id,
             work_key: resolved,
             work_key_override: override_val,
             lan_enabled: cfg.enabled,
             paired_peer_count: cfg.peers.len(),
             has_pending_inbox: pending,
-            cloud_enabled: cloud.enabled,
+            cloud_enabled: crate::sync_cloud::profiles::has_active(&data_dir, &cloud),
             cloud_backend_kind: cloud_backend_kind_str(&cloud),
             cloud_auto_sync_on_launch: cloud.auto_sync_on_launch,
         })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_sync_lan_probe(
+    app: tauri::AppHandle,
+    full: Option<bool>,
+) -> Result<LanProbeResult, String> {
+    let is_full = full.unwrap_or(false);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || probe_lan_presence(&app_clone, is_full))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -5023,8 +6257,9 @@ pub async fn save_sync_game_lan(
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
         let activity = app_clone.state::<crate::game_storage::Activity>();
         let is_running = || activity.is_busy();
-        crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-            sync_game_over_lan_with_activity(
+        let report = crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
+            sync_game_over_lan_with_app(
+                Some(&app_clone),
                 &game,
                 &roots,
                 reg_io,
@@ -5033,7 +6268,11 @@ pub async fn save_sync_game_lan(
                 connect_timeout,
                 discover_timeout,
             )
-        })
+        })?;
+        if !is_running() {
+            save_sync::portable::apply_pending(&app_clone)?;
+        }
+        Ok(report)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -5091,6 +6330,46 @@ pub async fn save_sync_resolve_compat(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(windows, target_os = "android"))]
+    mod device;
+    mod many;
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn external_links_are_strict_and_consumed_once() {
+        let uri = format_pairing_uri("192.0.2.1", 12345, "AAAA-BBBB", &"ab".repeat(16));
+        assert!(queue_pairing_link(&uri));
+        let latest = uri.replace("192.0.2.1", "2001:db8::1");
+        assert!(queue_pairing_link(&latest));
+        for bad in [
+            uri.replace("v2", "v1"),
+            uri.replace("12345", "0"),
+            uri.replace("12345", "65536"),
+            uri.replace("AAAABBBB", "AAAABBBU"),
+            uri.replace("192", "user@192"),
+            uri.replace("192", &"a".repeat(512)),
+            uri.replace("192", "例"),
+            format!("{uri}\n"),
+            format!("{uri}&h=other"),
+            format!("{uri}&extra=1"),
+            uri[..uri.len() - 1].to_owned(),
+        ] {
+            assert!(!queue_pairing_link(&bad));
+        }
+        assert_eq!(save_sync_take_pairing_link(), Some(latest));
+        assert_eq!(save_sync_take_pairing_link(), None);
+    }
+
+    // spec: HOST-SAVE-9
+    #[cfg(not(mobile))]
+    #[test]
+    fn desktop_scanner_is_unavailable() {
+        assert_eq!(
+            serde_json::to_value(save_sync_scan_pairing_qr()).unwrap(),
+            serde_json::json!({"status": "unavailable"})
+        );
+    }
+
     use super::*;
     use crate::save_sets::{
         DEFAULT_SET_NAME, NoopRegistryIo, ensure_game_sets, load_set_meta, prune_and_gc,
@@ -5098,6 +6377,367 @@ mod tests {
     };
     use crate::save_sync::{ConflictKind, ConflictSide};
     use crate::saves::{Anchor, LocationKind, TrackSource, TrackedLocation};
+
+    // spec: HOST-SAVE-8 HOST-SAVE-9
+    #[test]
+    fn portable_capability_is_optional_for_save_only_peers() {
+        let old: LanResponse =
+            serde_json::from_str(r#"{"status":"devices","ids":["device"]}"#).unwrap();
+        assert!(!old.supports_portable());
+        assert!(serde_json::to_value(old).unwrap().get("portable").is_none());
+        let current: LanResponse =
+            serde_json::from_str(r#"{"status":"devices","ids":["device"],"portable":1}"#).unwrap();
+        assert!(current.supports_portable());
+    }
+
+    // spec: HOST-NET-12
+    #[test]
+    fn old_peers_keep_their_save_only_session() {
+        let msg: LanResponse =
+            serde_json::from_str(r#"{"status":"devices","ids":["device"]}"#).unwrap();
+        assert!(matches!(
+            &msg,
+            LanResponse::Devices {
+                library: None,
+                hub: None,
+                ..
+            }
+        ));
+        let json = serde_json::to_value(msg).unwrap();
+        assert!(json.get("library").is_none() && json.get("hub").is_none());
+        let req = LanRequest::Library {
+            request: crate::sharing::protocol::Request::Catalog { cursor: 0 },
+        };
+        assert_eq!(serde_json::to_value(req).unwrap()["op"], "library");
+    }
+
+    #[cfg(windows)]
+    // spec: HOST-NET-12, HOST-NET-13, HOST-NET-15, HOST-NET-17, HOST-NET-18
+    #[test]
+    fn paired_games_use_separate_read_only_grants_over_tcp() {
+        use crate::sharing::{
+            Client,
+            host::publisher,
+            protocol::{Access, File, Game, Range, Request, Response},
+        };
+
+        fn manifest(client: &Client, game: &Game, offline: bool) -> Vec<File> {
+            let (Response::Manifest { files, next: None }, bytes) = client
+                .request(Request::Manifest {
+                    share: game.share.clone(),
+                    edition: game.edition.clone(),
+                    cursor: 0,
+                    offline,
+                })
+                .unwrap()
+            else {
+                panic!("expected a single manifest page")
+            };
+            assert!(bytes.is_empty());
+            files
+        }
+
+        let read = |game: &Game, file: &File, offset, length, offline| Request::Read {
+            share: game.share.clone(),
+            edition: game.edition.clone(),
+            ranges: vec![Range {
+                tag: file.tag.clone(),
+                offset,
+                length,
+            }],
+            offline,
+        };
+        let host = TestPeerEnv::new("library_host", "desktop", "v123");
+        fs::write(
+            host.game_dir.join("game.exe"),
+            crate::sharing::test_program(),
+        )
+        .unwrap();
+        let tablet = TestPeerEnv::new("library_guest", "tablet", "v123");
+        let mut mobile = save_sync::load_or_create_device_identity(&tablet.data_dir).unwrap();
+        mobile.platform = "android".into();
+        crate::save_sets::write_json_atomic(
+            &save_sync::device_identity_path(&tablet.data_dir),
+            &mobile,
+        )
+        .unwrap();
+        host.write_save("one.sav", b"private");
+        fs::write(host.game_dir.join("progress.bin"), b"state").unwrap();
+        let server = LanServerHandle::start(
+            host.data_dir.clone(),
+            host.games_provider(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            false,
+        )
+        .unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let session = server
+            .start_pairing(&host.data_dir, Duration::from_secs(60))
+            .unwrap();
+        pair_with_peer(
+            &tablet.data_dir,
+            &address,
+            &session.code,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let identity = |data: &Path| {
+            save_sync::load_or_create_device_identity(data)
+                .unwrap()
+                .device_id
+        };
+        let guest = identity(&tablet.data_dir);
+        let desktop = identity(&host.data_dir);
+        let connect = || Client::new(&tablet.data_dir, &desktop);
+        let client = connect();
+        let publisher = publisher(&host.data_dir);
+        let initial = client.catalog(0).unwrap().0.pop().unwrap();
+        assert_eq!(initial.access, Access::Download);
+        let files = manifest(&client, &initial, true);
+        publisher.revoke_peer(&guest).unwrap();
+        assert!(
+            client
+                .request(read(&initial, &files[0], 0, 1, true))
+                .is_err()
+        );
+        publisher.share_library(&guest).unwrap();
+        publisher
+            .grant(&guest, &host.game, Some(Access::Play), false)
+            .unwrap();
+        let game = client.catalog(0).unwrap().0.pop().unwrap();
+        assert_eq!(client.game(&game.share).unwrap().edition, game.edition);
+        let files = manifest(&client, &game, false);
+        assert_eq!(files.len(), 2);
+        let program = files.iter().find(|f| f.path == "game.exe").unwrap();
+        let progress = files.iter().find(|f| f.path == "progress.bin").unwrap();
+        assert_eq!(
+            client.request(read(&game, program, 0, 2, false)).unwrap().1,
+            b"MZ"
+        );
+        assert_eq!(
+            client
+                .request(read(&game, program, 0, 2, true))
+                .unwrap_err(),
+            "network_denied"
+        );
+
+        // Discovering a save invalidates its tag on the open connection.
+        let mut local = crate::saves::windows::Permissions::default();
+        local.set_file(Anchor::GameDir, &progress.path, Some(LocationKind::File));
+        local.write(&host.data_dir, &host.game.id).unwrap();
+        assert_eq!(
+            client
+                .request(read(&game, progress, 0, 2, false))
+                .unwrap_err(),
+            "network_changed"
+        );
+
+        let voice = host.game_dir.join("voice.bin");
+        fs::write(&voice, b"old").unwrap();
+        publisher
+            .grant(&guest, &host.game, Some(Access::Download), true)
+            .unwrap();
+        let offered = client.game(&game.share).unwrap();
+        assert!(offered.offered);
+        // Only the asset changes. A stale acknowledgement must leave the offer pending.
+        const BLOCK: usize = 64 * 1024;
+        let data: Vec<_> = (0..2 * BLOCK + 37).map(|i| (i % 251) as u8).collect();
+        fs::write(&voice, &data).unwrap();
+        assert_eq!(
+            client
+                .request(Request::Accept {
+                    share: offered.share,
+                    edition: offered.edition.clone(),
+                })
+                .unwrap_err(),
+            "network_changed"
+        );
+        let updated = client.game(&game.share).unwrap();
+        assert!(updated.offered);
+        assert_ne!(updated.edition, offered.edition);
+        let files = manifest(&client, &updated, true);
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f.path == "game.exe"));
+        let asset = files.iter().find(|f| f.path == "voice.bin").unwrap();
+        assert_eq!(
+            client
+                .request(read(&updated, progress, 0, 2, true))
+                .unwrap_err(),
+            "network_changed"
+        );
+
+        // Reconnect mid-copy and resume across the first block boundary.
+        let chunk = |start: usize, end: usize| {
+            read(&updated, asset, start as u64, (end - start) as u32, true)
+        };
+        let split = BLOCK - 17;
+        let mut copy = client.request(chunk(0, split)).unwrap().1;
+        assert_eq!(copy, data[..split]);
+        drop(client);
+        let client = connect();
+        copy.extend(client.request(chunk(split, 2 * BLOCK)).unwrap().1);
+        assert_eq!(copy, data[..2 * BLOCK]);
+        publisher.grant(&guest, &host.game, None, false).unwrap();
+        assert_eq!(
+            client.request(chunk(copy.len(), data.len())).unwrap_err(),
+            "network_denied"
+        );
+        assert!(client.catalog(0).unwrap().0.is_empty());
+        assert_eq!(host.read_save("one.sav"), b"private");
+        remove_trusted_peer(&host.data_dir, &guest).unwrap();
+        assert!(publisher.grants(&guest).unwrap().is_empty());
+        assert!(
+            !load_lan_config(&host.data_dir)
+                .unwrap()
+                .hub_peers
+                .contains(&guest)
+        );
+    }
+
+    // spec: HOST-SAVE-9 HOST-SAVE-10 HOST-SAVE-22
+    #[test]
+    fn cloud_offer_is_peer_scoped_and_single_use() {
+        use crate::sync_cloud::{self, handoff};
+        let host = TestPeerEnv::new("offer", "Sender", "v123");
+        let client = TestPeerEnv::new("take", "Receiver", "v123");
+        let data = &host.data_dir;
+        let server = LanServerHandle::start(
+            data.clone(),
+            host.games_provider(),
+            Ipv4Addr::LOCALHOST.into(),
+            false,
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+        let session = server.start_pairing(data, Duration::from_secs(60)).unwrap();
+        let paired = pair_with_peer(
+            &client.data_dir,
+            &addr,
+            &session.code,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let id = save_sync::load_or_create_device_identity(&client.data_dir)
+            .unwrap()
+            .device_id;
+        let t = LanPeerTransport::connect(
+            &client.data_dir,
+            &addr,
+            Some(&paired.device_id),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        sync_cloud::configure_cloud(data,serde_json::from_value(serde_json::json!({
+            "enabled":true,"backend":{"kind":"webDav","url":"https://example.org/storage","username":"private-user"},
+            "webdavPassword":"private-password","passphrase":"private-phrase"
+        })).unwrap()).unwrap();
+        assert!(cloud_offer::offer(data, "unknown".into(), vec![], false).is_err());
+        let offer = || cloud_offer::offer(data, id.clone(), vec![], false).unwrap();
+        assert!(
+            !serde_json::to_string(&offer())
+                .unwrap()
+                .contains("private-")
+        );
+        assert!(t.companion_access().2);
+        let (msg, body) = t.rpc(&LanRequest::PreviewCloudOffer, &[]).unwrap();
+        assert!(body.is_empty() && !serde_json::to_string(&msg).unwrap().contains("private-"));
+        let LanResponse::CloudPreview {
+            offer: Some(preview),
+        } = msg
+        else {
+            panic!()
+        };
+        assert!(cloud_offer::get(data, "other").is_none());
+        assert!(cloud_offer::take(data, "other", &preview.id).1.is_empty());
+        let request = LanRequest::TakeCloudOffer { id: preview.id };
+        let (LanResponse::CloudTaken, body) = t.rpc(&request, &[]).unwrap() else {
+            panic!()
+        };
+        assert!(t.rpc(&request, &[]).unwrap().1.is_empty());
+        assert!(!t.companion_access().2);
+        let accept = || {
+            handoff::accept(
+                &client.data_dir,
+                &body,
+                &preview.repositories,
+                false,
+                &paired.device_id,
+            )
+            .unwrap()
+        };
+        assert_eq!(accept().imported_count, 1);
+        assert_eq!(accept().updated_count, 1);
+        assert_eq!(
+            sync_cloud::export_cloud_passphrase(&client.data_dir, None)
+                .unwrap()
+                .as_deref(),
+            Some("private-phrase")
+        );
+        offer();
+        cloud_offer::expire(data, &id);
+        assert!(!t.companion_access().2);
+        offer();
+        t.rpc(&LanRequest::DeclineCloudOffer, &[]).unwrap();
+        assert!(!t.companion_access().2);
+
+        // spec: HOST-SAVE-9 HOST-SAVE-20
+        #[cfg(windows)]
+        {
+            assert!(t.companion_access().0);
+            set_hub_access(data, &id, false).unwrap();
+            assert!(!t.companion_access().0);
+            sync_cloud::configure_cloud(
+                data,
+                serde_json::from_value(serde_json::json!({
+                    "enabled":true,"backend":{"kind":"hub","peer":""},"passphrase":"private-hub"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(sync_cloud::export_cloud_bundle(data, None, None).is_err());
+            assert!(cloud_offer::offer(data, id.clone(), vec![None], false).is_err());
+            cloud_offer::offer(data, id.clone(), vec![None], true).unwrap();
+            assert!(t.companion_access().0);
+            let (
+                LanResponse::CloudPreview {
+                    offer: Some(preview),
+                },
+                _,
+            ) = t.rpc(&LanRequest::PreviewCloudOffer, &[]).unwrap()
+            else {
+                panic!()
+            };
+            let mut rows = preview.repositories;
+            assert_eq!(rows[0].kind, "hub");
+            assert!(
+                !serde_json::to_string(&rows)
+                    .unwrap()
+                    .contains("private-hub")
+            );
+            let (_, bytes) = t
+                .rpc(&LanRequest::TakeCloudOffer { id: preview.id }, &[])
+                .unwrap();
+            assert!(
+                handoff::accept(&client.data_dir, &bytes, &rows, true, "another_peer").is_err()
+            );
+            handoff::accept(&client.data_dir, &bytes, &rows, true, &paired.device_id).unwrap();
+            assert!(
+                matches!(sync_cloud::get_cloud_status(&client.data_dir).unwrap().backend,
+                sync_cloud::CloudBackendConfig::Hub { peer } if peer == paired.device_id)
+            );
+            handoff::mark_configured(&client.data_dir, &mut rows).unwrap();
+            assert_eq!(
+                serde_json::to_value(rows).unwrap()[0]["alreadyConfigured"],
+                true
+            );
+            assert_eq!(
+                sync_cloud::export_cloud_passphrase(&client.data_dir, None)
+                    .unwrap()
+                    .as_deref(),
+                Some("private-hub")
+            );
+        }
+    }
 
     struct TestPeerEnv {
         root: PathBuf,
@@ -5108,6 +6748,18 @@ mod tests {
     }
 
     impl TestPeerEnv {
+        fn glossary(&self, term: &str) {
+            let preferences = serde_json::from_value(serde_json::json!({
+                "games": { (&self.game.id): {
+                    "code": "", "sources": [], "clean": [],
+                    "vocabulary": { "en": { "terms": term, "names": "" } }
+                } },
+                "global": { "lang:en": { "terms": "", "names": "月 = Moon" } }
+            }))
+            .unwrap();
+            save_sync::subtitles::store(&self.data_dir, preferences).unwrap();
+        }
+
         fn new(tag: &str, device_name: &str, vndb_id: &str) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "hitode_lan_test_{tag}_{}_{}",
@@ -5125,7 +6777,9 @@ mod tests {
             save_sync::rename_device_identity(&data_dir, device_name).unwrap();
 
             let game = LibraryGame {
+                works: Vec::new(),
                 custom_cover: None,
+                immersive_cover: None,
                 id: format!("g_{tag}"),
                 title: "Test Game".into(),
                 folder: game_dir.clone(),
@@ -5136,7 +6790,7 @@ mod tests {
                 play_seconds: 0,
                 favorite: false,
                 nsfw: false,
-                vndb: Some(crate::vndb::Novel {
+                vndb: Some(crate::metadata::Novel {
                     id: vndb_id.into(),
                     title: "Test Game".into(),
                     alttitle: None,
@@ -5149,6 +6803,7 @@ mod tests {
                 }),
                 sessions: Vec::new(),
                 offline: None,
+                external: false,
                 daily: BTreeMap::new(),
                 last_run: None,
                 setup: None,
@@ -5201,7 +6856,22 @@ mod tests {
 
         fn games_provider(&self) -> GamesProvider {
             let g = self.game.clone();
-            Arc::new(move || vec![g.clone()])
+            Arc::new(move |_| vec![g.clone()])
+        }
+    }
+
+    /// Waits until the server is done with the pairing attempt in flight.
+    fn settled(server: &LanServerHandle) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server
+            .pairing
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|session| session.in_flight)
+        {
+            assert!(Instant::now() < deadline, "the attempt never ended");
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -5678,6 +7348,55 @@ mod tests {
 
     // spec: HOST-SAVE-9
     #[test]
+    fn missed_discovery_retries_only_known_local_endpoints() {
+        for addr in ["192.168.1.5:1045", "[fd00::2]:7340"] {
+            assert!(retry_known_lan_addr(addr, true, false));
+            assert!(retry_known_lan_addr(addr, false, true));
+            assert!(!retry_known_lan_addr(addr, false, false));
+        }
+        for addr in ["host:100", "192.0.2.1:1234", "127.0.0.1:100", "10.0.1.1:0"] {
+            assert!(!retry_known_lan_addr(addr, true, true));
+        }
+    }
+
+    // spec: HOST-SAVE-9
+    #[cfg(windows)]
+    #[test]
+    fn discovery_recovers_after_another_windows_instance_exits() {
+        let first = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = first.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = lan_udp::start_responder(
+            54321,
+            "0123456789abcdef".into(),
+            "windows",
+            stop.clone(),
+            port,
+        )
+        .unwrap();
+        drop(first);
+        handle.thread().unpark();
+        let target = [SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut found = false;
+        while Instant::now() < deadline {
+            handle.thread().unpark();
+            if lan_udp::probe_peers("fedcba98", Duration::from_millis(250), port, &target)
+                .iter()
+                .any(|peer| peer.addr.ends_with(":54321"))
+            {
+                found = true;
+                break;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        handle.thread().unpark();
+        handle.join().unwrap();
+        assert!(found);
+    }
+
+    // spec: HOST-SAVE-9
+    #[test]
     fn lan_udp_discovery_exchanges_minimal_metadata_and_filters_self() {
         let stop = Arc::new(AtomicBool::new(false));
         let (udp_port, handle) = lan_udp::start_responder_on(
@@ -5690,7 +7409,11 @@ mod tests {
         .expect("bind ephemeral UDP responder");
         let target = [SocketAddrV4::new(Ipv4Addr::LOCALHOST, udp_port)];
 
-        let peers = lan_udp::probe_peers("fedcba98", Duration::from_millis(350), udp_port, &target);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut peers = Vec::new();
+        while Instant::now() < deadline && peers.is_empty() {
+            peers = lan_udp::probe_peers("fedcba98", Duration::from_millis(400), udp_port, &target);
+        }
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].addr, "127.0.0.1:54321");
         assert_eq!(peers[0].platform, "android");
@@ -5758,7 +7481,14 @@ mod tests {
         )
         .unwrap();
         let migrated_key = load_or_create_signing_key(&legacy_dir).unwrap();
+        #[cfg(not(windows))]
         assert_eq!(fs::read(lan_key_path(&legacy_dir)).unwrap().len(), 64);
+        #[cfg(windows)]
+        assert!(
+            fs::read(lan_key_path(&legacy_dir))
+                .unwrap()
+                .starts_with(b"HitodeSecret")
+        );
         assert!(!legacy_lan_key_path(&legacy_dir).exists());
         assert!(!legacy_lan_peers_path(&legacy_dir).exists());
         let migrated_cfg = load_lan_config(&legacy_dir).unwrap();
@@ -5811,7 +7541,7 @@ mod tests {
         assert!(err.contains("already in progress"), "got {err}");
         // Drop s1 without sending PairClientAuth -> charges attempt #1.
         drop(s1);
-        thread::sleep(Duration::from_millis(40));
+        settled(&server);
 
         // 4 more malformed PairClientAuth frames must exhaust all 5 attempts and close pairing.
         for _ in 0..(MAX_PAIR_ATTEMPTS - 1) {
@@ -5820,8 +7550,152 @@ mod tests {
             let _ch = read_raw_frame(&mut s, MAX_HANDSHAKE_BYTES, None).unwrap();
             write_raw_frame(&mut s, b"{not-valid-json", MAX_HANDSHAKE_BYTES).unwrap();
             drop(s);
-            thread::sleep(Duration::from_millis(20));
+            settled(&server);
         }
         assert!(server.current_pairing(&host.data_dir).is_none());
+    }
+
+    #[test]
+    fn lan_pending_outbox_persists_and_prunes_per_peer() {
+        let dev = TestPeerEnv::new("lan_pending_outbox", "PeerMac", "v17");
+        mark_pending_lan(
+            &dev.data_dir,
+            "g1",
+            &["peer_a".to_owned(), "peer_b".to_owned()],
+        );
+        let first = list_pending_lan(&dev.data_dir).remove(0);
+        // A stale confirmation must retain the new delivery for the same peer.
+        mark_pending_lan(&dev.data_dir, "g1", &["peer_b".to_owned()]);
+        confirm_pending_lan_for_peer(
+            &dev.data_dir,
+            "g1",
+            "peer_b",
+            Some(first.peer_generations["peer_b"]),
+        );
+        let list = list_pending_lan(&dev.data_dir);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].peer_ids, vec!["peer_a", "peer_b"]);
+        assert!(list[0].peer_generations["peer_b"] > first.peer_generations["peer_b"]);
+
+        confirm_pending_lan_for_peer(
+            &dev.data_dir,
+            "g1",
+            "peer_a",
+            Some(first.peer_generations["peer_a"]),
+        );
+        let list = list_pending_lan(&dev.data_dir);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].peer_ids, vec!["peer_b"]);
+
+        mark_pending_lan(&dev.data_dir, "g1", &["peer_a".to_owned()]);
+        confirm_pending_lan_for_peer(
+            &dev.data_dir,
+            "g1",
+            "peer_a",
+            Some(first.peer_generations["peer_a"]),
+        );
+        assert_eq!(list_pending_lan(&dev.data_dir)[0].peer_ids.len(), 2);
+        clear_pending_lan_for_removed_peer(&dev.data_dir, "peer_a");
+        clear_pending_lan_for_removed_peer(&dev.data_dir, "peer_b");
+        assert!(list_pending_lan(&dev.data_dir).is_empty());
+    }
+
+    // spec: HOST-SAVE-8
+    #[test]
+    fn lan_inbox_uses_unified_monotonic_seq_and_merges_incremental_pushes() {
+        let dev = TestPeerEnv::new("lan_inbox_seq_merge", "Receiver", "v17");
+        let peer_id = "dev_sender_1";
+        let make_head = |rev: &str| save_sync::RemoteSetHead {
+            sync_set_id: "default".into(),
+            set_name: "default".into(),
+            name_updated_at: 10,
+            head_rev: rev.into(),
+            content_digest: crate::save_archive::sha256_hex(rev.as_bytes()),
+            compat: None,
+            updated_at: 10,
+            pinned_revs: Vec::new(),
+            deleted_at: None,
+        };
+
+        // 1. Passive local head doc uses small monotonic seq (NOT ms timestamps).
+        let passive_doc =
+            save_sync::build_local_device_heads_doc(&dev.data_dir, std::slice::from_ref(&dev.game))
+                .unwrap();
+        assert!(
+            passive_doc.seq < 1_000_000,
+            "passive LAN head seq must use monotonic counter, not timestamp: {}",
+            passive_doc.seq
+        );
+
+        let subtitles = |key: &str| {
+            serde_json::from_value(serde_json::json!({
+                "games": { (key): { "code": "", "sources": ["dialogue"], "clean": [], "vocabulary": {} } },
+                "global": {}
+            })).unwrap()
+        };
+        // 2. Full snapshot populates work A & work B at seq = 2.
+        let mut full_doc = DeviceHeadsDoc {
+            portable_library: Default::default(),
+            portable_settings: Default::default(),
+            play_history: BTreeMap::new(),
+            subtitles: subtitles("vndb:v2"),
+            version: SYNC_SCHEMA_VERSION,
+            device_id: peer_id.into(),
+            device_name: "Sender".into(),
+            platform: "macos".into(),
+            seq: 2,
+            updated_at: 200,
+            works: BTreeMap::new(),
+        };
+        full_doc
+            .works
+            .entry("vndb:v1".into())
+            .or_default()
+            .insert("default".into(), make_head("rev_a1"));
+        full_doc
+            .works
+            .entry("vndb:v2".into())
+            .or_default()
+            .insert("default".into(), make_head("rev_b1"));
+        store_inbox_heads(&dev.data_dir, peer_id, &full_doc, true).unwrap();
+
+        // 3. Incremental push updates ONLY work A at seq = 3 -> work B MUST survive!
+        let mut inc_doc = DeviceHeadsDoc {
+            portable_library: Default::default(),
+            portable_settings: Default::default(),
+            play_history: BTreeMap::new(),
+            subtitles: subtitles("vndb:v1"),
+            version: SYNC_SCHEMA_VERSION,
+            device_id: peer_id.into(),
+            device_name: "Sender".into(),
+            platform: "macos".into(),
+            seq: 3,
+            updated_at: 300,
+            works: BTreeMap::new(),
+        };
+        inc_doc
+            .works
+            .entry("vndb:v1".into())
+            .or_default()
+            .insert("default".into(), make_head("rev_a2"));
+        store_inbox_heads(&dev.data_dir, peer_id, &inc_doc, false).unwrap();
+
+        let loaded = load_inbox_heads(&dev.data_dir, peer_id).unwrap();
+        assert_eq!(loaded.seq, 3);
+        let shared = serde_json::to_value(&loaded.subtitles).unwrap();
+        for key in ["vndb:v1", "vndb:v2"] {
+            assert_eq!(shared["games"][key]["sources"][0], "dialogue");
+        }
+        assert_eq!(loaded.works["vndb:v1"]["default"].head_rev, "rev_a2");
+        assert_eq!(loaded.works["vndb:v2"]["default"].head_rev, "rev_b1");
+
+        // 4. Stale rollback doc (seq = 2 < 3) is ignored and never overwrites seq = 3.
+        assert!(store_inbox_heads(&dev.data_dir, peer_id, &full_doc, true).is_err());
+        let after_rollback = load_inbox_heads(&dev.data_dir, peer_id).unwrap();
+        assert_eq!(after_rollback.seq, 3);
+        assert_eq!(
+            after_rollback.works["vndb:v1"]["default"].head_rev,
+            "rev_a2"
+        );
     }
 }

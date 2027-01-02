@@ -19,9 +19,7 @@ mod wine {
 // spec: WINE-DLL-1, WINE-DLL-2, WINE-DLL-3, WINE-DLL-4, WINE-DLL-5
 #[test]
 fn version_dll_exports_and_handle_queries() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-version-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let game = root.join("probe");
@@ -47,7 +45,7 @@ fn version_dll_exports_and_handle_queries() {
     };
     let mut session =
         Session::start(&config, adv_sync::WakeEvent::new().unwrap(), |_| Ok(())).unwrap();
-    let system = root.join("prefix/drive_c/windows/system32");
+    let system = root.join("prefix/drive_c/windows/syswow64");
     assert!(
         !system.join("version.dll").is_symlink(),
         "version.dll must replace the prefix symlink"

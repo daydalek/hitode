@@ -160,6 +160,7 @@
   }
 
   function endDrag(event: PointerEvent) {
+    if (event.type === "lostpointercapture" && event.target !== event.currentTarget) return;
     if (drag?.pointer !== event.pointerId) return;
     if (event.type === "pointerup") {
       moveDrag(event);
@@ -436,5 +437,14 @@
   .track {
     accent-color: var(--accent);
     margin: 0;
+  }
+  .push:focus-visible,
+  .toggle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .list button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 </style>

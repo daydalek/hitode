@@ -1,15 +1,29 @@
 Subject: mfreadwrite: propagate transform format changes to the consumer
 License: LGPL-2.1-or-later
-Modification date: 2026-11-07
 
-Compare the transform's updated output type against the media type the
-downstream consumer actually uses - the next transform's input type, or the
-stream's current type at the end of the chain - and only raise
-CURRENTMEDIATYPECHANGED when the consumer-visible format data really differs.
-This propagates real changes (e.g. 1080 -> 1088 NV12) once without
-re-signalling on every seek or when the decoder normalizes its output.
+On Windows Media Foundation, IMFSourceReader::ReadSample signals
+MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED when a transform's updated output
+format differs from the format the downstream consumer currently uses (such as
+a coded NV12 height change from 1080 to 1088), without spuriously re-signaling
+identical normalized formats on seeks. Established from Microsoft's Media
+Foundation Source Reader specification and Wine 11.0 reader.c transform-chain
+behavior.
 
-diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+Wine 11.0 unconditionally set MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED inside
+transform_entry_update_output_type() whenever MF_E_TRANSFORM_STREAM_CHANGE was
+handled, without comparing the updated output type against the downstream
+transform's input type or stream->current. Compare format data via
+IMFMediaType::IsEqual() and raise CURRENTMEDIATYPECHANGED only when the
+consumer-visible format data differs.
+
+Why not host code (WINE-SRC-9): transform_entry_update_output_type() and the
+transform chain loop live inside static functions over private struct
+transform_entry and struct media_stream state in Wine's mfreadwrite.dll.
+
+Regression check: a decoder signaling MF_E_TRANSFORM_STREAM_CHANGE with a real
+format change (1080 -> 1088) reports CURRENTMEDIATYPECHANGED once to the
+consumer, while a subsequent re-announcement of the same format does not.
+
 --- a/dlls/mfreadwrite/reader.c
 +++ b/dlls/mfreadwrite/reader.c
 @@ -799,12 +799,26 @@

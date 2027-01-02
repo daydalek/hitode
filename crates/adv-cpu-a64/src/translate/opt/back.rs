@@ -8,10 +8,15 @@ mod batch;
 
 use super::computation::rows::Domain;
 use crate::translate::lower::resident::Counter;
+#[cfg(native)]
+pub(crate) mod amd64;
 mod cost;
 mod flags;
 mod inline;
+mod integer;
+mod memory;
 mod resident;
+mod select;
 
 #[cfg(test)]
 pub(crate) use cost::{CoreClass, with_core_class};
@@ -264,7 +269,10 @@ pub(crate) struct Lowered {
 impl Lowered {
     /// Makes the exit word branch to `opt_exit` from code placed at `at`.
     pub(crate) fn place(&mut self, at: usize, opt_exit: usize) {
-        self.words[self.exit] = b(opt_exit as i32 - (at + self.exit * 4) as i32);
+        self.words[self.exit] = b(
+            i32::try_from(opt_exit as i128 - (at + self.exit * 4) as i128)
+                .expect("local optimized exit"),
+        );
     }
 }
 
@@ -331,10 +339,18 @@ fn lower_form(
     domain: Option<(&Domain, bool)>,
 ) -> Lowered {
     assert_eq!(super::verify::verify(func), Ok(()));
-    let mut batches = loops::plan(func, &[&loops::vector::Vector]);
+    let mut batches = loops::plan(
+        func,
+        &[&loops::vector::Vector],
+        resident && domain.is_none(),
+    );
+    let selected = select::select(func, &batches);
+    debug_assert_eq!(super::verify::verify(&selected), Ok(()));
+    let func = &selected;
     let mut asm = Asm::new();
     let (mut e, exit, miss, cold, spill_cells, spills, vector_spills) = loop {
-        let allocation = alloc::allocate(func, inline.is_some(), resident, &batches);
+        let profile = alloc::Profile::i386(inline.is_some(), resident, !batches.is_empty());
+        let allocation = alloc::allocate(func, profile, &batches);
         let (mut e, exit, miss, cold) = emit(
             func,
             &allocation,
@@ -505,23 +521,8 @@ pub(crate) fn assert_no_fp_state(words: &[u32]) {
     }
 }
 
-/// Emits the form into `asm`, returning its emitter and exit label.
-fn emit<'a>(
-    func: &'a Func,
-    allocation: &alloc::Allocation,
-    mut asm: Asm,
-    inline: Option<(&Assumed, &[Source])>,
-    (resident, count_entries, domain): (bool, bool, Option<(&'a Domain, bool)>),
-    batches: &[loops::Batch],
-) -> (Emitter<'a>, Label, Option<Label>, Option<Label>) {
-    let flags = super::recovery::lower_flags(
-        &allocation.flag_defs,
-        &allocation.defs,
-        &allocation.locations,
-    );
-    let blocks = func.blocks.iter().map(|_| asm.label()).collect();
-    let cold = func.records.iter().map(|_| asm.label()).collect();
-    let cold_detail = resident.then(|| func.records.iter().map(|_| asm.label()).collect());
+/// Whether nothing but a branch reads each value.
+fn branch_only(func: &Func) -> Vec<bool> {
     let mut branch_only = vec![true; func.types.len()];
     for v in func
         .blocks
@@ -536,6 +537,20 @@ fn emit<'a>(
     {
         branch_only[v.0 as usize] = false;
     }
+    branch_only
+}
+
+/// Emits the form into `asm`, returning its emitter and exit label.
+fn emit<'a>(
+    func: &'a Func,
+    allocation: &alloc::Allocation,
+    mut asm: Asm,
+    inline: Option<(&Assumed, &[Source])>,
+    (resident, count_entries, domain): (bool, bool, Option<(&'a Domain, bool)>),
+    batches: &[loops::Batch],
+) -> (Emitter<'a>, Label, Option<Label>, Option<Label>) {
+    let cold_detail = resident.then(|| func.records.iter().map(|_| asm.label()).collect());
+    let branch_only = branch_only(func);
     // Keep values in V registers: when `Extract32` feeds only a same-block
     // 4-byte `Op::Store` (with no intervening write to the source vector
     // register), store directly from the V lane via `vstr_reg(VMem::S, ...)`.
@@ -919,12 +934,7 @@ fn emit<'a>(
     }
 
     let mut e = Emitter {
-        func,
-        asm,
-        blocks,
-        cold,
         cold_detail,
-        failures: Vec::new(),
         normal: if inline.is_some() {
             vec![[None; 2]; func.records.len()]
         } else {
@@ -936,69 +946,23 @@ fn emit<'a>(
         domain_miss,
         domain_fallback,
         probation,
-        entry_words: 0,
-        body: 0,
-        exit_words: 0,
-        iteration: cost::Iteration::default(),
-        fact_misses: Vec::new(),
-        environment: Vec::new(),
-        domain_guard_misses: vec![None; func.domain_guards.len()],
-        domain_sensors: Vec::new(),
-        domain_misses_slot: None,
-        domain_guard_words: vec![0; func.domain_guards.len()],
-        checked_accesses: Vec::new(),
-        page_cross: None,
-        page_crossings: Vec::new(),
         batch_backedges,
-        guest_eip: 0,
-        locations: allocation.locations.clone(),
-        defs: allocation.defs.clone(),
-        flags,
-        sites: Vec::new(),
-        marks: Vec::new(),
-        region: RecordId(0),
-        checkpoints: Vec::new(),
-        fp_checks: Vec::new(),
-        fp_validate_checks: Vec::new(),
-        invalid_ints: Vec::new(),
-        mxcsr_guards: Vec::new(),
         live_mxcsr,
-        has_afp,
-        has_frintts: features.contains(adv_cpu_core::HostFeatures::FRINTTS),
         has_directed_rounding,
-        uses_fp_state: false,
-        modifies_fpcr: false,
         can_use_afp_sse,
         func_uses_afp_sse,
         all_sse_ops_afp,
         x87_shared,
-        x87_open: false,
-        fpsr_quiet: false,
-        fpsr_committed: false,
         store_only_extract32,
         mul_elem_dup,
         folded_addr_inst,
         fpsr_deferred_ops,
         fp_validate_strategies,
-        cur_block_idx: 0,
-        cur_inst_idx: 0,
-        edges: Vec::new(),
-        links: Vec::new(),
-        transitions: Vec::new(),
-        unpriced: Vec::new(),
-        reciprocals: Vec::new(),
-        reciprocal_division: false,
-        class_prices: Vec::new(),
-        counters: Vec::new(),
         count_entries,
         mmx_miss,
         domain,
         row_strip,
-        row_budget: None,
-        row_price: None,
-        row_sample: None,
-        row_failures: Vec::new(),
-        split: None,
+        ..Emitter::new(func, allocation, asm, features)
     };
     let first = func.blocks[0].head.unwrap().record;
     // spec: A64-OPT-7
@@ -1102,56 +1066,31 @@ fn emit<'a>(
             }
             e.cur_block_idx = b;
             e.cur_inst_idx = i;
-            e.guest_eip = if let Op::Aligned { pc, .. } = op {
-                pc
-            } else if op.region_guard().is_some() {
-                data.insts[i + 1..]
-                    .iter()
-                    .take(2)
-                    .find_map(|&(_, next)| match next {
-                        Op::Store { pc, .. } => Some(pc),
-                        _ => None,
-                    })
-                    .expect("store guard precedes its store")
-            } else {
-                result
-                    .and_then(|value| func.cold_pcs.get(&value).copied())
-                    .unwrap_or(func.records[e.region.0 as usize].eip)
-            };
+            e.guest_eip =
+                if let Op::Aligned { pc, .. } | Op::Expect { pc, .. } | Op::Private { pc, .. } = op
+                {
+                    pc
+                } else if op.region_guard().is_some() {
+                    data.insts[i + 1..]
+                        .iter()
+                        .take(2)
+                        .find_map(|&(_, next)| match next {
+                            Op::Store { pc, .. } => Some(pc),
+                            _ => None,
+                        })
+                        .expect("store guard precedes its store")
+                } else {
+                    result
+                        .and_then(|value| func.cold_pcs.get(&value).copied())
+                        .unwrap_or(func.records[e.region.0 as usize].eip)
+                };
 
             // Fuse consecutive `Op::VecDeintLoad` for channels 0..channels into one `LD2`/`LD3`/`LD4`.
-            if let Op::VecDeintLoad {
-                addr,
-                channels,
-                channel: 0,
-                double,
-                pc,
-            } = op
-            {
-                let k = usize::from(channels);
-                if i + k <= data.insts.len()
-                    && (0..k).all(|ch| {
-                        matches!(
-                            data.insts[i + ch].1,
-                            Op::VecDeintLoad {
-                                addr: a2,
-                                channels: c2,
-                                channel: ch2,
-                                double: d2,
-                                ..
-                            } if a2 == addr
-                                && c2 == channels
-                                && usize::from(ch2) == ch
-                                && d2 == double
-                        )
-                    })
-                {
-                    let outs: Vec<Option<Value>> = (0..k).map(|ch| data.insts[i + ch].0).collect();
-                    e.emit_deint_load_group(addr, channels, double, pc, &outs);
-                    region_has_load = true;
-                    i += k;
-                    continue;
-                }
+            let group = e.deint_group(&data.insts[i..]);
+            if group != 0 {
+                region_has_load = true;
+                i += group;
+                continue;
             }
 
             // Pair adjacent unchecked non-compact window loads/stores into `LDP`/`STP`
@@ -1231,43 +1170,15 @@ fn emit<'a>(
                 costs[b].body = ((edge - start) / 4) as u32;
             }
             End::Branch { cond, taken, fall } => {
-                let test = if let Some(Op::Test { flags, cond: cc }) = e.defs[cond.0 as usize]
-                    && branch_only[cond.0 as usize]
-                {
-                    Ok(e.condition(e.locations[flags.0 as usize], cc))
-                } else {
-                    Err(e.gp(*cond, T))
-                };
-                // Branch straight to a target whose edge needs no code and
-                // place the other edge inline, so a charged backedge costs no
-                // extra taken branch.
-                let bare = |e: &Emitter, t: &Target| {
-                    e.moves(t).is_empty() && t.charge == 0 && e.through(t.block).is_none()
-                };
-                let (jump, inline, when) = if bare(&e, taken) {
-                    (taken, fall, true)
-                } else {
-                    (fall, taken, false)
-                };
-                let target = if bare(&e, jump) {
-                    e.blocks[jump.block.0 as usize]
-                } else {
-                    let label = e.asm.label();
-                    e.edges.push((label, jump.clone(), b, usize::from(!when)));
-                    label
-                };
-                match test {
-                    Ok(c) => e.asm.b_cond(if when { c } else { c.invert() }, target),
-                    Err(r) => e.asm.cbz(W, when, r, target),
-                }
+                let (inline, index) = e.branch(b, *cond, taken, fall, &branch_only);
                 let edge = e.asm.offset();
                 e.edge(inline, b + 1, b);
-                costs[b].edges[usize::from(when)] = e.words_since(edge);
+                costs[b].edges[index] = e.words_since(edge);
                 costs[b].body = ((edge - start) / 4) as u32;
             }
             End::Exit(id) => {
                 let exit = if inline.is_some() {
-                    e.normal_exit(*id, false)
+                    e.normal_exit(*id, Leave::Exit)
                 } else {
                     e.cold[id.0 as usize]
                 };
@@ -1293,16 +1204,14 @@ fn emit<'a>(
     if let Some((assumed, _)) = inline {
         let head = func.blocks[0].head.unwrap().record;
         let head = func.records[head.0 as usize].eip;
-        for (i, [normal, checkpoint]) in std::mem::take(&mut e.normal).into_iter().enumerate() {
+        for (i, labels) in std::mem::take(&mut e.normal).into_iter().enumerate() {
             let record = &func.records[i];
-            for (label, arrival, checkpoint) in [
-                (normal, resident && record.eip != head, false),
-                (checkpoint, false, true),
-            ] {
+            for (label, leave) in labels.into_iter().zip(Leave::ALL) {
                 if let Some(label) = label {
                     e.asm.bind(label);
                     e.mark(Part::Body, record.eip);
-                    e.inline_exit(record, assumed, bytes, (arrival, checkpoint));
+                    let arrival = resident && leave == Leave::Exit && record.eip != head;
+                    e.inline_exit(record, assumed, bytes, (arrival, leave));
                 }
             }
         }
@@ -1384,7 +1293,7 @@ fn emit<'a>(
     }
     if let Some(label) = e.mmx_miss {
         e.asm.bind(label);
-        e.count(func.records[first.0 as usize].eip, Counter::MmxMiss);
+        e.count(pc32(func.records[first.0 as usize].eip), Counter::MmxMiss);
         e.asm.b(miss.unwrap());
     }
     for &(_, _, label) in &e.counters {
@@ -1506,13 +1415,73 @@ struct FpValidateCheck {
     fail: Label,
 }
 
+/// How a form ends with complete guest state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Exit,
+    /// At the end of a slice or for a recall.
+    Checkpoint,
+}
+
+impl Leave {
+    const ALL: [Self; 2] = [Self::Exit, Self::Checkpoint];
+}
+
+/// What a body checks before each access. A failed check leaves with the
+/// state at the start of the access's region.
+#[cfg(native)]
+#[derive(Clone, Debug)]
+pub(crate) struct Guards64 {
+    /// The guest addresses that the direct view reaches: from `base`,
+    /// `1 << bits` bytes. An access that starts there and ends behind them
+    /// faults.
+    pub base: u64,
+    pub bits: u32,
+    pub frame: Option<Isolation64>,
+    /// Address, width and direction of accesses covered by the slice lease.
+    pub leased: Vec<(Value, u8, bool)>,
+}
+
+/// Bytes that the form holds in registers, so that no access may reach them.
+#[cfg(native)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Isolation64 {
+    /// Where the last of them ends, from RSP at entry.
+    pub end: i32,
+    /// An access that starts less than `1 << bits` bytes before `end` may
+    /// reach one.
+    pub bits: u32,
+    /// The instructions, by whether they store, whose accesses in the loop
+    /// are known to reach none.
+    pub apart: Vec<(u64, bool)>,
+}
+
+/// The accesses of a body while it is emitted.
+#[cfg(native)]
+#[derive(Default)]
+struct Wide<'a> {
+    guards: Option<&'a Guards64>,
+    /// The offset, the region, the index register and the width of each.
+    sites: Vec<(usize, RecordId, Reg, u8)>,
+    /// The next address register, width and whether the access can fault.
+    operand: Option<(Reg, u8, bool)>,
+    /// What this block has checked: an address, a width, and whether the
+    /// bytes are in one page.
+    checked: Vec<(Value, u8, bool)>,
+    /// In the entry block only cells are loaded.
+    entry: bool,
+    /// The regions that restore FPSR when they fail, and where it is kept.
+    status: Vec<bool>,
+    kept: u32,
+}
+
 struct Emitter<'a> {
     func: &'a Func,
     asm: Asm,
     blocks: Vec<Label>,
     cold: Vec<Label>,
     cold_detail: Option<Vec<Label>>,
-    failures: Vec<(Label, RecordId, ResidentCold, u32)>,
+    failures: Vec<(Label, RecordId, ResidentCold, u64)>,
     normal: Vec<[Option<Label>; 2]>,
     resident: bool,
     guard_band: bool,
@@ -1534,11 +1503,13 @@ struct Emitter<'a> {
     page_cross: Option<RecordId>,
     page_crossings: Vec<resident::PageCrossing>,
     batch_backedges: Vec<Option<(Block, Label)>>,
-    guest_eip: u32,
+    guest_eip: u64,
     locations: Vec<Host>,
     defs: Vec<Option<Op>>,
     flags: Vec<FlagRecipe>,
     sites: Vec<(usize, Site)>,
+    #[cfg(native)]
+    wide: Wide<'a>,
     marks: Vec<Mark>,
     region: RecordId,
     checkpoints: Vec<(Label, RecordId, Label)>,
@@ -1600,13 +1571,111 @@ impl CheckedEmitter for Emitter<'_> {
 }
 
 impl<'a> Emitter<'a> {
-    fn data_view(&self) -> Reg {
-        if self.resident { WINDOW } else { ALIAS }
+    /// An emitter of a form that no other code enters, with its accesses
+    /// through the alias view, no checks to share and nothing emitted yet.
+    fn new(
+        func: &'a Func,
+        allocation: &alloc::Allocation,
+        mut asm: Asm,
+        features: adv_cpu_core::HostFeatures,
+    ) -> Self {
+        let n = func.types.len();
+        Self {
+            func,
+            blocks: func.blocks.iter().map(|_| asm.label()).collect(),
+            cold: func.records.iter().map(|_| asm.label()).collect(),
+            asm,
+            cold_detail: None,
+            failures: Vec::new(),
+            normal: Vec::new(),
+            resident: false,
+            guard_band: false,
+            env_miss: None,
+            domain_miss: None,
+            domain_fallback: None,
+            probation: None,
+            entry_words: 0,
+            body: 0,
+            exit_words: 0,
+            iteration: cost::Iteration::default(),
+            fact_misses: Vec::new(),
+            environment: Vec::new(),
+            domain_guard_misses: vec![None; func.domain_guards.len()],
+            domain_sensors: Vec::new(),
+            domain_misses_slot: None,
+            domain_guard_words: vec![0; func.domain_guards.len()],
+            checked_accesses: Vec::new(),
+            page_cross: None,
+            page_crossings: Vec::new(),
+            batch_backedges: vec![None; func.blocks.len()],
+            guest_eip: 0,
+            locations: allocation.locations.clone(),
+            defs: allocation.defs.clone(),
+            flags: super::recovery::lower_flags(
+                &allocation.flag_defs,
+                &allocation.defs,
+                &allocation.locations,
+            ),
+            sites: Vec::new(),
+            #[cfg(native)]
+            wide: Wide::default(),
+            marks: Vec::new(),
+            region: RecordId(0),
+            checkpoints: Vec::new(),
+            fp_checks: Vec::new(),
+            fp_validate_checks: Vec::new(),
+            invalid_ints: Vec::new(),
+            mxcsr_guards: Vec::new(),
+            live_mxcsr: false,
+            has_afp: features.contains(adv_cpu_core::HostFeatures::AFP),
+            has_frintts: features.contains(adv_cpu_core::HostFeatures::FRINTTS),
+            has_directed_rounding: false,
+            uses_fp_state: false,
+            modifies_fpcr: false,
+            can_use_afp_sse: false,
+            func_uses_afp_sse: false,
+            all_sse_ops_afp: false,
+            x87_shared: false,
+            x87_open: false,
+            fpsr_quiet: false,
+            fpsr_committed: false,
+            store_only_extract32: vec![false; n],
+            mul_elem_dup: vec![None; n],
+            folded_addr_inst: vec![false; n],
+            fpsr_deferred_ops: Default::default(),
+            fp_validate_strategies: Default::default(),
+            cur_block_idx: 0,
+            cur_inst_idx: 0,
+            edges: Vec::new(),
+            links: Vec::new(),
+            transitions: Vec::new(),
+            unpriced: Vec::new(),
+            reciprocals: Vec::new(),
+            reciprocal_division: false,
+            class_prices: Vec::new(),
+            counters: Vec::new(),
+            count_entries: false,
+            mmx_miss: None,
+            domain: None,
+            row_strip: None,
+            row_budget: None,
+            row_price: None,
+            row_sample: None,
+            row_failures: Vec::new(),
+            split: None,
+        }
     }
 
-    fn normal_exit(&mut self, record: RecordId, checkpoint: bool) -> Label {
-        *self.normal[record.0 as usize][usize::from(checkpoint)]
-            .get_or_insert_with(|| self.asm.label())
+    fn data_view(&self) -> Reg {
+        if self.resident || self.func.arch == Arch::Amd64 {
+            WINDOW
+        } else {
+            ALIAS
+        }
+    }
+
+    fn normal_exit(&mut self, record: RecordId, leave: Leave) -> Label {
+        *self.normal[record.0 as usize][leave as usize].get_or_insert_with(|| self.asm.label())
     }
 
     fn words_since(&self, start: usize) -> u32 {
@@ -1614,19 +1683,29 @@ impl<'a> Emitter<'a> {
     }
 
     fn count(&mut self, head: u32, counter: Counter) {
+        self.count_many(head, counter, 1);
+    }
+
+    fn count_many(&mut self, head: u32, counter: Counter, amount: u32) {
         if self.count_entries {
             let address = self.asm.label();
             self.counters.push((head, counter, address));
             self.asm.ldr_literal(U, address);
-            self.asm
-                .emit_all(&[ldr(X, T, U, 0), add_imm(X, T, T, 1, false), str(X, T, U, 0)]);
+            self.asm.emit_all(&[
+                ldr(X, T, U, 0),
+                add_imm(X, T, T, amount, false),
+                str(X, T, U, 0),
+            ]);
         }
     }
 
     fn begin_body(&mut self, record: RecordId, count_entries: bool) {
         let start = self.asm.offset();
         if count_entries {
-            self.count(self.func.records[record.0 as usize].eip, Counter::Entry);
+            self.count(
+                pc32(self.func.records[record.0 as usize].eip),
+                Counter::Entry,
+            );
             let entries = offset_of!(Runtime, resident_entry_counter) as u32;
             self.asm.emit_all(&[
                 ldr(X, U, RT, entries),
@@ -1638,6 +1717,9 @@ impl<'a> Emitter<'a> {
         let diagnostic_words = self.words_since(start);
         if let Some(probation) = &mut self.probation {
             probation.entry(&mut self.asm);
+        }
+        if self.nested() {
+            self.asm.emit(str(W, Reg::ZR, RT, runtime::SLICE_RENEWED));
         }
         self.charge(
             i64::from(self.func.records[record.0 as usize].refund),
@@ -1684,10 +1766,14 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn mark(&mut self, part: Part, eip: u32) {
+    /// The profiler's map names the code of i386 forms only.
+    fn mark(&mut self, part: Part, pc: u64) {
+        if self.func.arch == Arch::Amd64 {
+            return;
+        }
         self.marks.push(Mark {
             offset: self.asm.offset() as u32,
-            eip,
+            eip: pc32(pc),
             part,
         });
     }
@@ -1778,7 +1864,40 @@ impl<'a> Emitter<'a> {
             _ => unreachable!("copies carry numeric values"),
         }
     }
-    fn moves(&self, target: &Target) -> Vec<(Host, Host, Type)> {
+    /// Jump straight to an edge that needs no code when possible. Keep the
+    /// other edge inline and return its index in the block's cost table.
+    fn branch<'t>(
+        &mut self,
+        block: usize,
+        cond: Value,
+        taken: &'t Target,
+        fall: &'t Target,
+        branch_only: &[bool],
+    ) -> (&'t Target, usize) {
+        let test = match self.defs[cond.0 as usize] {
+            Some(Op::Test { flags, cond: cc }) if branch_only[cond.0 as usize] => {
+                self.branch_test(self.locations[flags.0 as usize], cc)
+            }
+            _ => flags::BranchTest::NonZero(W, self.gp(cond, T), true),
+        };
+        let bare = |t: &Target| {
+            t.charge == 0 && self.through(t.block).is_none() && self.moves(t).next().is_none()
+        };
+        let when = bare(taken);
+        let (jump, inline) = if when { (taken, fall) } else { (fall, taken) };
+        let target = if when || bare(fall) {
+            self.blocks[jump.block.0 as usize]
+        } else {
+            let label = self.asm.label();
+            self.edges
+                .push((label, jump.clone(), block, usize::from(!when)));
+            label
+        };
+        test.branch(&mut self.asm, when, target);
+        (inline, usize::from(when))
+    }
+
+    fn moves(&self, target: &Target) -> impl Iterator<Item = (Host, Host, Type)> {
         self.func.blocks[target.block.0 as usize]
             .params
             .iter()
@@ -1791,37 +1910,20 @@ impl<'a> Emitter<'a> {
                 )
             })
             .filter(|(d, s, _)| d != s)
-            .collect()
     }
-    fn parallel_moves(&mut self, mut moves: Vec<(Host, Host, Type)>) {
-        moves.retain(|(dst, src, _)| dst != src);
-        while !moves.is_empty() {
-            if let Some(i) = moves
-                .iter()
-                .position(|(dst, _, _)| !moves.iter().any(|(_, src, _)| src == dst))
-            {
-                let (dst, src, ty) = moves.remove(i);
-                self.copy(dst, src, ty);
-            } else {
-                let (dst, _, ty) = moves[0];
-                let scratch = if matches!(ty, Type::F64 | Type::V128) {
-                    Host::Vector(A)
-                } else {
-                    Host::Register(T)
-                };
-                self.copy(scratch, dst, ty);
-                for (_, src, _) in &mut moves {
-                    if *src == dst {
-                        *src = scratch;
-                    }
-                }
-            }
+    fn parallel_moves(&mut self, moves: Vec<(Host, Host, Type)>) {
+        for (dst, src, ty) in move_order(moves) {
+            self.copy(dst, src, ty);
         }
     }
 
     fn edge(&mut self, target: &Target, next: usize, from: usize) {
-        self.parallel_moves(self.moves(target));
+        self.parallel_moves(self.moves(target).collect());
         if target.charge != 0 {
+            #[cfg(native)]
+            if self.func.arch == Arch::Amd64 && target.charge < 0 {
+                self.skipped(target.charge.unsigned_abs());
+            }
             let record = self.func.blocks[target.block.0 as usize]
                 .head
                 .map_or(self.region, |h| h.record);
@@ -1913,11 +2015,11 @@ impl<'a> Emitter<'a> {
         self.failure(self.region, ResidentCold::Validation)
     }
 
-    fn cold_exit(&mut self, record: RecordId, reason: ResidentCold, pc: u32) {
+    fn cold_exit(&mut self, record: RecordId, reason: ResidentCold, pc: u64) {
         let index = record.0 as usize;
         let target = if let Some(detail) = &self.cold_detail {
             let target = detail[index];
-            self.imm(U, (reason as u64) << 32 | u64::from(pc));
+            self.imm(U, (reason as u64) << 32 | u64::from(pc32(pc)));
             target
         } else {
             self.cold[index]
@@ -1947,7 +2049,7 @@ impl<'a> Emitter<'a> {
         self.asm.emit(instruction);
         if head_exit && (!self.resident || self.domain.is_some()) {
             let leave = if self.resident {
-                self.normal_exit(record, true)
+                self.normal_exit(record, Leave::Checkpoint)
             } else {
                 self.cold[record.0 as usize]
             };
@@ -1965,6 +2067,10 @@ impl<'a> Emitter<'a> {
             let checkpoint = self.asm.label();
             let resume = self.asm.label();
             self.asm.tbz(true, COUNT, 63, checkpoint);
+            if self.renews(record) && self.nested() {
+                self.asm.emit(ldr(W, T, RT, runtime::SLICE_RENEWED));
+                self.asm.cbz(W, true, T, checkpoint);
+            }
             self.asm.bind(resume);
             self.checkpoints.push((checkpoint, record, resume));
         }
@@ -2019,6 +2125,24 @@ impl<'a> Emitter<'a> {
                 self.asm.b(leave);
             }
             self.asm.bind(refill);
+            let renews = self.renews(record);
+            let inner = self.func.slice.is_some() && !self.at_entry(record);
+            if inner && !self.nested() {
+                self.leave_checkpoint(leave, record);
+                continue;
+            }
+            if inner {
+                self.asm.emit(ldr(W, T, RT, runtime::SLICE_RENEWED));
+                self.asm.cbz(W, true, T, leave);
+            }
+            let spent = if renews { self.asm.label() } else { leave };
+            if renews {
+                self.slice_checks(record, spent);
+                if self.nested() {
+                    self.asm.emit(str(W, Reg::ZR, RT, runtime::SLICE_RENEWED));
+                    self.asm.tbz(false, COUNT, 63, resume);
+                }
+            }
             let refund = self.func.records[record.0 as usize].refund;
             self.imm(T, u64::from(runtime::COMPUTATION_SLICE - refund));
             self.asm.emit_all(&[
@@ -2028,19 +2152,71 @@ impl<'a> Emitter<'a> {
                 ldr(X, U, RT, runtime::COMPLETED_LIMIT),
                 cmp(X, T, U, Lsl, 0),
             ]);
-            self.asm.b_cond(Cond::Hi, leave);
+            self.asm.b_cond(Cond::Hi, spent);
             self.asm.emit(str(X, T, RT, runtime::COMPLETED));
+            if inner {
+                self.asm
+                    .emit_all(&[movz(W, T, 1, 0), str(W, T, RT, runtime::SLICE_RENEWED)]);
+            }
             self.imm(COUNT, u64::from(runtime::COMPUTATION_SLICE - refund));
             self.asm.b(resume);
-            self.asm.bind(leave);
-            if self.resident {
-                let exit = self.normal_exit(record, true);
-                self.asm.b(exit);
-            } else {
-                self.asm
-                    .emit_all(&[movz(W, T, 1, 0), str(W, T, RT, runtime::RECOVERY_RECALLED)]);
-                self.asm.b(self.cold[record.0 as usize]);
+            if renews {
+                self.asm.bind(spent);
+                self.asm.tbz(false, COUNT, 63, resume);
             }
+            self.leave_checkpoint(leave, record);
+        }
+    }
+
+    fn at_entry(&self, record: RecordId) -> bool {
+        let entry = self.func.blocks[0].head.unwrap().record;
+        let eip = |id: RecordId| self.func.records[id.0 as usize].eip;
+        eip(record) == eip(entry)
+    }
+
+    /// Whether a new slice at `record` must check what the entry's guards did
+    /// for the last one. One that starts in the entry just goes on.
+    fn renews(&self, record: RecordId) -> bool {
+        let entry = self.func.blocks[0].head.unwrap().record;
+        self.func.slice.is_some() && record != entry && self.at_entry(record)
+    }
+
+    /// Whether inner loops may renew the slice once before the next check.
+    fn nested(&self) -> bool {
+        self.func.slice.as_ref().is_some_and(|slice| slice.nested)
+    }
+
+    /// Branches to `fail` unless the accesses of a slice that starts with the
+    /// state of `record` stay apart.
+    fn slice_checks(&mut self, record: RecordId, fail: Label) {
+        let func = self.func;
+        let record =
+            super::recovery::lower_record(&func.records[record.0 as usize], &self.locations);
+        for check in func.slice.iter().flat_map(|slice| &slice.checks) {
+            self.imm(U, u64::from(check.offset));
+            for &(held, shift, minus) in &check.terms {
+                let Some(value) = self.held(&record, held) else {
+                    self.asm.b(fail);
+                    return;
+                };
+                let op = if minus { sub } else { add };
+                self.asm.emit(op(W, U, U, value, Lsl, shift.into()));
+            }
+            self.imm(T, u64::from(check.max));
+            self.asm.emit(cmp(W, U, T, Lsl, 0));
+            self.asm.b_cond(Cond::Hi, fail);
+        }
+    }
+
+    fn leave_checkpoint(&mut self, leave: Label, record: RecordId) {
+        self.asm.bind(leave);
+        if self.resident {
+            let exit = self.normal_exit(record, Leave::Checkpoint);
+            self.asm.b(exit);
+        } else {
+            self.asm
+                .emit_all(&[movz(W, T, 1, 0), str(W, T, RT, runtime::RECOVERY_RECALLED)]);
+            self.asm.b(self.cold[record.0 as usize]);
         }
     }
 
@@ -2507,16 +2683,21 @@ impl<'a> Emitter<'a> {
         self.site_with_pair(checked, None);
     }
 
-    fn site_with_pair(&mut self, checked: bool, pair_second: Option<(u32, i32)>) {
+    fn site_with_pair(&mut self, checked: bool, pair_second: Option<(u64, i32)>) {
+        #[cfg(native)]
+        if self.func.arch == Arch::Amd64 {
+            self.wide_site();
+            return;
+        }
         let record = &self.func.records[self.region.0 as usize];
         self.sites.push((
             self.asm.offset(),
             Site {
-                eip: if self.resident {
+                eip: pc32(if self.resident {
                     self.guest_eip
                 } else {
                     record.eip
-                },
+                }),
                 refund: record.refund,
                 sense: Sense::Subtraction,
                 carry: Carry::Host,
@@ -2527,7 +2708,9 @@ impl<'a> Emitter<'a> {
                 simd_dirty: 0,
                 resume: 0,
                 opt_record: Some(self.region.0),
-                pair_second: if self.resident { pair_second } else { None },
+                pair_second: pair_second
+                    .filter(|_| self.resident)
+                    .map(|(pc, offset)| (pc32(pc), offset)),
             },
         ));
     }
@@ -2562,6 +2745,31 @@ impl<'a> Emitter<'a> {
                 // NZCV may hold a flags value.
                 self.asm.emit(and_imm(W, T, address, 15));
                 self.asm.cbz(W, true, T, fail);
+            }
+            Op::Private { addr, width, .. } => {
+                let fail = self.failure(self.region, ResidentCold::Shared);
+                let address = self.gp(addr, T);
+                // An aligned operand stays in its page. NZCV may hold a flags
+                // value.
+                if width > 1 {
+                    self.asm.emit(and_imm(W, U, address, u64::from(width) - 1));
+                    self.asm.cbz(W, true, U, fail);
+                }
+                self.asm.emit_all(&[
+                    lsr_imm(W, T, address, 12),
+                    ldr(X, U, RT, runtime::ALIAS_CLASSES),
+                    ldr_narrow(Narrow::Byte, T, U, T),
+                ]);
+                let shared = adv_cpu_core::memory::SHARED.trailing_zeros();
+                self.asm.tbz(true, T, shared, fail);
+            }
+            Op::Expect { value, bits, .. } => {
+                let fail = self.failure(self.region, ResidentCold::Unexpected);
+                let size = scalar_size(self.func.ty(value));
+                let value = self.gp(value, T);
+                self.imm(U, bits);
+                self.asm.emit(eor(size, T, value, U, Lsl, 0));
+                self.asm.cbz(size, true, T, fail);
             }
             Op::FrameDisjoint {
                 addr,
@@ -2646,165 +2854,6 @@ impl<'a> Emitter<'a> {
                 }
             }
             Op::Flags { .. } | Op::Snapshot(_) => {}
-            Op::Test { flags, cond } => {
-                let c = self.condition(self.locations[flags.0 as usize], cond);
-                self.asm.emit(cset(W, d, c));
-            }
-            Op::Int(op, a, b) => {
-                let size = self.size(a);
-                let a = self.gp(a, T);
-                let immediate = match self.defs[b.0 as usize] {
-                    Some(Op::Constant(_, n)) => int_immediate(op, size, d, a, n as u64),
-                    _ => None,
-                };
-                let word = if let Some(word) = immediate {
-                    word
-                } else {
-                    let b = self.gp(b, U);
-                    match op {
-                        IntOp::Add => add(size, d, a, b, Lsl, 0),
-                        IntOp::Sub => sub(size, d, a, b, Lsl, 0),
-                        IntOp::And => and(size, d, a, b, Lsl, 0),
-                        IntOp::Or => orr(size, d, a, b, Lsl, 0),
-                        IntOp::Xor => eor(size, d, a, b, Lsl, 0),
-                        IntOp::Shl => shiftv(size, Lsl, d, a, b),
-                        IntOp::Shr => shiftv(size, Lsr, d, a, b),
-                        IntOp::Sar => shiftv(size, Asr, d, a, b),
-                        IntOp::Ror => rorv(size, d, a, b),
-                        IntOp::Mul => mul(size, d, a, b),
-                        IntOp::MulHighSigned if size == X => smulh(d, a, b),
-                        IntOp::MulHighUnsigned if size == X => umulh(d, a, b),
-                        _ => {
-                            self.asm.emit(if op == IntOp::MulHighSigned {
-                                smull(d, a, b)
-                            } else {
-                                umull(d, a, b)
-                            });
-                            lsr_imm(X, d, d, 32)
-                        }
-                    }
-                };
-                self.asm.emit(word);
-            }
-            Op::IntUnary(op, a) => {
-                let size = self.size(a);
-                let a = self.gp(a, T);
-                self.asm.emit(match op {
-                    IntUnary::Not => mvn(size, d, a),
-                    IntUnary::Neg => sub(size, d, Reg::ZR, a, Lsl, 0),
-                    IntUnary::ZeroExtend8 => ubfx(W, d, a, 0, 8),
-                    IntUnary::ZeroExtend16 => ubfx(W, d, a, 0, 16),
-                    IntUnary::SignExtend8 => sbfx(W, d, a, 0, 8),
-                    IntUnary::SignExtend16 => sbfx(W, d, a, 0, 16),
-                    IntUnary::High32 => lsr_imm(X, d, a, 32),
-                    IntUnary::SignWiden => sbfx(X, d, a, 0, 32),
-                    IntUnary::ByteSwap => rev(W, d, a),
-                    _ => mov(W, d, a),
-                });
-            }
-            Op::Div {
-                signed,
-                dividend,
-                divisor,
-                proved,
-            } => {
-                let n = self.gp(dividend, T);
-                let mut b = self.gp(divisor, U);
-                let fail = (!proved).then(|| self.failure(self.region, ResidentCold::Division));
-                if let Some(fail) = fail {
-                    self.asm.cbz(W, false, b, fail);
-                }
-                if signed {
-                    self.asm.emit(sbfx(X, U, b, 0, 32));
-                    b = U;
-                }
-                self.asm.emit(if signed {
-                    sdiv(X, d, n, b)
-                } else {
-                    udiv(X, d, n, b)
-                });
-                if let Some(fail) = fail {
-                    self.asm.emit(if signed {
-                        sbfx(X, U, d, 0, 32)
-                    } else {
-                        mov(W, U, d)
-                    });
-                    self.asm.emit(cmp(X, d, U, Lsl, 0));
-                    self.asm.b_cond(Cond::Ne, fail);
-                }
-                if signed {
-                    self.asm.emit(mov(W, d, d));
-                }
-            }
-            Op::Remainder {
-                quotient,
-                dividend,
-                divisor,
-            } => {
-                let q = self.gp(quotient, T);
-                let b = self.gp(divisor, U);
-                if let Host::Register(n) = self.locations[dividend.0 as usize] {
-                    self.asm.emit(msub(W, d, q, b, n));
-                } else {
-                    self.asm.emit(mul(W, T, q, b));
-                    let n = self.gp(dividend, U);
-                    self.asm.emit(sub(W, d, n, T, Lsl, 0));
-                }
-            }
-            Op::Select { cond, a, b } => {
-                let c = self.gp(cond, T);
-                self.asm.emit(cmp_imm(W, c, 0, false));
-                if matches!(self.func.ty(out), Type::F64 | Type::V128) {
-                    let a = self.vr(a, A);
-                    let b = self.vr(b, B);
-                    if self.func.ty(out) == Type::F64 {
-                        self.asm.emit(fcsel(q, a, b, Cond::Ne));
-                    } else {
-                        self.asm.emit_all(&[
-                            cset(W, T, Cond::Ne),
-                            sub(X, T, Reg::ZR, T, Lsl, 0),
-                            vdup(Arr::D2, C, T),
-                            vlogic(Logic::Bsl, true, C, a, b),
-                        ]);
-                        self.asm.emit(vmov(true, q, C));
-                    }
-                } else {
-                    let a = self.gp(a, T);
-                    let b = self.gp(b, U);
-                    self.asm.emit(csel(self.size(out), d, a, b, Cond::Ne));
-                }
-            }
-            Op::Bits { to, value } => {
-                let from = self.func.ty(value);
-                if matches!(to, Type::I32 | Type::I64) {
-                    if matches!(from, Type::F64 | Type::V128) {
-                        let v = self.vr(value, A);
-                        self.asm.emit(fmov_from_v(self.size(out), d, v));
-                    } else {
-                        // An I32 in a register keeps its upper half zero, as
-                        // does an I64 shifted right by 32, so neither needs
-                        // an instruction in place.
-                        let r = self.gp(value, T);
-                        let high = matches!(self.defs[value.0 as usize], Some(Op::Int(IntOp::Shr, _, k))
-                            if matches!(self.defs[k.0 as usize], Some(Op::Constant(_, 32..))));
-                        if !(r == d && (from == Type::I32 || high)) {
-                            self.asm.emit(mov(self.size(out), d, r));
-                        }
-                    }
-                } else {
-                    if matches!(from, Type::I32 | Type::I64) {
-                        let r = self.gp(value, T);
-                        self.asm.emit(fmov_to_v(self.size(value), q, r));
-                    } else {
-                        let v = self.vr(value, A);
-                        if to == Type::F64 {
-                            self.asm.emit(fmov_d(q, v));
-                        } else if q != v {
-                            self.asm.emit(vmov(true, q, v));
-                        }
-                    }
-                }
-            }
             Op::Fp(fp, a, b, true) => {
                 self.x87_rn_fpcr();
                 let a = self.vr(a, A);
@@ -3387,35 +3436,6 @@ impl<'a> Emitter<'a> {
                 self.asm
                     .emit(vfmul_elem(true, double, q, va, vb, u32::from(lane)));
             }
-            Op::VecDeintLoad {
-                addr,
-                channels,
-                channel,
-                double,
-                pc,
-            } => {
-                self.guest_eip = pc;
-                let addr_r = self.gp(addr, U);
-                let base = self.data_view();
-                self.asm.emit(add_ext(X, T, base, addr_r, Extend::Uxtw, 0));
-                let arr = if double { Arr::D2 } else { Arr::S4 };
-                self.site(false);
-                self.asm
-                    .emit(vld_interleaved(u32::from(channels), arr, D, T));
-                let src = VReg::new(D.number() as u8 + channel);
-                if q != src {
-                    self.asm.emit(vmov(true, q, src));
-                }
-            }
-            Op::VecLoadBcast { addr, double, pc } => {
-                self.guest_eip = pc;
-                let addr_r = self.gp(addr, U);
-                let base = self.data_view();
-                self.asm.emit(add_ext(X, T, base, addr_r, Extend::Uxtw, 0));
-                let arr = if double { Arr::D2 } else { Arr::S4 };
-                self.site(false);
-                self.asm.emit(vld1r(arr, q, T));
-            }
             Op::VecFma {
                 sub,
                 double,
@@ -3470,13 +3490,23 @@ impl<'a> Emitter<'a> {
                             lsr_imm(X, d, T, 56),
                         ]);
                         if full {
+                            // A spilled result shares T with the upper lane's scratch.
+                            if d == T {
+                                self.asm.emit(fmov_to_v(W, B, d));
+                            }
                             self.asm.emit_all(&[
                                 vumov(3, T, a, 1),
                                 and_imm(X, T, T, 0x8080_8080_8080_8080),
                                 mul(X, T, T, U),
                                 lsr_imm(X, T, T, 56),
-                                orr(W, d, d, T, Lsl, 8),
                             ]);
+                            let low = if d == T {
+                                self.asm.emit(fmov_from_v(W, U, B));
+                                U
+                            } else {
+                                d
+                            };
+                            self.asm.emit(orr(W, d, low, T, Lsl, 8));
                         }
                     }
                     VecToInt::SignMask(double) => {
@@ -3707,219 +3737,6 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
-            Op::Load {
-                ty,
-                width,
-                addr,
-                checked,
-                pc,
-                clock,
-                scope,
-            } => {
-                if let Some(cell) = scope {
-                    let offset = runtime::SCOPE_FRAME + 4 * u32::from(cell);
-                    let source = if matches!(ty, Type::I32 | Type::I64) {
-                        self.asm.emit(ldr(W, d, RT, offset));
-                        Host::Register(d)
-                    } else {
-                        self.asm.emit(vldr(VMem::S, q, RT, offset));
-                        Host::Vector(q)
-                    };
-                    if let Some(loc) = loc {
-                        self.copy(loc, source, ty);
-                    }
-                    return;
-                }
-                self.guest_eip = pc;
-                let base = self.data_view();
-                if self.guard_band
-                    && !checked
-                    && !clock
-                    && self.page_cross.is_none()
-                    && self.folded_addr_inst[addr.0 as usize]
-                    && let Some((base_val, disp)) = affine_disp(&self.defs, addr)
-                    && let Host::Register(base_reg) = self.locations[base_val.0 as usize]
-                    && let Some(word) = guard_band_imm_word(true, ty, width, d, q, U, disp)
-                {
-                    self.asm
-                        .emit(add_ext(X, U, base, base_reg, Extend::Uxtw, 0));
-                    self.site(false);
-                    self.asm.emit(word);
-                } else {
-                    let addr = self.gp(addr, U);
-                    let (word, reg) = if matches!(ty, Type::I32 | Type::I64) {
-                        (
-                            match width {
-                                1 => ldr_narrow(Narrow::Byte, d, base, addr),
-                                2 => ldr_narrow(Narrow::Half, d, base, addr),
-                                _ => ldr_reg(if width == 8 { X } else { W }, d, base, addr, false),
-                            },
-                            AccessReg::Scalar(d),
-                        )
-                    } else {
-                        let size = mem_size(width);
-                        (vldr_reg(size, q, base, addr), AccessReg::Vector(size, q))
-                    };
-                    self.memory_access(addr, width, reg, word, false, checked);
-                    if clock {
-                        self.asm.emit_all(&[
-                            ldr(X, U, RT, runtime::CPU_STATE),
-                            str(X, RT, U, runtime::CLOCK_READ),
-                        ]);
-                    }
-                }
-            }
-            Op::Host(addr) => {
-                let addr = self.gp(addr, U);
-                self.asm
-                    .emit(add_ext(X, d, self.data_view(), addr, Extend::Uxtw, 0));
-            }
-            Op::FrameLoad { ty, base, offset } => {
-                let base = self.gp(base, U);
-                if ty == Type::F64 {
-                    self.vframe(true, q, base, offset);
-                } else {
-                    let size = if ty == Type::I64 { X } else { W };
-                    self.frame(true, size, d, base, offset);
-                }
-            }
-            Op::FrameStore {
-                base,
-                offset,
-                value,
-            } => {
-                let base = self.gp(base, U);
-                if self.func.ty(value) == Type::F64 {
-                    let value = self.vr(value, A);
-                    self.vframe(false, value, base, offset);
-                } else {
-                    let size = self.size(value);
-                    let value = self.gp(value, T);
-                    self.frame(false, size, value, base, offset);
-                }
-            }
-            Op::Store {
-                width,
-                addr,
-                value,
-                after,
-                checked,
-                pc,
-                scope,
-            } => {
-                // Commit live AFP SSE FPSR before the store so later region
-                // rollbacks preserve this committed region's SSE sticky flags.
-                self.commit_sse_fpsr();
-                if let Some(cell) = scope {
-                    let offset = runtime::SCOPE_FRAME + 4 * u32::from(cell);
-                    let word = if matches!(self.func.ty(value), Type::I32 | Type::I64) {
-                        str(W, self.gp(value, T), RT, offset)
-                    } else {
-                        vstr(VMem::S, self.vr(value, A), RT, offset)
-                    };
-                    self.asm.emit(word);
-                    self.region = after;
-                    self.mark(Part::Body, self.func.records[after.0 as usize].eip);
-                    return;
-                }
-                self.guest_eip = pc;
-                let base = self.data_view();
-                let mut emitted_folded = false;
-                if self.guard_band
-                    && !checked
-                    && self.page_cross.is_none()
-                    && self.folded_addr_inst[addr.0 as usize]
-                    && let Some((base_val, disp)) = affine_disp(&self.defs, addr)
-                    && let Host::Register(base_reg) = self.locations[base_val.0 as usize]
-                {
-                    if width == 4
-                        && self.store_only_extract32[value.0 as usize]
-                        && let Some(Op::VecToInt(VecToInt::Extract32(lane), vec)) =
-                            self.defs[value.0 as usize]
-                    {
-                        let vec_reg = self.vr(vec, A);
-                        let src = if lane == 0 {
-                            vec_reg
-                        } else {
-                            self.asm.emit(vins(2, C, 0, vec_reg, u32::from(lane)));
-                            C
-                        };
-                        if let Some(word) =
-                            guard_band_imm_word(false, Type::V128, 4, T, src, U, disp)
-                        {
-                            self.asm
-                                .emit(add_ext(X, U, base, base_reg, Extend::Uxtw, 0));
-                            self.site(false);
-                            self.asm.emit(word);
-                            emitted_folded = true;
-                        }
-                    } else if matches!(self.func.ty(value), Type::I32 | Type::I64) {
-                        let src = self.gp(value, T);
-                        if let Some(word) =
-                            guard_band_imm_word(false, self.func.ty(value), width, src, A, U, disp)
-                        {
-                            self.asm
-                                .emit(add_ext(X, U, base, base_reg, Extend::Uxtw, 0));
-                            self.site(false);
-                            self.asm.emit(word);
-                            emitted_folded = true;
-                        }
-                    } else {
-                        let src = self.vr(value, A);
-                        if let Some(word) =
-                            guard_band_imm_word(false, self.func.ty(value), width, T, src, U, disp)
-                        {
-                            self.asm
-                                .emit(add_ext(X, U, base, base_reg, Extend::Uxtw, 0));
-                            self.site(false);
-                            self.asm.emit(word);
-                            emitted_folded = true;
-                        }
-                    }
-                }
-                if !emitted_folded {
-                    let addr = self.gp(addr, U);
-                    let (word, reg) = if width == 4
-                        && self.store_only_extract32[value.0 as usize]
-                        && let Some(Op::VecToInt(VecToInt::Extract32(lane), vec)) =
-                            self.defs[value.0 as usize]
-                    {
-                        let vec_reg = self.vr(vec, A);
-                        let src = if lane == 0 {
-                            vec_reg
-                        } else {
-                            self.asm.emit(vins(2, C, 0, vec_reg, u32::from(lane)));
-                            C
-                        };
-                        (
-                            vstr_reg(VMem::S, src, base, addr),
-                            AccessReg::Vector(VMem::S, src),
-                        )
-                    } else if matches!(self.func.ty(value), Type::I32 | Type::I64) {
-                        let src = self.gp(value, T);
-                        (
-                            match width {
-                                1 => str_narrow(Narrow::Byte, src, base, addr),
-                                2 => str_narrow(Narrow::Half, src, base, addr),
-                                _ => {
-                                    str_reg(if width == 8 { X } else { W }, src, base, addr, false)
-                                }
-                            },
-                            AccessReg::Scalar(src),
-                        )
-                    } else {
-                        let src = self.vr(value, A);
-                        let size = mem_size(width);
-                        (
-                            vstr_reg(size, src, base, addr),
-                            AccessReg::Vector(size, src),
-                        )
-                    };
-                    self.memory_access(addr, width, reg, word, true, checked);
-                }
-                self.region = after;
-                self.mark(Part::Body, self.func.records[after.0 as usize].eip);
-            }
             Op::X87Load {
                 bits,
                 denormal,
@@ -4012,6 +3829,21 @@ impl<'a> Emitter<'a> {
                 crate::translate::lower::access::scope_written(&mut self.asm, RT, T, U, mask)
             }
             Op::Validate => {}
+            Op::Test { .. }
+            | Op::Int(..)
+            | Op::IntUnary(..)
+            | Op::Div { .. }
+            | Op::Remainder { .. }
+            | Op::Select { .. }
+            | Op::Fused(_)
+            | Op::Bits { .. } => self.integer(out, d, q, op),
+            Op::Load { .. }
+            | Op::Host(_)
+            | Op::FrameLoad { .. }
+            | Op::FrameStore { .. }
+            | Op::Store { .. }
+            | Op::VecDeintLoad { .. }
+            | Op::VecLoadBcast { .. } => self.memory(d, q, op),
         }
         if let Some(loc) = loc
             && !matches!(loc, Host::Constant(_) | Host::Flags(_))
@@ -4213,18 +4045,58 @@ impl<'a> Emitter<'a> {
         self.asm.emit(unary(op, q, a));
     }
 
+    /// Emits the channels that start `insts` as one load, and returns how
+    /// many there are.
+    fn deint_group(&mut self, insts: &[(Option<Value>, Op)]) -> usize {
+        let Some(&(
+            _,
+            Op::VecDeintLoad {
+                addr,
+                channels,
+                channel: 0,
+                double,
+                pc,
+            },
+        )) = insts.first()
+        else {
+            return 0;
+        };
+        let k = usize::from(channels);
+        let whole = insts.len() >= k
+            && insts[..k].iter().enumerate().all(|(ch, &(_, op))| {
+                matches!(
+                    op,
+                    Op::VecDeintLoad {
+                        addr: a2,
+                        channels: c2,
+                        channel: ch2,
+                        double: d2,
+                        ..
+                    } if a2 == addr && c2 == channels && usize::from(ch2) == ch && d2 == double
+                )
+            });
+        if !whole {
+            return 0;
+        }
+        let outs: Vec<Option<Value>> = insts[..k].iter().map(|&(out, _)| out).collect();
+        self.emit_deint_load_group(addr, channels, double, pc, &outs);
+        k
+    }
+
     fn emit_deint_load_group(
         &mut self,
         addr: Value,
         channels: u8,
         double: bool,
-        pc: u32,
+        pc: u64,
         outs: &[Option<Value>],
     ) {
         self.guest_eip = pc;
         let addr_r = self.gp(addr, U);
+        #[cfg(native)]
+        self.guard(addr, addr_r, 16 * channels, None);
         let base = self.data_view();
-        self.asm.emit(add_ext(X, T, base, addr_r, Extend::Uxtw, 0));
+        self.host_address(T, base, addr_r);
         let arr = if double { Arr::D2 } else { Arr::S4 };
         self.site(false);
         self.asm
@@ -4305,7 +4177,7 @@ impl<'a> Emitter<'a> {
             }
             self.guest_eip = pc1;
             let br = self.gp(base_val, U);
-            self.asm.emit(add_ext(X, U, base, br, Extend::Uxtw, 0));
+            self.host_address(U, base, br);
             self.site_with_pair(false, pair_second);
             self.asm.emit(ldp(size, Index::Offset, r1, r2, U, disp));
             Some(2)
@@ -4324,7 +4196,7 @@ impl<'a> Emitter<'a> {
             }
             self.guest_eip = pc1;
             let br = self.gp(base_val, U);
-            self.asm.emit(add_ext(X, U, base, br, Extend::Uxtw, 0));
+            self.host_address(U, base, br);
             self.site_with_pair(false, pair_second);
             self.asm.emit(ldp_v(vsize, Index::Offset, r1, r2, U, disp));
             Some(2)
@@ -4404,7 +4276,7 @@ impl<'a> Emitter<'a> {
             self.commit_sse_fpsr();
             self.guest_eip = pc1;
             let br = self.gp(base_val, U);
-            self.asm.emit(add_ext(X, U, base, br, Extend::Uxtw, 0));
+            self.host_address(U, base, br);
             self.site_with_pair(false, pair_second);
             self.asm.emit(stp(size, Index::Offset, r1, r2, U, disp));
             self.region = after2;
@@ -4422,7 +4294,7 @@ impl<'a> Emitter<'a> {
             let r1 = self.vr(val1, A);
             let r2 = self.vr(val2, B);
             let br = self.gp(base_val, U);
-            self.asm.emit(add_ext(X, U, base, br, Extend::Uxtw, 0));
+            self.host_address(U, base, br);
             self.site_with_pair(false, pair_second);
             self.asm.emit(stp_v(vsize, Index::Offset, r1, r2, U, disp));
             self.region = after2;
@@ -4950,6 +4822,41 @@ fn mem_type(ty: Type) -> VMem {
     [VMem::S, VMem::D, VMem::D, VMem::Q, VMem::S][ty as usize]
 }
 
+/// Orders simultaneous moves as single copies, so that each source is read
+/// before its place is overwritten. A cycle goes through `A` or `T`.
+fn move_order(mut moves: Vec<(Host, Host, Type)>) -> Vec<(Host, Host, Type)> {
+    // A spill cell holds values of different types over time, so an edge may
+    // read a cell as one type and write it as another.
+    let shares = |a: Host, b: Host| match (a, b) {
+        (Host::Spill(a, _), Host::Spill(b, _)) => a == b,
+        _ => a == b,
+    };
+    moves.retain(|(dst, src, _)| dst != src);
+    let mut order = Vec::with_capacity(moves.len());
+    while !moves.is_empty() {
+        if let Some(i) = moves
+            .iter()
+            .position(|&(dst, ..)| !moves.iter().any(|&(_, src, _)| shares(src, dst)))
+        {
+            order.push(moves.remove(i));
+            continue;
+        }
+        // Only cycles are left. The saved value has its reader's type.
+        let dst = moves[0].0;
+        let (_, src, ty) = moves
+            .iter_mut()
+            .find(|(_, src, _)| shares(*src, dst))
+            .expect("a blocked destination has a reader");
+        let scratch = if matches!(ty, Type::F64 | Type::V128) {
+            Host::Vector(A)
+        } else {
+            Host::Register(T)
+        };
+        order.push((scratch, std::mem::replace(src, scratch), *ty));
+    }
+    order
+}
+
 pub(super) fn is_fp_zero_const(bits: u128, single: bool) -> bool {
     if single {
         ((bits as u32) & 0x7fff_ffff) == 0
@@ -4982,5 +4889,67 @@ pub(super) fn compare(kind: FlagKind, width: u8, a: VReg, b: VReg) -> u32 {
         (true, false) => fcmps(a, b),
         (false, true) => fcmpe(a, b),
         (false, false) => fcmp(a, b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `order` on places named by cell or register, ignoring types, and
+    /// compares every destination with the value its source had before.
+    fn check(moves: &[(Host, Host, Type)]) {
+        let place = |host: Host| match host {
+            Host::Spill(n, _) => (0, n),
+            Host::Register(r) => (1, r.number()),
+            Host::Vector(v) => (2, v.number()),
+            _ => unreachable!(),
+        };
+        // An untouched place holds its own name, with the type it is read as.
+        let mut held = std::collections::BTreeMap::new();
+        for &(_, src, ty) in moves {
+            held.insert(place(src), (place(src), ty));
+        }
+        for (dst, src, ty) in move_order(moves.to_vec()) {
+            let value = held[&place(src)];
+            assert_eq!(value.1, ty, "{src:?} read as another type: {moves:?}");
+            if let Host::Spill(_, cell) = src {
+                assert_eq!(cell, ty, "{src:?} loaded as another type: {moves:?}");
+            }
+            held.insert(place(dst), value);
+        }
+        for &(dst, src, ty) in moves {
+            assert_eq!(held[&place(dst)], (place(src), ty), "{dst:?} in {moves:?}");
+        }
+    }
+
+    // spec: A64-OPT-9
+    #[test]
+    fn moves_through_one_spill_cell_keep_values_of_different_types() {
+        use Type::{I32, V128};
+        let cell = Host::Spill;
+        let vector = |n| Host::Vector(VReg::new(n));
+        let register = |n| Host::Register(Reg::new(n));
+        // Written as one type while another move still reads it as the other.
+        check(&[
+            (cell(4, I32), register(6), I32),
+            (vector(3), cell(4, V128), V128),
+        ]);
+        check(&[
+            (cell(4, V128), vector(3), V128),
+            (register(6), cell(4, I32), I32),
+        ]);
+        // Cycles, where the saved value has the type of its reader.
+        check(&[
+            (cell(1, V128), cell(2, V128), V128),
+            (cell(2, I32), cell(1, I32), I32),
+        ]);
+        check(&[
+            (cell(1, I32), cell(2, I32), I32),
+            (cell(2, V128), cell(3, V128), V128),
+            (cell(3, V128), cell(1, V128), V128),
+            (vector(0), vector(1), V128),
+            (vector(1), vector(0), V128),
+        ]);
     }
 }

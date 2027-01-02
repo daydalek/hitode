@@ -1,3 +1,4 @@
+import { device } from "./device.svelte";
 import { call, inTauri, onHostEvent } from "./bridge";
 import { bindingCanLatch, type DpadBind, type KeyBinding } from "./key-layouts";
 import {
@@ -83,6 +84,7 @@ class GamepadStore {
   readonly hasConnected = $derived(this.connectedIds.length > 0);
 
   constructor() {
+    if (inTauri && device.platform === "windows") return;
     if (inTauri) {
       void this.refresh();
       onHostEvent<GamepadSnapshot>("gamepad_state", (snap) => this.#apply(snap));

@@ -1,5 +1,6 @@
-import type { Codepage, FolderInspection, Novel, ScanFound } from "./host";
+import type { Codepage, FolderInspection, Novel, ScanFound, Work } from "./host";
 import { fakeLibrary } from "./fake";
+import { fakeArch } from "./fake-settings";
 import { library } from "./library.svelte";
 import type { Game } from "./types";
 
@@ -41,12 +42,27 @@ export function previewNovels(query = ""): Novel[] {
   );
 }
 
+/** What NextMoe and Bangumi would know about the sample works. */
+let catalogWorks: Work[] | undefined;
+function sampleWorks(): Work[] {
+  return catalogWorks ??= fakeLibrary().flatMap((game) => game.works ?? []);
+}
+
+export function previewWorks(source: Work["source"], query: string): Work[] {
+  const needle = query.trim().toLowerCase();
+  return sampleWorks().filter((work) => work.source === source && (work.id === needle || work.vndb === needle || work.title.toLowerCase().includes(needle)));
+}
+
+export function previewEnrich(game: Pick<Game, "vndb">, sources: readonly Work["source"][]): Work[] {
+  return sampleWorks().filter((work) => sources.includes(work.source) && !!work.vndb && work.vndb === game.vndb?.id);
+}
+
 /* ---------- Folder scan ---------- */
 
 export const FAKE_SCAN_ROOT = "[所选文件夹]/ADV";
 
 function exe(path: string, codepage: 932 | 936 = 932): NonNullable<ScanFound["exe"]> {
-  return { path, size: 3_400_000, arch: "x86", codepage, inLibrary: null };
+  return { path, size: 3_400_000, arch: fakeArch(path), codepage, inLibrary: null };
 }
 
 const FAKE_FOUND: ScanFound[] = [
@@ -59,12 +75,15 @@ const FAKE_FOUND: ScanFound[] = [
 ].map((f) => ({
   ...f,
   folder: `${FAKE_SCAN_ROOT}/${f.relative}`,
-  exes: f.exe ? [f.exe, ...(f.depth === 2 ? [exe("Config.exe"), exe("Launcher.exe")] : [])] : [],
+  exes: f.exe ? [f.exe, ...(f.depth === 2 ? [exe("Config.exe"), exe("Launcher64.exe")] : [])] : [],
 }));
 
 /** What library_scan would find under the fake root, `depth` levels down. */
 export function fakeScan(depth: number): ScanFound[] {
-  return FAKE_FOUND.filter((f) => f.depth <= depth);
+  return FAKE_FOUND.filter((f) => f.depth <= depth).map((f) => ({
+    ...f,
+    inLibrary: library.games.find((g) => g.path === f.folder)?.id ?? f.inLibrary,
+  }));
 }
 
 /* ---------- Phone storage access ---------- */
@@ -105,11 +124,14 @@ export function fakeInspection(): FolderInspection {
 
 /**
  * Simulates adding a game to the library and returns its id. A game already in
- * the fake library (same title) is reused, and found again if it was offline.
+ * the fake library is identified by folder and executable, even after a rename.
  */
 export function addToLibrary(title: string, enc: Enc, path: string, novel: Novel | null = null, exe = "Game.exe"): string {
-  const existing = library.games.find((g) => g.title === title);
+  const existing = library.games.find((g) => g.path === path && g.exe.toLowerCase() === exe.toLowerCase());
   if (existing) {
+    existing.title = title;
+    existing.codepage = CODEPAGES[enc];
+    if (novel) existing.vndb = novel;
     if (existing.offline) existing.offline = null;
     return existing.id;
   }
@@ -118,7 +140,7 @@ export function addToLibrary(title: string, enc: Enc, path: string, novel: Novel
     title,
     brand: novel?.developers.map((d) => d.name).join(" / ") ?? "",
     year: Number(novel?.released?.slice(0, 4)) || 0,
-    cover: "cv1",
+    cover: "cv1 scene1",
     coverUrl: novel?.cover ?? novel?.image?.thumbnail,
     vndb: novel,
     codepage: CODEPAGES[enc],
@@ -129,6 +151,7 @@ export function addToLibrary(title: string, enc: Enc, path: string, novel: Novel
     favorite: false,
     nsfw: (novel?.image?.sexual ?? 0) >= 1,
     offline: null,
+    external: false,
     daily: Array.from({ length: 30 }, () => 0),
     sessions30: 0,
     history: {},

@@ -104,7 +104,8 @@ pub fn is_audio_binding(module: &str, name: &str) -> bool {
     ["dsound.dll", "quartz.dll", "wmvcore.dll"]
         .iter()
         .any(|m| module.eq_ignore_ascii_case(m))
-        || (module.eq_ignore_ascii_case("winmm.dll")
+        || ((module.eq_ignore_ascii_case("winmm.dll")
+            || module.eq_ignore_ascii_case("winmmbase.dll"))
             && [
                 "waveOut",
                 "waveIn",
@@ -121,6 +122,8 @@ pub fn is_audio_binding(module: &str, name: &str) -> bool {
 
 pub struct Thunk {
     pub audio: bool,
+    /// This status poll reports playback without supplying data or consuming space.
+    pub(crate) audio_status: bool,
     pub module: String,
     pub name: String,
     pub f: HostFn,
@@ -215,6 +218,7 @@ impl ThunkTable {
     pub fn new(resolver: Box<dyn Resolver>) -> Self {
         let pad = Thunk {
             audio: false,
+            audio_status: false,
             module: String::new(),
             name: "<return pad>".into(),
             f: HostFn {
@@ -245,6 +249,7 @@ impl ThunkTable {
                 pad,
                 Thunk {
                     audio: false,
+                    audio_status: false,
                     module: String::new(),
                     name: "<exception dispatch>".into(),
                     f: HostFn {
@@ -598,6 +603,8 @@ impl ThunkTable {
         cpu.write(thunk_addr(index), &pristine)?;
         self.thunks.push(Thunk {
             audio,
+            audio_status: key.0.eq_ignore_ascii_case("dsound.dll")
+                && name == "IDirectSoundBuffer8::GetStatus",
             module: key.0.clone(),
             name: name.to_owned(),
             f,
@@ -652,4 +659,17 @@ fn probe(counter: u32, target: u32) -> Vec<u8> {
     // The probe's address follows its counter; callers relocate this jump.
     code.extend(target.to_le_bytes());
     code
+}
+
+#[cfg(test)]
+mod audio_binding_tests {
+    use super::is_audio_binding;
+
+    #[test]
+    fn recognizes_audio_exports_from_winmmbase() {
+        assert!(is_audio_binding("winmmbase.dll", "waveOutOpen"));
+        assert!(is_audio_binding("winmmbase.dll", "midiOutOpen"));
+        assert!(!is_audio_binding("winmmbase.dll", "timeGetTime"));
+        assert!(!is_audio_binding("kernel32.dll", "waveOutOpen"));
+    }
 }

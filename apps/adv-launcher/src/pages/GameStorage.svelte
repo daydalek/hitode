@@ -1,6 +1,10 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
+  import { expand, unfold } from "../lib/transitions";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
+  import NetworkGame from "../components/NetworkGame.svelte";
+  import NetworkLimit from "../components/NetworkLimit.svelte";
   import Subpage from "../components/Subpage.svelte";
   import { preview } from "../lib/bridge";
   import { storageSize } from "../lib/storage";
@@ -9,6 +13,7 @@
   import { androidStorage } from "../lib/android-access.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { network, networkError } from "../lib/network.svelte";
   import {
     gameStorage,
     type GameCopy,
@@ -36,11 +41,14 @@
   let problem = $state("");
   let exportedPath = $state<string | null>(null);
   const locationLabel = $derived(blocked ? "需要文件访问权限"
+    : game?.offline === "unlinked" ? "尚未关联本机游戏文件夹"
     : game?.offline === "disk" ? "所在磁盘未连接"
     : game?.offline ? location?.kind === "copy" ? "文件已移除" : "找不到文件夹"
     : location?.kind === "copy" ? "Hitode 内部副本" : location?.kind === "documents" ? "Hitode 文件夹" : "外部文件夹");
-  const gameFolder = $derived(game?.offline ? null : location?.copy);
-  const linkedFolders = $derived(gameStorage.folders.filter((folder) => gameStorage.linked(folder).length > 0));
+  // The listed copy follows downloads and freed space.
+  const gameFolder = $derived(game?.offline ? null
+    : gameStorage.folders.find((folder) => folder.id === location?.copy?.id) ?? location?.copy);
+  const linkedFolders = $derived(gameStorage.folders.filter((folder) => gameStorage.associated(folder).length > 0));
   const linkedFiles = $derived(gameStorage.files.filter((file) => gameStorage.linkedFile(file).length > 0));
   const attachedFiles = $derived(game ? gameStorage.filesForGame(game.id) : []);
   const shots = $derived(game ? gameStorage.screenshotsOf(game.id) : null);
@@ -50,7 +58,7 @@
       ? linked.map((item) => item.title).join("、")
       : folder.name;
   const displayFile = (file: ImportedFile) => preview ? file.path : `Hitode/files/${file.id}/${file.name}`;
-  const fileKindLabel = (file: ImportedFile) => file.kind === "disc" ? t("光盘镜像") : file.kind === "font" ? t("字体") : t("文件");
+  const fileKindLabel = (file: ImportedFile) => file.kind === "disc" ? t("光盘镜像") : file.kind === "font" ? t("字体") : file.kind === "sound_bank" ? t("MIDI 音色库") : t("文件");
 
   $effect(() => {
     const id = gameId;
@@ -98,7 +106,7 @@
     try {
       await work();
     } catch (error) {
-      problem = String(error);
+      problem = networkError(error);
     } finally {
       busy = false;
     }
@@ -205,7 +213,7 @@
         <Cover {game} style="width: 65px; flex: none" />
         <div><h2>{game.title}</h2>{#if game.offline || location || blocked}<span class="sub">{t(locationLabel)}</span>{/if}</div>
       </div>
-      <div class="mono path">{blocked ? game.path : (location?.displayPath ?? "")}</div>
+      <div class="mono path">{displayWinPath(blocked ? game.path : location?.displayPath)}</div>
       {#if blocked}
         {@const relocating = library.relocating === game.id}
         <div class="actions">
@@ -214,10 +222,11 @@
         </div>
       {:else if game.offline}
         {@const relocating = library.relocating === game.id}
-        <button class="primary" disabled={busy || relocating} onclick={() => void run(async () => { if (preview) game.path = "~/Games/" + game.title; await library.relocate(game.id); })}>{t("重新定位…")}</button>
+        <button class="primary" disabled={busy || relocating} onclick={() => void run(async () => { if (preview) game.path = "~/Games/" + game.title; await library.relocate(game.id); })}>{game.offline === "unlinked" ? t("关联本机文件夹…") : t("重新定位…")}</button>
       {:else if location}
-        {#if gameFolder}<p class="sub">{storageSize(gameFolder.bytes)} · {t("关联 {0} 个游戏", gameStorage.linked(gameFolder).length)}</p>{/if}
+        {#if gameFolder}<p class="sub">{storageSize(gameFolder.bytes)} · {t("关联 {0} 个游戏", gameStorage.associated(gameFolder).length)}</p>{/if}
         {@render actions(location.displayPath, gameFolder, location.canReveal)}
+        {#if gameFolder}<NetworkGame id={gameFolder.id} gameId={game.id} onchange={() => void gameStorage.refresh()} />{/if}
       {/if}
     </section>
     {#if attachedFiles.length || location}
@@ -226,7 +235,7 @@
           <section class="group">
             <h3>{t("已导入的光盘与字体")}</h3>
             {#each attachedFiles as file (file.id)}
-              <div class="file-row">
+              <div class="file-row" transition:unfold>
                 <div class="file-info">
                   <strong>{file.name}</strong>
                   <span class="sub">{fileKindLabel(file)}</span>
@@ -260,6 +269,7 @@
     {/if}
   {:else if !gameId && !loading}
     <div class="summary"><strong>{storageSize(gameStorage.total)}</strong><span>{t("Hitode 游戏存储")}</span></div>
+    <NetworkLimit onchange={() => void gameStorage.refresh()} />
 
     {#if gameStorage.orphanBytes > 0}
       <section class="orphans">
@@ -271,7 +281,7 @@
           <button class="primary destructive-button" disabled={busy} onclick={() => show("delete-orphans", storageSize(gameStorage.orphanBytes))}>{t("全部清理")}</button>
         </div>
         {#each gameStorage.orphanFolders as folder (folder.id)}
-          <div class="file-row">
+          <div class="file-row" transition:unfold>
             <div class="file-info">
               <strong>{folder.name}</strong>
               <span class="sub">{t("Hitode 内部副本")}</span>
@@ -281,7 +291,7 @@
           </div>
         {/each}
         {#each gameStorage.orphanScreenshots as folder (folder.gameId)}
-          <div class="file-row">
+          <div class="file-row" transition:unfold>
             <div class="file-info">
               <strong>{t("截图")} · {t("{0} 张", folder.count)}</strong>
               <span class="sub">{t("已移出游戏库的游戏")}</span>
@@ -291,7 +301,7 @@
           </div>
         {/each}
         {#each gameStorage.orphanFiles as file (file.id)}
-          <div class="file-row">
+          <div class="file-row" transition:unfold>
             <div class="file-info">
               <strong>{file.name}</strong>
               <span class="sub">{fileKindLabel(file)}</span>
@@ -305,10 +315,10 @@
 
     <div class="folders">
       {#each linkedFolders as folder (folder.id)}
-        {@const linked = gameStorage.linked(folder)}
+        {@const linked = gameStorage.associated(folder)}
         {@const stack = linked.slice(0, 3)}
         {@const open = expanded === folder.id}
-        <section class="folder">
+        <section class="folder" transition:unfold>
           <button class="folder-row" aria-expanded={open} onclick={() => expanded = open ? null : folder.id}>
             <span class="stack" aria-hidden="true">
               {#if !stack.length}<Icon name="folder" size={24} />{/if}
@@ -322,7 +332,7 @@
             <Icon name={open ? "chevron-down" : "chevron-right"} size={15} />
           </button>
           {#if open}
-            <div class="expanded">
+            <div class="expanded" transition:expand>
               <div class="mono path">{displayCopy(folder)}</div>
               {#if linked.length}
                 <div class="sub">{t("关联游戏")}</div>
@@ -344,7 +354,7 @@
           <h3>{t("已导入的光盘与字体")}</h3>
           {#each linkedFiles as file (file.id)}
             {@const linked = gameStorage.linkedFile(file)}
-            <div class="file-row">
+            <div class="file-row" transition:unfold>
               <div class="file-info">
                 <strong>{file.name}</strong>
                 <span class="sub">{fileKindLabel(file)} · {linked.map((item) => item.title).join("、")}</span>
@@ -360,7 +370,7 @@
   {/if}
 </Subpage>
 
-<dialog bind:this={dialog} onclose={() => { dialogOpen = false; }} aria-labelledby="storage-dialog-title" oncancel={(e) => { if (busy) e.preventDefault(); }}>
+<dialog class="soft" bind:this={dialog} onclose={() => { dialogOpen = false; }} aria-labelledby="storage-dialog-title" oncancel={(e) => { if (busy) e.preventDefault(); }}>
   <h2 id="storage-dialog-title">{t(
     operation === "delete" ? "删除本地副本"
     : operation === "delete-file" ? "删除导入的文件"
@@ -370,13 +380,14 @@
     : operation === "copied" ? "复制完成"
     : "打开所在文件夹"
   )}</h2>
-  {#if operation !== "delete-orphans"}<div class="mono path">{path}</div>{/if}
+  {#if operation !== "delete-orphans"}<div class="mono path">{displayWinPath(path)}</div>{/if}
   {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
   {#if busy}<p role="status" class="sub">{t("正在处理…")}</p>{/if}
   {#if operation === "delete" && active}
     {@const folder = active}
-    {@const linked = gameStorage.linked(folder)}
+    {@const linked = gameStorage.associated(folder)}
     <p>{t("此文件夹里的存档和补丁也会一起删除。")}</p>
+    {#if linked.some((item) => network.savesOf(item.id)?.trouble)}<p class="destructive">{t("有存档尚未同步到服务器。")}</p>{/if}
     {#if linked.length}<p>{t("这些游戏会保留在库中：{0}", linked.map((item) => item.title).join("、"))}</p>{/if}
     <div class="actions"><button class="secondary" disabled={busy} onclick={() => dialog.close()}>{t("取消")}</button><button class="primary destructive-button" disabled={busy} onclick={() => deleteCopy(folder)}>{t("删除本地副本")}</button></div>
   {:else if operation === "delete-file" && activeFile}
@@ -429,15 +440,6 @@
     width: 38px;
     height: 38px;
     border-radius: 50%;
-    background: var(--control-fill);
-    color: var(--accent);
-  }
-  :global([data-panels="cards"]) .file-details :is(.shot-row, .cache-row) > .quiet:not(.destructive) {
-    border-radius: 99px;
-    background: var(--field);
-    padding-inline: 14px;
-  }
-  :global([data-panels="cards"]) .file-details :is(.shot-row, .cache-row) > .quiet:hover:not(:disabled, .destructive) {
     background: var(--control-fill);
     color: var(--accent);
   }

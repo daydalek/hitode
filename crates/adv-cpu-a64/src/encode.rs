@@ -104,6 +104,12 @@ pub const fn cmp(size: Size, rn: Reg, rm: Reg, shift: Shift, amount: u32) -> u32
     shifted(0x6B00_0000, size, Reg::ZR, rn, rm, shift, amount)
 }
 
+/// `ccmp rn, rm, #nzcv, cond` compares on success and installs NZCV otherwise.
+pub const fn ccmp(size: Size, rn: Reg, rm: Reg, nzcv: u32, cond: Cond) -> u32 {
+    assert!(nzcv < 16);
+    0x7A40_0000 | size.sf() | rm.number() << 16 | (cond as u32) << 12 | rn.number() << 5 | nzcv
+}
+
 /// `adds rd, rn, rm, <shift> #amount`, which sets NZCV in addition sense.
 pub const fn adds(size: Size, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u32) -> u32 {
     shifted(0x2B00_0000, size, rd, rn, rm, shift, amount)
@@ -163,6 +169,11 @@ pub const fn eor(size: Size, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u3
     shifted(0x4A00_0000, size, rd, rn, rm, shift, amount)
 }
 
+/// Exclusive OR with the inverted shifted operand.
+pub const fn eon(size: Size, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u32) -> u32 {
+    shifted(0x4A20_0000, size, rd, rn, rm, shift, amount)
+}
+
 /// `mvn rd, rm`.
 pub const fn mvn(size: Size, rd: Reg, rm: Reg) -> u32 {
     shifted(0x2A20_0000, size, rd, Reg::ZR, rm, Shift::Lsl, 0)
@@ -211,6 +222,7 @@ pub const fn cmn_imm(size: Size, rn: Reg, imm: u32, shift12: bool) -> u32 {
 /// Register extension of an extended-register operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Extend {
+    Uxth = 1,
     Uxtw = 2,
     Uxtx = 3,
     Sxtw = 6,
@@ -257,6 +269,11 @@ pub const fn umulh(rd: Reg, rn: Reg, rm: Reg) -> u32 {
 /// `mul rd, rn, rm`: the low half of the product.
 pub const fn mul(size: Size, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x1B00_7C00 | size.sf() | rm.number() << 16 | rn.number() << 5 | rd.number()
+}
+
+/// `madd rd, rn, rm, ra`: `ra + rn * rm`.
+pub const fn madd(size: Size, rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
+    0x1B00_0000 | size.sf() | rm.number() << 16 | ra.number() << 10 | rn.number() << 5 | rd.number()
 }
 
 /// `msub rd, rn, rm, ra`: `ra - rn * rm`.
@@ -412,6 +429,12 @@ pub const fn ubfx(size: Size, rd: Reg, rn: Reg, lsb: u32, width: u32) -> u32 {
     bitfield(0x5300_0000, size, rd, rn, lsb, lsb + width - 1)
 }
 
+/// `bfxil rd, rn, #lsb, #width`.
+pub const fn bfxil(size: Size, rd: Reg, rn: Reg, lsb: u32, width: u32) -> u32 {
+    assert!(width > 0 && lsb + width <= size.bits());
+    bitfield(0x3300_0000, size, rd, rn, lsb, lsb + width - 1)
+}
+
 /// `bfi rd, rn, #lsb, #width`.
 pub const fn bfi(size: Size, rd: Reg, rn: Reg, lsb: u32, width: u32) -> u32 {
     assert!(width > 0 && lsb + width <= size.bits());
@@ -499,6 +522,19 @@ pub const fn ldr(size: Size, rt: Reg, rn: Reg, offset: u32) -> u32 {
     }
 }
 
+/// Sign-extending load of a byte, halfword or word.
+pub const fn ldr_signed(size: Size, bytes: u32, rt: Reg, rn: Reg) -> u32 {
+    let base = match (size, bytes) {
+        (Size::W, 1) => 0x39c0_0000,
+        (Size::W, 2) => 0x79c0_0000,
+        (Size::X, 1) => 0x3980_0000,
+        (Size::X, 2) => 0x7980_0000,
+        (Size::X, 4) => 0xb980_0000,
+        _ => panic!("invalid signed load width"),
+    };
+    base | rn.number() << 5 | rt.number()
+}
+
 /// `str rt, [rn, #offset]`; `rn` 31 is SP.
 pub const fn str(size: Size, rt: Reg, rn: Reg, offset: u32) -> u32 {
     match size {
@@ -516,6 +552,13 @@ pub const fn ldr_reg(size: Size, rt: Reg, rn: Reg, rm: Reg, scaled: bool) -> u32
 /// `str rt, [rn, wm, uxtw]`, or scaled by the access size with `scaled`.
 pub const fn str_reg(size: Size, rt: Reg, rn: Reg, rm: Reg, scaled: bool) -> u32 {
     register_offset(0xB820_4800, size, rt, rn, rm, scaled)
+}
+
+/// Select an unscaled 64-bit index (LSL #0) for a register-offset
+/// load/store encoded with the 32-bit UXTW window helpers.
+pub const fn with_x_index(word: u32) -> u32 {
+    assert!(word & 0x0000_fc00 == 0x4800);
+    word | (1 << 13)
 }
 
 /// Narrow window accesses: `[rn, wm, uxtw]` with a byte or halfword.
@@ -778,6 +821,11 @@ pub const fn cset(size: Size, rd: Reg, cond: Cond) -> u32 {
     csinc(size, rd, Reg::ZR, Reg::ZR, cond.invert())
 }
 
+/// `csetm rd, cond`.
+pub const fn csetm(size: Size, rd: Reg, cond: Cond) -> u32 {
+    0x5a9f_03e0 | size.sf() | (cond.invert() as u32) << 12 | rd.number()
+}
+
 /// `csel rd, rn, rm, cond`.
 pub const fn csel(size: Size, rd: Reg, rn: Reg, rm: Reg, cond: Cond) -> u32 {
     0x1A80_0000
@@ -877,6 +925,11 @@ pub const fn brk(imm: u16) -> u32 {
 
 /// `nop`.
 pub const NOP: u32 = 0xD503_201F;
+
+/// `dmb ishst`.
+pub const DMB_ISHST: u32 = 0xD503_3ABF;
+/// `dmb ish`.
+pub const DMB_ISH: u32 = 0xD503_3BBF;
 
 /// A vector arrangement: lane size and count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -980,6 +1033,10 @@ pub enum Logic {
     Orr = 2,
     Eor = 4,
     Bsl = 5,
+    /// Inserts vn where vm is set.
+    Bit = 6,
+    /// Inserts vn where vm is clear.
+    Bif = 7,
 }
 
 /// `<op> vd, vn, vm` over 8 or 16 bytes.
@@ -1354,6 +1411,18 @@ pub const fn vsxtl_2d(rd: VReg, rn: VReg) -> u32 {
     0x0F20_A400 | rn.number() << 5 | rd.number()
 }
 
+/// `sxtl`/`uxtl vd.<2×arr>, vn.<arr>` on the low half, or `sxtl2`/`uxtl2`
+/// on the high half when `arr` is 128 bits wide.
+pub const fn vxtl(signed: bool, arr: Arr, rd: VReg, rn: VReg) -> u32 {
+    assert!(arr.log2() < 3);
+    0x0F00_A400
+        | arr.q()
+        | (!signed as u32) << 29
+        | arr.bits() << 16
+        | rn.number() << 5
+        | rd.number()
+}
+
 /// `scvtf vd.2d, vn.2d`.
 pub const fn vfromint_2d(rd: VReg, rn: VReg) -> u32 {
     0x4E61_D800 | rn.number() << 5 | rd.number()
@@ -1364,6 +1433,11 @@ pub const fn vwiden(rd: VReg, rn: VReg) -> u32 {
     0x0E61_7800 | rn.number() << 5 | rd.number()
 }
 
+/// `fcvtn vd.2s, vn.2d` (narrows two f64 lanes to f32, zeroing upper 64 bits).
+pub const fn vnarrow_f(rd: VReg, rn: VReg) -> u32 {
+    0x0E61_6800 | rn.number() << 5 | rd.number()
+}
+
 /// `ext vd.16b, vn.16b, vm.16b, #bytes`.
 pub const fn vext(rd: VReg, rn: VReg, rm: VReg, bytes: u32) -> u32 {
     0x6E00_0000 | rm.number() << 16 | bytes << 11 | rn.number() << 5 | rd.number()
@@ -1372,6 +1446,11 @@ pub const fn vext(rd: VReg, rn: VReg, rm: VReg, bytes: u32) -> u32 {
 /// `umaxv sd, vn.4s`.
 pub const fn umaxv(rd: VReg, rn: VReg) -> u32 {
     0x6EB0_A800 | rn.number() << 5 | rd.number()
+}
+
+/// `uaddlv <v>d, vn.<t>`: the sum of all lanes, in one twice as wide.
+pub const fn uaddlv(arr: Arr, rd: VReg, rn: VReg) -> u32 {
+    0x2E30_3800 | arr.q() | arr.log2() << 22 | rn.number() << 5 | rd.number()
 }
 
 /// `<op> sd, sn, sm`: the scalar single-precision form.
@@ -1464,12 +1543,23 @@ pub const fn vshift(op: ShiftImm, arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u
     0x0F00_0400 | arr.q() | u << 29 | immhb << 16 | opcode << 11 | rn.number() << 5 | rd.number()
 }
 
+/// Unsigned shift right and accumulate, with the same immediate as USHR.
+pub const fn vusra(arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u32 {
+    vshift(ShiftImm::Ushr, arr, rd, rn, shift) | (1 << 12)
+}
+
 /// `shrn vd.<arr>, vn.<2×arr>, #shift`, or `shrn2` when `arr` is 128 bits
 /// wide.
 pub const fn vshrn(arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u32 {
     let bits = arr.bits();
     assert!(arr.log2() < 3 && shift >= 1 && shift <= bits);
     0x0F00_8400 | arr.q() | (2 * bits - shift) << 16 | rn.number() << 5 | rd.number()
+}
+
+/// `rshrn vd.<arr>, vn.<2×arr>, #shift`, or `rshrn2` when `arr` is 128
+/// bits wide: `shrn` that adds half of the dropped unit first.
+pub const fn vrshrn(arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u32 {
+    vshrn(arr, rd, rn, shift) | 1 << 11
 }
 
 /// `uaddlp vd.<2×arr>, vn.<arr>`: sums adjacent unsigned lanes.
@@ -1537,6 +1627,12 @@ pub const fn fmov_from_v(size: Size, rd: Reg, rn: VReg) -> u32 {
         Size::X => 0x9E66_0000,
     };
     base | rn.number() << 5 | rd.number()
+}
+
+/// `movi vd.16b, #imm`.
+pub const fn vmovi_bytes(rd: VReg, imm: u8) -> u32 {
+    let imm = imm as u32;
+    0x4F00_E400 | (imm >> 5) << 16 | (imm & 0x1f) << 5 | rd.number()
 }
 
 /// `movi vd.2d, #0`, or `movi dd, #0` unless `full`.
@@ -1619,6 +1715,12 @@ pub const fn vld_interleaved_post(channels: u32, arr: Arr, rt: VReg, rn: Reg) ->
     vld_interleaved(channels, arr, rt, rn) | 0x009F_0000
 }
 
+/// `ld1/st1 {vt.16b, ..., vt+3.16b}, [rn], #64`: four consecutive vectors.
+pub const fn vtransfer_four_post(write: bool, rt: VReg, rn: Reg) -> u32 {
+    let base = if write { 0x4C9F_2000 } else { 0x4CDF_2000 };
+    base | rn.number() << 5 | rt.number()
+}
+
 /// `ld1r {vt.<arr>}, [rn]`: load one element and replicate to every lane.
 pub const fn vld1r(arr: Arr, rt: VReg, rn: Reg) -> u32 {
     0x0D40_C000 | arr.q() | arr.log2() << 10 | rn.number() << 5 | rt.number()
@@ -1697,6 +1799,15 @@ mod tests {
     /// Every case pairs an encoder call with the assembly clang encoded.
     fn cases() -> Vec<(u32, &'static str)> {
         vec![
+            (ccmp(X, r(8), r(1), 2, Cond::Ls), "ccmp x8, x1, #2, ls"),
+            (ccmp(W, r(7), r(3), 4, Cond::Ne), "ccmp w7, w3, #4, ne"),
+            (eon(X, r(5), r(6), r(7), Lsr, 12), "eon x5, x6, x7, lsr #12"),
+            (
+                with_x_index(ldr_reg(X, r(0), r(27), r(16), false)),
+                "ldr x0, [x27, x16]",
+            ),
+            (vnarrow_f(v(0), v(1)), "fcvtn v0.2s, v1.2d"),
+            (vusra(Arr::H8, v(17), v(17), 7), "usra v17.8h, v17.8h, #7"),
             (movz(W, r(19), 0xffff, 16), "movz w19, #0xffff, lsl #16"),
             (movz(X, r(0), 0x1234, 0), "movz x0, #0x1234"),
             (movz(X, r(27), 1, 48), "movz x27, #0x1, lsl #48"),
@@ -1752,6 +1863,10 @@ mod tests {
             (
                 add_ext(X, r(0), r(27), r(1), Uxtw, 2),
                 "add x0, x27, w1, uxtw #2",
+            ),
+            (
+                add_ext(X, r(1), r(1), r(2), Uxth, 4),
+                "add x1, x1, w2, uxth #4",
             ),
             (mov_sp(r(16), SP), "mov x16, sp"),
             (mov_sp(SP, r(16)), "mov sp, x16"),
@@ -1933,6 +2048,9 @@ mod tests {
             (fcvt_int_mode(W, 2, r(0), v(1)), "fcvtps w0, d1"),
             (msr_fpsr(Reg::ZR), "msr fpsr, xzr"),
             (umaxv(v(0), v(0)), "umaxv s0, v0.4s"),
+            (uaddlv(Arr::B16, v(28), v(17)), "uaddlv h28, v17.16b"),
+            (uaddlv(Arr::H8, v(28), v(17)), "uaddlv s28, v17.8h"),
+            (uaddlv(Arr::S4, v(28), v(17)), "uaddlv d28, v17.4s"),
             (vfromint(v(0), v(1)), "scvtf v0.4s, v1.4s"),
             (vwiden(v(0), v(1)), "fcvtl v0.2d, v1.2s"),
             (vext(v(0), v(1), v(2), 3), "ext v0.16b, v1.16b, v2.16b, #3"),
@@ -2146,6 +2264,14 @@ mod tests {
             (
                 vlogic(Logic::Bsl, true, v(0), v(1), v(2)),
                 "bsl v0.16b, v1.16b, v2.16b",
+            ),
+            (
+                vlogic(Logic::Bit, true, v(0), v(1), v(2)),
+                "bit v0.16b, v1.16b, v2.16b",
+            ),
+            (
+                vlogic(Logic::Bif, true, v(0), v(1), v(2)),
+                "bif v0.16b, v1.16b, v2.16b",
             ),
             (vmov(false, v(9), v(8)), "mov v9.8b, v8.8b"),
             (
@@ -2474,6 +2600,14 @@ mod tests {
                 vld_interleaved_post(4, Arr::B16, v(0), r(16)),
                 "ld4 { v0.16b, v1.16b, v2.16b, v3.16b }, [x16], #64",
             ),
+            (
+                vtransfer_four_post(false, v(16), r(0)),
+                "ld1 { v16.16b, v17.16b, v18.16b, v19.16b }, [x0], #64",
+            ),
+            (
+                vtransfer_four_post(true, v(20), r(1)),
+                "st1 { v20.16b, v21.16b, v22.16b, v23.16b }, [x1], #64",
+            ),
             (vld1r(Arr::S4, v(0), r(16)), "ld1r { v0.4s }, [x16]"),
             (vld1r(Arr::D2, v(1), r(17)), "ld1r { v1.2d }, [x17]"),
             (vld1r(Arr::B16, v(2), r(0)), "ld1r { v2.16b }, [x0]"),
@@ -2533,6 +2667,13 @@ mod tests {
                 "st4 { v0.2d, v1.2d, v2.2d, v3.2d }, [x16]",
             ),
             (vsxtl_2d(v(0), v(1)), "sxtl v0.2d, v1.2s"),
+            (vxtl(true, Arr::B8, v(0), v(1)), "sxtl v0.8h, v1.8b"),
+            (vxtl(true, Arr::B16, v(0), v(1)), "sxtl2 v0.8h, v1.16b"),
+            (vxtl(false, Arr::B8, v(0), v(1)), "uxtl v0.8h, v1.8b"),
+            (vxtl(false, Arr::B16, v(0), v(1)), "uxtl2 v0.8h, v1.16b"),
+            (vmovi_bytes(v(0), 0x8f), "movi v0.16b, #0x8f"),
+            (vrshrn(Arr::H4, v(0), v(1), 15), "rshrn v0.4h, v1.4s, #15"),
+            (vrshrn(Arr::H8, v(0), v(1), 15), "rshrn2 v0.8h, v1.4s, #15"),
             (vfromint_2d(v(0), v(1)), "scvtf v0.2d, v1.2d"),
         ]
     }

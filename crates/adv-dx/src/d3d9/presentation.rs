@@ -129,29 +129,105 @@ enum Transfer {
     Stretch { mapping: BlitMapping, visible: Rect },
 }
 
-fn dirty_region(env: &Env<'_>, dirty: GuestPtr<()>) -> Result<(), u32> {
+/// A structure a present takes by pointer. Which ones it reads depends on the
+/// swap effect.
+#[derive(Clone, Copy)]
+pub(super) enum Argument<T> {
+    At(GuestPtr<T>),
+    /// What an entry has read already.
+    Read(Option<T>),
+}
+
+impl<T> From<GuestPtr<T>> for Argument<T> {
+    fn from(pointer: GuestPtr<T>) -> Self {
+        Self::At(pointer)
+    }
+}
+
+impl<T: bytemuck::Pod> Argument<T> {
+    fn is_null(&self) -> bool {
+        match self {
+            Self::At(pointer) => pointer.is_null(),
+            Self::Read(value) => value.is_none(),
+        }
+    }
+    fn read(self, env: &ServiceEnv<'_>) -> Result<Option<T>, u32> {
+        match self {
+            Self::At(pointer) if pointer.is_null() => Ok(None),
+            Self::At(pointer) => env
+                .vm
+                .mem()
+                .read_pod(u64::from(pointer.addr()))
+                .map(Some)
+                .map_err(|_| INVALID),
+            Self::Read(value) => Ok(value),
+        }
+    }
+}
+
+/// The parts of the image a present names.
+#[derive(Clone, Copy)]
+pub(super) struct Regions {
+    pub(super) source: Argument<RECT>,
+    pub(super) destination: Argument<RECT>,
+    /// The `RGNDATA` of what changed, already checked if read.
+    pub(super) dirty: Argument<()>,
+}
+
+impl Regions {
+    pub(super) fn at(
+        source: GuestPtr<RECT>,
+        destination: GuestPtr<RECT>,
+        dirty: GuestPtr<()>,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            destination: destination.into(),
+            dirty: dirty.into(),
+        }
+    }
+}
+
+fn dirty_region(env: &ServiceEnv<'_>, dirty: Argument<()>) -> Result<(), u32> {
+    let Argument::At(dirty) = dirty else {
+        return Ok(());
+    };
     if dirty.is_null() {
         return Ok(());
     }
-    let header = GuestPtr::<[u32; 8]>::new(dirty.addr())
-        .read(env.cpu)
+    let header: RegionHeader = env
+        .vm
+        .mem()
+        .read_pod(u64::from(dirty.addr()))
         .map_err(|_| INVALID)?;
+    let length = region_length(header)?;
+    env.vm
+        .mem()
+        .check_read(u64::from(dirty.addr()), u64::from(length))
+        .map_err(|_| INVALID)
+}
+
+/// `RGNDATAHEADER`, the same in 32- and 64-bit processes.
+pub(super) type RegionHeader = [u32; 8];
+
+/// The bytes of the `RGNDATA` that starts with `header`.
+pub(super) fn region_length(header: RegionHeader) -> Result<u32, u32> {
     let bytes = header[2].checked_mul(16).ok_or(INVALID)?;
     if header[0] != 32 || header[1] != 1 || (header[3] != 0 && header[3] < bytes) {
         return Err(INVALID);
     }
-    let length = 32u32.checked_add(bytes.max(header[3])).ok_or(INVALID)?;
-    adv_abi::guest::check_range(env.cpu, dirty.addr(), length, Prot::READ).map_err(|_| INVALID)
+    32u32.checked_add(bytes.max(header[3])).ok_or(INVALID)
 }
 
 pub(super) fn validate(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     parameters: D3DPRESENT_PARAMETERS,
-    source: GuestPtr<RECT>,
-    destination: GuestPtr<RECT>,
+    source: impl Into<Argument<RECT>>,
+    destination: impl Into<Argument<RECT>>,
     override_window: u32,
-    dirty: GuestPtr<()>,
+    dirty: impl Into<Argument<()>>,
 ) -> Result<Option<Copy>, u32> {
+    let (source, destination, dirty) = (source.into(), destination.into(), dirty.into());
     if parameters.SwapEffect != 3 {
         if !dirty.is_null() {
             return Err(INVALID);
@@ -163,16 +239,8 @@ pub(super) fn validate(
             return Ok(None);
         }
     }
-    let source = if source.is_null() {
-        None
-    } else {
-        Some(source.read(env.cpu).map_err(|_| INVALID)?)
-    };
-    let destination = if destination.is_null() {
-        None
-    } else {
-        Some(destination.read(env.cpu).map_err(|_| INVALID)?)
-    };
+    let source = source.read(env)?;
+    let destination = destination.read(env)?;
     dirty_region(env, dirty)?;
     let provider = env.ext.get::<State>().provider;
     let window = if override_window == 0 {
@@ -180,15 +248,16 @@ pub(super) fn validate(
     } else {
         override_window
     };
-    let (width, height) =
-        (provider.window)(env.ext, &env.sys.objects, window, None).ok_or(INVALID)?;
+    let (width, height) = (provider.window)(env.ext, &env.services.objects, window, None)
+        .filter(|&(width, height)| width != 0 && height != 0)
+        .ok_or(INVALID)?;
     for rectangle in [source, destination].into_iter().flatten() {
         if rectangle.right <= rectangle.left || rectangle.bottom <= rectangle.top {
             return Err(INVALID);
         }
     }
     if window != parameters.hDeviceWindow {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::Present",
             "presentation to another destination window is unavailable",
@@ -286,15 +355,19 @@ pub(super) fn validate(
 
 /// Reserve the initial front before publishing. Only a successful Present
 /// advances the queue, including when the GPU suspends and retries a frame.
-pub(super) fn prepare_flip(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-        unreachable!()
+pub(super) fn prepare_flip(
+    env: &mut ServiceEnv<'_>,
+    owner: Id,
+    swap: swapchain::SwapTarget,
+) -> Result<bool, Error> {
+    let Some(chain) = swapchain::chain(env, owner, swap) else {
+        return Err(Error::Invalid("swap chain no longer exists".into()));
     };
-    let p = d.parameters;
+    let (p, existing) = (chain.parameters, chain.flip_front);
     if p.SwapEffect != 2 {
         return Ok(false);
     }
-    if d.flip_front.is_none() {
+    if existing.is_none() {
         let state = env.ext.get_mut::<State>();
         let insert = state.provider.insert;
         let gpu = state.gpu.as_mut().unwrap();
@@ -303,25 +376,31 @@ pub(super) fn prepare_flip(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> 
             .with_alpha_mode(format::alpha_mode(p.BackBufferFormat));
         gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None)?;
         let front = insert(env.ext, target).map_err(Error::Unavailable)?;
-        let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
-        else {
-            unreachable!()
+        let Some(chain) = swapchain::chain_mut(env, owner, swap) else {
+            release(env, Some(front));
+            return Err(Error::Invalid("swap chain no longer exists".into()));
         };
-        d.flip_front = Some(front);
+        chain.flip_front = Some(front);
     }
     Ok(true)
 }
 
 /// Rotate storage through the stable COM surfaces, including the front.
-pub(super) fn flip(env: &mut Env<'_>, owner: Id, composed: bool) {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-        unreachable!()
+pub(super) fn flip(
+    env: &mut ServiceEnv<'_>,
+    owner: Id,
+    swap: swapchain::SwapTarget,
+    composed: bool,
+) {
+    let Some(chain) = swapchain::chain(env, owner, swap) else {
+        return;
     };
-    let buffers: smallvec::SmallVec<[_; 3]> = d.all_back_buffers().collect();
-    let mut next = d.flip_front.unwrap();
+    let buffers: smallvec::SmallVec<[_; 3]> = chain.all_back_buffers().collect();
+    let mut next = chain.flip_front.unwrap();
     let mut first = next;
     for id in buffers.into_iter().rev() {
-        let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+        let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.services.objects, id)
+        else {
             unreachable!()
         };
         first = next;
@@ -329,31 +408,56 @@ pub(super) fn flip(env: &mut Env<'_>, owner: Id, composed: bool) {
         let pointer = r.pointer;
         recording::forget(env, owner, Some(id), pointer);
     }
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
-        unreachable!()
+    let Some(chain) = swapchain::chain_mut(env, owner, swap) else {
+        return;
     };
-    d.surface = first;
-    d.flip_front = Some(next);
-    if !composed {
-        let previous = d.front.take();
-        release(env, previous);
-    }
+    chain.surface = first;
+    chain.flip_front = Some(next);
+    let previous = if composed { None } else { chain.front.take() };
+    release(env, previous);
+}
+
+/// Align in destination space before clipping. Translate only the surviving
+/// pixels so no tile expansion changes the source mapping or published delta.
+fn translated_parts<'a>(
+    damage: &Region,
+    granularity: (u32, u32),
+    source: Rect,
+    destination: Rect,
+    scratch: &'a mut Vec<Rect>,
+) -> impl Iterator<Item = (Rect, Rect)> + use<'a> {
+    damage.aligned_parts_into_as(8, granularity, scratch);
+    scratch.iter().filter_map(move |r| {
+        let part = r.clipped(destination);
+        (!part.empty()).then(|| {
+            let read = Rect {
+                x: source.x + (part.x - destination.x),
+                y: source.y + (part.y - destination.y),
+                ..part
+            };
+            (read, part)
+        })
+    })
 }
 
 pub(super) fn execute(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     gpu: &mut Gpu,
     device: Id,
+    swap: swapchain::SwapTarget,
     hwnd: u32,
     back_buffer: u32,
     copy: Copy,
 ) -> Result<u64, Error> {
     let provider = env.ext.get::<State>().provider;
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, device) else {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, device) else {
         return Err(Error::Invalid("COPY device no longer exists".into()));
     };
-    let old_front = d.front;
     let damage = recording::changed(&d.frame);
+    let Some(chain) = swapchain::chain(env, device, swap) else {
+        return Err(Error::Invalid("COPY swap chain no longer exists".into()));
+    };
+    let (old_front, submitted, last_copy) = (chain.front, chain.submitted, chain.last_copy);
     let source = (provider.target)(env.ext, back_buffer)
         .ok_or_else(|| Error::Invalid("COPY back buffer no longer exists".into()))?;
     let (reuse, target) = if let Some(front) = old_front
@@ -369,9 +473,9 @@ pub(super) fn execute(
     };
     // A direct Present supersedes the private composition. A failed one
     // can leave unpublished writes in it. Both invalidate last_copy.
-    if !copy.covers_destination() && (reuse.is_none() || d.frame.last_copy.is_none()) {
+    if !copy.covers_destination() && (reuse.is_none() || last_copy.is_none()) {
         gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None)?;
-        if let Some(id) = d.frame.submitted {
+        if let Some(id) = submitted {
             let previous = (provider.front_image)(env.ext, id).map_err(Error::Device)?;
             gpu.copy(
                 &previous,
@@ -406,16 +510,12 @@ pub(super) fn execute(
                 .as_ref()
                 .filter(|d| !env.ext.get::<State>().verify_frames && !d.is_whole())
             {
-                for part in damage.parts(8) {
-                    let part = Rect::from(part).clipped(destination);
-                    if !part.empty() {
-                        let read = Rect {
-                            x: from.x + (part.x - destination.x),
-                            y: from.y + (part.y - destination.y),
-                            ..part
-                        };
-                        gpu.copy(&source.image, read, &target.image, part.x, part.y)?;
-                    }
+                let granularity = gpu.device().caps().swap_copy_granularity;
+                let scratch = &mut env.ext.get_mut::<State>().copy_scratch;
+                for (read, part) in
+                    translated_parts(damage, granularity, from, destination, scratch)
+                {
+                    gpu.copy(&source.image, read, &target.image, part.x, part.y)?;
                 }
             } else {
                 gpu.copy(
@@ -436,18 +536,19 @@ pub(super) fn execute(
     let front = (provider.insert)(env.ext, target).map_err(Error::Unavailable)?;
     let serial = (provider.present_copy)(env, hwnd, front, damage, gpu)
         .inspect_err(|_| release(env, Some(front)))?;
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device) else {
-        unreachable!()
+    let Some(chain) = swapchain::chain_mut(env, device, swap) else {
+        release(env, Some(front));
+        return Err(Error::Invalid("COPY swap chain no longer exists".into()));
     };
-    d.front = Some(front);
+    chain.front = Some(front);
     release(env, old_front);
     Ok(serial)
 }
 
-pub(super) fn release(env: &mut Env<'_>, front: Option<u32>) {
+pub(super) fn release(env: &mut ServiceEnv<'_>, front: Option<u32>) {
     if let Some(front) = front {
         let provider = env.ext.get::<State>().provider;
-        let _ = (provider.remove)(env.ext, env.cpu, front);
+        let _ = (provider.remove)(env.ext, env.vm.mem_mut(), front);
     }
 }
 

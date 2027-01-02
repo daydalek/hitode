@@ -12,14 +12,14 @@ body:
     id: game
     attributes:
       label: Game / 游戏
-      description: Title, and its VNDB link if you have it.
+      description: Full game title and VNDB link if available. / 请填写游戏全名，如有 VNDB 链接也请附上。
     validations:
       required: true
   - type: input
     id: patch
     attributes:
-      label: Patch / 补丁
-      description: Localization or other patches applied, or "none".
+      label: Game version and patches / 游戏版本与补丁
+      description: Include the edition you played and any patches, or write “unknown”. / 请注明本次游玩的版本和所用补丁，如「Steam 版 v1.2 + 汉化补丁 v2.0」或「初回版 v1.0，无补丁」。不确定可写「不清楚」。
   - type: dropdown
     id: platform
     attributes:

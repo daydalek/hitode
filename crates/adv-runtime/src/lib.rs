@@ -1,7 +1,9 @@
 //! Assembly of the Wine userland with the host fronts, devices and execution.
+pub use adv_codepage as codepage;
+pub use adv_device::midi::check_bank as check_sound_bank;
 pub use adv_device::text::Overrides as FontOverrides;
 pub use adv_device::text::system_font_families;
-pub mod codepage;
+pub use adv_nt::file::network;
 mod debug_views;
 pub mod disc;
 mod graphics;
@@ -17,9 +19,12 @@ pub use adv_cpu::jit_map::{
     stub as jit_map_stub,
 };
 pub use adv_cpu::translate::context::panic_context;
-pub use adv_cpu::{CompileStrategy, Cpu, Engine, EngineOptions, HostFeatures};
+pub use adv_cpu::{CodePoolSnapshot, CompileStrategy, Cpu, Engine, EngineOptions, HostFeatures};
 #[cfg(target_os = "ios")]
-pub use adv_cpu::{code_pool_state, prepare_code_pool_after_attach, prepare_code_pool_if_debugged};
+pub use adv_cpu::{
+    code_pool_snapshot, code_pool_state, prepare_code_pool_after_attach,
+    prepare_code_pool_if_debugged,
+};
 pub use adv_drv::user::input::Pointer;
 pub use adv_nt::native::{
     BodyCount as NativeBodyCount, Boundary as NativeBoundary,

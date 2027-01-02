@@ -10,24 +10,26 @@ pub(super) fn register(registry: &mut Registry) {
     registry.register(evict_ABI);
 }
 
-fn unavailable(env: &mut Env<'_>, reason: &str) -> u32 {
-    adv_abi::warn_unavailable(env, API, reason);
+fn unavailable(env: &mut ServiceEnv<'_>, reason: &str) -> u32 {
+    adv_abi::warn_unavailable_service(env, API, reason);
     UNAVAILABLE
 }
 
 /// Update the parent and every already published borrowed mip interface as a
 /// single metadata operation. Those interfaces still share CPU storage/locks.
-fn surfaces(env: &mut Env<'_>, id: Id, views: &[Option<u32>], dirty: bool) {
+fn surfaces(env: &mut ServiceEnv<'_>, id: Id, views: &[Option<u32>], dirty: bool) {
     let aliases = {
-        let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+        let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.services.objects, id)
+        else {
             return;
         };
         r.surface = views.first().copied().flatten();
         let mut aliases = Vec::new();
-        for (level, &surface) in r.levels.iter_mut().zip(views) {
+        let public = r.public_levels().len();
+        for (index, (level, &surface)) in r.levels.iter_mut().zip(views).enumerate() {
             level.surface = surface;
             level.upload_probe = None;
-            if dirty {
+            if dirty && index < public {
                 level.mark_all();
             }
             if let Some(alias) = level.interface {
@@ -37,7 +39,8 @@ fn surfaces(env: &mut Env<'_>, id: Id, views: &[Option<u32>], dirty: bool) {
         aliases
     };
     for (id, surface) in aliases {
-        if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
+        if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.services.objects, id)
+        {
             r.surface = surface;
         }
     }
@@ -48,11 +51,15 @@ fn surfaces(env: &mut Env<'_>, id: Id, views: &[Option<u32>], dirty: bool) {
 
 #[win32(d3d9, name = "IDirect3DDevice9::EvictManagedResources", level = implement)]
 pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+    env.with_service_env(|env| evict_op(env, this.addr()))
+}
+
+pub(super) fn evict_op(env: &mut ServiceEnv<'_>, this: u32) -> u32 {
+    let Some(d) = device(env, this) else {
         return INVALID;
     };
     let device_id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
     let bound: Vec<_> = {
         let hot = d.hot.borrow();
@@ -62,11 +69,11 @@ pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
             .collect()
     };
     let recording = d.recording.is_some();
-    let identities: Vec<_> = d.children.values().copied().collect();
+    let identities: Vec<_> = d.hot.borrow().children.values().copied().collect();
     let mut textures = Vec::new();
     // Admission covers the entire device before removing a single GPU view.
     for id in identities {
-        let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+        let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
             continue;
         };
         if r.device != device_id || r.desc.Pool != 1 || r.container.is_some() {
@@ -93,16 +100,16 @@ pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
                 "managed texture lock, DC lease or texture transfer prevents eviction",
             );
         }
-        for level in &r.levels {
+        for level in r.public_levels() {
             let Some(bytes) =
                 format::length(level.desc.Format, level.desc.Width, level.desc.Height)
             else {
                 return INVALID;
             };
-            let Some(address) = r.storage.checked_add(level.offset) else {
+            let Some(address) = r.storage.checked_add(u64::from(level.offset)) else {
                 return INVALID;
             };
-            if adv_abi::guest::check_range(env.cpu, address, bytes, Prot::READ).is_err() {
+            if env.vm.mem().check_read(address, u64::from(bytes)).is_err() {
                 return INVALID;
             }
         }
@@ -143,7 +150,7 @@ pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
         }
     }
     for (removed, (_, _, surface, _)) in saved.iter().enumerate() {
-        if let Err(error) = (provider.remove)(env.ext, env.cpu, *surface) {
+        if let Err(error) = (provider.remove)(env.ext, env.vm.mem_mut(), *surface) {
             // Runtime removal fails only for an absent identity, preflighted
             // above. Retain truthful metadata even for a rejecting provider.
             let mut rollback_failed = false;
@@ -151,13 +158,13 @@ pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
                 let replacement = (provider.insert)(env.ext, target.clone()).ok();
                 rollback_failed |= replacement.is_none();
                 if let Some(Payload::Resource(r)) =
-                    com(env).get_identity_mut(&mut env.sys.objects, *id)
+                    com(env).get_identity_mut(&mut env.services.objects, *id)
                 {
                     r.levels[*index].surface = replacement;
                 }
             }
             for (id, _) in &textures {
-                let views: Vec<_> = match com(env).get_identity(&env.sys.objects, *id) {
+                let views: Vec<_> = match com(env).get_identity(&env.services.objects, *id) {
                     Some(Payload::Resource(r)) => {
                         r.levels.iter().map(|level| level.surface).collect()
                     }
@@ -181,7 +188,7 @@ pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
     0
 }
 
-pub(super) fn cold(env: &Env<'_>, pointer: u32) -> bool {
+pub(super) fn cold(env: &ServiceEnv<'_>, pointer: u32) -> bool {
     resources::resource(env, pointer).is_some_and(|r| {
         r.kind == Kind::Texture
             && r.desc.Pool == 1
@@ -191,7 +198,7 @@ pub(super) fn cold(env: &Env<'_>, pointer: u32) -> bool {
 
 /// Allocate a complete new mip chain, publishing no partial chain on failure.
 /// Actual CPU bytes are uploaded by the existing dirty/dispatch lifecycle.
-pub(super) fn ensure(env: &mut Env<'_>, pointer: u32) -> u32 {
+pub(super) fn ensure(env: &mut ServiceEnv<'_>, pointer: u32) -> u32 {
     if !cold(env, pointer) {
         return 0;
     }
@@ -201,30 +208,26 @@ pub(super) fn ensure(env: &mut Env<'_>, pointer: u32) -> u32 {
     }
     // A cold allocation may have had its guest protection changed since
     // eviction. Validate the complete CPU chain before allocating any GPU view.
-    for level in &r.levels {
+    for level in r.public_levels() {
         let Some(bytes) = format::length(level.desc.Format, level.desc.Width, level.desc.Height)
         else {
             return INVALID;
         };
-        let Some(address) = r.storage.checked_add(level.offset) else {
+        let Some(address) = r.storage.checked_add(u64::from(level.offset)) else {
             return INVALID;
         };
-        if adv_abi::guest::check_range(env.cpu, address, bytes, Prot::READ).is_err() {
+        if env.vm.mem().check_read(address, u64::from(bytes)).is_err() {
             return INVALID;
         }
     }
     let id = com(env)
-        .identity::<Payload>(&env.sys.objects, pointer)
+        .identity::<Payload>(&env.services.objects, pointer.into())
         .unwrap();
-    let (width, height, format, count) = (
-        r.desc.Width,
-        r.desc.Height,
-        r.desc.Format,
-        r.levels.len() as u32,
-    );
+    let format = r.desc.Format;
+    let count = r.levels.len() as u32;
     let old: Vec<_> = r.levels.iter().filter_map(|level| level.surface).collect();
     let Some(gpu) = env.ext.get::<State>().gpu.as_ref() else {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "d3d9.dll!IDirect3DDevice9::SetTexture",
             "managed texture restoration requires the installed GPU backend",
@@ -234,11 +237,11 @@ pub(super) fn ensure(env: &mut Env<'_>, pointer: u32) -> u32 {
     let Some(storage) = format::storage(gpu, format, format::Usage::Sampled) else {
         return UNAVAILABLE;
     };
-    let target = match storage.allocate(gpu, width, height, count) {
+    let target = match storage.allocate_texture(gpu, r.desc, count) {
         Ok(target) => target,
         Err(error) => {
             return match gpu_error(error) {
-                Outcome::Return(error) => error,
+                ServiceOutcome::Return(error) => error,
                 _ => UNAVAILABLE,
             };
         }
@@ -255,7 +258,7 @@ pub(super) fn ensure(env: &mut Env<'_>, pointer: u32) -> u32 {
             Ok(surface) => views.push(Some(surface)),
             Err(_) => {
                 for surface in views.into_iter().flatten() {
-                    let _ = (provider.remove)(env.ext, env.cpu, surface);
+                    let _ = (provider.remove)(env.ext, env.vm.mem_mut(), surface);
                 }
                 return OUT_OF_MEMORY;
             }
@@ -263,7 +266,7 @@ pub(super) fn ensure(env: &mut Env<'_>, pointer: u32) -> u32 {
     }
     surfaces(env, id, &views, true);
     for surface in old {
-        if let Err(error) = (provider.remove)(env.ext, env.cpu, surface) {
+        if let Err(error) = (provider.remove)(env.ext, env.vm.mem_mut(), surface) {
             log::warn!(
                 "managed residency replaced a stale GPU view but retirement failed: {error}"
             );

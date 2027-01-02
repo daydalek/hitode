@@ -33,6 +33,7 @@ android {
     }
     buildTypes {
         getByName("debug") {
+            applicationIdSuffix = ".dev"
             manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
             isJniDebuggable = true
@@ -42,6 +43,12 @@ android {
             }
         }
         getByName("release") {
+            // The release job splits the exact packaged library before signing.
+            if (System.getenv("CARGO_PROFILE_RELEASE_STRIP") == "none") {
+                packaging {
+                    jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
+                }
+            }
             optimization {
                enable = true
             }

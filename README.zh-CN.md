@@ -27,7 +27,7 @@
 ## 特性
 
 **高性能、低功耗的共享转译核心**
-- macOS（Apple 芯片）、iOS / iPadOS 和 Android 共用同一个运行核心。自研 x86 → ARM64 JIT 直译 ARM64 机器码，热点循环再升入 SSA IR 优化层，同进程直调并省去跨核内存屏障开销；一处优化，三个平台同时受益。
+- macOS（Apple 芯片）、iOS / iPadOS 和 Android 共用同一个运行核心。自研 x86/x64 → ARM64 JIT 直译 ARM64 机器码，热点循环再升入 SSA IR 优化层，同进程直调并省去跨核内存屏障开销；一处优化，三个平台同时受益。
 - 图形走各平台原生后端（Apple 平台用 Metal，Android 用 Vulkan），配合损伤绘制、损伤区域增量超分与帧间复用，在保持画质的同时降低功耗与发热。
 
 **兼容原版游戏**
@@ -37,8 +37,10 @@
 - 文字编码按游戏自动识别（日文 / 简体中文），也可切换繁体中文（Big5）；支持视频播放、注册表导入，以及光盘镜像安装与多盘挂载（最多 4 张，支持 ISO、UDF、BIN/CUE、CCD、MDS/MDF、NRG，游玩中可换盘）。
 
 **播放器**
-- 游戏库支持文件夹扫描、从光盘安装，关联 [VNDB](https://vndb.org/) 资料与封面，并记录游玩统计。
+- 游戏库支持文件夹扫描、从光盘安装，关联 [VNDB](https://vndb.org/)、[NextMoe](https://developer.nextmoe.dev/docs) 或 [Bangumi](https://bgm.tv/) 的资料与封面，并记录游玩统计。
 - 自动追踪游戏存档与注册表，支持多存档集与备份，以及局域网和云端（S3 / WebDAV）端到端加密同步。
+- 实时字幕从运行中的游戏读取对白，来源包括适配的 LunaHook 引擎读取器、H-Code 和 GDI 文本；可选翻译使用你自己的 OpenAI、Gemini、Claude 或兼容服务，并支持按游戏设置术语表和人名表。
+- 点击字幕原文中的词，即可在你导入的 Yomitan 词典里离线查词。在 macOS 和 Android 上，还能连同台词和截图加到 Anki。
 - 内置 Anime4K、CuNNy、ArtCNN、k7_modernAnime 超分滤镜；支持自定义手柄映射，以及移动端触控手势与自定义屏幕按键。
 
 <p>
@@ -62,11 +64,15 @@
 
 ## 能玩哪些游戏
 
-Hitode 不针对某个游戏或引擎做适配，而是实现 32 位 Windows 视觉小说常用的系统功能：GDI、DirectDraw、Direct3D 7 / 9 / 10 / 11（含 DXGI）、DirectSound、DirectMusic（MIDI）、XAudio2、WASAPI、OpenAL、DirectInput，以及 DirectShow、Windows Media 和 VfW 视频。只要游戏建立在这些功能之上，不论是商业引擎、引擎的哪个版本，还是品牌自研的引擎，都有机会直接运行。
+Hitode 不针对某个游戏或引擎做适配，而是实现 32 位 Windows 视觉小说常用的系统功能：GDI、DirectDraw、Direct3D 7~11（含 DXGI）、DirectSound、DirectMusic（MIDI）、XAudio2、WASAPI、OpenAL、DirectInput，以及 DirectShow、Windows Media 和 VfW 视频。只要游戏建立在这些功能之上，不论是商业引擎、引擎的哪个版本，还是品牌自研的引擎，都有机会直接运行。
 
-不支持：64 位程序；使用 Direct3D 12、Vulkan 或 OpenGL 的程序；需要绕过保护壳或 DRM 才能运行的程序。
+64 位程序为实验性支持：启动 64 位程序时，启动器会提示下载所需的组件，兼容性和运行性能均处于实验性阶段。
 
-想知道自己的游戏能不能玩，直接导入试试就好。进不去、卡死、闪退、卡顿或者耗电异常，欢迎[告诉我们](https://github.com/hitode-project/hitode/issues/new?template=game-issue.yml)哪款游戏、出了什么问题，附上启动器生成的匿名报告更好。我们会把同一原因的问题归到一起，修复放进通用行为，一处修好，同类游戏都会受益。已知问题见 [issue 列表](https://github.com/hitode-project/hitode/issues?q=label%3Acompatibility)；能玩的游戏欢迎到 [Discussions](https://github.com/hitode-project/hitode/discussions) 分享。
+不支持：使用 Direct3D 12 或 OpenGL 的程序；需要绕过保护壳或 DRM 才能运行的程序。
+
+导入游戏试试吧。遇到问题可以先查[已知问题](https://github.com/hitode-project/hitode/issues?q=label%3Acompatibility)，[提交 issue](https://github.com/hitode-project/hitode/issues/new?template=game-issue.yml) 时请写明游戏名和具体现象。也欢迎在 [Discussions](https://github.com/hitode-project/hitode/discussions) 分享运行顺畅的游戏。
+
+也可以在启动器里匿名提交报告或通过邮件反馈。
 
 ## 支持的平台
 
@@ -92,7 +98,7 @@ Hitode 分为两部分：一个运行 Windows 程序的**运行时核心**，以
 
 思路借鉴主机模拟器：游戏自己的代码原样运行，Hitode 只提供它期待的“硬件”，也就是 Windows 的一个子集、图形音频视频设备、时间和线程。
 
-Windows 行为来自随 Hitode 一起构建的 Wine，它的模块作为 guest 代码运行，负责长尾兼容。玩家能感受到的部分全部是宿主代码：混音、MIDI、视频解码、DirectDraw 与 Direct3D（7、9、10、11），以及它们的计时。NT 内核、Wine server 和驱动都在同一个进程里，层与层直接调用。字节经过校验、确认未被改动的 Wine 函数，可以由原生函数体以宿主代码执行，结果完全相同。
+Windows 行为来自随 Hitode 一起构建的 Wine，它的模块作为 guest 代码运行，负责长尾兼容。玩家能感受到的部分全部是宿主代码：混音、MIDI、视频解码、DirectDraw 与 Direct3D（7～11），以及它们的计时。NT 内核、Wine server 和驱动都在同一个进程里，层与层直接调用。字节经过校验、确认未被改动的 Wine 函数，可以由原生函数体以宿主代码执行，结果完全相同。
 
 核心也可以脱离启动器单独运行，`adv-run` 是它的命令行入口，便于调试和自动化测试。
 
@@ -170,7 +176,7 @@ Hitode 不包含任何游戏数据，请使用您合法取得的游戏副本。
 
 ## 许可证
 
-Copyright © 2026 [ttyymm233](https://github.com/ttyymm233) 与 Hitode 贡献者。
+Copyright © 2027 [ttyymm233](https://github.com/ttyymm233) 与 Hitode 贡献者。
 
 Hitode 以 [GNU 通用公共许可证第 3 版或任何更新版本](COPYING)发布。任何人都可以使用、修改和再分发，包括收费分发；但分发二进制时必须同时以同一许可证提供完整的对应源码。
 
@@ -178,6 +184,7 @@ Hitode 以 [GNU 通用公共许可证第 3 版或任何更新版本](COPYING)发
 
 第三方部分保留各自的许可证：
 
+- [LunaHook32.dll 和 LunaHook64.dll](docs/building.md#text-reader-dll) 是 LunaHook 的 Hitode 适配版。LunaHook 来自 HIllya51 与贡献者开发的 [LunaTranslator](https://github.com/HIllya51/LunaTranslator)，遵循 [GPLv3](https://github.com/HIllya51/LunaTranslator/blob/1cafa7beee2548a8ad82ff26151bab092378fc88/LICENSE)。两个版本的许可证、署名和源码分别位于 `share/hitode/licenses/LunaHook/` 和 `share/hitode/licenses/LunaHook64/`。64 位读取器仅随 Win64 组件分发。
 - `crates/adv-cpu-core/softfloat`：Berkeley SoftFloat 3e，BSD-3-Clause。
 - `vendor/cpal`（Apache-2.0）、`vendor/naga`（Apache-2.0 OR MIT）和 `vendor/symphonia-codec-adpcm`（MPL-2.0）：打过补丁的上游代码。
 - `vendor/libtheora`：Xiph libtheora 1.2.0 解码部分，BSD-3-Clause，有本地修改，见其 `NOTICE`。

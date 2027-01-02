@@ -3,6 +3,10 @@ package org.hitode.storage
 import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ClipboardManager
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.PersistableBundle
 import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -29,6 +33,7 @@ import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
@@ -36,6 +41,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import kotlin.concurrent.thread
+
+@InvokeArg
+class CredentialArgs {
+    lateinit var text: String
+}
 
 @InvokeArg
 class FolderArgs {
@@ -63,6 +73,7 @@ class ExportArgs {
 
 @InvokeArg
 class PickFileArgs {
+    var multiple: Boolean = false
     lateinit var dest: String
     var extensions: List<String>? = null
     var copyExtensions: List<String>? = null
@@ -109,6 +120,78 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     private val resolver = activity.contentResolver
     @Volatile private var copying: CopyJob? = null
     private var pendingCancel: String? = null
+
+    @Command
+    fun scanPairingQr(invoke: Invoke) {
+        try {
+            startActivityForResult(invoke, Intent(activity, QrScanActivity::class.java), "qrResult")
+        } catch (_: ActivityNotFoundException) {
+            invoke.resolve(JSObject().put("status", "unavailable"))
+        }
+    }
+
+    @ActivityCallback
+    fun qrResult(invoke: Invoke, result: ActivityResult) {
+        val reply = JSObject()
+        val status = when (result.resultCode) {
+            Activity.RESULT_OK -> {
+                reply.put("uri", result.data?.getStringExtra("uri"))
+                "scanned"
+            }
+            QrScanActivity.DENIED -> "denied"
+            QrScanActivity.UNAVAILABLE -> "unavailable"
+            else -> "cancelled"
+        }
+        invoke.resolve(reply.put("status", status))
+    }
+
+    @Command
+    fun authorizeCredential(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                val prompt = BiometricPrompt.Builder(activity)
+                    .setTitle(invoke.parseArgs(CredentialArgs::class.java).text)
+                if (Build.VERSION.SDK_INT >= 30) {
+                    prompt.setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    prompt.setDeviceCredentialAllowed(true)
+                }
+                prompt.build().authenticate(
+                    CancellationSignal(), activity.mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            invoke.resolve()
+                        }
+                        override fun onAuthenticationError(code: Int, message: CharSequence) {
+                            invoke.reject("verification")
+                        }
+                    }
+                )
+            } catch (_: Exception) {
+                invoke.reject("verification")
+            }
+        }
+    }
+
+    @Command
+    fun copyCredential(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                val clip = ClipData.newPlainText("Hitode", invoke.parseArgs(CredentialArgs::class.java).text)
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                }
+                activity.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                invoke.resolve()
+            } catch (_: Exception) {
+                invoke.reject("clipboard")
+            }
+        }
+    }
 
     @Command
     fun shareFile(invoke: Invoke) {
@@ -331,6 +414,9 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("*/*")
+            if (invoke.parseArgs(PickFileArgs::class.java).multiple) {
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
             startActivityForResult(invoke, intent, "fileResult")
         } catch (error: Exception) {
             invoke.reject(error.message)
@@ -346,42 +432,56 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
         thread(name = "file-copy") {
             try {
                 val args = invoke.parseArgs(PickFileArgs::class.java)
-                val uri = result.data?.data ?: throw IOException("No file selected")
-                val direct = directPath(uri)
-                if (direct != null) {
-                    val allowed = args.extensions
-                    if (!extensionMatches(File(direct).name, allowed)) {
-                        throw IOException("choose a .${allowed.orEmpty().joinToString(" / .")} file")
-                    }
-                    invoke.resolve(JSObject().put("path", direct))
-                    return@thread
+                val intent = result.data ?: throw IOException("No file selected")
+                val clip = intent.clipData
+                if (args.multiple) {
+                    val uris = if (clip != null) {
+                        (0 until clip.itemCount).map { clip.getItemAt(it).uri }
+                    } else listOfNotNull(intent.data)
+                    val paths = JSArray()
+                    for (uri in uris) paths.put(pickedPath(uri, args))
+                    invoke.resolve(JSObject().put("paths", paths))
+                } else {
+                    val uri = intent.data ?: throw IOException("No file selected")
+                    invoke.resolve(JSObject().put("path", pickedPath(uri, args)))
                 }
-                val dest = File(args.dest)
-                val name = checkedName(
-                    resolver.query(uri, arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null)
-                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                        ?: fallbackDisplayName(uri.path)
-                        ?: throw IOException("Cannot read the file name")
-                )
-                val allowedForCopy = args.copyExtensions ?: args.extensions
-                if (!extensionMatches(name, allowedForCopy)) {
-                    throw IOException("choose a .${allowedForCopy.orEmpty().joinToString(" / .")} file")
-                }
-                // A folder per copy keeps the original name without collisions.
-                val folder = Files.createTempDirectory(dest.toPath(), "file-").toFile()
-                val file = File(folder, name)
-                try {
-                    val input = resolver.openInputStream(uri) ?: throw IOException("Cannot open file")
-                    input.use { file.outputStream().use { output -> it.copyTo(output, 65536) } }
-                } catch (error: Exception) {
-                    folder.deleteRecursively()
-                    throw error
-                }
-                invoke.resolve(JSObject().put("path", file.path))
             } catch (error: Exception) {
                 invoke.reject(error.message)
             }
         }
+    }
+
+    private fun pickedPath(uri: Uri, args: PickFileArgs): String {
+        val direct = directPath(uri)
+        if (direct != null) {
+            val allowed = args.extensions
+            if (!extensionMatches(File(direct).name, allowed)) {
+                throw IOException("choose a .${allowed.orEmpty().joinToString(" / .")} file")
+            }
+            return direct
+        }
+        val dest = File(args.dest)
+        val name = checkedName(
+            resolver.query(uri, arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                ?: fallbackDisplayName(uri.path)
+                ?: throw IOException("Cannot read the file name")
+        )
+        val allowedForCopy = args.copyExtensions ?: args.extensions
+        if (!extensionMatches(name, allowedForCopy)) {
+            throw IOException("choose a .${allowedForCopy.orEmpty().joinToString(" / .")} file")
+        }
+        // A folder per copy keeps the original name without collisions.
+        val folder = Files.createTempDirectory(dest.toPath(), "file-").toFile()
+        val file = File(folder, name)
+        try {
+            val input = resolver.openInputStream(uri) ?: throw IOException("Cannot open file")
+            input.use { file.outputStream().use { output -> it.copyTo(output, 65536) } }
+        } catch (error: Exception) {
+            folder.deleteRecursively()
+            throw error
+        }
+        return file.path
     }
 
     /** External-storage, Downloads/MediaStore, DriveProvider and file:// URIs name a real file. */
@@ -690,6 +790,18 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
         } catch (error: Exception) {
             invoke.reject(error.message)
         }
+    }
+
+    /** Servers that announce SMB on the local network within three seconds. */
+    @Command
+    fun findServers(invoke: Invoke) {
+        ServerSearch(activity) { found ->
+            val servers = JSArray()
+            for ((name, host) in found) {
+                servers.put(JSObject().put("name", name).put("host", host))
+            }
+            invoke.resolve(JSObject().put("servers", servers))
+        }.start()
     }
 
     override fun onDestroy(activity: AppCompatActivity) {

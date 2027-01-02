@@ -1,122 +1,83 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
   import { t } from "../lib/i18n.svelte";
   import ReportBackdrop from "../components/ReportBackdrop.svelte";
+  import LaunchBackdrop from "../components/LaunchBackdrop.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
+  import { dissolve } from "../lib/cover-flight";
+  import { IMMERSIVE_STAGE_MEDIA, immersiveArtUrl } from "../lib/cover-light";
+  import { resolvedCoverUrl } from "../lib/cover-upscale.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs } from "../lib/prefs.svelte";
+  import { textLang } from "../lib/text-lang";
 
-  let { gameId }: { gameId: string } = $props();
+  let { gameId, skipSync, exe }: { gameId: string; skipSync: boolean; exe: string | undefined } = $props();
 
+  const immersiveStage = new MediaQuery(IMMERSIVE_STAGE_MEDIA);
   const game = $derived(library.get(gameId));
-  const flow = new LaunchFlow(() => gameId);
+  const rawCover = $derived(
+    game
+      ? (appearance.skin.layout === "immersive" ? immersiveArtUrl(game, immersiveStage.current) : game.coverUrl)
+      : undefined,
+  );
+  const coverUrl = $derived(game ? resolvedCoverUrl(game.id, rawCover) : undefined);
+  const flow = new LaunchFlow(() => gameId, () => skipSync, () => exe);
+  const tinted = $derived(appearance.skin.layout !== "split");
+
+  let screen = $state<HTMLElement>();
+  $effect(() => {
+    const node = screen;
+    // While an effect is torn down, state still reads as it was.
+    return () => queueMicrotask(() => { if (node && nav.route.name === "game") dissolve(node); });
+  });
 </script>
 
-<div class="launch">
-  <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} />
+<div class="launch" class:tinted bind:this={screen}>
+  {#if tinted && game}
+    <LaunchBackdrop {game} />
+  {:else}
+    <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1 scene3"} bloom />
+  {/if}
 
   <div class="body scroll">
     {#if game}
-      <div class="cv"><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={game.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div></div>
-      <h1 lang="ja">{game.title}</h1>
+      <div class="cv" data-cover={game.id}><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={coverUrl ? `url("${coverUrl}")` : undefined} class:blur={game.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div></div>
+      <h1 lang={textLang(game.title)} data-title={game.id}>{game.title}</h1>
 
       {#if flow.view === "prepare"}
         <div class="state fade">
-          <div class="msg">{t("正在启动")}</div>
+          {#if flow.syncedNotice !== null}
+            {@const syncText = flow.syncedNotice ? t("已载入来自「{0}」的同步存档", flow.syncedNotice) : t("已载入同步存档")}
+            <div class="sync-notice" role="status" aria-live="polite" title={syncText}>
+              <span class="sync-dot" aria-hidden="true"></span>
+              <span class="sync-text">{syncText}</span>
+            </div>
+          {:else}
+            <div class="msg">{t("正在启动")}</div>
+          {/if}
           <div class="track" role="progressbar" aria-label={t("正在启动")} style="margin-top: 32px"><span class="fill"></span></div>
           <div style="margin-top: 36px"><button class="btn quiet" onclick={() => flow.cancel()}>{t("取消")}</button></div>
         </div>
-      {:else if flow.recovery === "component" && flow.recovering}
-        <div class="state fade">
-          <div class="msg">{t("正在安装运行库")}</div>
-          <div class="track" role="progressbar" aria-label={t("正在安装运行库")} style="margin-top: 32px"><span class="fill"></span></div>
-        </div>
-      {:else if flow.recovery === "component"}
-        <div class="state fade">
-          <div class="msg">{flow.reason}</div>
-          <div class="hint">{t("从微软官方获取并安装到共享环境，所有游戏只需一次。")}</div>
-          {#if flow.installError}<div class="mono why">{flow.installError}</div>{/if}
-          <div class="acts">
-            <button class="btn primary" onclick={() => flow.installComponent()}>{t("安装并启动")}</button>
-            <button class="btn quiet" onclick={() => flow.importComponent()}>{t("从本地导入…")}</button>
-            <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
-          </div>
-        </div>
-      {:else if flow.recovery === "sync-conflict" || flow.recovery === "sync-compat"}
+      {:else if flow.view === "conflict"}
         <div class="state fade">
           <SyncConflictPanel
             conflict={flow.syncConflict}
             compat={flow.syncCompat}
             forLaunch
+            oneOnly={flow.networkSaves}
             busy={flow.recovering}
-            error={flow.installError}
+            error={flow.syncError}
             onResolveConflict={(res) => flow.resolveSyncConflict(res)}
             onResolveCompat={(res) => flow.resolveSyncCompat(res)}
             onCancel={() => nav.back()}
           />
-        </div>
-      {:else if flow.recovery === "sync-error"}
-        <div class="state fade">
-          <div class="msg">{flow.reason}</div>
-          <div class="hint">{t("同步凭据、加密口令或云端仓库状态异常，仍可先使用本机存档启动。")}</div>
-          {#if flow.installError}<div class="mono why">{flow.installError}</div>{/if}
-          <div class="acts">
-            <button class="btn primary" onclick={() => flow.launchWithoutSync()}>{t("使用本机存档启动")}</button>
-            <button class="btn quiet" onclick={() => flow.openSyncSettings()}>{t("存档同步设置…")}</button>
-            <button class="btn quiet" onclick={() => flow.retry()}>{t("再试一次")}</button>
-            <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
-          </div>
-        </div>
-      {:else if flow.recovery === "save-tx"}
-        <div class="state fade">
-          <div class="msg">{flow.reason}</div>
-          <div class="hint">{t("原存档已安全备份，恢复后即可继续。")}</div>
-          {#if flow.installError}<div class="mono why">{flow.installError}</div>{/if}
-          <div class="acts">
-            <button class="btn primary" disabled={flow.recovering} onclick={() => void flow.recoverSaveTx("rollback")}>{t("回滚原存档")}</button>
-            <button class="btn quiet" disabled={flow.recovering} onclick={() => void flow.recoverSaveTx("retry")}>{t("继续完成")}</button>
-            <button class="btn quiet" onclick={() => flow.openSavesPage()}>{t("存档…")}</button>
-            <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
-          </div>
-        </div>
-      {:else if flow.recovery === "registry" && flow.registryFile}
-        <div class="state fade">
-          <div class="msg">{flow.reason}</div>
-          <div class="hint">{t("目录中发现 {0}，首次运行前可能需要先执行。", flow.registryFile)}</div>
-          <div class="acts">
-            <button class="btn primary" onclick={() => flow.openRunPage()}>{t("脚本与注册表…")}</button>
-            <button class="btn quiet" onclick={() => flow.retry()}>{t("再试一次")}</button>
-            <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
-          </div>
-        </div>
-      {:else if flow.recovery}
-        <div class="state">
-          <div class="msg">{flow.reason}</div>
-          <div class="acts">
-            <button class="btn primary" disabled={flow.recovering} onclick={() => flow.recoverFolder()}>
-              {t(flow.recovery === "permission" ? "去授权" : flow.recovery === "missing" ? "重新定位…" : "重新选择文件夹…")}
-            </button>
-            <button class="btn quiet" onclick={() => flow.report()}>{t("报告问题…")}</button>
-            <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
-          </div>
-        </div>
-      {:else if flow.view === "failed"}
-        <div class="state fade">
-          <div class="msg">{t("游戏已停止")}</div>
-          <div class="mono why">{flow.reason}</div>
-          {#if flow.registryFile}
-            <div class="hint">{t("目录中发现 {0}，首次运行前可能需要先执行。", flow.registryFile)}</div>
+          {#if cloudSync.enabled}
+            <button class="btn quiet" disabled={flow.recovering}
+              onclick={() => nav.replace({ name: "save-sync" }, { browseCloud: true })}>{t("浏览云端存档（解密导出 ZIP）…")}</button>
           {/if}
-          <div class="acts">
-            <button class="btn primary" onclick={() => flow.retry()}>{t("再试一次")}</button>
-            {#if flow.registryFile}
-              <button class="btn quiet" onclick={() => flow.openRunPage()}>{t("脚本与注册表…")}</button>
-            {/if}
-            <button class="btn quiet" onclick={() => flow.changeExe()}>{t("此游戏的设置…")}</button>
-            <button class="btn quiet" onclick={() => flow.report()}>{t("报告问题…")}</button>
-            <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
-          </div>
         </div>
       {:else}
         <div class="state fade">
@@ -185,16 +146,46 @@
     display: flex;
     flex-direction: column;
     align-items: center;
+    max-width: 100%;
   }
   .msg {
     margin-top: 10px;
     font-size: 14px;
     color: var(--fg2);
   }
-  .hint {
-    margin-top: 8px;
-    font-size: 13px;
-    color: var(--fg3);
+  .sync-notice {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--inline-gap);
+    max-width: min(28rem, calc(100vw - 48px));
+    box-sizing: border-box;
+    margin-top: 10px;
+    padding: var(--label-gap) var(--action-padding);
+    border-radius: calc(var(--control-height) / 2);
+    background: var(--pop);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.05);
+    font-size: var(--text-caption);
+    line-height: 1.4;
+    text-align: start;
+  }
+  .sync-dot {
+    flex: 0 0 auto;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+  }
+  .sync-text {
+    min-width: 0;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-clamp: 2;
+    overflow-wrap: anywhere;
   }
   .why {
     margin-top: 20px;
@@ -211,21 +202,27 @@
     justify-content: center;
     margin-top: 36px;
   }
-  /* The launch board's buttons are 40px tall. */
+  /* The launch board's buttons use shared pill tokens and wrap cleanly across locales. */
   .btn {
     box-sizing: border-box;
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    height: 40px;
-    border-radius: 20px;
-    font-size: 14px;
-    white-space: nowrap;
+    justify-content: center;
+    min-height: var(--action-height);
+    height: auto;
+    padding: 6px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-lead);
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
+    max-width: 100%;
   }
   .btn.primary {
-    padding: 0 22px;
+    padding-inline: 22px;
   }
   .btn.quiet {
-    padding: 0 16px;
+    padding-inline: 16px;
   }
   .track {
     width: 240px;
@@ -251,8 +248,13 @@
     }
   }
   .fade {
-    animation: fade 0.24s ease;
+    animation: fade var(--motion-medium) ease;
   }
+  /* The words of the old screen are on their way out first. */
+  :global(:root[data-motion="cover"]) .fade { animation-delay: 0.16s; animation-fill-mode: backwards; }
+  /* Classic keeps its neutral ground. */
+  .launch.tinted { --fg2: color-mix(in oklab, var(--fg) 84%, transparent); --fg3: color-mix(in oklab, var(--fg) 76%, transparent); --field: color-mix(in srgb, var(--fg) 13%, transparent); }
+  .tinted .fill { background: var(--accent); }
   @keyframes fade {
     from {
       opacity: 0;

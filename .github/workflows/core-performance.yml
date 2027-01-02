@@ -28,7 +28,6 @@ jobs:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 60
     env:
-      ADV_GPU_REQUIRE_BACKEND: '1'
       VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -62,7 +61,7 @@ jobs:
           persist-credentials: false
       - name: Record source and environment
         run: |
-          rustup update stable --no-self-update
+          rustup toolchain install --no-self-update
           test "$(uname -m)" = aarch64
           { git rev-parse HEAD; rustc -Vv; cargo --version; uname -a; lscpu; } > "$RUNNER_TEMP/core-environment.txt"
           cat "$RUNNER_TEMP/core-environment.txt"
@@ -73,12 +72,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           cache-workspace-crates: true
       - name: Lint execution layer
-        run: cargo clippy --release --locked -p adv-cpu --all-targets -- -D warnings
+        run: cargo clippy --release --locked -p adv-cpu -p adv-cpu-a64 --all-targets -- -D warnings
       - name: Test execution layer
         if: ${{ !cancelled() }}
         run: |
           set -o pipefail
-          cargo test --release --locked -p adv-cpu --no-fail-fast --lib --tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/core-tests.txt"
+          cargo test --release --locked -p adv-cpu -p adv-cpu-a64 --no-fail-fast --lib --tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/core-tests.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -89,6 +88,36 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  windows:
+    name: Windows x64 development
+    if: github.event_name != 'schedule'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: windows-x64-dev
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+          cache-workspace-crates: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+      - name: Install launcher dependencies
+        run: |
+          $manager = (Get-Content -Raw apps/adv-launcher/package.json | ConvertFrom-Json).packageManager
+          npm install --global $manager
+          pnpm --dir apps/adv-launcher install --frozen-lockfile
+      - name: Check the repository, launcher frontend and portable crates
+        run: python tools/dev.py gate
+
   workspace-format:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
@@ -96,18 +125,25 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Check formatting
         run: |
-          rustup update stable --no-self-update
+          rustup toolchain install --no-self-update
           cargo fmt --all -- --check
       - name: Test runtime comparison gates
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s tools/performance -v
-      - name: Check crate layering
+      - name: Check crate and module layering
         if: ${{ !cancelled() }}
         run: |
           python3 -m unittest discover -s tools/layering -v
           python3 tools/layering/check_layers.py
+          python3 tools/layering/check_modules.py --base HEAD^1
+      - name: Check TLS roots on Android
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m unittest tools/android/test_check_tls.py
+          python3 tools/android/check_tls.py
 
   # macOS runners are scarce (an organization runs at most five macOS jobs
   # at once), so a pull request uses two macOS jobs and nothing reruns after
@@ -137,7 +173,7 @@ jobs:
           persist-credentials: false
       - name: Record native ARM64 environment
         run: |
-          rustup update stable --no-self-update
+          rustup toolchain install --no-self-update
           test "$(uname -m)" = arm64
           { git rev-parse HEAD; rustc -Vv; cargo --version; uname -a; sw_vers; getconf PAGESIZE; } | tee "$RUNNER_TEMP/workspace-environment.txt"
       - name: Cache pinned FFmpeg
@@ -178,6 +214,7 @@ jobs:
           npm install --global "$(node --print "require('./apps/adv-launcher/package.json').packageManager")"
           pnpm --dir apps/adv-launcher install --frozen-lockfile
           pnpm --dir apps/adv-launcher check
+          pnpm --dir apps/adv-launcher test
           pnpm --dir apps/adv-launcher build
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:

@@ -39,7 +39,7 @@
 //! See A64-OPT-11, A64-OPT-12, A64-OPT-13 and A64-OPT-14.
 
 use crate::translate::lower::stubs;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
@@ -57,11 +57,14 @@ use crate::translate::lower::Stubs;
 use crate::translate::lower::resident::ResidentCold;
 use crate::translate::opt;
 
+use diagnostics::{FpDiagnostics, RegionSpeculation};
 use store::{EMPTY, FaultCapture, Faults, InterpreterCause, on_fault};
 
 pub(crate) mod compile;
+mod diagnostics;
 mod offload;
 mod plan;
+mod reload;
 mod run;
 mod store;
 #[cfg(test)]
@@ -125,88 +128,6 @@ fn features() -> Features {
         frintts: host.contains(adv_cpu_core::HostFeatures::FRINTTS),
         afp: host.contains(adv_cpu_core::HostFeatures::AFP),
         rpres: host.contains(adv_cpu_core::HostFeatures::RPRES),
-    }
-}
-
-/// Per-region speculative failure and replay counts (keyed by region head EIP).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RegionSpeculation {
-    /// Speculative guard or validation failures observed for this region.
-    pub failures: u64,
-    /// Rollbacks that replayed guest work (Tier-1, interpreter, or scalar tail).
-    pub replays: u64,
-    /// Guest instructions or strip lanes rolled back for speculative replay.
-    pub replayed_instructions: u64,
-    /// Failures specifically attributed to FP/numerical validation.
-    pub validation_failures: u64,
-}
-
-impl RegionSpeculation {
-    pub(crate) fn merge(&mut self, other: Self) {
-        self.failures += other.failures;
-        self.replays += other.replays;
-        self.replayed_instructions += other.replayed_instructions;
-        self.validation_failures += other.validation_failures;
-    }
-}
-
-/// Floating-point protocol, speculation, versioning, spill, and fast-path
-/// counters reported inside `Diagnostics`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FpDiagnostics {
-    /// Host `msr fpcr` writes performed by translated code.
-    pub fpcr_writes: u64,
-    /// Host `mrs fpsr` reads performed by translated code.
-    pub fpsr_reads: u64,
-    /// FPSR sticky-bit folds into `CpuState::mxcsr`.
-    pub fpsr_folds: u64,
-    /// Host-call or cross-domain FPSR isolations.
-    pub fpsr_isolations: u64,
-    /// Speculative failures across regions (cold exits, domain misses, strip bailouts).
-    pub fp_speculation_failures: u64,
-    /// Speculative rollbacks that replayed guest work.
-    pub fp_speculation_replays: u64,
-    /// Guest instructions or strip lanes rolled back for speculative replay.
-    pub fp_replayed_instructions: u64,
-    /// Speculative failures attributed to FP/numerical validation.
-    pub fp_validation_failures: u64,
-    /// Specialized versions built across Tier-1 fact chains and optimized forms.
-    pub fp_versions: u64,
-    /// Version guard misses across Tier-1 fact chains and resident forms.
-    pub fp_version_misses: u64,
-    /// Tier-1 fact-version joins (key widenings on chain overflow).
-    pub fp_version_joins: u64,
-    /// Register-pressure spills in lowered optimized forms (excluding `Op::Snapshot`).
-    pub fp_opt_spills: u64,
-    /// Vector/FP (`F64`/`V128`) register-pressure spills in lowered optimized forms.
-    pub fp_opt_vector_spills: u64,
-    /// Total 16-byte spill cells allocated across lowered optimized forms.
-    pub fp_opt_spill_cells: u64,
-    /// Floating-point fast-path completions (vector strips and native FP fast paths).
-    pub fp_fast_completions: u64,
-    /// Completed FP vector strips (past admission and pre-store validation).
-    pub fp_vector_strips: u64,
-}
-
-impl FpDiagnostics {
-    pub(crate) fn absorb_runtime(&mut self, counters: runtime::FpCounters) {
-        self.fpcr_writes += counters.fpcr_writes;
-        self.fpsr_reads += counters.fpsr_reads;
-        self.fpsr_folds += counters.fpsr_folds;
-        self.fpsr_isolations += counters.fpsr_isolations;
-        self.fp_fast_completions += counters.fast_completions;
-        self.fp_vector_strips += counters.vector_strips;
-        self.fp_speculation_failures += counters.strip_bails;
-        self.fp_speculation_replays += counters.strip_bails;
-        self.fp_replayed_instructions += counters.strip_replays;
-        self.fp_validation_failures += counters.strip_bails;
-    }
-
-    pub(crate) fn record_speculation(&mut self, speculation: RegionSpeculation) {
-        self.fp_speculation_failures += speculation.failures;
-        self.fp_speculation_replays += speculation.replays;
-        self.fp_replayed_instructions += speculation.replayed_instructions;
-        self.fp_validation_failures += speculation.validation_failures;
     }
 }
 
@@ -281,7 +202,7 @@ pub(crate) struct Run {
     pub exit: Exit,
     /// Guest instructions completed.
     pub retired: u32,
-    /// Bytes translated on the way, zero on a cache hit.
+    /// New code bytes emitted from entry through exit processing.
     pub translated: usize,
 }
 
@@ -291,7 +212,6 @@ struct Owner {
     memory: *mut Memory,
     /// The run's trap `Bridge`, or null when traps go to the owner.
     bridge: *mut std::ffi::c_void,
-    translated: usize,
     error: Option<String>,
     internal_discovered: Vec<BackEdgeSample>,
 }
@@ -303,12 +223,35 @@ struct BackEdgeSample {
     at: CpuState,
 }
 
+/// Overwrites the vector registers a C callee may change, so that a stub
+/// which keeps a live one unsaved fails its test on every host. What a
+/// callback itself uses depends on the compiler and the C library.
+#[cfg(all(test, target_arch = "aarch64"))]
+fn scrub_vectors() {
+    macro_rules! scrub {
+        ($($v:tt)*) => {
+            // SAFETY: only writes registers declared as clobbered.
+            unsafe {
+                std::arch::asm!(
+                    $(concat!("movi ", $v, ".16b, #0xa5"),)*
+                    $(out($v) _,)*
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+        };
+    }
+    scrub!("v0" "v1" "v2" "v3" "v4" "v5" "v6" "v7" "v16" "v17" "v18" "v19" "v20" "v21" "v22" "v23"
+           "v24" "v25" "v26" "v27" "v28" "v29" "v30" "v31");
+}
+
 unsafe extern "C" fn plan_observation(
     runtime: *mut Runtime,
     eip: u32,
     point: usize,
     kind: u16,
 ) -> u32 {
+    #[cfg(all(test, target_arch = "aarch64"))]
+    scrub_vectors();
     // SAFETY: the threshold stub publishes the head's state and keeps the
     // live Tier-1 registers on its stack while the owner records the sample.
     let (owner, cpu) = unsafe { (&mut *((*runtime).owner as *mut Owner), &*(*runtime).cpu) };
@@ -372,7 +315,9 @@ unsafe extern "C" fn access(
     let width = (kind & 31) as usize;
     // SAFETY: the runtime is live; the cold path shares this transfer field.
     let vector = unsafe { &mut (*runtime).value_frame.operand };
-    let done = if kind & runtime::ACCESS_STORE != 0 {
+    let done = if memory.traps(address, width) {
+        None
+    } else if kind & runtime::ACCESS_STORE != 0 {
         let scalar = value.to_le_bytes();
         let bytes = if width > 4 {
             &vector[..width]
@@ -431,7 +376,7 @@ unsafe extern "C" fn value(runtime: *mut Runtime, index: u32) -> u32 {
     let owner = unsafe { &mut *(runtime.owner as *mut Owner) };
     let native = unsafe { &mut *owner.native };
     native.note_value_call(index);
-    let helper = &native.code.helpers[index as usize];
+    let helper = native.code.helper(index);
     let operation = helper.value.as_ref().expect("a prepared value instruction");
     let x87 = operation.x87_operands();
     if let Some(x87) = &x87
@@ -480,10 +425,16 @@ unsafe extern "C" fn locked_access(
     let owner = unsafe { &mut *(runtime.owner as *mut Owner) };
     let native = unsafe { &mut *owner.native };
     native.note_value_call(index);
-    let operation = native.code.helpers[index as usize]
+    let operation = native
+        .code
+        .helper(index)
         .locked_value
         .expect("prepared locked operation");
     let frame = &mut runtime.value_frame;
+    // SAFETY: as below.
+    if unsafe { &*owner.memory }.traps(frame.address, operation.width()) {
+        return 1;
+    }
     frame.eflags = (nzcv >> 24 & 0xc0)
         | (!nzcv >> 29 & 1)
         | (nzcv >> 17 & 0x800)
@@ -504,13 +455,12 @@ unsafe extern "C" fn locked_access(
 
 impl Native {
     fn note_value_call(&mut self, index: u32) {
+        let pc = self.code.helper(index).pc;
         #[cfg(test)]
         {
-            let pc = self.code.helpers[index as usize].pc;
             *self.code.value_counts.entry(pc).or_default() += 1;
         }
         if let Some(paths) = &mut self.code.slow_paths {
-            let pc = self.code.helpers[index as usize].pc;
             *paths.values.entry(pc).or_default() += 1;
         }
     }
@@ -524,6 +474,10 @@ unsafe extern "C" fn value_access(runtime: *mut Runtime, width: u32, phase: u32)
     let memory = unsafe { &mut *owner.memory };
     let at = runtime.value_frame.address;
     let bytes = &mut runtime.value_frame.operand[..width as usize];
+    // Phase 2 completes a store phase 1 admitted.
+    if phase != 2 && memory.traps(at, bytes.len()) {
+        return runtime::VALUE_ACCESS_REFUSED;
+    }
     let ready = match phase {
         0 => {
             adv_cpu_core::floating::check_access(memory, 0, at, bytes.len(), false).is_ok()
@@ -819,6 +773,14 @@ impl Native {
         self.code.value_counts.get(&pc).copied().unwrap_or_default()
     }
 
+    /// Whether the first form at `head` keeps accesses off its frame for a
+    /// slice, and whether it keeps stores off what loads read each time.
+    #[cfg(test)]
+    pub(crate) fn slice_guards(&self, head: u32) -> [bool; 2] {
+        let guards = &self.code.resident(head).unwrap().versions[0].domain_guards;
+        crate::translate::opt::front::slice_guards(head).map(|id| guards.contains(&id))
+    }
+
     #[cfg(test)]
     pub(crate) fn span_counts(
         &self,
@@ -1062,15 +1024,14 @@ impl Native {
     /// `window` is the host address of guest address 0 in the guest's
     /// `GuestWindow`, which must outlive this.
     pub fn new(window: usize) -> Result<Self, String> {
+        Self::with_lease(window, INITIAL_CACHE_LEN, FALLBACK_CACHE_LEN)
+    }
+
+    fn with_lease(window: usize, initial: usize, fallback: usize) -> Result<Self, String> {
         adv_cpu_core::fault_recovery::install_translated(on_fault)?;
         let features = features();
         let (stubs, access_entry) = build_stubs(features.afp);
-        let (cache, base) = store::place_stubs(
-            INITIAL_CACHE_LEN,
-            MAX_CACHE_LEN,
-            FALLBACK_CACHE_LEN,
-            &stubs.code,
-        )?;
+        let (cache, base) = store::place_stubs(initial, MAX_CACHE_LEN, fallback, &stubs.code)?;
         record_stubs(base, &stubs, access_entry);
         // SAFETY: `enter` and `opt_enter` follow the C calling convention with
         // the signature of `Enter`; see the entry emitters in `translate::lower::stubs`.
@@ -1093,7 +1054,7 @@ impl Native {
         runtime.timestamp = timestamp as *const () as u64;
         runtime.shadow_top = shadow.top();
         runtime.shadow = shadow.top();
-        Ok(Self {
+        let mut native = Self {
             decodes: front::Decodes::default(),
             scratch_decodes: front::Decodes::default(),
             tier1_scratch: None,
@@ -1129,6 +1090,7 @@ impl Native {
                 },
                 tier1: FxHashMap::default(),
                 tier1_chains: FxHashMap::default(),
+                reload: Default::default(),
                 chains: FxHashMap::default(),
                 version_stats: crate::jit_map::enabled().then(FxHashMap::default),
                 slow_paths: crate::jit_map::enabled().then(store::SlowPaths::default),
@@ -1136,18 +1098,17 @@ impl Native {
                 value_counts: FxHashMap::default(),
                 pages: FxHashMap::default(),
                 pages_by_unit: FxHashMap::default(),
-                links: FxHashMap::default(),
-                linked: Vec::new(),
+                links: Default::default(),
                 points: Vec::new(),
-                back_points: FxHashSet::default(),
+                back_points: FxHashMap::default(),
                 direct_points: FxHashMap::default(),
                 point_facts: FxHashMap::default(),
                 internal_edges: FxHashMap::default(),
                 tier1_words: FxHashMap::default(),
                 uses_permissions: false,
                 defer_sync: false,
-                placed: Vec::new(),
-                helpers: Vec::new(),
+                chunks: Vec::new(),
+                current: 0,
                 generation: 0,
                 table,
                 shadow,
@@ -1192,7 +1153,9 @@ impl Native {
             runtime,
             want_relocate: false,
             clock: std::ptr::null_mut(),
-        })
+        };
+        native.code.select_chunk(0);
+        Ok(native)
     }
 
     /// Relocates a pool-backed cache to a strictly larger contiguous range at a
@@ -1200,8 +1163,12 @@ impl Native {
     /// fault handler, and no running offload workers).
     pub(super) fn relocate_cache(&mut self) {
         self.want_relocate = false;
+        // Computation sessions borrow the store and drain their workers on
+        // return. Join pending compiler work before retiring any placement.
+        self.install_optimized(true);
         let target = self.code.cache.len().saturating_mul(2);
         let Some(base) = self.code.cache.relocate(target) else {
+            self.reclaim_chunk();
             return;
         };
         let (stubs, access_entry) = build_stubs(
@@ -1240,6 +1207,28 @@ impl Native {
         self.code.cache.sync();
     }
 
+    /// No translated frame, recovery or borrowed worker session remains.
+    fn reclaim_chunk(&mut self) {
+        let index = self.code.cache.reclaim_index(self.code.chunks.len());
+        let owners = std::mem::take(&mut self.code.chunks[index].owners);
+        let _w = crate::cache::write_batch();
+        for eip in owners {
+            self.diagnostics.dropped_units += u64::from(self.drop_unit(eip));
+        }
+        self.plans.reset_samples();
+        for eip in self
+            .plans
+            .residents()
+            .map(|(eip, _)| eip)
+            .collect::<Vec<_>>()
+        {
+            self.plans.resident_mut(eip).unwrap().link_samples.clear();
+        }
+        self.forget_dynamic();
+        self.code.retire_chunk(index);
+        self.code.sync();
+    }
+
     pub(crate) fn count_forms(&mut self, enabled: bool) {
         self.retired_forms = enabled.then_some([0; 5]);
         if enabled {
@@ -1263,6 +1252,10 @@ impl Native {
         self.plans.baseline_only = true;
     }
 
+    pub(crate) fn tier1_only(&self) -> bool {
+        self.plans.baseline_only
+    }
+
     pub(crate) fn set_spin_yield(&mut self, enabled: bool) {
         self.runtime.spin_yield = u32::from(enabled);
     }
@@ -1278,7 +1271,12 @@ impl Native {
     }
 
     pub(super) fn is_stop(&self, eip: u32) -> bool {
+        // Linked edges must visit the execution owner before guest readers.
         self.stops.contains(&eip)
+            || self
+                .probes
+                .binary_search_by_key(&eip, |&(pc, _)| pc)
+                .is_ok_and(|i| self.probes[i].1 == adv_cpu_core::probe::Begin::Owner)
     }
 
     /// Whether the instruction at `eip` is probed.
@@ -1302,6 +1300,7 @@ impl Native {
         if changed.is_empty() {
             return;
         }
+        self.code.reload.clear();
         let _w = crate::cache::write_batch();
         let mut dropped = false;
         for pc in changed {
@@ -1534,6 +1533,7 @@ impl Native {
 #[cfg(test)]
 mod tests {
     use adv_cpu_core::memory::Memory;
+    use adv_cpu_core::virtual_memory::GuestWindow;
 
     use super::store::{Linked, recover};
     use super::*;
@@ -1548,7 +1548,11 @@ mod tests {
 
     /// Guest memory over the whole window and its translator.
     fn native() -> (Memory, Native) {
-        let memory = Memory::window(0, 1 << 32).unwrap();
+        native_at_host_size(adv_cpu_core::virtual_memory::host_page_size().unwrap())
+    }
+
+    fn native_at_host_size(host_size: usize) -> (Memory, Native) {
+        let memory = Memory::window_at_host_size(0, GuestWindow::guest_span(), host_size).unwrap();
         let mut native = Native::new(memory.window_base().unwrap()).unwrap();
         native.observe_stop(STOP);
         (memory, native)
@@ -1702,6 +1706,204 @@ mod tests {
     // mov [edi],eax; add edi,4; dec ecx; jne HEAD; int3
     const STORE_LOOP: &[u8] = &[0x89, 0x07, 0x83, 0xc7, 4, 0x49, 0x75, 0xf8, 0xcc];
 
+    fn load_code(memory: &mut Memory, code: &[u8], extra: u8) {
+        memory.map(HEAD, 4096, READ | WRITE).unwrap();
+        memory.write(HEAD, code).unwrap();
+        memory
+            .protect(HEAD, 4096, READ | adv_cpu_core::EXEC | extra)
+            .unwrap();
+    }
+
+    // spec: A64-CTL-10 A64-OPT-8
+    #[test]
+    fn reload_rediscovers_a_loop_with_a_separate_backedge_unit() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        native.count_resident_entries = true;
+        // More than one Tier-1 trace. The final unit jumps back to HEAD.
+        let mut body = vec![0x40; 120]; // inc eax
+        body.extend_from_slice(&[0x49, 0x75, (-123i8) as u8]); // dec ecx; jnz HEAD
+        let stop = HEAD + body.len() as u32;
+        native.observe_stop(stop);
+        for iteration in 1..=6 {
+            load_code(&mut memory, &body, 0);
+            let mut state = cpu(HEAD, 0, 200);
+            let entries = native.diagnostics.resident_entries;
+            for _ in 0..32 {
+                if state.eip == stop {
+                    break;
+                }
+                enter(&mut native, &mut memory, stop, &mut state);
+            }
+            assert_eq!(state.eip, stop, "load {iteration}");
+            assert_eq!(state.regs[0], 0x5a5a_5a5a + 120 * 200);
+            assert!(
+                native.diagnostics.resident_entries > entries,
+                "load {iteration}"
+            );
+            memory.unmap(HEAD, 4096).unwrap();
+            native.invalidate(&mut memory);
+        }
+    }
+
+    // spec: A64-CTL-10 A64A-ROLE-2
+    #[test]
+    fn reload_preserves_hot_placements_and_replaces_cold_ones() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        const CAP: u32 = store::reload::LIMIT as u32;
+        const COUNT: u32 = CAP + CAP / 2;
+        let stop = HEAD + 0x4000;
+        native.observe_stop(stop);
+        let mut code = Vec::new();
+        for i in 0..COUNT {
+            code.push(0xb8); // mov eax, i
+            code.extend_from_slice(&i.to_le_bytes());
+            code.push(0xe9); // jmp stop
+            code.extend_from_slice(&(stop - HEAD - 10 * (i + 1)).to_le_bytes());
+        }
+        // Retire a quarter of the address range and keep enough pressure
+        // for a full CLOCK sweep, independent of page invalidation order.
+        for iteration in 1..=8 {
+            memory.map(HEAD, 0x4000, READ | WRITE).unwrap();
+            memory.write(HEAD, &code).unwrap();
+            memory
+                .protect(HEAD, 0x4000, READ | adv_cpu_core::EXEC)
+                .unwrap();
+            let before = native.front_units;
+            let range = if iteration <= 4 {
+                0..CAP + 76
+            } else {
+                CAP / 4..COUNT
+            };
+            for i in range {
+                let mut state = cpu(HEAD + 10 * i, 0, 0);
+                enter(&mut native, &mut memory, stop, &mut state);
+                assert_eq!(state.regs[0], i);
+            }
+            let rebuilt = native.front_units - before;
+            match iteration {
+                3 | 4 => assert_eq!(rebuilt, 76),
+                5..=7 => assert!(rebuilt <= CAP as u64 / 2),
+                8 => assert_eq!(rebuilt, CAP as u64 / 4),
+                _ => {}
+            }
+            memory.unmap(HEAD, 0x4000).unwrap();
+            native.invalidate(&mut memory);
+        }
+    }
+
+    // spec: A64-CTL-10 A64A-ROLE-2
+    #[test]
+    fn reload_requires_matching_read_only_bytes_and_checked_sites() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        let stop = HEAD + 5;
+        native.observe_stop(stop);
+        let mut addresses = Vec::new();
+        for (index, value) in [1, 1, 1, 2, 2, 2].into_iter().enumerate() {
+            if index == 2 {
+                native.plans.mark_checked(OUTSIDE);
+            } else if index == 4 {
+                native.plans.mark_checked(HEAD);
+            }
+            let extra = if index == 5 { WRITE } else { 0 };
+            load_code(&mut memory, &[0xb8, value, 0, 0, 0], extra);
+            let mut state = cpu(HEAD, 0, 0);
+            assert_eq!(enter(&mut native, &mut memory, stop, &mut state).retired, 1);
+            assert_eq!(state.regs[0], u32::from(value));
+            addresses.push(native.unit_address(HEAD).unwrap());
+            assert_eq!(native.code.pages_by_unit[&HEAD], [HEAD]);
+            memory.unmap(HEAD, 4096).unwrap();
+            native.invalidate(&mut memory);
+            assert!(native.unit_address(HEAD).is_none());
+        }
+        assert_ne!(addresses[0], addresses[1]);
+        assert_eq!(addresses[1], addresses[2]);
+        assert_ne!(addresses[2], addresses[3]);
+        assert_ne!(addresses[3], addresses[4]);
+        assert_ne!(addresses[4], addresses[5]);
+    }
+
+    // spec: A64-CTL-10 A64A-ROLE-5
+    #[test]
+    fn detached_source_does_not_keep_a_link_to_a_replaced_target() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        let stop = DATA + 5;
+        native.observe_stop(stop);
+        let mut jump = [0xe9, 0, 0, 0, 0];
+        jump[1..].copy_from_slice(&(DATA - HEAD - 5).to_le_bytes());
+        let mut addresses = Vec::new();
+        for value in [1, 2, 3, 4] {
+            memory.map(DATA, 4096, READ | WRITE).unwrap();
+            memory.write(DATA, &[0xb8, value, 0, 0, 0]).unwrap();
+            memory
+                .protect(DATA, 4096, READ | adv_cpu_core::EXEC)
+                .unwrap();
+            enter(&mut native, &mut memory, stop, &mut cpu(DATA, 0, 0));
+            load_code(&mut memory, &jump, 0);
+            let mut state = cpu(HEAD, 0, 0);
+            enter(&mut native, &mut memory, stop, &mut state);
+            assert_eq!(state.regs[0], u32::from(value));
+            addresses.push(native.unit_address(HEAD).unwrap());
+            memory.unmap(HEAD, 4096).unwrap();
+            native.invalidate(&mut memory);
+            memory.unmap(DATA, 4096).unwrap();
+            native.invalidate(&mut memory);
+        }
+        assert_eq!(addresses[1], addresses[2]);
+        assert_eq!(addresses[2], addresses[3]);
+    }
+
+    // spec: A64-CTL-10 A64-CTL-1
+    #[test]
+    fn reload_respects_new_stops_and_cache_clears() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        native.observe_stop(HEAD + 2);
+        for i in 0..6 {
+            if i == 2 {
+                native.clear();
+            }
+            let stop = if i == 5 { HEAD + 1 } else { HEAD + 2 };
+            native.observe_stop(stop);
+            load_code(&mut memory, &[0x40, 0x40], 0);
+            let mut state = cpu(HEAD, 0, 0);
+            let before = native.front_units;
+            enter(&mut native, &mut memory, stop, &mut state);
+            assert_eq!(state.eip, stop);
+            assert_eq!(state.regs[0], 0x5a5a_5a5a + (stop - HEAD));
+            assert_eq!(before == native.front_units, i == 4);
+            memory.unmap(HEAD, 4096).unwrap();
+            native.invalidate(&mut memory);
+        }
+    }
+
+    // spec: A64-CTL-10 A64A-ROLE-2
+    #[test]
+    fn reload_keeps_the_floating_point_guard_and_version_miss() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        native.observe_stop(HEAD + 4);
+        for (index, mxcsr) in [0x1fa0, 0x1fa0, 0x5fa0, 0x1fa0].into_iter().enumerate() {
+            load_code(&mut memory, &[0xf3, 0x0f, 0x58, 0xc1], 0); // addss xmm0, xmm1
+            let mut state = cpu(HEAD, 0, 0);
+            state.mxcsr = mxcsr;
+            state.xmm[0] = u128::from(1.0f32.to_bits()).to_le_bytes();
+            state.xmm[1] = u128::from(1e-8f32.to_bits()).to_le_bytes();
+            let before = native.front_units;
+            enter(&mut native, &mut memory, HEAD + 4, &mut state);
+            assert_eq!(before == native.front_units, index == 2);
+            assert_eq!(
+                u128::from_le_bytes(state.xmm[0]) as u32,
+                1.0f32.to_bits() + u32::from(index == 2)
+            );
+            memory.unmap(HEAD, 4096).unwrap();
+            native.invalidate(&mut memory);
+        }
+    }
+
     // spec: A64A-ROLE-2 A64A-PLACE-4
     #[test]
     fn writable_unkeyed_units_release_front_end_storage_after_placement() {
@@ -1819,9 +2021,15 @@ mod tests {
     }
 
     fn resident_loop(body: &[u8]) -> (Memory, Native, u32) {
+        resident_loop_in(native(), body)
+    }
+
+    fn resident_loop_in(
+        (mut memory, mut native): (Memory, Native),
+        body: &[u8],
+    ) -> (Memory, Native, u32) {
         use adv_cpu_core::memory::EXEC;
 
-        let (mut memory, mut native) = native();
         memory.map(OUTSIDE, 0x8000, READ | WRITE).unwrap();
         memory.map(OUTPUT, 0x4000, READ | WRITE).unwrap();
         let mut jump = vec![0x31, 0xc0, 0x0f, 0x84]; // xor eax,eax; jz HEAD
@@ -1881,15 +2089,9 @@ mod tests {
         assert_eq!(native.code.resident(HEAD).unwrap().sample.get(), 1);
     }
 
-    fn outside_link(native: &Native, head: u32) -> &Linked {
-        let mut next = native.code.links[&head];
-        loop {
-            let edge = &native.code.linked[next as usize];
-            if !edge.back {
-                return edge;
-            }
-            next = edge.next;
-        }
+    fn outside_link(native: &Native, head: u32) -> Linked {
+        let links = native.code.links.of(head);
+        *links.iter().find(|edge| !edge.back).unwrap()
     }
 
     // spec: A64-OPT-11 A64-OPT-12 A64-OPT-14
@@ -1957,6 +2159,37 @@ mod tests {
             (enabled.0, enabled.1, enabled.2),
             (baseline.0, baseline.1, baseline.2)
         );
+    }
+
+    // spec: A64-CTL-1, A64-OPT-9
+    #[test]
+    fn run_charges_a_new_cross_domain_veneer_on_direct_resident_dispatch() {
+        let memory = Memory::window(0, GuestWindow::guest_span()).unwrap();
+        let len = store::DOMAIN + store::CHUNK;
+        let native = Native::with_lease(memory.window_base().unwrap(), len, len).unwrap();
+        let (mut memory, mut native, stop) = resident_loop_in((memory, native), STORE_LOOP);
+        // Leave the forward jump unresolved, then install only the resident
+        // form in the next domain. The first dispatch patches its transition.
+        native.first_visits = true;
+        native
+            .translate(&mut memory, OUTSIDE, crate::facts::Key::default())
+            .unwrap();
+        for _ in 0..store::DOMAIN / store::CHUNK {
+            assert!(native.code.grow_chunk());
+        }
+        native.discover(&mut memory, HEAD, OUTSIDE, resident_cpu(HEAD, 4));
+        native.install_optimized(true);
+        assert!(native.code.tier1(HEAD).is_none());
+        assert!(native.code.resident(HEAD).unwrap().entry().is_some());
+
+        for expected in [12, 0] {
+            let mut state = resident_cpu(OUTSIDE, 4);
+            let before = native.code.cache.emitted();
+            let run = enter(&mut native, &mut memory, stop, &mut state);
+            assert_eq!((state.eip, run.retired), (stop, 18));
+            assert_eq!(native.code.cache.emitted() - before, expected);
+            assert_eq!(run.translated, expected);
+        }
     }
 
     // spec: A64-OPT-8, A64-OPT-9
@@ -2230,6 +2463,29 @@ mod tests {
         }
     }
 
+    /// The counterpart of the AMD64 `known_boundaries` tests.
+    // spec: A64-CTL-10
+    #[test]
+    fn known_boundaries_are_translated_once_until_their_bytes_change() {
+        const ENTRY: u32 = 0x1_0000;
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        memory.map(ENTRY, 4096, 7).unwrap();
+        memory.write(ENTRY, &[0xcc, 0xcc, 0xcc]).unwrap();
+        let mut arrive = |memory: &mut Memory| {
+            let mut cpu = resident_cpu(ENTRY, 0);
+            let run = enter(&mut native, memory, ENTRY + 1, &mut cpu);
+            (cpu.eip, run.retired, run.translated != 0)
+        };
+        assert_eq!(arrive(&mut memory), (ENTRY, 1, true));
+        for _ in 0..1000 {
+            assert_eq!(arrive(&mut memory), (ENTRY, 1, false));
+        }
+        memory.write(ENTRY, &[0x40]).unwrap(); // inc eax
+        assert_eq!(arrive(&mut memory), (ENTRY + 1, 1, true));
+        assert_eq!(arrive(&mut memory), (ENTRY + 1, 1, false));
+    }
+
     // spec: A64-CTL-15, A64-OPT-8
     #[test]
     fn spin_back_edges_stay_in_tier1_and_yield() {
@@ -2286,6 +2542,7 @@ mod tests {
                     .faults
                     .sites
                     .iter()
+                    .flatten()
                     .any(|&(_, site)| { site.eip == pc && site.opt_record.is_some() })
             );
         }
@@ -2526,11 +2783,25 @@ mod tests {
         let old = first.entry;
         state.eip = OUTSIDE;
         native.compiler = compile::Compiler::background();
+        // Entering past the request would race the compiler: the new form could
+        // install midway and count misses of its own.
+        let rebuild = |native: &mut Native, memory: &mut Memory| {
+            for _ in 0..crate::policy::resident::DOMAIN_MISS_SAMPLE {
+                enter(native, memory, stop, &mut state.clone());
+                if native.plans.resident(HEAD).unwrap().pending.is_some() {
+                    break;
+                }
+            }
+            native.install_optimized(true);
+        };
 
-        for _ in 0..2 {
-            enter(&mut native, &mut memory, stop, &mut state.clone());
-        }
-        native.install_optimized(true);
+        // The entry guard goes first, then the check at the store.
+        rebuild(&mut native, &mut memory);
+        let resident = native.plans.resident(HEAD).unwrap();
+        let [guard, _] = crate::translate::opt::front::slice_guards(HEAD);
+        assert!(resident.refused_domains.contains(&guard));
+        assert!(!native.slice_guards(HEAD)[0]);
+        rebuild(&mut native, &mut memory);
         let resident = native.plans.resident(HEAD).unwrap();
         let site = (HEAD + 4, ResidentCold::FrameDisjoint);
         assert_eq!(resident.cold_counts[&site], 2);
@@ -2541,6 +2812,10 @@ mod tests {
                 .plain_sites
                 .contains(&u32::MAX)
         );
+        // The frame's cell is now a load that the store reaches as well.
+        assert_eq!(native.slice_guards(HEAD), [false, true]);
+        rebuild(&mut native, &mut memory);
+        assert_eq!(native.slice_guards(HEAD), [false; 2]);
 
         let before = native.diagnostics.resident_entries;
         let cold = native.diagnostics.resident_cold_exits;
@@ -2558,10 +2833,15 @@ mod tests {
     // spec: A64-MEM-7, A64-OPT-9
     #[test]
     fn unchecked_host_faults_rebuild_one_stream_as_checked() {
-        let (mut memory, mut native, stop) = resident_loop(&[
-            0x8b, 0x06, 0x8b, 0x56, 4, 0x83, 0xc6, 8, 0x89, 0x07, 0x83, 0xc7, 4, 0x49, 0x75, 0xf0,
-            0xcc,
-        ]);
+        // A 4 KiB shared page is soft only under larger host pages; a host
+        // with 4 KiB pages shows it in the window and never faults.
+        let (mut memory, mut native, stop) = resident_loop_in(
+            native_at_host_size(0x4000),
+            &[
+                0x8b, 0x06, 0x8b, 0x56, 4, 0x83, 0xc6, 8, 0x89, 0x07, 0x83, 0xc7, 4, 0x49, 0x75,
+                0xf0, 0xcc,
+            ],
+        );
         memory.map(DATA, 0x4000, READ | WRITE).unwrap();
         memory.map_shared_audio(DATA + 0x4000, 0x1000).unwrap();
         assert!(native.force_resident(&mut memory, HEAD));
@@ -3129,6 +3409,7 @@ mod tests {
                             requires_owner: false,
                         },
                         trained,
+                        0,
                         elapsed,
                         50_000.0,
                     );
@@ -3654,8 +3935,8 @@ mod tests {
             let mut state = resident_cpu(eip, 1);
             state.regs[2] = 0; // edx = 0
             state.regs[3] = cols; // ebx = cols
-            state.regs[4] = OUTPUT + 0x1000; // esp
-            state.regs[7] = OUTPUT; // edi
+            state.regs[4] = OUTPUT; // esp
+            state.regs[7] = OUTPUT + 0x1000; // edi
             state.x87.control = 0x023f;
             state.x87.status = 0x20;
             state.x87.push(adv_cpu_core::floating::fast::extended(0.25));
@@ -3663,12 +3944,12 @@ mod tests {
             state
         };
         let write_frame = |memory: &mut Memory, slope: f64, base: f32| {
-            memory.write(OUTPUT + 0x1020, &slope.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1028, &base.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x20, &slope.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x28, &base.to_le_bytes()).unwrap();
         };
         let read_i32s = |memory: &Memory, cols: u32| -> Vec<i32> {
             memory
-                .read(OUTPUT, cols as usize * 4)
+                .read(OUTPUT + 0x1000, cols as usize * 4)
                 .unwrap()
                 .as_chunks::<4>()
                 .0
@@ -3706,7 +3987,8 @@ mod tests {
             native.discover(&mut memory, HEAD, HEAD, at);
             native.install_optimized(true);
             let version = &native.code.resident(HEAD).unwrap().versions[0];
-            assert_eq!(version.domain_guards.len(), 1);
+            // The range guard, then the one for the frame.
+            assert_eq!(version.domain_guards.len(), 2);
             assert!(!version.plain_sites.is_empty());
             assert!(
                 native.plans.resident(HEAD).unwrap().probation[0].is_some(),
@@ -3810,7 +4092,7 @@ mod tests {
                 .iter()
                 .find(|v| v.enabled)
                 .expect("rebuilt enabled general resident version");
-            assert!(rebuilt.domain_guards.is_empty());
+            assert!(!rebuilt.domain_guards.contains(&guard_id));
             assert_eq!(rebuilt.plain_sites, initial_plain);
 
             // Both out-of-domain and in-domain calls run cleanly on the rebuilt form.
@@ -4079,8 +4361,8 @@ mod tests {
             let mut state = resident_cpu(eip, 1);
             state.regs[2] = 0; // edx
             state.regs[3] = cols; // ebx
-            state.regs[4] = OUTPUT + 0x1000; // esp
-            state.regs[7] = OUTPUT; // edi
+            state.regs[4] = OUTPUT; // esp
+            state.regs[7] = OUTPUT + 0x1000; // edi
             state.x87.control = 0x023f;
             state.x87.status = 0x20;
             state.x87.push(adv_cpu_core::floating::fast::extended(0.25));
@@ -4090,12 +4372,8 @@ mod tests {
         let run = |cols: u32| {
             let (mut memory, mut native, stop) = resident_loop(body);
             native.count_resident_entries = true;
-            memory
-                .write(OUTPUT + 0x1020, &4.0f64.to_le_bytes())
-                .unwrap();
-            memory
-                .write(OUTPUT + 0x1030, &10.0f32.to_le_bytes())
-                .unwrap();
+            memory.write(OUTPUT + 0x20, &4.0f64.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x30, &10.0f32.to_le_bytes()).unwrap();
             let at = make_cpu(HEAD, cols);
             native
                 .translate(
@@ -4107,7 +4385,7 @@ mod tests {
             native.discover(&mut memory, HEAD, HEAD, at);
             native.install_optimized(true);
             let version = &native.code.resident(HEAD).unwrap().versions[0];
-            assert_eq!(version.domain_guards.len(), 2);
+            assert_eq!(version.domain_guards.len(), 3);
             assert_eq!(version.domain_saved_per_iter[1], 1);
             let fma_guard = version.domain_guards[1];
             for _ in 0..plan::PROBATION + 4 {
@@ -4122,7 +4400,7 @@ mod tests {
                     assert!(steps <= 8, "stuck at eip={:#x}", state.eip);
                 }
                 let got: Vec<i32> = memory
-                    .read(OUTPUT, cols as usize * 4)
+                    .read(OUTPUT + 0x1000, cols as usize * 4)
                     .unwrap()
                     .as_chunks::<4>()
                     .0
@@ -4190,8 +4468,8 @@ mod tests {
             let mut state = resident_cpu(eip, 1);
             state.regs[2] = 0; // edx
             state.regs[3] = cols; // ebx
-            state.regs[4] = OUTPUT + 0x1000; // esp
-            state.regs[7] = OUTPUT; // edi
+            state.regs[4] = OUTPUT; // esp
+            state.regs[7] = OUTPUT + 0x1000; // edi
             state.x87.control = 0x023f;
             state.x87.status = 0x20;
             state.x87.push(adv_cpu_core::floating::fast::extended(0.25));
@@ -4199,10 +4477,10 @@ mod tests {
             state
         };
         let write_frame = |memory: &mut Memory, s0: f64, s1: f64, b0: f32, b1: f32| {
-            memory.write(OUTPUT + 0x1020, &s0.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1028, &s1.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1030, &b0.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1034, &b1.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x20, &s0.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x28, &s1.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x30, &b0.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x34, &b1.to_le_bytes()).unwrap();
         };
 
         let (mut memory, mut native, stop) = resident_loop(body);
@@ -4211,11 +4489,11 @@ mod tests {
         assert!(native.force_resident_at(&mut memory, make_cpu(HEAD, 8)));
 
         let version = &native.code.resident(HEAD).unwrap().versions[0];
-        assert_eq!(version.domain_guards.len(), 2);
+        assert_eq!(version.domain_guards.len(), 3);
         let range_guard = version.domain_guards[0];
         let fma_guard = version.domain_guards[1];
-        assert_eq!(version.domain_guard_words.len(), 2);
-        assert_eq!(version.domain_saved_per_iter.len(), 2);
+        assert_eq!(version.domain_guard_words.len(), 3);
+        assert_eq!(version.domain_saved_per_iter.len(), 3);
         assert!(version.domain_saved_per_iter[0] >= 12);
         assert_eq!(version.domain_saved_per_iter[1], 2);
 
@@ -4523,7 +4801,7 @@ mod tests {
         use crate::translate::opt::ir::{End, FpOp, Func, Head, Op, Source, Type};
         use crate::translate::opt::recovery::{IrRecord, Location};
         let empty_record = |eip: u32| IrRecord {
-            eip,
+            eip: eip.into(),
             refund: 0,
             regs: [None; 8],
             eflags: None,
@@ -4532,6 +4810,7 @@ mod tests {
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         };
         let mut func = Func {
@@ -4637,6 +4916,75 @@ mod tests {
         }));
     }
 
+    // spec: A64-CTL-4 A64-CTL-7 A64-CTL-10 A64-MEM-5 A64-TR-3 A64A-PLACE-3
+    #[test]
+    fn nested_calls_and_joining_arms_share_the_entry_reservation() {
+        for longer in [false, true] {
+            let (mut memory, mut native) = native();
+            native.first_visits = false;
+            let stop = HEAD + 8;
+            native.observe_stop(stop);
+            // call wrapper; dec ecx; jnz HEAD
+            let mut code = vec![0xe8, 27, 0, 0, 0, 0x49, 0x75, 0xf8];
+            code.resize(32, 0x90);
+            code.extend([0xe8, 27, 0, 0, 0, 0xc3]); // call leaf; ret
+            code.resize(64, 0x90);
+            // test edx,edx; jnz other; mov eax,[esi]; jmp join; join: ret
+            code.extend([0x85, 0xd2, 0x75, 5, 0x8b, 6, 0xeb, 0, 0xc3]);
+            if longer {
+                code.push(0x42); // inc edx
+            }
+            code.extend([0x8b, 7, 0xeb, 0xfb - u8::from(longer)]); // mov eax,[edi]; jmp join
+            load_code(&mut memory, &code, WRITE);
+            memory.map(DATA, 0x4000, READ | WRITE).unwrap();
+            let key = crate::facts::Key::default();
+            native.translate(&mut memory, HEAD + 64, key).unwrap();
+            native.translate(&mut memory, HEAD + 32, key).unwrap();
+            let entry = native.translate(&mut memory, HEAD, key).unwrap();
+            assert_eq!(entry.retired, 10);
+            native.drop_unit(HEAD);
+            native.promotion = 0;
+            let entry = native.translate(&mut memory, HEAD, key).unwrap();
+            let price = 10 + u32::from(longer);
+            assert_eq!(entry.retired, price);
+            // The entry and latch each emit one SUB x9, x9, #price.
+            let sub = sub_imm(X, Reg::new(9), Reg::new(9), 0, false);
+            let words = native.compiler.tier1.words();
+            assert_eq!(words.iter().filter(|&&w| w & !0x3ffc00 == sub).count(), 2);
+            assert_eq!(
+                native
+                    .compiler
+                    .tier1
+                    .internal_links()
+                    .iter()
+                    .filter(|edge| edge.counter.is_some())
+                    .count(),
+                1
+            );
+            for arm in [0, 1] {
+                let mut state = cpu(HEAD, DATA + 4096, 2);
+                state.regs[2] = arm;
+                state.regs[6] = DATA;
+                state.regs[7] = DATA;
+                let run = native
+                    .run(&mut state, &mut memory, stop, 1, std::ptr::null_mut())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(state.eip, HEAD);
+                assert_eq!(run.retired, if arm == 0 { 10 } else { price });
+                state.regs[7] = 0;
+                state.regs[2] = 1;
+                let run = enter(&mut native, &mut memory, stop, &mut state);
+                assert_eq!(run.exit, Exit::Event(runtime::Event::Replay));
+                assert_eq!(state.eip, HEAD + 73 + u32::from(longer));
+                assert_eq!(run.retired, 4 + u32::from(longer));
+            }
+            memory.write(HEAD + 64, &[0x90]).unwrap();
+            native.invalidate(&mut memory);
+            assert!(native.code.tier1(HEAD).is_none());
+        }
+    }
+
     // spec: A64-TR-2 A64-TR-3
     #[test]
     fn translate_caps_eager_main_path_successors() {
@@ -4645,7 +4993,7 @@ mod tests {
         let (mut memory, mut native) = native();
         native.first_visits = false;
         let code = HEAD;
-        let helper = HEAD + 0x100;
+        let helper = HEAD + 8 * u32::from(crate::policy::tier1::MAX_DEPTH);
         let targets: Vec<u32> = (0..7).map(|i| HEAD + 0x400 + i * 0x40).collect();
         memory.map(code, 0x4000, READ | EXEC).unwrap();
         memory.map(DATA, 0x4000, READ | WRITE).unwrap();
@@ -4653,13 +5001,12 @@ mod tests {
             let rel = to.wrapping_sub(from + 5).to_le_bytes();
             [0xe8, rel[0], rel[1], rel[2], rel[3]]
         };
-        // HEAD inlines `helper` (depth 1 == COLD_MAX_DEPTH), so every call
-        // inside `helper` becomes an out-of-line main-path link point.
-        let mut entry_bytes = Vec::new();
-        entry_bytes.extend_from_slice(&call_rel(code, helper));
-        let stop = code + entry_bytes.len() as u32;
-        entry_bytes.push(0xcc);
-        memory.write(code, &entry_bytes).unwrap();
+        // Reach the inline depth limit so each call in helper is a link.
+        for from in (code..helper).step_by(8) {
+            memory.write(from, &call_rel(from, from + 8)).unwrap();
+            memory.write(from + 5, &[0xc3]).unwrap();
+        }
+        let stop = code + 5;
         native.observe_stop(stop);
 
         let mut helper_bytes = Vec::new();
@@ -4814,7 +5161,7 @@ mod tests {
     fn mixed_16k_watched_sibling_store_upgrades_to_checked_on_first_fault() {
         use adv_cpu_core::memory::EXEC;
 
-        let mut memory = Memory::window_at_host_size(0, 1 << 32, 16384).unwrap();
+        let mut memory = Memory::window_at_host_size(0, GuestWindow::guest_span(), 16384).unwrap();
         let mut native = Native::new(memory.window_base().unwrap()).unwrap();
         native.first_visits = false;
         // Same 16 KiB host page: 0x1_0000 (code, watched) and 0x1_1000..0x1_4000 (writable data, unwatched).
@@ -4839,6 +5186,7 @@ mod tests {
         let mut state = cpu(code_page, 0, 0);
         state.regs[0] = 0xdead_beef;
         state.regs[7] = sibling_data;
+        let before = native.code.cache.emitted();
         let run = native
             .run(&mut state, &mut memory, stop, 64, std::ptr::null_mut())
             .unwrap()
@@ -4848,6 +5196,8 @@ mod tests {
         assert_eq!(native.unchecked_faults, 1);
         assert!(native.plans.checked(code_page));
         assert_ne!(native.code.tier1(code_page).unwrap().unit, old_unit);
+        assert!(run.translated > 0);
+        assert_eq!(run.translated, native.code.cache.emitted() - before);
 
         // Re-running now executes the checked store through the alias with zero further faults.
         let run2 = native
@@ -4855,6 +5205,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(run2.exit, Exit::Dispatch);
+        assert_eq!(run2.translated, 0);
         assert_eq!(state.eip, stop);
         assert_eq!(native.unchecked_faults, 1);
         assert_eq!(

@@ -14,6 +14,8 @@
     IDLE_DPAD,
     itemCenter,
     KEY_CATALOG,
+    SUBTITLE_BINDINGS,
+    type SubtitleAction,
     mouseButtonOf,
     pointToNormalized,
     safeBounds,
@@ -44,11 +46,12 @@
     editing: boolean;
     latchCtrl: boolean;
     onmenu: () => void;
+    onsubtitle?: (action: SubtitleAction) => void;
     onkeyboard: () => void;
     ondone: () => void;
   }
 
-  let { gameId, profile, layout, editing, latchCtrl, onmenu, onkeyboard, ondone }: Props = $props();
+  let { gameId, profile, layout, editing, latchCtrl, onmenu, onsubtitle, onkeyboard, ondone }: Props = $props();
 
   const android = $derived(device.platform === "android");
   let vw = $state(typeof window !== "undefined" ? window.innerWidth : 844);
@@ -268,6 +271,12 @@
         const next = !tempCollapsed;
         if (next) releaseAllActive();
         tempCollapsed = next;
+      } else {
+        const action = SUBTITLE_BINDINGS.find(key => key.sys === b.sys);
+        if (action) {
+          releaseAllActive();
+          onsubtitle?.(action.sys);
+        }
       }
       return;
     }
@@ -668,6 +677,8 @@
     <Icon name={tempCollapsed && !editing ? "eye-off" : "eye"} size={Math.round(16 * Math.min(1.25, Math.max(0.85, item.scale)))} />
   {:else if item.binding.kind === "sys" && item.binding.sys === "menu"}
     <Icon name="menu" size={Math.round(16 * Math.min(1.25, Math.max(0.85, item.scale)))} />
+  {:else if item.binding.kind === "sys" && item.binding.sys.startsWith("subtitle-")}
+    <Icon name={item.binding.sys === "subtitle-hide" ? "captions" : item.binding.sys === "subtitle-history" ? "clock" : "translate"} size={18} />
   {:else if item.binding.kind === "sys" && item.binding.sys === "kbd"}
     <Icon name="keyboard" size={Math.round(16 * Math.min(1.25, Math.max(0.85, item.scale)))} />
   {:else}
@@ -1197,7 +1208,7 @@
     position: absolute;
     inset: 0;
     pointer-events: none;
-    transition: opacity 0.28s ease;
+    transition: opacity var(--motion-slow) ease;
   }
 
   .edit-layer {
@@ -1257,7 +1268,7 @@
     user-select: none;
     -webkit-user-select: none;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color 0.1s ease, border-color 0.1s ease, transform 0.08s ease;
+    transition: background-color var(--motion-press) ease, border-color var(--motion-press) ease, transform var(--motion-press) ease;
   }
   .vkey.round {
     border-radius: 999px;
@@ -1328,16 +1339,16 @@
     pointer-events: none;
     will-change: transform;
     transition:
-      transform 0.14s cubic-bezier(0.22, 1, 0.36, 1),
-      background-color 0.1s ease,
-      border-color 0.1s ease;
+      transform var(--motion-fast) var(--ease-glide),
+      background-color var(--motion-press) ease,
+      border-color var(--motion-press) ease;
   }
   .dp-puck.active {
     background: rgba(255, 255, 255, 0.34);
     border-color: rgba(255, 255, 255, 0.82);
     transition:
-      background-color 0.08s ease,
-      border-color 0.08s ease;
+      background-color var(--motion-press) ease,
+      border-color var(--motion-press) ease;
   }
   .dp-diag {
     stroke: rgba(255, 255, 255, 0.16);
@@ -1596,7 +1607,7 @@
     border-radius: 10px;
     background: var(--off, var(--sel));
     cursor: pointer;
-    transition: background 0.15s ease;
+    transition: background var(--motion-fast) ease;
   }
   .mini-sw::after {
     content: "";
@@ -1608,7 +1619,7 @@
     border-radius: 8px;
     background: var(--knob, #ffffff);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-    transition: transform 0.15s ease;
+    transition: transform var(--motion-fast) ease;
   }
   .mini-sw.on {
     background: var(--accent-fill);
@@ -1720,7 +1731,7 @@
     white-space: nowrap;
     touch-action: pan-y;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color 0.08s ease, transform 0.08s ease;
+    transition: background-color var(--motion-press) ease, transform var(--motion-press) ease;
   }
   .kchip:hover {
     background: var(--sel);
@@ -1793,7 +1804,7 @@
   }
 
   .fade {
-    animation: fade 0.16s ease;
+    animation: fade var(--motion-fast) ease;
   }
   @keyframes fade {
     from {
@@ -1815,5 +1826,9 @@
     .mini-sw::after {
       transition: none;
     }
+  }
+  :is(button, input):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 </style>

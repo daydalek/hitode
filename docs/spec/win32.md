@@ -57,6 +57,8 @@ the same. Blending into a palette also cost a nearest-color search per pixel.
 **Rule**: Glyph widths, ABC spacing, Unicode coverage and legacy/Point32 A/W text extents MUST share selected device fonts and validation of counted text. Windows MUST preserve native fallback and bitmap-font outcomes; portable measurements MUST use outline advances, hinted bounds, and primary-face coverage.
 **Verification**: Test
 
+`GetTextMetricsA` writes the 53 bytes through `tmCharSet` and preserves the three trailing padding bytes in `TEXTMETRICA`.
+
 ### WIN32-GDI-12 Encoded font metrics
 
 **Rule**: ANSI widths and kerning MUST use the selected charset and device-provided default glyph. Wide outline metrics MUST preserve their own native short-buffer rules. Portable wide metrics MUST take first and last characters from the Unicode cmap, and break and default characters from OS/2 usFirstCharIndex.
@@ -68,7 +70,7 @@ with a nonempty buffer fails without writing metrics or payload.
 
 ### WIN32-GDI-11 Character placement
 
-**Rule**: Character placement MUST validate bounded output arrays and preserve partial-result behavior. ANSI placement MUST use the guest ACP and retain explicit-charset conversion. Placement arrays MUST use the same realized fonts as measurement and drawing.
+**Rule**: Character placement MUST validate bounded output arrays and preserve partial-result behavior. ANSI placement MUST use the guest ACP and retain explicit-charset conversion. Placement arrays MUST use the same realized fonts, and the same default glyph for an unpaired surrogate, as measurement and drawing.
 **Verification**: Test
 
 ### WIN32-GDI-14 Paragraph drawing
@@ -84,6 +86,7 @@ with a nonempty buffer fails without writing metrics or payload.
 ### WIN32-GDI-19 Session font resources
 
 **Rule**: A font file added without `FR_PRIVATE` MUST be visible to every process of the session. It MUST stay visible until its last removal from any process or the session ends. A file added with `FR_PRIVATE` MUST remain private to its process and MUST take priority over a session file of the same family.
+Adding and removing font files MUST resolve equivalent Win32 paths to the same registration, including repeated separators and relative components.
 A process whose own resources are full when a session file is added MUST see it once it frees one.
 **Verification**: Test
 

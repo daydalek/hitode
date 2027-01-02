@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
+  import { device } from "../lib/device.svelte";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { canReveal, reveal, revealLabel } from "../lib/reveal";
+  import { canRevealGame, revealGame, revealLabel } from "../lib/reveal";
   import { trendBars } from "../lib/stats";
   import type { Game } from "../lib/types";
   import Icon from "./Icon.svelte";
@@ -13,16 +15,18 @@
 </script>
 
 <div class="quick-links" class:phone>
-  <button class="quick-link" onclick={() => { library.focus = game.id; nav.go({ name: "game-files", gameId: game.id }); }}>
+  <button class="quick-link" class:span-all={!device.canLaunch} onclick={() => { library.focus = game.id; nav.go({ name: "game-files", gameId: game.id }); }}>
     <Icon name="folder" size={iconSize} />
     <span>{t("游戏文件")}</span>
   </button>
-  <button class="quick-link" onclick={() => { library.focus = game.id; nav.go({ name: "game-run", gameId: game.id }); }}>
-    <svg width={iconSize} height={iconSize} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.2L12.5 8l-8 4.8z"></path></svg>
-    <span>{t("运行其他文件")}</span>
-  </button>
-  {#if !phone && canReveal(game.path)}
-    <button class="quick-link span-all" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => reveal(game.path)}>
+  {#if device.canLaunch}
+    <button class="quick-link" onclick={() => { library.focus = game.id; nav.go({ name: "game-run", gameId: game.id }); }}>
+      <svg width={iconSize} height={iconSize} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.2L12.5 8l-8 4.8z"></path></svg>
+      <span>{t("运行其他文件")}</span>
+    </button>
+  {/if}
+  {#if !phone && canRevealGame()}
+    <button class="quick-link span-all" title={displayWinPath(game.path)} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => revealGame(game)}>
       <Icon name="folder" size={iconSize} />
       <span>{t(revealLabel())}</span>
     </button>

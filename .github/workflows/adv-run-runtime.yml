@@ -12,6 +12,8 @@ on:
   push:
     tags:
       - 'adv-run-v*'
+    branches:
+      - 'release/adv-run-v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -40,16 +42,39 @@ env:
   OPENAL_SOURCE_SHA256: '5c2f87ff5188b95e0dc4769719a9d89ce435b8322b4478b95dd4b427fe84b2e9'
 
 jobs:
+  source:
+    name: resolve immutable release source
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          persist-credentials: false
+      - id: source
+        run: |
+          set -eu
+          tag="${TAG#release/}"
+          [[ "$tag" =~ ^adv-run-v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          version=${tag#adv-run-v}
+          [[ "${version%%-*}" == "$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')" ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   build-cli:
+    needs: source
     name: build adv-run (macOS ARM64)
     runs-on: macos-26
     timeout-minutes: 90
     env:
+      TAG: ${{ needs.source.outputs.tag }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/adv-run-ci
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
 
       - name: Validate tag against workspace version
@@ -71,8 +96,8 @@ jobs:
         run: |
           xcodebuild -version
           echo "LIBCLANG_PATH=$(dirname "$(dirname "$(xcrun --find clang)")")/lib" >> "$GITHUB_ENV"
-          rustup update stable --no-self-update
-          rustup default stable
+          # rust-toolchain.toml pins the compiler used by the upstream release.
+          rustup show active-toolchain
           rustup target add aarch64-apple-darwin
           rustc --version
           cargo --version
@@ -100,6 +125,7 @@ jobs:
           min_macos=$(python3 -c 'import json; print(json.load(open("tools/macos/ffmpeg.json"))["minimum_macos"])')
           MACOSX_DEPLOYMENT_TARGET="$min_macos" \
           PATH="$GITHUB_WORKSPACE/target/macos-ffmpeg/bin:$PATH" \
+          RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$GITHUB_WORKSPACE=/hitode --remap-path-prefix=$RUNNER_TEMP=/tmp --remap-path-prefix=${TMPDIR:-/private/tmp}=/tmp" \
             cargo build --release --locked --target aarch64-apple-darwin \
               -p adv-run --features adv-shell/gpu,adv-shell/media
           cli_stage="$RUNNER_TEMP/adv-run-stage"
@@ -128,13 +154,14 @@ jobs:
           retention-days: 14
 
   build-wine:
+    needs: source
     name: build wine11-sse-strip (Linux i386/MinGW)
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
 
       - name: Install Wine i386 and MinGW build dependencies
@@ -252,9 +279,53 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Compile authored Win32 acceptance probe
+        run: |
+          printf '%s\n' '#include <windows.h>' 'void start(void) { ExitProcess(sizeof(void*) * 8); }' > "$RUNNER_TEMP/entry.c"
+          i686-w64-mingw32-gcc -nostdlib -Wl,--entry,_start "$RUNNER_TEMP/entry.c" -o "$RUNNER_TEMP/maltoria-pe32.exe" -lkernel32
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pe32-acceptance
+          path: ${{ runner.temp }}/maltoria-pe32.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  verify-pair:
+    name: exercise packaged Win32 pair (macOS ARM64)
+    needs: [source, build-cli, build-wine]
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: ${{ runner.temp }}/inputs
+      - name: Install the two archives and launch with Maltoria arguments
+        env:
+          TAG: ${{ needs.source.outputs.tag }}
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/Hitode 测试"
+          mkdir -p "$root/cli" "$root/data/shader-cache"
+          tar xzf "$RUNNER_TEMP/inputs/adv-run-cli/Hitode-${TAG#adv-run-v}-adv-run-macos-arm64.tar.gz" -C "$root/cli"
+          tar xJf "$RUNNER_TEMP/inputs/wine-runtime/wine11-sse-strip.tar.xz" -C "$root"
+          wine="$root/wine11-sse-strip"
+          test -f "$wine/lib/wine/i386-windows/ntdll.dll"
+          test -f "$wine/lib/wine/i386-unix/win32u.so"
+          test -f "$wine/share/hitode/prefix/system.reg"
+          test ! -d "$wine/lib/wine/x86_64-windows"
+          lipo -verify_arch arm64 "$root/cli/adv-run"
+          codesign --verify --strict "$root/cli/adv-run"
+          "$root/cli/adv-run" --wine "$wine" --data-dir "$root/data" \
+            --d3d9-shader-cache "$root/data/shader-cache" --backend jit --compile speed \
+            --audio --codepage 932 --upscaler anime4k --scaling integer \
+            --exe "$RUNNER_TEMP/inputs/pe32-acceptance/maltoria-pe32.exe" --headless --seconds 60 && result=0 || result=$?
+          test "$result" -eq 32 || { echo "Expected Win32 guest exit 32, got $result"; exit 1; }
+
   publish:
     name: publish release and runtime-channel
-    needs: [build-cli, build-wine]
+    needs: [source, verify-pair]
+    env:
+      TAG: ${{ needs.source.outputs.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -262,7 +333,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -328,25 +399,25 @@ jobs:
         run: |
           version="${TAG#adv-run-v}"
           out="$RUNNER_TEMP/release"
+          # Never move an old tag or overwrite an already published release.
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
-              "$out/Hitode-$version-adv-run-macos-arm64.tar.gz" \
-              "$out/wine11-sse-strip.tar.xz" \
-              "$out/adv-run-manifest.json" \
-              "$out/SHA256SUMS.txt"
-            if [[ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == "true" ]]; then
-              gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
-            fi
-          else
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --title "Hitode adv-run $version" \
-              --notes-file "$RUNNER_TEMP/notes.md" \
-              "$out/Hitode-$version-adv-run-macos-arm64.tar.gz" \
-              "$out/wine11-sse-strip.tar.xz" \
-              "$out/adv-run-manifest.json" \
-              "$out/SHA256SUMS.txt"
-            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
+            echo "Release $TAG already exists; refusing to replace assets"
+            exit 1
           fi
+          sha=$(git rev-parse HEAD)
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            git fetch --no-tags origin "refs/tags/$TAG"
+            test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$sha"
+          else
+            [[ "$GITHUB_REF" == "refs/heads/release/$TAG" ]]
+            test "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" = "$sha"
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$sha" >/dev/null
+          fi
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Hitode adv-run $version" --notes-file "$RUNNER_TEMP/notes.md" \
+            "$out/Hitode-$version-adv-run-macos-arm64.tar.gz" \
+            "$out/wine11-sse-strip.tar.xz" "$out/adv-run-manifest.json" "$out/SHA256SUMS.txt"
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
 
       - name: Update static runtime-channel branch
         env:

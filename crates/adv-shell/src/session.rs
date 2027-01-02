@@ -98,7 +98,7 @@ struct AndroidDisplayInit {
     latest_window: Arc<std::sync::Mutex<Option<OwnedNativeWindow>>>,
     ready: std::sync::mpsc::Receiver<(crate::display::Ui, Option<usize>)>,
     upscaler: Option<crate::Upscaler>,
-    scaling: Option<crate::Scaling>,
+    view_settings: Option<crate::ViewSettings>,
     trim: bool,
 }
 
@@ -201,14 +201,17 @@ impl Session {
         Self::new_inner(view, options, on_finished, None)
     }
 
-    /// Starts one Wine game on the player's persistent execution owner.
+    /// Starts one Wine game on the player's persistent execution owner, on the
+    /// distribution of `options`, or else the owner's.
     pub fn new_with_execution(
         view: View,
         mut options: Options,
         on_finished: Box<dyn FnOnce(Result<Finished, RunError>)>,
         execution: &crate::Execution,
     ) -> Result<Self, String> {
-        options.wine = Some(execution.distribution.clone());
+        options
+            .wine
+            .get_or_insert_with(|| execution.distribution.clone());
         Self::new_inner(view, options, on_finished, Some(execution))
     }
 
@@ -227,7 +230,9 @@ impl Session {
         on_finished: Box<dyn FnOnce(Result<Finished, RunError>)>,
         execution: &crate::Execution,
     ) -> Result<Self, String> {
-        options.wine = Some(execution.distribution.clone());
+        options
+            .wine
+            .get_or_insert_with(|| execution.distribution.clone());
         let initial = unsafe { OwnedNativeWindow::acquire(window) };
         Self::start(
             view,
@@ -286,7 +291,7 @@ impl Session {
                         latest_window: latest_window.clone(),
                         ready: display_rx,
                         upscaler: None,
-                        scaling: None,
+                        view_settings: None,
                         trim: false,
                     }),
                     Some((latest_window, view_size, display_tx, display_wake)),
@@ -391,7 +396,7 @@ impl Session {
                     Some((environment, dist)) => crate::wine::run_execution(
                         environment,
                         &execution_options,
-                        dist,
+                        execution_options.wine.as_deref().unwrap_or(dist),
                         worker,
                         wake,
                         keys,
@@ -589,14 +594,14 @@ impl Session {
         }
     }
     /// Set the presentation and input coordinate scaling together.
-    pub fn set_scaling(&self, value: crate::Scaling) {
-        self.driver.view.hub().scaling.set(value);
+    pub fn set_view_settings(&self, value: crate::ViewSettings) {
+        self.driver.view.hub().scaling.set(value.scaling);
         #[cfg(target_os = "android")]
         if let Some(init) = self.driver.display_init.borrow_mut().as_mut() {
-            init.scaling = Some(value);
+            init.view_settings = Some(value);
         }
         if let Some(ui) = self.driver.ui.borrow_mut().as_mut() {
-            ui.set_scaling(value);
+            ui.set_view_settings(value);
         }
     }
     pub fn set_fast_forward_toggle(&self, toggle: bool) {
@@ -718,6 +723,22 @@ impl Session {
         self.driver.view.hub().push(Event::SaveSnapshot(reply));
         result
     }
+    /// Subscribe to original text from this game, or stop capture and release its hook.
+    pub fn set_subtitles(&self, sink: Option<crate::SubtitleSink>) {
+        self.driver.view.hub().push(Event::Subtitles(sink));
+    }
+
+    pub fn set_subtitle_delay(&self, delay_ms: u16) {
+        self.driver.view.hub().push(Event::SubtitleDelay(delay_ms));
+    }
+
+    /// Replace the live reader's H-Code. An empty code removes it.
+    pub fn set_text_hook(&self, code: String) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        self.driver.view.hub().push(Event::TextHook(code, reply));
+        result
+    }
+
     pub fn set_volume(&self, percent: u8) {
         self.driver.view.hub().push(Event::Volume(percent.min(100)));
     }
@@ -831,8 +852,8 @@ impl Driver {
         if let Some(upscaler) = state.upscaler {
             display_ui.set_upscaler(upscaler);
         }
-        if let Some(scaling) = state.scaling {
-            display_ui.set_scaling(scaling);
+        if let Some(settings) = state.view_settings {
+            display_ui.set_view_settings(settings);
         }
         if state.trim {
             display_ui.trim();
@@ -1090,6 +1111,7 @@ pub(crate) fn run_cli(options: Options) -> Result<u8, String> {
         let window = window.borrow();
         (window.view.clone(), window.projection.clone())
     };
+    let (upscaler, scaling) = (options.cli_upscaler, options.cli_scaling);
     let session = Session::start(
         view,
         options,
@@ -1105,6 +1127,11 @@ pub(crate) fn run_cli(options: Options) -> Result<u8, String> {
         None,
         projection,
     )?;
+    session.set_upscaler(upscaler);
+    session.set_view_settings(crate::ViewSettings {
+        scaling,
+        ..Default::default()
+    });
     *session.driver.cli.borrow_mut() = Some(window);
     NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).run();
     drop(session);

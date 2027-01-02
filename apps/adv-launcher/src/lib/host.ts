@@ -1,6 +1,8 @@
+import { Channel } from "@tauri-apps/api/core";
+import { globalLocaleEmulator } from "./windows-tools";
 import { playback } from "./playback";
 import { gameFilter } from "./upscaling.svelte";
-import { call } from "./bridge";
+import { call, invokeHost } from "./bridge";
 import { loadGameSetup } from "./fake-settings";
 import { pickStorageFolder, takePreparedFolder, type FolderPickOptions } from "./storage";
 
@@ -12,13 +14,33 @@ export interface Novel {
   description: string | null; developers: { name: string }[];
   image: { thumbnail: string; sexual: number } | null; cover?: string | null;
 }
+/** A work as Bangumi or NextMoe describes it. */
+export interface Work {
+  source: "bangumi" | "nextmoe";
+  id: string;
+  /** The original title, and the Chinese one when it differs. */
+  title: string; translated: string | null; aliases: string[]; released: string | null;
+  developers: { name: string }[];
+  intros: { lang: string; text: string; machine?: boolean }[];
+  image: { thumbnail: string; sexual: number } | null; cover?: string | null;
+  banner_image?: { thumbnail: string; sexual: number } | null;
+  bannerImage?: { thumbnail: string; sexual: number } | null;
+  banner?: string | null;
+  /** Entries this source names for the same work elsewhere. */
+  vndb?: string; bangumi?: string; steam?: string;
+}
 export interface LibraryGame {
   customCover?: string | null;
+  immersiveCover?: string | null;
   vndb: Novel | null;
+  /** The same work at other sources, or all there is without a VNDB entry. */
+  works?: Work[];
   id: string; title: string; folder: string; exe: string; codepage: Codepage;
   addedAt: number; lastPlayed: number | null; playSeconds: number;
   favorite: boolean; nsfw: boolean; sessions: PlaySession[];
-  offline: "disk" | "missing" | null;
+  offline: "disk" | "missing" | "unlinked" | null;
+  /** Sent with the list and with replies that can change the folder; false elsewhere. */
+  external: boolean;
   daily: Record<string, number>; lastRun: LastRun | null;
   /** Until its setup has run: the setup on the game's first disc. */
   setup?: string;
@@ -27,7 +49,8 @@ export interface LibraryGame {
 }
 export interface PlayRecord {
   customCover?: string | null;
-  id: string; title: string; vndb: Novel | null; exe: string; codepage: Codepage;
+  immersiveCover?: string | null;
+  id: string; title: string; vndb: Novel | null; works?: Work[]; exe: string; codepage: Codepage;
   lastPlayed: number | null; playSeconds: number; favorite: boolean; nsfw: boolean;
   sessions: PlaySession[]; daily: Record<string, number>; archivedAt: number;
 }
@@ -41,6 +64,7 @@ export interface ExeCandidate {
 export interface FolderInspection {
   folder: string; title: string; exes: ExeCandidate[];
   suggested: number | null; inLibrary: string | null;
+  linkGameId?: string | null; linkGameTitle?: string | null; linkGameExe?: string | null;
   registryFiles?: string[];
 }
 export interface RegistryImportResult {
@@ -49,6 +73,7 @@ export interface RegistryImportResult {
 export interface ScanFound {
   folder: string; relative: string; depth: number; title: string;
   exe: ExeCandidate | null; exes: ExeCandidate[]; setup: boolean; inLibrary: string | null;
+  linkGameId?: string | null; linkGameTitle?: string | null; linkGameExe?: string | null;
 }
 export interface GamePatch {
   title?: string; codepage?: Codepage; favorite?: boolean; nsfw?: boolean;
@@ -65,6 +90,11 @@ export interface RunSummary {
   perf: import("./report").ReportPerf | null;
   /** Missing in summaries saved before API gaps were recorded. */
   api_gaps?: import("./report").ReportApiGaps | null;
+}
+export interface NativeFinished {
+  gameId: string;
+  exitCode: number;
+  summary: null;
 }
 export type GameFinished =
   | { gameId: string; exitCode: number; summary: RunSummary; registry?: RegistryImportResult; missingFonts?: string[] }
@@ -86,8 +116,14 @@ export function libraryInspect(folder: string): Promise<FolderInspection | null>
 export function libraryScan(root: string, depth: number): Promise<ScanFound[]> {
   return call("library_scan", { root, depth }, []);
 }
-export function libraryAdd(folder: string, exe: string, codepage: Codepage, title: string): Promise<LibraryGame | null> {
-  return call("library_add", { folder, exe, codepage, title }, null);
+export function libraryAdd(
+  folder: string,
+  exe: string,
+  codepage: Codepage,
+  title: string,
+  linkGameId?: string | null,
+): Promise<LibraryGame | null> {
+  return call("library_add", { folder, exe, codepage, title, ...(linkGameId !== undefined ? { linkGameId } : {}) }, null);
 }
 export function libraryInspectDisc(path: string): Promise<DiscInspection | null> {
   return call("library_inspect_disc", { path }, null);
@@ -128,6 +164,19 @@ export function libraryDeleteRecord(id: string): Promise<void> {
 export function scriptInput(line: string): Promise<void> {
   return call("script_input", { line }, undefined);
 }
+export async function startNativeGame(id: string, main: string, exe?: string): Promise<void> {
+  const setup = loadGameSetup(id, 932);
+  const file = exe ?? main;
+  const options = setup.nativeLaunch?.[file];
+  return call("start_game", {
+    id, exe,
+    launchArguments: setup.launchArguments?.[file],
+    workingDirectory: options?.workingDirectory || undefined,
+    localeEmulator: options?.localeEmulator || (options?.useGlobalLocale ? await globalLocaleEmulator() : undefined),
+    localeProfile: options?.localeProfile || undefined,
+  }, undefined);
+}
+
 export function startGame(id: string, exe?: string): Promise<void> {
   const launchArguments = exe ? undefined : loadGameSetup(id, 932).launchArguments;
   return call("start_game", { id, filter: gameFilter(id), playback: { ...playback(id, exe), launchArguments } }, undefined);
@@ -152,15 +201,31 @@ export function revealDrive(): Promise<void> {
 export function importRegistry(id: string, path: string, discs: string[]): Promise<RegistryImportResult | null> {
   return call("import_registry", { id, path, discs }, null);
 }
-/** Downloads and installs missing non-Wine DLLs for a known redistributable component. */
-export function installRuntimeComponent(id: string): Promise<string[]> {
-  return call("install_runtime_component", { id }, []);
+/** How far the installation of a component is; `total` is null when the server does not say. */
+export type InstallStep = { stage: "download"; bytes: number; total: number | null } | { stage: "install" };
+/** Whether an archive component, so not a DLL one, is ready to use. */
+export function runtimeComponentInstalled(id: string): Promise<boolean> {
+  return call("runtime_component_installed", { id }, true);
 }
-/** Installs a missing runtime component from a local installer or 32-bit DLL. */
+/** Downloads and installs a runtime component. DLLs go into the shared drive C:. */
+export function installRuntimeComponent(id: string, onStep: (step: InstallStep) => void): Promise<string[]> {
+  const progress = new Channel<InstallStep>();
+  progress.onmessage = onStep;
+  return invokeHost("install_runtime_component", { id, progress });
+}
+/** Stops the download that runs, which then fails with `cancelled`. */
+export function cancelRuntimeComponent(): Promise<void> {
+  return call("cancel_runtime_component", {}, undefined);
+}
+/** Installs a runtime component from a local installer, archive or 32-bit DLL. */
 export function importRuntimeComponent(id: string, path: string): Promise<string[]> {
   return call("import_runtime_component", { id, path }, []);
 }
-/** Picks a local redistributable installer or 32-bit DLL file. */
+/** Removes a downloaded component. Games that need it offer to install it again. */
+export function removeRuntimeComponent(id: string): Promise<void> {
+  return call("remove_runtime_component", { id }, undefined);
+}
+/** Picks a local redistributable installer, component archive or 32-bit DLL file. */
 export function pickComponentFile(): Promise<string | null> {
   return call("pick_game_file", { kind: "component" }, null);
 }

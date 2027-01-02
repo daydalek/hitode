@@ -17,8 +17,8 @@ use objc2_app_kit::{
     NSApplication, NSApplicationDidBecomeActiveNotification,
     NSApplicationDidResignActiveNotification, NSEvent, NSView, NSWindow,
     NSWindowDidChangeOcclusionStateNotification, NSWindowDidDeminiaturizeNotification,
-    NSWindowDidMiniaturizeNotification, NSWindowOcclusionState, NSWorkspace,
-    NSWorkspaceDidWakeNotification, NSWorkspaceWillPowerOffNotification,
+    NSWindowDidMiniaturizeNotification, NSWindowDidUpdateNotification, NSWindowOcclusionState,
+    NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillPowerOffNotification,
     NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
@@ -63,8 +63,10 @@ struct Host {
     save_mode: crate::saves::MergeMode,
     save_set_id: Option<String>,
     session_gen: u64,
+    playtime: Option<crate::play::PlaytimeSession>,
     playback: Option<Playback>,
     paused: bool,
+    sleeping: bool,
     /// The exit code the application quits with once the game has closed.
     exit: Option<i32>,
     /// When the close button or Quit last asked the game to close.
@@ -113,12 +115,16 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         let native_window = container.window().unwrap();
         native_window.setAcceptsMouseMovedEvents(true);
         let center = NSNotificationCenter::defaultCenter();
-        let mut observers = Vec::new();
+        let mut observers = vec![(
+            center.clone(),
+            crate::subtitle_menu::mac::observe(&center, handle.clone(), mtm),
+        )];
         for name in unsafe {
             [
                 NSWindowDidMiniaturizeNotification,
                 NSWindowDidDeminiaturizeNotification,
                 NSWindowDidChangeOcclusionStateNotification,
+                NSWindowDidUpdateNotification,
             ]
         } {
             let block = block2::RcBlock::new(
@@ -126,6 +132,10 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                     MainThreadMarker::new().unwrap();
                     let object = unsafe { note.as_ref().object() }.unwrap();
                     let window = object.downcast_ref::<NSWindow>().unwrap();
+                    if name == unsafe { NSWindowDidUpdateNotification } {
+                        crate::chrome::update_full_screen_bars(window);
+                        return;
+                    }
                     HOST.with_borrow(|host| {
                         if let Some(session) = host.as_ref().and_then(|host| host.session.as_ref())
                         {
@@ -162,12 +172,16 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
             let block = block2::RcBlock::new(
                 move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
                     HOST.with_borrow(|host| {
-                        if let Some(session) = host.as_ref().and_then(|host| host.session.as_ref())
+                        if let Some(host) = host.as_ref()
+                            && let Some(session) = host.session.as_ref()
                         {
-                            session.set_active(
-                                name == unsafe { NSApplicationDidBecomeActiveNotification },
-                            );
-                            host.as_ref().unwrap().apply_pause();
+                            let active =
+                                name == unsafe { NSApplicationDidBecomeActiveNotification };
+                            session.set_active(active);
+                            host.apply_pause();
+                            if !active {
+                                host.checkpoint_playtime();
+                            }
                         }
                     });
                 },
@@ -195,20 +209,30 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                     if name == unsafe { NSWorkspaceDidWakeNotification } {
                         crate::sync_lan::on_wake(&wake_app);
                     }
-                    HOST.with_borrow(|host| {
-                        if let Some(host) = host.as_ref()
-                            && let Some(session) = host.session.as_ref()
+                    HOST.with_borrow_mut(|host| {
+                        if let Some(host) = host.as_mut()
+                            && host.session.is_some()
                         {
                             if name == unsafe { NSWorkspaceWillPowerOffNotification } {
                                 host.checkpoint_saves();
+                                host.checkpoint_playtime();
                                 // Workspace does not distinguish logout, restart and power-off.
-                                session.power_off();
+                                if let Some(session) = host.session.as_ref() {
+                                    session.power_off();
+                                }
                             } else {
                                 let sleeping = name == unsafe { NSWorkspaceWillSleepNotification };
                                 if sleeping {
                                     host.checkpoint_saves();
                                 }
-                                session.sleep(sleeping);
+                                host.sleeping = sleeping;
+                                host.apply_pause();
+                                if sleeping {
+                                    host.checkpoint_playtime();
+                                }
+                                if let Some(session) = host.session.as_ref() {
+                                    session.sleep(sleeping);
+                                }
                             }
                         }
                     });
@@ -234,8 +258,10 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                 save_mode: crate::saves::MergeMode::Disabled,
                 save_set_id: None,
                 session_gen: 0,
+                playtime: None,
                 playback: None,
                 paused: false,
+                sleeping: false,
                 exit: None,
                 asked: None,
                 quit,
@@ -253,7 +279,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
             HOST.with_borrow_mut(|host| {
                 if let Some(host) = host {
                     host.focus(target);
-                    // Changes from before the latest `pause` are stale.
+                    // Changes from before the latest wake are stale.
                     if change > host.overlay_change {
                         host.overlay_change = change;
                         host.container.set_overlay_visible(visible);
@@ -265,19 +291,22 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Emits `pause` after showing the overlay: a hidden WKWebView runs no
-/// animation frames, so it could never publish the menu that shows it.
-pub(crate) fn pause<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+/// Emits a menu command after showing the overlay: a hidden WKWebView runs no
+/// animation frames, so it could never publish what the command shows.
+pub(crate) fn command<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    event: &'static str,
+    payload: impl serde::Serialize + Clone + Send + 'static,
+) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        HOST.with_borrow_mut(|host| {
-            if let Some(host) = host {
-                host.overlay_change = handle.state::<OverlayState>().changes();
-                host.container.set_overlay_visible(true);
-            }
-        });
-        let _ = handle.emit("pause", ());
+        wake_overlay();
+        let _ = handle.emit(event, payload);
     });
+}
+
+pub(crate) fn pause<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    command(app, "pause", ());
 }
 
 #[tauri::command]
@@ -312,8 +341,9 @@ pub async fn start_game(
                 host.container.set_game(Some(&view), !script);
                 let damage_id = id.clone();
                 let finished_window = host_window.clone();
-                let started_at = Instant::now();
                 let session_gen = crate::play::next_session_gen();
+                let playtime = crate::play::PlaytimeSession::new(id.clone(), session_gen, script);
+                let finished_playtime = playtime.clone();
                 let save_set_for_host = save_set_id.clone();
                 let session = Session::new_with_execution(
                     view,
@@ -322,6 +352,8 @@ pub async fn start_game(
                         let exit = HOST.with_borrow_mut(|host| {
                             let host = host.as_mut().unwrap();
                             host.session.take();
+                            host.playtime.take();
+                            host.sleeping = false;
                             host.game_id = None;
                             host.save_mode = crate::saves::MergeMode::Disabled;
                             host.save_set_id = None;
@@ -338,7 +370,7 @@ pub async fn start_game(
                             &finished_window,
                             id,
                             result,
-                            started_at,
+                            finished_playtime,
                             save_mode,
                             save_set_id,
                             revert_to_set_id,
@@ -384,14 +416,16 @@ pub async fn start_game(
                                 });
                             });
                         }
-                        crate::play::started(console);
+                        crate::play::started(console, &playtime);
                         host.session = Some(session);
                         host.game_id = Some(damage_id_for_host);
                         host.save_mode = save_mode;
                         host.save_set_id = save_set_for_host;
                         host.session_gen = session_gen;
+                        host.playtime = Some(playtime);
                         host.playback = Some(playback);
                         host.paused = false;
+                        host.sleeping = false;
                         host.apply_pause();
                         // AppKit installs its own quit handler while the app
                         // finishes launching; replace it once a game starts.
@@ -434,6 +468,9 @@ pub(crate) fn end_game() -> bool {
 /// Asks the running game to close, or forces it.
 #[tauri::command]
 pub async fn stop_game(window: WebviewWindow, force: bool) -> Result<(), String> {
+    if force {
+        crate::network::abandon();
+    }
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     window
         .run_on_main_thread(move || {
@@ -495,6 +532,9 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
                 }
                 host.paused = paused;
                 host.apply_pause();
+                if paused {
+                    host.checkpoint_playtime();
+                }
                 Ok(())
             });
             if paused {
@@ -512,6 +552,40 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub fn game_set_subtitles(window: WebviewWindow, subscription: Option<u32>) -> Result<(), String> {
+    HOST.with_borrow(|host| {
+        let session = host
+            .as_ref()
+            .and_then(|h| h.session.as_ref())
+            .ok_or("no game is running")?;
+        session.set_subtitles(subscription.map(|id| crate::play::subtitle_sink(window, id)));
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub fn game_set_subtitle_delay(delay_ms: u16) {
+    with_session(|session| session.set_subtitle_delay(delay_ms));
+}
+
+#[tauri::command]
+pub async fn game_set_text_hook(window: WebviewWindow, code: String) -> Result<(), String> {
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    window
+        .run_on_main_thread(move || {
+            with_session(|session| {
+                let _ = reply.send(session.set_text_hook(code));
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    let pending = tauri::async_runtime::spawn_blocking(move || result.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|_| "no game is running")?;
+    crate::play::hook_changed(pending).await
 }
 
 #[tauri::command]
@@ -598,6 +672,14 @@ pub async fn game_screenshot(
     title: String,
 ) -> Result<(), String> {
     let path = crate::screenshot::new_path(window.app_handle(), &game_id, &title)?;
+    capture(&window, path).await
+}
+
+/// Writes the game's frame to `path` as a PNG.
+pub(crate) async fn capture(
+    window: &WebviewWindow,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     window
         .run_on_main_thread(move || {
@@ -680,6 +762,12 @@ impl Host {
         }
     }
 
+    fn checkpoint_playtime(&self) {
+        if let Some(playtime) = &self.playtime {
+            playtime.checkpoint(self.app.clone(), None);
+        }
+    }
+
     fn end_game(&mut self) -> bool {
         let Some(session) = &self.session else {
             return false;
@@ -701,14 +789,16 @@ impl Host {
         if let Some(session) = &self.session {
             let background =
                 !NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).isActive();
-            session.set_paused(
-                self.paused
-                    || (background
-                        && self
-                            .playback
-                            .as_ref()
-                            .is_some_and(|p| p.pause_in_background)),
-            );
+            let guest_paused = self.paused
+                || (background
+                    && self
+                        .playback
+                        .as_ref()
+                        .is_some_and(|p| p.pause_in_background));
+            session.set_paused(guest_paused);
+            if let Some(playtime) = &self.playtime {
+                playtime.set_paused(guest_paused || self.sleeping);
+            }
         }
     }
 }
@@ -779,7 +869,7 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
     })
 }
 
-pub(crate) fn wake_overlay_for_gamepad() {
+pub(crate) fn wake_overlay() {
     HOST.with_borrow_mut(|host| {
         if let Some(host) = host {
             host.overlay_change = host.app.state::<OverlayState>().changes();

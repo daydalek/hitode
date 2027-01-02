@@ -1,6 +1,7 @@
 //! Quiet Wine message/clock polling and real notification paths, without a host window.
 #![cfg(any(target_vendor = "apple", target_os = "android"))]
 use adv_cpu::backend::GuestExt;
+use adv_device::surface::{FlushReason, SurfaceStore, frame_mailbox};
 use adv_machine::{Outcome, RunResult, SliceResult};
 use adv_runtime::wine::session::{Config, Session, Stop};
 use std::{
@@ -28,12 +29,10 @@ fn until(session: &mut Session, output: &mut File, text: &mut String, expected: 
     }
 }
 
-// spec: PROC-CLOCK-7, PROC-CLOCK-3, PROC-CLOCK-5, PROC-CLOCK-6, WINE-SES-2
+// spec: DEV-FRAME-8, NAT-BODY-18, PROC-CLOCK-7, PROC-CLOCK-3, PROC-CLOCK-5, PROC-CLOCK-6, WINE-SES-2
 #[test]
 fn wine_peek_and_time_loop_idles_and_notifications_wake_it() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-quiet-poll-{}", std::process::id()));
     let mut fds = [0; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
@@ -112,22 +111,37 @@ fn wine_peek_and_time_loop_idles_and_notifications_wake_it() {
     assert!(wake.frontend_pending());
     wake.clear_frontend();
 
-    let before = session.machine.cpu.read_u32(fields[4]).unwrap();
-    wake.take_interrupt();
-    // Bounded so a polling loop that never idles fails instead of hanging.
-    let result = session.machine.run_slice(Duration::from_secs(10));
-    assert!(
-        matches!(result, SliceResult::Complete(RunResult::Idle { .. })),
-        "{result:?}"
-    );
-    let after = session.machine.cpu.read_u32(fields[4]).unwrap();
-    assert!(
-        // Windows empty peeks hand off about once per 100 calls, even
-        // with PM_NOYIELD; the completed-body path preserves that cadence.
-        after - before <= 100,
-        "quiet round took {} peeks",
-        after - before
-    );
+    // Measure complete turns between idle boundaries. The session deadline
+    // can interrupt a turn, and a timeless poll proof can run several turns
+    // before the machine returns to the host. Only the peeking thread is ready.
+    let mut idle = || {
+        wake.take_interrupt();
+        let result = session.machine.run_slice(Duration::from_secs(10));
+        assert!(
+            matches!(result, SliceResult::Complete(RunResult::Idle { .. })),
+            "{result:?}"
+        );
+        (
+            session.machine.cpu.read_u32(fields[4]).unwrap(),
+            session.machine.sys.scheduling.contexts[0].runs,
+        )
+    };
+    // Cover a full 16-round proof retry interval (PROC-CLOCK-6).
+    let mut previous = idle();
+    let mut single_turn = false;
+    for _ in 0..20 {
+        let next = idle();
+        let turns = next.1 - previous.1;
+        assert!(turns > 0);
+        assert_eq!(
+            u64::from(next.0 - previous.0),
+            100 * turns,
+            "quiet peek handoff cadence"
+        );
+        single_turn |= turns == 1;
+        previous = next;
+    }
+    assert!(single_turn, "quiet polling never idled after one handoff");
     for source in 1..=6 {
         match source {
             1 => session.input(0x100, 0x41, 0x001e0001).unwrap(),
@@ -138,7 +152,7 @@ fn wine_peek_and_time_loop_idles_and_notifications_wake_it() {
                     .visit_context(None, |env| {
                         let handle = fields[if source == 3 { 1 } else { 3 }];
                         assert!(matches!(
-                            adv_nt::sync::set_event(env, &[handle, 0]),
+                            adv_nt::sync::set_event(env, &[handle.into(), 0]),
                             Outcome::Return(0)
                         ));
                     })
@@ -170,6 +184,66 @@ fn wine_peek_and_time_loop_idles_and_notifications_wake_it() {
             );
         }
     }
+    until(&mut session, &mut output, &mut text, "timed=");
+    for line in text.lines().filter_map(|line| line.strip_prefix("steps=")) {
+        let steps: u32 = line.trim().parse().unwrap();
+        // A wait at every peek takes a millisecond a step.
+        assert!(steps < 250, "500 steps of steady work took {steps} ms");
+    }
+    assert_eq!(text.matches("steps=").count(), 2, "{text}");
+    until(&mut session, &mut output, &mut text, "fired=");
+    let fired = text.lines().find_map(|line| line.strip_prefix("fired="));
+    let fired: u32 = fired.unwrap().trim().parse().unwrap();
+    assert!(
+        (200..400).contains(&fired),
+        "ten 20 ms timers took {fired} ms"
+    );
+    let rounds = session.machine.sys.scheduling.polling_rounds;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while session.machine.sys.scheduling.polling_rounds < rounds + 20 {
+        let stop = session.run(Instant::now() + Duration::from_millis(10));
+        assert!(matches!(stop, Stop::Paused), "{stop:?}");
+        assert!(Instant::now() < deadline, "a timed peek loop did not idle");
+    }
+    // Even without a guest clock call, the pending timer keeps the next tick.
+    wake.take_interrupt();
+    let before = session.machine.cpu.read_u32(fields[4]).unwrap();
+    let result = session.machine.run_slice(Duration::from_secs(10));
+    let SliceResult::Complete(RunResult::Idle {
+        next_deadline: Some(at),
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert!(at <= session.machine.sys.clock.now_us() + 1_000);
+    let after = session.machine.cpu.read_u32(fields[4]).unwrap();
+    assert_eq!(after - before, 100, "timed peek handoff cadence");
+    // A software frame still needs Wine's yield to publish it. The guest
+    // only peeks here, so no other wait can end the writer's frame.
+    let (tx, _frames) = frame_mailbox();
+    let flushed = session
+        .machine
+        .visit_context(None, |env| {
+            let mut mem = adv_cpu::Guest32::new(env.cpu);
+            let mut memory = adv_drv::surface_memory(&mut mem);
+            let store = env.ext.get_mut::<SurfaceStore>();
+            store.set_frame_mailbox(tx, wake.clone());
+            let id = store.primary(&mut memory).unwrap();
+            store
+                .present_from(env.context, id, &memory, store[id].rect())
+                .unwrap();
+            store.stats.software_flushes[FlushReason::Wait as usize]
+        })
+        .unwrap();
+    wake.take_interrupt();
+    session.machine.run_slice(Duration::from_secs(10));
+    let store = session.machine.ext.get::<SurfaceStore>();
+    assert_eq!(
+        store.stats.software_flushes[FlushReason::Wait as usize],
+        flushed + 1
+    );
+    adv_drv::user::post_message(&mut session.machine.ext, [fields[0], 0x8002, 0, 0]);
+    wake.signal();
     let stop = session.run(Instant::now() + Duration::from_secs(10));
     let _ = output.read_to_string(&mut text);
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");

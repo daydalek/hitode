@@ -7,7 +7,7 @@ use crate::android;
 pub use crate::play::Playback;
 use adv_shell::{Session, window::GameView, window::TouchAction};
 use ndk_sys::ANativeWindow;
-use std::{cell::RefCell, ptr::NonNull, rc::Rc, time::Instant};
+use std::{cell::RefCell, ptr::NonNull, rc::Rc};
 use tauri::{Manager, WebviewWindow};
 
 thread_local! {
@@ -24,6 +24,7 @@ struct Host {
     save_mode: Option<crate::saves::MergeMode>,
     save_set_id: Option<String>,
     session_gen: u64,
+    playtime: Option<crate::play::PlaytimeSession>,
     playback: Option<Playback>,
     /// True while a `.bat`/`.cmd` script runs behind the run page before
     /// showing a window or entering game mode (which owns audio focus).
@@ -72,6 +73,12 @@ impl Host {
         }
     }
 
+    fn checkpoint_playtime(&self) {
+        if let (Some(app), Some(playtime)) = (&self.app, &self.playtime) {
+            playtime.checkpoint(app.clone(), None);
+        }
+    }
+
     /// AND-APP-3: the game runs only while resumed, with audio focus and no overlay pause.
     /// Hidden scripts have not entered game mode or requested audio focus yet.
     fn apply_pause(&self) {
@@ -82,6 +89,9 @@ impl Host {
                 self.lifecycle.paused()
             };
             session.set_paused(paused);
+            if let Some(playtime) = &self.playtime {
+                playtime.set_paused(paused);
+            }
         }
     }
 
@@ -181,6 +191,28 @@ pub(crate) fn pen(action: i32, x: f32, y: f32, eraser: bool, buttons: i32) {
     });
 }
 
+/// A mouse or trackpad pointer from the container; `buttons` holds left (1),
+/// right (2) and middle (4).
+pub(crate) fn mouse(x: f32, y: f32, buttons: i32) {
+    let buttons = adv_shell::mobile::MouseButtons {
+        left: buttons & 1 != 0,
+        right: buttons & 2 != 0,
+        middle: buttons & 4 != 0,
+    };
+    with_view(|view| view.mouse_pointer(x, y, buttons));
+}
+
+pub(crate) fn wheel(notches: f32) {
+    with_view(|view| view.mouse_wheel(adv_shell::mobile::WheelTurn::Notches(notches)));
+}
+
+/// Offers a hardware key to the game; true when it took it (AND-APP-20).
+pub(crate) fn key(code: i32, down: bool, repeat: bool, claimed: bool) -> bool {
+    let mut taken = false;
+    with_view(|view| taken = view.key(code, down, repeat, claimed));
+    taken
+}
+
 /// The activity's window lost focus.
 pub(crate) fn focus_lost() {
     with_view(GameView::focus_lost);
@@ -196,6 +228,9 @@ pub(crate) fn lifecycle(resumed: bool) {
             session.set_active(resumed);
         }
         host.apply_pause();
+        if !resumed {
+            host.checkpoint_playtime();
+        }
     });
 }
 
@@ -211,6 +246,9 @@ pub(crate) fn audio_focus(active: bool) {
     HOST.with_borrow_mut(|host| {
         host.lifecycle.set_audio_focus(active);
         host.apply_pause();
+        if !active {
+            host.checkpoint_playtime();
+        }
     });
 }
 
@@ -233,6 +271,7 @@ pub(crate) fn audio_becoming_noisy() -> bool {
         }
         host.lifecycle.set_overlay_pause(true);
         host.apply_pause();
+        host.checkpoint_playtime();
         true
     })
 }
@@ -307,9 +346,10 @@ pub async fn start_game(
             host.view = Some(view.clone());
             host.attach();
             let finished_window = host_window.clone();
-            let started_at = Instant::now();
             let game_id_for_host = id.clone();
             let session_gen = crate::play::next_session_gen();
+            let playtime = crate::play::PlaytimeSession::new(id.clone(), session_gen, script);
+            let finished_playtime = playtime.clone();
             let save_set_for_host = save_set_id.clone();
             // SAFETY: `host.surface` keeps `surface_window` alive across this call
             // and `Session::new_with_execution_surface` acquires its own reference.
@@ -323,6 +363,7 @@ pub async fn start_game(
                         // Dropped after the borrow: teardown must not run inside it.
                         let ended = HOST.with_borrow_mut(|host| {
                             host.playback.take();
+                            host.playtime.take();
                             host.game_id = None;
                             host.save_mode = None;
                             host.save_set_id = None;
@@ -341,7 +382,7 @@ pub async fn start_game(
                             &finished_window,
                             id,
                             result,
-                            started_at,
+                            finished_playtime,
                             save_mode,
                             save_set_id,
                             revert_to_set_id,
@@ -391,13 +432,14 @@ pub async fn start_game(
                     });
                 });
             }
-            crate::play::started(console);
+            crate::play::started(console, &playtime);
             host.session = Some(session);
             host.game_id = Some(game_id_for_host);
             host.app = Some(host_window.app_handle().clone());
             host.save_mode = Some(save_mode);
             host.save_set_id = save_set_for_host;
             host.session_gen = session_gen;
+            host.playtime = Some(playtime);
             host.playback = Some(playback);
             host.script_hidden = script;
             host.lifecycle.set_overlay_pause(false);
@@ -416,6 +458,9 @@ pub async fn start_game(
 /// Asks the running game to close, or forces it.
 #[tauri::command]
 pub async fn stop_game(window: WebviewWindow, force: bool) -> Result<(), String> {
+    if force {
+        crate::network::abandon();
+    }
     on_ui(&window, move || {
         with_session(|_, session| {
             if force {
@@ -488,7 +533,12 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
             }
             host.lifecycle.set_overlay_pause(paused);
         })?;
-        HOST.with_borrow(Host::apply_pause);
+        HOST.with_borrow(|host| {
+            host.apply_pause();
+            if paused {
+                host.checkpoint_playtime();
+            }
+        });
         if paused {
             crate::gamepad::on_pause_or_stop();
         }
@@ -538,11 +588,48 @@ pub async fn game_screenshot(
     title: String,
 ) -> Result<(), String> {
     let path = crate::screenshot::new_path(window.app_handle(), &game_id, &title)?;
-    let pending = on_ui(&window, move || {
+    capture(&window, path).await
+}
+
+/// Writes the game's frame to `path` as a PNG.
+pub(crate) async fn capture(
+    window: &WebviewWindow,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
+    let pending = on_ui(window, move || {
         with_session(|_, session| session.screenshot(path))
     })
     .await?;
     crate::screenshot::wait(pending).await
+}
+
+#[tauri::command]
+pub async fn game_set_subtitles(
+    window: WebviewWindow,
+    subscription: Option<u32>,
+) -> Result<(), String> {
+    let sink = subscription.map(|id| crate::play::subtitle_sink(window.clone(), id));
+    on_ui(&window, move || {
+        with_session(|_, session| session.set_subtitles(sink))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn game_set_subtitle_delay(window: WebviewWindow, delay_ms: u16) -> Result<(), String> {
+    on_ui(&window, move || {
+        with_session(|_, session| session.set_subtitle_delay(delay_ms))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn game_set_text_hook(window: WebviewWindow, code: String) -> Result<(), String> {
+    let pending = on_ui(&window, move || {
+        with_session(|_, session| session.set_text_hook(code))
+    })
+    .await?;
+    crate::play::hook_changed(pending).await
 }
 
 #[tauri::command]
@@ -711,7 +798,7 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
     })
 }
 
-pub(crate) fn wake_overlay_for_gamepad() {}
+pub(crate) fn wake_overlay() {}
 
 /// Runs `f` on the Activity UI thread that owns [`HOST`].
 pub(crate) fn run_on_host_thread(app: &tauri::AppHandle, f: impl FnOnce() + Send + 'static) {

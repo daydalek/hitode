@@ -1,21 +1,37 @@
 <script lang="ts">
+  import { flushSync } from "svelte";
+  import { slide } from "svelte/transition";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
   import { BACKDROPS, IMMERSIVE_BACKGROUNDS, SKINS } from "../lib/skins";
-  import { appearance, prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs, type Prefs } from "../lib/prefs.svelte";
   import { setPref as set } from "../lib/settings-form.svelte";
+  import { motionMs, reduced } from "../lib/reduced-motion";
   import SettingsAccent from "./SettingsAccent.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
 
   let { phone = false }: { phone?: boolean } = $props();
   const variant = $derived(phone ? "phone" : "page");
+
+  function setVisual<K extends keyof Prefs>(key: K, value: Prefs[K]) {
+    if (prefs[key] === value) return;
+    if (reduced.current || typeof document === "undefined" || !document.startViewTransition) {
+      set(key, value);
+      return;
+    }
+    const transition = document.startViewTransition(() => {
+      set(key, value);
+      flushSync();
+    });
+    void transition?.ready.catch(() => {});
+  }
 </script>
 
 <div class="appearance" class:phone>
   <div class="styles" role="group" aria-label={t("界面风格")}>
     {#each SKINS as skin}
-      <button class="choice" aria-pressed={skin.id === appearance.skin.id} onclick={() => set("skin", skin.id)}>
+      <button class="choice" aria-pressed={skin.id === appearance.skin.id} onclick={() => setVisual("skin", skin.id)}>
         <span aria-hidden="true" class="preview {skin.layout}">
           {#each [1,2,3,4,5,6] as i}<i style:--i={i}></i>{/each}
         </span>
@@ -29,7 +45,7 @@
       {variant}
       label={t("主题")}
       value={prefs.theme}
-      onpick={(v) => set("theme", v)}
+      onpick={(v) => setVisual("theme", v)}
       options={[
         { value: "system", label: t("自动") },
         { value: "light", label: t("浅色") },
@@ -57,24 +73,24 @@
     <SettingsAccent touch={phone || device.touch} />
   </div>
   {#if appearance.skin.layout === "immersive"}
-    <div class="row">
+    <div class="row" transition:slide={{ duration: motionMs("base") }}>
       <span>{t("背景")}</span>
       <SettingsSeg {variant} label={t("背景")} value={prefs.immersiveBackground}
         options={IMMERSIVE_BACKGROUNDS.map(([value, label]) => ({ value, label: t(label) }))}
         onpick={(v) => set("immersiveBackground", v)} />
     </div>
   {:else if appearance.skin.layout === "collage"}
-    <div class="row">
+    <div class="row" transition:slide={{ duration: motionMs("base") }}>
       <span>{t("摆整齐")}</span>
       <SettingsSwitch label={t("摆整齐")} checked={prefs.tidyCollage}
         touch={phone || device.touch} onchange={(v) => set("tidyCollage", v)} />
     </div>
   {:else if appearance.skin.backdrops}
-    <div class="row">
+    <div class="row" transition:slide={{ duration: motionMs("base") }}>
       <span>{t("背景")}</span>
       <div class="backgrounds" role="group" aria-label={t("背景")}>
         {#each BACKDROPS as [value, label] (value)}
-          <button aria-pressed={prefs.backdrop === value} onclick={() => set("backdrop", value)}>
+          <button aria-pressed={prefs.backdrop === value} onclick={() => setVisual("backdrop", value)}>
             <span style:background={`var(--bg-${value})`}></span>
             {t(label)}
           </button>
@@ -82,25 +98,6 @@
       </div>
     </div>
   {/if}
-  <div class="row">
-    <span>{t("卡片文字")}</span>
-    <SettingsSeg
-      {variant}
-      label={t("卡片文字")}
-      value={prefs.cardText}
-      onpick={(v) => set("cardText", v)}
-      options={[
-        { value: "left", label: t("左对齐") },
-        { value: "center", label: t("居中") },
-        { value: "hidden", label: t("隐藏") },
-      ]}
-    />
-  </div>
-  <div class="row">
-    <span>{t("不可用时淡化卡片")}</span>
-    <SettingsSwitch label={t("不可用时淡化卡片")} checked={prefs.dimOfflineCards}
-      touch={phone || device.touch} onchange={(v) => set("dimOfflineCards", v)} />
-  </div>
 </div>
 
 <style>
@@ -121,7 +118,7 @@
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 10px;
-    min-height: 56px;
+    min-height: var(--row-height);
     padding: 10px 0;
     box-sizing: border-box;
     border-bottom: 1px solid var(--line);
@@ -177,5 +174,26 @@
   .collage i { border: 2px solid white; rotate: -7deg; }
   .collage i:nth-child(even) { rotate: 6deg; }
   .collage::after { inset: auto 6% 6%; height: 13%; background: #b94284; }
+  :global(:root[data-theme="dark"]) .styles .floating,
+  :global(:root[data-theme="dark"]) .styles .immersive {
+    background: linear-gradient(144deg, #273b5c, #3b2d47);
+  }
+  :global(:root[data-theme="dark"]) .preview::before,
+  :global(:root[data-theme="dark"]) .preview::after {
+    background: rgba(255, 255, 255, 0.22);
+  }
+  :global(:root[data-theme="dark"]) .immersive::after {
+    background: var(--accent-fill);
+    box-shadow: 0 -1em 0 -.18em #dce5f2;
+  }
+  :global(:root[data-theme="dark"]) .styles .collage {
+    background: #232445;
+  }
+  :global(:root[data-theme="dark"]) .collage i {
+    border-color: #d0c6db;
+  }
+  :global(:root[data-theme="dark"]) .collage::after {
+    background: #bb4080;
+  }
   @container (max-width: 520px) { .styles {grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px;} }
 </style>

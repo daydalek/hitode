@@ -26,7 +26,7 @@ const MIX: u32 = DATA + 0xb000;
 const ALL: u32 = DATA + 0xc000;
 const FRAMES: u32 = 37;
 
-fn dist() -> Option<PathBuf> {
+fn dist() -> PathBuf {
     wine::dist()
 }
 fn set(data: &mut [u8], at: usize, value: u32) {
@@ -68,7 +68,7 @@ impl adv_machine::Resolver for Services {
             return Some(adv_machine::HostFn {
                 conv: adv_machine::Conv::Stdcall { argc: 2 },
                 handler: |env| {
-                    let args = [env.arg(0), env.arg(1)];
+                    let args = [env.arg(0), env.arg(1)].map(u64::from);
                     adv_nt::sync::set_event(env, &args)
                 },
                 leaf: None,
@@ -82,7 +82,7 @@ impl adv_machine::Resolver for Services {
                 conv: adv_machine::Conv::Stdcall { argc: 1 },
                 handler: |env| {
                     let tid = env.arg(0);
-                    adv_nt::sync::alert_thread(env, &[tid])
+                    adv_nt::sync::alert_thread(env, &[tid.into()])
                 },
                 leaf: None,
                 data: 0,
@@ -397,9 +397,7 @@ fn call_controls(
 // spec: NAT-BODY-3
 #[test]
 fn mixer_matches_wine() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let image = std::fs::read(dist.join("lib/wine/i386-windows/dsound.dll")).unwrap();
     let pe = Pe::parse(&image).unwrap();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/dsound.dll.tsv")).unwrap();
@@ -672,7 +670,7 @@ fn mixer_layout_matches_dwarf() {
         .unwrap();
     let pe = Pe::parse(&std::fs::read(dll).unwrap()).unwrap();
     assert_eq!(
-        wine::variable(&wine::dist().unwrap(), "dsound.dll", "fir"),
+        wine::variable(&wine::dist(), "dsound.dll", "fir"),
         Some(u32::from_str_radix(address, 16).unwrap() - pe.image_base)
     );
     assert!(fir.contains(&format!("float[{FIR_LEN}]")));
@@ -975,7 +973,7 @@ fn notifications(dist: &Path, pe: &Pe, image: &[u8], table: &str) {
                     thunk: 0,
                 };
                 assert!(matches!(
-                    adv_nt::sync::create_event(&mut env, &[ALL + 16, 0x1f0003, 0, 0, 0]),
+                    adv_nt::sync::create_event(&mut env, &[u64::from(ALL + 16), 0x1f0003, 0, 0, 0]),
                     Outcome::Return(0)
                 ));
                 let handle = env.cpu.read_u32(ALL + 16).unwrap();
@@ -1012,7 +1010,7 @@ fn notifications(dist: &Path, pe: &Pe, image: &[u8], table: &str) {
                 thunk: 0,
             };
             assert!(matches!(
-                adv_nt::sync::query_event(&mut env, &[handle, 0, ALL + 16, 8, 0]),
+                adv_nt::sync::query_event(&mut env, &[handle.into(), 0, u64::from(ALL + 16), 8, 0]),
                 Outcome::Return(0)
             ));
             states.push(env.cpu.read_u32(ALL + 20).unwrap());
@@ -1035,7 +1033,7 @@ fn notifications(dist: &Path, pe: &Pe, image: &[u8], table: &str) {
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 #[test]
 fn mixer_notifications_use_machine_services() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let image = std::fs::read(dist.join("lib/wine/i386-windows/dsound.dll")).unwrap();
     let pe = Pe::parse(&image).unwrap();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/dsound.dll.tsv")).unwrap();
@@ -1045,7 +1043,7 @@ fn mixer_notifications_use_machine_services() {
 // spec: NAT-BODY-3, A64-CALL-4
 #[test]
 fn mixer_unmasked_floating_faults_raise_at_entry() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let image = std::fs::read(dist.join("lib/wine/i386-windows/dsound.dll")).unwrap();
     let pe = Pe::parse(&image).unwrap();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/dsound.dll.tsv")).unwrap();
@@ -1089,7 +1087,7 @@ fn mixer_unmasked_floating_faults_raise_at_entry() {
 // spec: NAT-BODY-3, NAT-BODY-17
 #[test]
 fn mixer_preserves_live_aliases_and_helper_hooks() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let image = std::fs::read(dist.join("lib/wine/i386-windows/dsound.dll")).unwrap();
     let pe = Pe::parse(&image).unwrap();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/dsound.dll.tsv")).unwrap();

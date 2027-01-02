@@ -16,7 +16,7 @@ pub(super) struct Node {
     pub slot: u128,
     pub record: Record,
     /// For each demand, the write that produced the version it reads.
-    pub producers: SmallVec<[Option<usize>; 1]>,
+    pub producers: Inputs<Option<usize>>,
     /// For each write, the write before it to the same content.
     pub previous: SmallVec<[Option<usize>; 1]>,
     pub generations: SmallVec<[Generation; 1]>,
@@ -288,7 +288,7 @@ impl<'a> Graph<'a> {
         let intermediate = &mut scratch.intermediate;
         intermediate.clear();
         for node in nodes {
-            for ((source, _), producer) in node.record.demands.iter().zip(&node.producers) {
+            for ((source, _), producer) in node.record.demands.iter().zip(node.producers.iter()) {
                 if let Some(p) = producer
                     && *p >= start[source]
                     && *p != last[source]
@@ -404,9 +404,8 @@ impl<'a> Graph<'a> {
                     let e = if outside || (node.record.upload && !r.is_empty()) {
                         None
                     } else {
-                        align_region(&mut r, p.granularity, &mut p.scratch.parts_scratch);
                         let mut parts = ClipRects::new();
-                        r.parts_into_as(PARTS, &mut p.scratch.parts_scratch);
+                        r.aligned_parts_into_as(PARTS, p.granularity, &mut p.scratch.parts_scratch);
                         parts.extend(p.scratch.parts_scratch.iter().copied());
                         Some(clipped(&parts, node.record.bounds))
                     };
@@ -460,14 +459,13 @@ impl Pass<'_, '_, '_> {
     /// writes already planned after `current`, asking their inputs for the
     /// cells they gained.
     fn grow(&mut self, g: usize, current: usize) -> Result<(), usize> {
-        align_region(
-            &mut self.scratch.region[g],
+        let size = self.scratch.region[g].size();
+        let mut parts = ClipRects::new();
+        self.scratch.region[g].aligned_parts_into_as(
+            PARTS,
             self.granularity,
             &mut self.scratch.parts_scratch,
         );
-        let size = self.scratch.region[g].size();
-        let mut parts = ClipRects::new();
-        self.scratch.region[g].parts_into_as(PARTS, &mut self.scratch.parts_scratch);
         parts.extend(self.scratch.parts_scratch.iter().copied());
         self.scratch.region[g].reset(size, false);
         for &rect in &parts {
@@ -618,29 +616,5 @@ impl Pass<'_, '_, '_> {
             }
         }
         Ok(())
-    }
-}
-
-/// Expands every damaged rectangle in `region` outward to multiples of
-/// `lcm(CELL, granularity)`, clamped to the region size. Group-level
-/// `effective_clips` keep this alignment; per-write `clips` still intersect
-/// with each write's bounds, and the Vulkan pass encoder aligns any residual
-/// unaligned pass bounds.
-fn align_region(region: &mut Region, granularity: (u32, u32), scratch: &mut Vec<Rect>) {
-    let cell = adv_gpu::region::CELL;
-    let gran = (
-        adv_gpu::region::lcm(cell, granularity.0),
-        adv_gpu::region::lcm(cell, granularity.1),
-    );
-    if (gran.0 <= cell && gran.1 <= cell) || region.is_empty() {
-        return;
-    }
-    let extent = region.size();
-    scratch.clear();
-    region.for_each_rect(|r| {
-        scratch.push(adv_gpu::region::align_rect(r, gran, extent).into());
-    });
-    for &r in scratch.iter() {
-        region.add(r.into());
     }
 }

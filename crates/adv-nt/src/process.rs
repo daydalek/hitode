@@ -7,7 +7,11 @@
 //! `LdrInitializeThunk` with the CONTEXT that `NtContinue` later resumes at
 //! `RtlUserThreadStart`, as in Wine.
 
-mod creation;
+#[path = "arch/amd64/process.rs"]
+pub mod amd64;
+pub(crate) mod creation;
+mod desktop_tls;
+pub use desktop_tls::init_desktop_tls;
 pub mod signals;
 pub(crate) use creation::respawn;
 pub use creation::{Child, Children};
@@ -16,7 +20,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use adv_cpu::backend::{ArchitecturalState, Backend, Guest, GuestExt, MemFault};
-use adv_cpu::{PROCESSOR_MASK, PROCESSORS};
+use adv_cpu::{GuestMem, GuestMemExt, PROCESSOR_MASK, PROCESSORS};
 use adv_machine::layout::{DEFAULT_STACK, PAGE, teb};
 use adv_machine::{CtxId, Env, Machine, Sys};
 use adv_pe::{ExportTarget, Pe, PeError};
@@ -31,6 +35,9 @@ use crate::server::{self, Connection, FirstThread, Link, Progress};
 use crate::{
     context, debug, dispatch, exception, image, kuser, nls, registry, status, system, win32k,
 };
+
+/// An i386 process with a paired native PEB on a Win64 server.
+pub(crate) struct Wow64;
 
 /// TEB.WOW32Reserved: stubs that cannot reach the dispatcher pointer call
 /// through this field.
@@ -72,6 +79,7 @@ mod peb {
     pub const IMAGE_SUBSYSTEM_MAJOR: u32 = 0xb8;
     pub const IMAGE_SUBSYSTEM_MINOR: u32 = 0xbc;
     pub const ACTIVE_PROCESS_AFFINITY_MASK: u32 = 0xc0;
+    pub const SESSION_ID: u32 = 0x1d4;
 }
 
 /// PEB_LDR_DATA and LDR_DATA_TABLE_ENTRY fields (i386) that ntdll's loader keeps.
@@ -80,6 +88,7 @@ mod ldr {
     pub const DLL_BASE: u32 = 0x18;
     pub const FULL_DLL_NAME: u32 = 0x24;
     pub const BASE_DLL_NAME: u32 = 0x2c;
+    pub const TLS_INDEX: u32 = 0x3a;
 }
 
 fn is_system_module_path(full: &str, name: &str) -> bool {
@@ -127,6 +136,87 @@ pub fn module_base(cpu: &dyn Guest, peb: u32, name: &str) -> Option<u32> {
     fallback
 }
 
+/// Architecture-neutral 32-bit [`module_base`] over [`GuestMem`].
+pub fn module_base_mem(mem: &dyn GuestMem, peb: u32, name: &str) -> Option<u32> {
+    let head = mem
+        .read_u32(u64::from(peb) + u64::from(peb::LDR))
+        .ok()?
+        .checked_add(ldr::IN_LOAD_ORDER)?;
+    let mut entry = mem.read_u32(u64::from(head)).ok()?;
+    let mut fallback = None;
+    for _ in 0..65536 {
+        if entry == head {
+            break;
+        }
+        if read_unicode_string_mem(mem, entry.checked_add(ldr::BASE_DLL_NAME)?)?
+            .eq_ignore_ascii_case(name)
+        {
+            let base = mem
+                .read_u32(u64::from(entry.checked_add(ldr::DLL_BASE)?))
+                .ok()?;
+            if read_unicode_string_mem(mem, entry.checked_add(ldr::FULL_DLL_NAME)?)
+                .is_some_and(|full| is_system_module_path(&full, name))
+            {
+                return Some(base);
+            }
+            fallback.get_or_insert(base);
+        }
+        entry = mem.read_u32(u64::from(entry)).ok()?;
+    }
+    fallback
+}
+
+/// Architecture-neutral 32-bit [`module_export`] over [`GuestMem`].
+pub fn module_export_mem(mem: &dyn GuestMem, base: u32, name: &str) -> Option<u32> {
+    let nt = base.checked_add(mem.read_u32(u64::from(base) + 0x3c).ok()?)?;
+    let (rva, size) = (
+        mem.read_u32(u64::from(nt) + 0x78).ok()?,
+        mem.read_u32(u64::from(nt) + 0x7c).ok()?,
+    );
+    let directory = base.checked_add(rva)?;
+    let count = mem.read_u32(u64::from(directory) + 0x18).ok()?;
+    let [functions, names, ordinals] = [0x1c, 0x20, 0x24].map(|at| {
+        mem.read_u32(u64::from(directory) + at)
+            .map_or(0, |rva| base.wrapping_add(rva))
+    });
+    let mut wanted = name.as_bytes().to_vec();
+    wanted.push(0);
+    let mut text = vec![0; wanted.len()];
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let index = low + (high - low) / 2;
+        let name_rva = mem.read_u32(u64::from(names) + 4 * u64::from(index)).ok()?;
+        mem.read(u64::from(base) + u64::from(name_rva), &mut text)
+            .ok()?;
+        match text.as_slice().cmp(&wanted) {
+            std::cmp::Ordering::Less => low = index + 1,
+            std::cmp::Ordering::Greater => high = index,
+            std::cmp::Ordering::Equal => {
+                let ordinal = u32::from(
+                    mem.read_u16(u64::from(ordinals) + 2 * u64::from(index))
+                        .ok()?,
+                );
+                let target = mem
+                    .read_u32(u64::from(functions) + 4 * u64::from(ordinal))
+                    .ok()?;
+                return (!(rva..rva.checked_add(size)?).contains(&target))
+                    .then_some(base.wrapping_add(target));
+            }
+        }
+    }
+    None
+}
+
+fn read_unicode_string_mem(mem: &dyn GuestMem, at: u32) -> Option<String> {
+    let length = usize::from(mem.read_u16(u64::from(at)).ok()?);
+    let buffer = mem.read_u32(u64::from(at) + 4).ok()?;
+    let mut bytes = vec![0; length];
+    mem.read(u64::from(buffer), &mut bytes).ok()?;
+    let (units, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = units.iter().map(|&unit| u16::from_le_bytes(unit)).collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
 /// A PE image in Wine's loader-owned load-order list.
 pub struct LoadedModule {
     pub base: u32,
@@ -137,24 +227,38 @@ pub struct LoadedModule {
 /// Observe Wine's loaded PE images without running guest code.
 pub fn loaded_modules(cpu: &dyn Guest, peb: u32) -> Result<Vec<LoadedModule>, String> {
     let read = |at| cpu.read_u32(at).map_err(|e| e.to_string());
-    let loader = read(peb + peb::LDR)?;
-    if loader == 0 {
-        return Ok(Vec::new());
-    }
-    let head = loader + ldr::IN_LOAD_ORDER;
-    let mut entry = read(head)?;
     let mut modules = Vec::new();
-    // As module_base: diagnostic reads of guest-owned lists must be bounded.
-    for _ in 0..65536 {
-        if entry == head {
-            return Ok(modules);
-        }
+    for entry in loader_entries(cpu, peb)? {
         modules.push(LoadedModule {
             base: read(entry + ldr::DLL_BASE)?,
             size: read(entry + 0x20)?, // LDR_DATA_TABLE_ENTRY.SizeOfImage
             name: read_unicode_string(cpu, entry + ldr::BASE_DLL_NAME)
                 .ok_or("unreadable loader module name")?,
         });
+    }
+    Ok(modules)
+}
+
+fn loader_entries(cpu: &dyn Guest, peb: u32) -> Result<Vec<u32>, String> {
+    let read = |at| cpu.read_u32(at).map_err(|e| e.to_string());
+    let loader = read(peb + peb::LDR)?;
+    if loader == 0 {
+        return Ok(Vec::new());
+    }
+    let head = loader
+        .checked_add(ldr::IN_LOAD_ORDER)
+        .ok_or("invalid loader address")?;
+    let mut entry = read(head)?;
+    let mut entries = Vec::new();
+    // As module_base: reads of guest-owned lists must be bounded.
+    for _ in 0..65536 {
+        if entry == head {
+            return Ok(entries);
+        }
+        entry
+            .checked_add(ldr::TLS_INDEX + 1)
+            .ok_or("invalid loader entry")?;
+        entries.push(entry);
         entry = read(entry)?;
     }
     Err("Wine loader list did not terminate".into())
@@ -261,6 +365,58 @@ pub struct Process {
     pub thread: FirstThread,
 }
 
+/// API set contracts a device front hosts in place of Wine's default module.
+/// Each contract omits its last version number, which the loader ignores.
+pub struct ApiSetHost(pub &'static [(&'static str, &'static str)]);
+
+impl ApiSetHost {
+    fn apply(&self, map: &mut Vec<u8>) -> Result<(), Error> {
+        for &(contract, host) in self.0 {
+            Self::apply_one(map, contract, host).ok_or_else(|| {
+                Error::Context(format!(
+                    "apisetschema.dll has no replaceable host for {contract}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn apply_one(map: &mut Vec<u8>, contract: &str, host: &str) -> Option<()> {
+        let field =
+            |at: usize| Some(u32::from_le_bytes(map.get(at..at + 4)?.try_into().ok()?) as usize);
+        let wide = |name: &str| {
+            name.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let contract = wide(contract);
+        let entries = field(16)?;
+        for i in 0..field(12)? {
+            let entry = entries + 24 * i;
+            let start = field(entry + 4)?;
+            // As Wine's `get_apiset_entry`: compare only the hashed part.
+            if map.get(start..start + field(entry + 12)?)? != contract {
+                continue;
+            }
+            let value = field(entry + 16)?;
+            // Preserve importer-specific overrides and shared string storage.
+            if field(entry + 20)? != 1 || field(value + 8)? != 0 {
+                return None;
+            }
+            let host = wide(host);
+            let offset = map.len() as u32;
+            let slot = map.get_mut(value + 12..value + 20)?;
+            slot[..4].copy_from_slice(&offset.to_le_bytes());
+            slot[4..].copy_from_slice(&(host.len() as u32).to_le_bytes());
+            map.extend(host);
+            let size = map.len() as u32;
+            map[4..8].copy_from_slice(&size.to_le_bytes());
+            return Some(());
+        }
+        None
+    }
+}
+
 /// Connects to the server at `socket`, maps ntdll.dll and prepares the main
 /// thread, which runs once the machine does. `machine` must use
 /// [`dispatch::Platform`]; `apisets` is Wine's apisetschema.dll; `prefix` is the Wine prefix whose drives the
@@ -268,11 +424,14 @@ pub struct Process {
 /// it.
 /// apisetschema.dll's `.apiset` section, when it holds a version 6 map.
 fn api_set_map(dll: &[u8]) -> Result<&[u8], Error> {
-    let invalid = || Error::Context("apisetschema.dll holds no API set map".into());
     let pe =
         Pe::parse(dll).map_err(|error| Error::Context(format!("apisetschema.dll: {error}")))?;
-    let section = pe
-        .sections
+    api_set_section(dll, &pe.sections)
+}
+
+fn api_set_section<'a>(dll: &'a [u8], sections: &[adv_pe::Section]) -> Result<&'a [u8], Error> {
+    let invalid = || Error::Context("apisetschema.dll holds no API set map".into());
+    let section = sections
         .iter()
         .find(|section| section.name == ".apiset")
         .ok_or_else(invalid)?;
@@ -287,24 +446,15 @@ fn api_set_map(dll: &[u8]) -> Result<&[u8], Error> {
     Ok(map)
 }
 
-/// Maps the main image as Wine's `load_main_exe` does: through a section of
-/// the file, so the server knows the process's image. `hold` is the image's
-/// preferred range, held until the view is placed so that nothing opening
-/// the file allocates there first.
-fn load_main_image(env: &mut Env<'_>, image: &str, hold: Option<u32>) -> Result<View, Error> {
+fn main_section(env: &mut impl crate::host::Caller, image: &str) -> Result<u32, status::Error> {
     let name: Vec<u16> = format!(r"\??\{image}").encode_utf16().collect();
-    let failed = |what: &str, error: status::Error| match error {
-        status::Error::Status(code) => Error::Status("main image", code),
-        status::Error::Unsupported(reason) => Error::Context(format!("{what}: {reason}")),
-    };
     let file = file::open_path(
         env,
         name,
         GENERIC_READ | SYNCHRONIZE,
         FILE_SHARE_READ | FILE_SHARE_DELETE,
         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
-    )
-    .map_err(|error| failed("main image", error))?;
+    )?;
     let mapping = section::create_mapping(
         env,
         SECTION_ACCESS,
@@ -314,12 +464,27 @@ fn load_main_image(env: &mut Env<'_>, image: &str, hold: Option<u32>) -> Result<
         SEC_IMAGE,
         file,
     );
-    server::close(env, file).map_err(|error| failed("main image", error))?;
-    let (mapping, _) = mapping.map_err(|error| failed("main image section", error))?;
+    server::close(env, file)?;
+    Ok(mapping?.0)
+}
+
+/// Maps the main image as Wine's `load_main_exe` does: through a section of
+/// the file, so the server knows the process's image. `hold` is the image's
+/// preferred range, held until the view is placed so that nothing opening
+/// the file allocates there first.
+fn load_main_image(env: &mut Env<'_>, image: &str, hold: Option<u32>) -> Result<View, Error> {
+    let failed = |what: &str, error: status::Error| match error {
+        status::Error::Status(code) => Error::Status("main image", code),
+        status::Error::Unsupported(reason) => Error::Context(format!("{what}: {reason}")),
+    };
+    let mapping = main_section(env, image).map_err(|error| failed("main image section", error))?;
     if let Some(base) = hold {
         env.sys.vm.release_reservation(base);
     }
-    let view = section::map_image(env, mapping);
+    let view = match section::image_machine(env, mapping) {
+        Ok(section::MACHINE_AMD64) => Err(status::INVALID_IMAGE_WIN_64.into()),
+        _ => section::map_image(env, mapping),
+    };
     server::close(env, mapping).map_err(|error| failed("main image", error))?;
     let view = view.map_err(|error| failed("main image view", error))?;
     if view.info.image_charact & IMAGE_FILE_DLL != 0 {
@@ -345,7 +510,7 @@ fn main_image_layout(
         .lookup(&devices, &name)
         .unwrap_or_else(|| crate::path::lookup(&devices, &name));
     let pe = match lookup {
-        Ok(crate::path::Lookup::Found(host)) => std::fs::File::open(host)
+        Ok(crate::path::Lookup::Found(host)) => file::bundled::open(&host)
             .ok()
             .and_then(|file| file::volume::read_all(&mounts, file.as_raw_fd()).ok())
             .and_then(|bytes| Pe::parse(&bytes).ok()),
@@ -356,7 +521,7 @@ fn main_image_layout(
     (range, stack)
 }
 
-const DISPLAY_DEVICE: &str = r"\Registry\Machine\System\CurrentControlSet\Control\Video\{00000000-0000-0000-0000-000000000000}\0000";
+pub(crate) const DISPLAY_DEVICE: &str = r"\Registry\Machine\System\CurrentControlSet\Control\Video\{00000000-0000-0000-0000-000000000000}\0000";
 
 pub fn start<B: Backend>(
     machine: &mut Machine<B>,
@@ -392,6 +557,14 @@ pub fn start_connected<B: Backend>(
 ) -> Result<Process, Error> {
     let time = server::Time::now(&mut machine.sys.clock);
     machine.sys.pid = registered.pid;
+    let wow64 = registered.machines.first() == Some(&section::MACHINE_AMD64);
+    if wow64 {
+        machine.ext.insert(Wow64);
+        machine
+            .ext
+            .get_or_default::<file::volume::Mounts>()
+            .enable_wow64();
+    }
     let pe = Pe::parse(ntdll)?;
     let base = pe.image_base;
     let mut memory = Memory::default();
@@ -438,21 +611,24 @@ pub fn start_connected<B: Backend>(
     let image_hold = image_range
         .filter(|&(base, size)| machine.sys.vm.reserve_at(base, size))
         .map(|(base, _)| base);
+    // The server addresses the native PEB and derives PEB32 one page later.
+    let native_page = if wow64 { PAGE } else { 0 };
     let block = memory::allocate_committed(
         &mut machine.cpu,
         &mut machine.sys.vm,
         &mut memory,
-        BLOCK_SIZE,
+        BLOCK_SIZE + native_page,
     )
     .ok_or(Error::AddressSpace)?;
     // Zeroed, the debug channel table is empty and every channel is off.
-    let peb = block;
+    let peb = block + native_page;
     machine.sys.peb = peb;
     let app_name = startup.image.rsplit(['\\', '/']).next().unwrap_or_default();
     machine.cpu.write(
-        block + PAGE,
+        peb + PAGE,
         &debug::table(startup.debug, app_name, PAGE as usize),
     )?;
+    let (major, minor, build) = startup.profile.windows.version();
     for (offset, value) in [
         (peb::NUMBER_OF_PROCESSORS, PROCESSORS),
         (peb::ACTIVE_PROCESS_AFFINITY_MASK, PROCESSOR_MASK),
@@ -460,16 +636,20 @@ pub fn start_connected<B: Backend>(
         (peb::HEAP_SEGMENT_COMMIT, 0x1_0000),
         (peb::HEAP_DECOMMIT_TOTAL_FREE_THRESHOLD, 0x1_0000),
         (peb::HEAP_DECOMMIT_FREE_BLOCK_THRESHOLD, 0x1000),
-        (peb::OS_MAJOR_VERSION, 10),
-        (peb::OS_MINOR_VERSION, 0),
-        (peb::OS_BUILD_NUMBER, crate::kuser::BUILD_NUMBER),
+        (peb::OS_MAJOR_VERSION, major),
+        (peb::OS_MINOR_VERSION, minor),
+        (peb::OS_BUILD_NUMBER, build),
         (peb::OS_PLATFORM_ID, VER_PLATFORM_WIN32_NT),
+        (peb::SESSION_ID, registered.session_id),
     ] {
         machine.cpu.write_u32(peb + offset, value)?;
     }
     // As Wine's `load_apiset_dll`: the map that resolves `api-ms-win-*`
     // names, which holds offsets from its own start.
-    let map = api_set_map(apisets)?;
+    let mut map = api_set_map(apisets)?.to_vec();
+    if let Some(hosts) = machine.ext.try_get::<ApiSetHost>() {
+        hosts.apply(&mut map)?;
+    }
     let at = memory::allocate_committed(
         &mut machine.cpu,
         &mut machine.sys.vm,
@@ -477,11 +657,12 @@ pub fn start_connected<B: Backend>(
         map.len() as u32,
     )
     .ok_or(Error::AddressSpace)?;
-    machine.cpu.write(at, map)?;
+    machine.cpu.write(at, &map)?;
     machine.cpu.write_u32(peb + peb::API_SET_MAP, at)?;
 
     // ntdll.dll keeps each thread's debug buffers after its TEB.
     machine.sys.teb_pages = TEB_PAGES;
+    machine.sys.loader_manages_tls = true;
     let ldr_initialize_thunk = ntdll.export("LdrInitializeThunk")?;
     let main = new_context(
         &mut machine.cpu,
@@ -495,10 +676,16 @@ pub fn start_connected<B: Backend>(
     let teb = machine.sys.contexts[main as usize].teb;
     machine.ext.insert(memory);
     let features = machine.cpu.cpuid_features();
-    kuser::map(&mut machine.cpu, features, system::physical_pages())?;
+    kuser::map(
+        &mut machine.cpu,
+        features,
+        system::physical_pages(),
+        startup.profile.windows,
+    )?;
     debug_assert_eq!(machine.cpu.read_u32(teb + teb::PEB)?, peb);
 
-    machine.ext.insert(nls::Locale(startup.locale));
+    let region = startup.profile.region.unwrap_or(startup.locale);
+    nls::set_locales(&mut machine.ext, startup.locale, region);
     machine.ext.insert(Files {
         dosdevices: prefix.join("dosdevices"),
     });
@@ -544,6 +731,12 @@ pub fn start_connected<B: Backend>(
                         })?;
                 }
             }
+            crate::timezone::select(env, &startup.profile.time_zone, region).map_err(|error| {
+                match error {
+                    status::Error::Status(code) => Error::Status("time zone", code),
+                    status::Error::Unsupported(reason) => Error::Context(reason),
+                }
+            })?;
             // As Wine's `build_initial_params`, once the server is there.
             let mut environment = Environment::new(startup.environment);
             environment.add_dynamic();
@@ -551,6 +744,7 @@ pub fn start_connected<B: Backend>(
                 status::Error::Status(code) => Error::Status("environment", code),
                 status::Error::Unsupported(reason) => Error::Context(reason),
             })?;
+            environment.add_overrides(&startup.profile.variables);
             let environment = environment.block();
             let child = if registered.info_size != 0 {
                 let mut request = crate::protocol::GetStartupInfoRequest::default();
@@ -644,6 +838,7 @@ pub fn start_connected<B: Backend>(
         initial,
         ldr_initialize_thunk,
         rtl_user_thread_start: ntdll.export("RtlUserThreadStart")?,
+        desktop_entry: machine.ext.try_get::<DesktopThread>().map(|entry| entry.0),
         syscall,
     };
     // The main thread's argument is the PEB.
@@ -657,16 +852,26 @@ pub fn start_connected<B: Backend>(
     )?;
     machine.ext.insert(start);
 
+    if wow64 {
+        // Wine's server addresses PEB64 even when i386 initialized the image.
+        for (native, guest) in amd64::PEB_FIELDS {
+            let value = machine.cpu.read_u32(peb + guest)?;
+            machine.cpu.write_u32(block + native, value)?;
+        }
+    }
+
     let mut done = InitProcessDoneRequest {
         teb: u64::from(teb),
-        peb: u64::from(peb),
+        peb: u64::from(block),
         ..Default::default()
     };
-    let (reply, _) =
-        machine
-            .ext
-            .get_mut::<Link>()
-            .call(main, &mut machine.cpu, &mut done, &[], &mut [])?;
+    let (reply, _) = machine.ext.get_mut::<Link>().call(
+        main,
+        Some(&mut machine.cpu),
+        &mut done,
+        &[],
+        &mut [],
+    )?;
     if reply.header.error != 0 {
         return Err(Error::Status("init_process_done", reply.header.error));
     }
@@ -691,6 +896,7 @@ pub struct ThreadStart {
     initial: ArchitecturalState,
     ldr_initialize_thunk: u32,
     rtl_user_thread_start: u32,
+    desktop_entry: Option<u32>,
     /// The system call entry, which each TEB holds.
     syscall: u32,
 }
@@ -749,11 +955,11 @@ fn initialize_context(
     Ok(())
 }
 
-/// Forgets the stack `new_context` recorded for `context`, which has ended:
-/// the machine reclaims it, and its range may then be allocated again.
+/// Drop per-thread records before the machine reuses the TEB and stack.
 pub(crate) fn forget_stack(env: &mut Env<'_>, context: CtxId) {
     let thread = &env.sys.contexts[context as usize];
     let (stack, end) = (thread.stack_lo - PAGE, thread.stack_hi);
+    crate::information::forget_tls(env.ext, thread.teb);
     if let Some(memory) = env.ext.try_get_mut::<Memory>() {
         memory.forget(stack, end);
     }
@@ -763,8 +969,10 @@ fn start_context(stack_base: u32) -> u32 {
     ((stack_base - STACK_TOP_RESERVE) & !3) - context::SIZE as u32
 }
 
-/// Writes the start CONTEXT of `context`, which resumes at
-/// RtlUserThreadStart(entry in EAX, argument in EBX).
+/// The user driver's entry for explorer's desktop thread.
+pub struct DesktopThread(pub u32);
+
+/// Writes the CONTEXT that LdrInitializeThunk resumes with NtContinue.
 fn write_start_context(
     cpu: &mut dyn Guest,
     sys: &Sys,
@@ -780,6 +988,13 @@ fn write_start_context(
     state.regs[0] = entry;
     state.regs[3] = argument;
     state.regs[4] = stack_base - STACK_TOP_RESERVE;
+    // Explorer keeps the regular loader frame for suspension but enters
+    // the driver directly. Application RtlUserThreadStart hooks may need
+    // the caller's loader lock. Pass the argument in the reserved stack area.
+    if start.desktop_entry == Some(entry) {
+        state.eip = entry;
+        cpu.write_u32(state.regs[4] + 4, argument)?;
+    }
     state.eflags = EFLAGS;
     state.x87.control = FPU_CONTROL;
     state.mxcsr = MXCSR;
@@ -866,8 +1081,8 @@ pub struct Desktop(pub fn(&mut Env<'_>, Started) -> adv_machine::Outcome);
 const PARAMS_IMAGE: u32 = 0x38;
 const PARAMS_COMMAND_LINE: u32 = 0x40;
 
-/// NtCreateUserProcess(*process, *thread, ..., params, ...): a machine runs
-/// one process, so creating another fails as on a system that refuses it.
+/// NtCreateUserProcess starts a child on the session's server. The runtime
+/// creates a separate machine for the child between execution slices.
 /// When win32u starts explorer for its desktop, [`Desktop`] first makes the
 /// desktop here, which win32u's next request then finds.
 pub fn create_user_process(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
@@ -881,17 +1096,23 @@ pub fn create_user_process(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outc
     if desktop && let Some(&Desktop(start)) = env.ext.try_get::<Desktop>() {
         return start(env, Box::new(refuse));
     }
-    // The unhandled exception filter starts the AeDebug debugger. When the
-    // crash restarts the process (WINE-SRC-6), the filter finds none and the
-    // process ends with its exception code instead.
-    let debugger = text(PARAMS_IMAGE)
-        .to_ascii_lowercase()
-        .ends_with("\\winedbg.exe")
-        && text(PARAMS_COMMAND_LINE).contains(" --auto ");
-    if debugger && crate::hotpatch::would_respawn(env) {
+    // Decline Wine's automatic postmortem debugger. Its filter then exits
+    // with the original exception status, including the WINE-SRC-6 retry path.
+    if auto_debugger(&text(PARAMS_IMAGE), &text(PARAMS_COMMAND_LINE), env.sys.pid) {
+        crate::exception::postmortem(env);
         return refuse(env);
     }
     creation::create(env, args)
+}
+
+pub(crate) fn auto_debugger(image: &str, command: &str, current: u32) -> bool {
+    image.to_ascii_lowercase().ends_with("\\winedbg.exe")
+        && command.rsplit_once(" --auto ").is_some_and(|(_, args)| {
+            let mut fields = args.split_ascii_whitespace();
+            fields.next().and_then(|s| s.parse::<u32>().ok()) == Some(current)
+                && fields.next().is_some_and(|s| s.parse::<i32>().is_ok())
+                && fields.next().is_none()
+        })
 }
 
 fn read_unicode_string(cpu: &dyn Guest, at: u32) -> Option<String> {
@@ -983,7 +1204,81 @@ mod tests {
     use adv_cpu::backend::Prot;
     use adv_machine::{Clock, Outcome, layout::PARK_ADDR};
 
-    // spec: NT-PROC-4
+    // spec: WINE-AUD-11
+    #[test]
+    fn multimedia_api_sets_map_to_winmmbase_and_preserve_shared_strings() {
+        let wide = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let contracts = [
+            "api-ms-win-mm-time-l1-1-0",
+            "api-ms-win-mm-mme-l1-1-0",
+            "api-ms-win-mm-misc-l1-1-1",
+        ];
+        let hashed = |length: u32| length - wide("-0").len() as u32;
+        let mut map = vec![0u8; 28 + contracts.len() * 24 + contracts.len() * 20];
+        let mut names = Vec::new();
+        for contract in contracts {
+            let offset = map.len() as u32;
+            let value = wide(contract);
+            map.extend(&value);
+            names.push((offset, value.len() as u32));
+        }
+        let original = map.len() as u32;
+        let old_host = wide("winmm.dll");
+        map.extend(&old_host);
+        for (index, &(name_offset, name_length)) in names.iter().enumerate() {
+            let entry = 28 + index * 24;
+            let value = 28 + contracts.len() * 24 + index * 20;
+            for (at, n) in [
+                (entry + 4, name_offset),
+                (entry + 8, name_length),
+                (entry + 12, hashed(name_length)),
+                (entry + 16, value as u32),
+                (entry + 20, 1),
+                (value + 12, original),
+                (value + 16, old_host.len() as u32),
+            ] {
+                map[at..at + 4].copy_from_slice(&n.to_le_bytes());
+            }
+        }
+        for (at, n) in [
+            (0, 6),
+            (4, map.len() as u32),
+            (12, contracts.len() as u32),
+            (16, 28),
+        ] {
+            map[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+
+        let host = ApiSetHost(&[
+            ("api-ms-win-mm-time-l1-1", "winmmbase.dll"),
+            ("api-ms-win-mm-mme-l1-1", "winmmbase.dll"),
+            ("api-ms-win-mm-misc-l1-1", "winmmbase.dll"),
+        ]);
+        let original_end = map.len();
+        host.apply(&mut map).unwrap();
+
+        assert_eq!(&map[original as usize..original_end], old_host);
+        for index in 0..contracts.len() {
+            let value = 28 + contracts.len() * 24 + index * 20;
+            let offset =
+                u32::from_le_bytes(map[value + 12..value + 16].try_into().unwrap()) as usize;
+            let length =
+                u32::from_le_bytes(map[value + 16..value + 20].try_into().unwrap()) as usize;
+            assert_eq!(&map[offset..offset + length], wide("winmmbase.dll"));
+        }
+        assert_eq!(
+            u32::from_le_bytes(map[4..8].try_into().unwrap()) as usize,
+            map.len()
+        );
+        let absent = ApiSetHost(&[("api-ms-win-mm-misc-l2-1", "winmmbase.dll")]);
+        assert!(matches!(absent.apply(&mut map), Err(Error::Context(_))));
+    }
+
+    // spec: NT-PROC-2, NT-PROC-4
     #[test]
     fn wine_thread_capacity_returns_a_status_and_reuses_the_last_teb() {
         let mut machine = Machine::new(
@@ -1047,7 +1342,7 @@ mod tests {
         assert!(machine.sys.terminate_context_stopped(fixed as u32, 0));
         // Spawning one thread reclaims both retired dynamic TEBs and reuses the higher
         // reservation, leaving `teb` unmapped so ThreadZeroTlsCell must skip retired contexts.
-        let _reclaimed = machine.spawn("reclaimed", PARK_ADDR, &[], 0).unwrap();
+        let reclaimed = machine.spawn("reclaimed", PARK_ADDR, &[], 0).unwrap();
         assert!(machine.sys.vm.region(teb).is_none());
         assert!(machine.cpu.read_u32(teb).is_err());
         machine
@@ -1058,13 +1353,21 @@ mod tests {
                     .write_u32(slot_index + 0xe10 + 12, 0x1234_5678)
                     .unwrap();
                 let live_teb = env.sys.contexts[0].teb;
+                let peer_teb = env.sys.contexts[reclaimed as usize].teb;
+                env.cpu.write_u32(peer_teb + 0xe10 + 12, 1).unwrap();
                 env.cpu
                     .write_u32(live_teb + 0xe10 + 12, 0xdead_beef)
                     .unwrap();
                 assert!(matches!(
                     crate::information::set_thread(env, &[u32::MAX - 1, 8, slot_index, 4]),
+                    Outcome::Return(status::NOT_IMPLEMENTED)
+                ));
+                assert_eq!(env.cpu.read_u32(peer_teb + 0xe10 + 12).unwrap(), 1);
+                assert!(matches!(
+                    crate::information::set_thread(env, &[u32::MAX - 1, 10, slot_index, 4]),
                     Outcome::Return(status::SUCCESS)
                 ));
+                assert_eq!(env.cpu.read_u32(peer_teb + 0xe10 + 12).unwrap(), 0);
                 assert_eq!(env.cpu.read_u32(live_teb + 0xe10 + 12).unwrap(), 0);
                 assert_eq!(
                     env.cpu.read_u32(slot_index + 0xe10 + 12).unwrap(),

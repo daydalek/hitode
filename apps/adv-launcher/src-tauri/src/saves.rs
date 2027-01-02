@@ -1,7 +1,11 @@
 //! Per-game automatic save-path profiles, cross-session merging and
 //! cross-game shared-prefix arbitration (HOST-SAVE-6).
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
 use crate::library::{self, Library, LibraryGame};
+use crate::save_sets::drive_c_for;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -21,6 +25,7 @@ const PROFILE_VERSION: u32 = 1;
 static PROFILE_LOCK: Mutex<()> = Mutex::new(());
 /// Highest session generation that has already finished; checkpoints from that
 /// session or older are discarded so they can never overwrite final state.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 static FINISHED_GEN: AtomicU64 = AtomicU64::new(0);
 /// Per-process monotonic counter for unique atomic-write temporary filenames.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -30,15 +35,7 @@ pub(crate) fn lock_profiles() -> std::sync::MutexGuard<'static, ()> {
     PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
-pub(crate) fn normalize_nfc(input: &str) -> String {
-    adv_shell::normalize_nfc(input)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
-pub(crate) fn normalize_nfc(input: &str) -> String {
-    input.to_owned()
-}
+pub(crate) use adv_saves::normalize_nfc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +70,9 @@ pub enum CandidateReason {
     OverflowedDirectory,
     AuxProgram,
     StaticProbe,
+    /// Windows UI only. Never written to a portable profile.
+    GameWrite,
+    SessionChange,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,21 +198,19 @@ pub struct ObservationCandidate {
     pub reason: CandidateReason,
 }
 
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
-impl From<adv_shell::SaveAnchor> for Anchor {
-    fn from(value: adv_shell::SaveAnchor) -> Self {
+impl From<adv_saves::SaveAnchor> for Anchor {
+    fn from(value: adv_saves::SaveAnchor) -> Self {
         match value {
-            adv_shell::SaveAnchor::GameDir => Self::GameDir,
-            adv_shell::SaveAnchor::UserProfile => Self::UserProfile,
-            adv_shell::SaveAnchor::ProgramData => Self::ProgramData,
-            adv_shell::SaveAnchor::ProgramFiles => Self::ProgramFiles,
-            adv_shell::SaveAnchor::DriveCRoot => Self::DriveCRoot,
+            adv_saves::SaveAnchor::GameDir => Self::GameDir,
+            adv_saves::SaveAnchor::UserProfile => Self::UserProfile,
+            adv_saves::SaveAnchor::ProgramData => Self::ProgramData,
+            adv_saves::SaveAnchor::ProgramFiles => Self::ProgramFiles,
+            adv_saves::SaveAnchor::DriveCRoot => Self::DriveCRoot,
         }
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
-impl From<Anchor> for adv_shell::SaveAnchor {
+impl From<Anchor> for adv_saves::SaveAnchor {
     fn from(value: Anchor) -> Self {
         match value {
             Anchor::GameDir => Self::GameDir,
@@ -720,7 +718,7 @@ pub fn arbitrate_cross_game(data_dir: &Path, current_id: &str, games: &[LibraryG
     if current.locations.is_empty() && current.registry_keys.is_empty() {
         return;
     }
-    let current_vndb = current_game.vndb.as_ref().map(|v| v.id.as_str());
+    let current_work = crate::metadata::Key::of(current_game);
     let current_folder =
         fs::canonicalize(&current_game.folder).unwrap_or_else(|_| current_game.folder.clone());
 
@@ -733,9 +731,9 @@ pub fn arbitrate_cross_game(data_dir: &Path, current_id: &str, games: &[LibraryG
         if peer.id == current_id {
             continue;
         }
-        // Two library entries linked to the exact same VNDB visual novel are
-        // allowed to share save directories intentionally.
-        if current_vndb.is_some() && peer.vndb.as_ref().map(|v| v.id.as_str()) == current_vndb {
+        // Two library entries linked to the same work are allowed to share
+        // save directories intentionally.
+        if current_work.is_some() && crate::metadata::Key::of(peer) == current_work {
             continue;
         }
         let peer_folder = fs::canonicalize(&peer.folder).unwrap_or_else(|_| peer.folder.clone());
@@ -857,7 +855,7 @@ pub fn reconcile_all_shared_conflicts(data_dir: &Path, games: &[LibraryGame]) {
         if !has_flagged {
             continue;
         }
-        let cur_vndb = game.vndb.as_ref().map(|v| v.id.as_str());
+        let cur_work = crate::metadata::Key::of(game);
         let mut changed = false;
 
         for cur_key in &mut profile.registry_keys {
@@ -868,7 +866,7 @@ pub fn reconcile_all_shared_conflicts(data_dir: &Path, games: &[LibraryGame]) {
                 if i == j {
                     return false;
                 }
-                if cur_vndb.is_some() && peer.vndb.as_ref().map(|v| v.id.as_str()) == cur_vndb {
+                if cur_work.is_some() && crate::metadata::Key::of(peer) == cur_work {
                     return false;
                 }
                 profiles[j]
@@ -891,7 +889,7 @@ pub fn reconcile_all_shared_conflicts(data_dir: &Path, games: &[LibraryGame]) {
                 if i == j {
                     return false;
                 }
-                if cur_vndb.is_some() && peer.vndb.as_ref().map(|v| v.id.as_str()) == cur_vndb {
+                if cur_work.is_some() && crate::metadata::Key::of(peer) == cur_work {
                     return false;
                 }
                 let same_folder = folders[i] == folders[j];
@@ -1101,6 +1099,10 @@ pub fn resolve_host_path(
     program_files: Option<&Path>,
 ) -> Option<PathBuf> {
     let clean = sanitize_rel_path(rel_path).ok()?;
+    #[cfg(windows)]
+    if windows::native(drive_c) {
+        return windows::resolve(anchor, &clean, game_folder);
+    }
     let parts: Vec<&str> = clean.split('/').collect();
     match anchor {
         Anchor::GameDir => resolve_ci_path(game_folder, &parts),
@@ -1279,67 +1281,21 @@ fn resolve_ci_path(base: &Path, parts: &[&str]) -> Option<PathBuf> {
     Some(cur)
 }
 
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 pub(crate) fn is_known_save_dir_name(name: &str) -> bool {
-    adv_shell::is_known_save_dir_name(name)
+    adv_saves::is_known_save_dir_name(name)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
-pub(crate) fn is_known_save_dir_name(name: &str) -> bool {
-    let leaf = name.rsplit('/').next().unwrap_or(name);
-    if leaf.contains("存档") || leaf.contains("存檔") || leaf.contains("セーブ") {
-        return true;
-    }
-    let lower = leaf.to_ascii_lowercase();
-    if lower == "sav"
-        || lower.starts_with("sav_")
-        || lower.starts_with("sav-")
-        || lower.contains("savedat")
-        || lower.contains("save_data")
-        || lower.contains("save-data")
-        || lower.contains("svdata")
-        || lower.contains("userdata")
-        || lower.contains("user_data")
-        || lower.contains("user-data")
-        || lower.contains("savedgames")
-        || lower.contains("saved_games")
-        || lower.contains("saved-games")
-        || lower.ends_with("save")
-        || lower.ends_with("saves")
-    {
-        return true;
-    }
-    lower.starts_with("save") && !lower.starts_with("saver") && !lower.starts_with("saving")
-}
-
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 fn is_rollup_save_dir_name_host(anchor: Anchor, rel_dir: &str) -> bool {
-    adv_shell::is_rollup_save_dir_name(anchor.into(), rel_dir)
+    adv_saves::is_rollup_save_dir_name(anchor.into(), rel_dir)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
-fn is_rollup_save_dir_name_host(anchor: Anchor, rel_dir: &str) -> bool {
-    anchor == Anchor::GameDir && is_known_save_dir_name(rel_dir)
-}
-
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 fn is_safe_save_directory_host(
     anchor: Anchor,
     rel_dir: &str,
     host_dir: &Path,
     active_files: &HashSet<String>,
 ) -> bool {
-    adv_shell::is_safe_save_directory(anchor.into(), rel_dir, host_dir, active_files, false)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
-fn is_safe_save_directory_host(
-    _anchor: Anchor,
-    _rel_dir: &str,
-    _host_dir: &Path,
-    _active_files: &HashSet<String>,
-) -> bool {
-    false
+    adv_saves::is_safe_save_directory(anchor.into(), rel_dir, host_dir, active_files, false)
 }
 
 fn parent_rel_path(rel: &str) -> Option<&str> {
@@ -1579,6 +1535,10 @@ fn inspect_probe_dir(dir: &Path) -> (bool, std::time::SystemTime) {
             if visited > 512 {
                 break;
             }
+            #[cfg(windows)]
+            if entry.metadata().is_ok_and(|meta| windows::reparse(&meta)) {
+                continue;
+            }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
@@ -1617,6 +1577,9 @@ pub fn static_candidates(
     now_ms: u64,
 ) -> Vec<TrackedCandidate> {
     let mut out = Vec::new();
+    if game_folder.as_os_str().is_empty() {
+        return out;
+    }
     let mut dir_hits: Vec<(bool, std::time::SystemTime, String)> = Vec::new();
     if let Ok(entries) = fs::read_dir(game_folder) {
         for entry in entries.flatten() {
@@ -1624,6 +1587,10 @@ pub fn static_candidates(
                 continue;
             };
             if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            #[cfg(windows)]
+            if windows::reparse(&meta) {
                 continue;
             }
             let Some(actual) = entry.file_name().to_str().map(normalize_nfc) else {
@@ -1714,7 +1681,9 @@ pub(crate) fn record_observation(
     let now = library::now();
     let games = app.state::<Mutex<Library>>().lock().unwrap().games.clone();
     let game = games.iter().find(|g| g.id == game_id);
-    let work_key = game.and_then(|g| g.vndb.as_ref().map(|v| format!("vndb:{}", v.id)));
+    let work_key = game
+        .and_then(crate::metadata::Key::of)
+        .map(crate::metadata::Key::into_string);
     let drive_c = drive_c_for(app);
     let roots = game.map(|g| crate::save_sets::build_roots(&data_dir, &drive_c, g));
     let is_active_target = set_id.is_none()
@@ -1851,7 +1820,26 @@ fn classify_android_reveal(
     None
 }
 
-fn can_reveal_resolved_path(host: &Path, drive_c: &Path, imports_root: &Path) -> bool {
+/// Opens a folder, or the one that holds a file, wherever the Files app can reach it.
+#[cfg(target_os = "android")]
+pub(crate) async fn reveal_android_path(
+    app: &AppHandle,
+    host: &Path,
+    drive_c: &Path,
+    imports_root: &Path,
+) -> Reply<()> {
+    let folder = reveal_target_dir(host).ok_or("path does not exist")?;
+    match classify_android_reveal(&folder, drive_c, imports_root) {
+        Some(AndroidRevealTarget::DriveC(rel)) => {
+            crate::android::reveal_drive_folder(app, &rel).await
+        }
+        Some(AndroidRevealTarget::Import(rel)) => crate::android::reveal_import(app, &rel).await,
+        Some(AndroidRevealTarget::External(dir)) => crate::android::reveal_folder(app, &dir).await,
+        None => Err("The system file manager cannot open this folder".into()),
+    }
+}
+
+pub(crate) fn can_reveal_resolved_path(host: &Path, drive_c: &Path, imports_root: &Path) -> bool {
     #[cfg(desktop)]
     {
         let _ = (drive_c, imports_root);
@@ -1870,26 +1858,177 @@ fn can_reveal_resolved_path(host: &Path, drive_c: &Path, imports_root: &Path) ->
     }
 }
 
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExistingSaves {
+    existing_files: usize,
+    existing_bytes: u64,
+    existing_truncated: bool,
+}
+
+/// A local projection only. Portable profiles and Windows permissions keep
+/// the original candidate and never deserialize a path supplied by the UI.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateView {
+    #[serde(flatten)]
+    pub(crate) candidate: TrackedCandidate,
+    pub(crate) resolved_path: Option<PathBuf>,
+    #[serde(flatten)]
+    pub(crate) existing: Option<ExistingSaves>,
+}
+
+impl CandidateView {
+    fn new(candidate: TrackedCandidate, _game: &Path) -> Self {
+        #[cfg(windows)]
+        let resolved_path = windows::resolve(candidate.anchor, &candidate.path, _game);
+        #[cfg(not(windows))]
+        let resolved_path = None;
+        Self {
+            #[cfg(windows)]
+            existing: resolved_path.as_deref().and_then(windows::preview_existing),
+            #[cfg(not(windows))]
+            existing: None,
+            candidate,
+            resolved_path,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveProfileView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) discovery: Option<&'static str>,
     pub game_id: String,
     pub locations: Vec<ResolvedLocationView>,
     pub registry_keys: Vec<TrackedRegistryKey>,
-    pub candidates: Vec<TrackedCandidate>,
+    pub candidates: Vec<CandidateView>,
     pub ignored: Vec<IgnoredRule>,
     pub updated_at: u64,
 }
 
-fn drive_c_for(app: &AppHandle) -> PathBuf {
-    #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
-    if let Ok(drive) = crate::drive::drive(app) {
-        return drive;
+/// Merge local observations before making the exit backup. Only the main
+/// game may establish new permissions from the native process journal.
+#[cfg(windows)]
+pub(crate) fn observe_windows(
+    app: &AppHandle,
+    game_id: &str,
+    started_at: u64,
+    evidence: windows::journal::Evidence,
+    main_program: bool,
+) -> Reply<()> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let game = crate::save_sets::lookup_game(app, game_id)?;
+    let games = app.state::<Mutex<Library>>().lock().unwrap().games.clone();
+    let _guard = lock_profiles();
+    if crate::save_sets::load_pending_tx(&data_dir, game_id).is_some() {
+        return Err("An interrupted save operation needs recovery".into());
     }
-    app.path()
-        .app_data_dir()
-        .map(|d| d.join("wine/drive_c"))
-        .unwrap_or_default()
+    let drive = drive_c_for(app);
+    let roots = crate::save_sets::build_roots(&data_dir, &drive, &game);
+    let mut local = windows::Permissions::read(&data_dir, game_id)?;
+    let profile = crate::save_sets::load_active_profile(&data_dir, game_id);
+    let mut before = profile.clone();
+    local.clone().show_hints(&mut before);
+    let shared = games
+        .iter()
+        .any(|g| g.id != game_id && g.folder == game.folder);
+    let mut obs = windows_observation(
+        &roots,
+        &profile,
+        &mut local,
+        started_at,
+        shared || !main_program,
+    );
+    if main_program && !shared {
+        evidence.adopt(&roots, game_id, &games, &profile, &mut local, &mut obs);
+    }
+    evidence.merge(&roots, &profile, &mut local);
+    local.write(&data_dir, game_id)?;
+    let mut after = if obs.entries.is_empty()
+        && obs.candidates.is_empty()
+        && obs.registry_keys.is_empty()
+    {
+        profile
+    } else {
+        crate::save_sets::update_set_profile(
+            &data_dir,
+            game_id,
+            None,
+            None,
+            Some(&roots),
+            |profile| merge_observation(profile, &obs, MergeMode::MainGame, library::now(), false),
+        )?;
+        arbitrate_cross_game(&data_dir, game_id, &games);
+        crate::save_sets::load_active_profile(&data_dir, game_id)
+    };
+    local.show_hints(&mut after);
+    drop(_guard);
+    if windows::needs_review(&before, &after) {
+        crate::game_windows::tray::notify(
+            app,
+            crate::game_windows::tray::SyncTarget::game(game_id),
+            [
+                "发现新的存档位置，尚未备份。请在游戏的「存档」页确认。",
+                "新しいセーブ場所は未バックアップです。ゲームの「セーブデータ」で確認してください。",
+                "New save locations are not backed up. Review them on the game’s Saves page.",
+            ],
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_observation(
+    roots: &crate::save_sets::HostRoots<'_>,
+    profile: &SaveProfile,
+    local: &mut windows::Permissions,
+    started_at: u64,
+    shared: bool,
+) -> Observation {
+    let mut obs = Observation::default();
+    for candidate in static_candidates(roots.game_folder, roots.exe, roots.drive_c, library::now())
+    {
+        let TrackedCandidate {
+            anchor,
+            path,
+            kind,
+            reason,
+            ..
+        } = candidate;
+        if is_ignored(profile, anchor, &path)
+            || profile.locations.iter().any(|l| {
+                l.anchor == anchor && (ci_eq(&l.path, &path) || ci_is_under(&l.path, &path))
+            })
+        {
+            continue;
+        }
+        let changed = anchor == Anchor::GameDir
+            && !shared
+            && crate::save_sets::validate_save_location(anchor, &path, kind, roots).is_ok()
+            && inspect_probe_dir(&roots.game_folder.join(&path))
+                .1
+                .duration_since(std::time::UNIX_EPOCH)
+                .is_ok_and(|time| time.as_millis() >= u128::from(started_at) && !time.is_zero());
+        if changed {
+            local.set_file(anchor, &path, Some(kind));
+            obs.entries.push(ObservationEntry {
+                anchor,
+                path,
+                kind,
+                observed_files: vec![],
+            });
+        } else {
+            obs.candidates.push(ObservationCandidate {
+                anchor,
+                path,
+                kind,
+                reason,
+            });
+        }
+    }
+    obs
 }
 
 #[tauri::command]
@@ -1918,6 +2057,7 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
         let is_unsynced = crate::save_sets::load_existing_active_set_meta(&data_dir, &game_id)
             .is_none_or(|meta| meta.head_rev.is_none());
         if !is_busy
+            && !game.folder.as_os_str().is_empty()
             && is_unsynced
             && !crate::save_sets::has_temporary_revert(&data_dir, &game_id)
             && crate::save_sets::load_pending_tx(&data_dir, &game_id).is_none()
@@ -1931,7 +2071,8 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
                 game.program_files.as_deref(),
                 now,
             ) {
-                let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
+                let work_key =
+                    crate::metadata::Key::of(&game).map(crate::metadata::Key::into_string);
                 let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
                 if crate::save_sets::update_set_profile(
                     &data_dir,
@@ -1951,6 +2092,13 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
                 }
             }
         }
+        #[cfg(windows)]
+        let discovery = {
+            let permissions = windows::Permissions::read(&data_dir, &game_id)?;
+            let status = permissions.discovery;
+            permissions.show_hints(&mut profile);
+            status
+        };
         let imports_root = data_dir.join("imports");
         let locations: Vec<ResolvedLocationView> = profile
             .locations
@@ -1995,10 +2143,17 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
         }
 
         Ok(SaveProfileView {
+            #[cfg(windows)]
+            discovery: discovery.map(|state| state.label()),
+            #[cfg(not(windows))]
+            discovery: None,
             game_id,
             locations,
             registry_keys: profile.registry_keys,
-            candidates,
+            candidates: candidates
+                .into_iter()
+                .map(|item| CandidateView::new(item, &game.folder))
+                .collect(),
             ignored: profile.ignored,
             updated_at: profile.updated_at,
         })
@@ -2018,6 +2173,12 @@ pub async fn save_profile_ignore(
     let clean = sanitize_rel_path(&path)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
+        #[cfg(windows)]
+        {
+            let mut local = windows::Permissions::editable(&data_dir, &game_id)?;
+            local.set_file(anchor, &clean, None);
+            local.write(&data_dir, &game_id)?;
+        }
         crate::save_sets::update_set_profile(&data_dir, &game_id, None, None, None, |profile| {
             if !profile
                 .ignored
@@ -2108,6 +2269,8 @@ async fn add_manual_location_impl(
         .find(|g| g.id == game_id)
         .cloned();
     let clean = sanitize_rel_path(&path)?;
+    #[cfg(windows)]
+    let games = app.state::<Mutex<Library>>().lock().unwrap().games.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
         let roots = game
@@ -2115,6 +2278,17 @@ async fn add_manual_location_impl(
             .map(|g| crate::save_sets::build_roots(&data_dir, &drive_c, g))
             .ok_or_else(|| format!("game not found: {game_id}"))?;
         crate::save_sets::validate_save_location(anchor, &clean, kind, &roots)?;
+        #[cfg(windows)]
+        {
+            windows::Ownership::others(&data_dir, &game_id, &games)?.check(
+                roots.game_folder,
+                anchor,
+                &clean,
+            )?;
+            let mut local = windows::Permissions::editable(&data_dir, &game_id)?;
+            local.set_file(anchor, &clean, Some(kind));
+            local.write(&data_dir, &game_id)?;
+        }
         crate::save_sets::update_set_profile(
             &data_dir,
             &game_id,
@@ -2204,7 +2378,23 @@ pub async fn save_profile_remove_location(
     let clean = sanitize_rel_path(&path)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
+        #[cfg(windows)]
+        {
+            let mut local = windows::Permissions::editable(&data_dir, &game_id)?;
+            local.set_file(anchor, &clean, None);
+            local.write(&data_dir, &game_id)?;
+        }
         crate::save_sets::update_set_profile(&data_dir, &game_id, None, None, None, |profile| {
+            #[cfg(windows)]
+            if profile.locations.iter().any(|loc| {
+                loc.anchor == anchor && loc.source == TrackSource::Auto && ci_eq(&loc.path, &clean)
+            }) && !is_ignored(profile, anchor, &clean)
+            {
+                profile.ignored.push(IgnoredRule {
+                    anchor,
+                    path: clean.clone(),
+                });
+            }
             profile
                 .locations
                 .retain(|loc| !(loc.anchor == anchor && ci_eq(&loc.path, &clean)));
@@ -2217,6 +2407,12 @@ pub async fn save_profile_remove_location(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(windows)]
+#[tauri::command]
+pub async fn save_profile_add_registry(app: AppHandle, game_id: String, path: String) -> Reply<()> {
+    save_profile_toggle_registry(app, game_id, path, true).await
+}
+
 #[tauri::command]
 pub async fn save_profile_toggle_registry(
     app: AppHandle,
@@ -2225,9 +2421,42 @@ pub async fn save_profile_toggle_registry(
     enabled: bool,
 ) -> Reply<()> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let (path, games) = {
+        crate::save_sets::lookup_game(&app, &game_id)?;
+        let games = app.state::<Mutex<Library>>().lock().unwrap().games.clone();
+        (windows::logical_key(&path)?, games)
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
+        #[cfg(windows)]
+        {
+            if enabled
+                && games.iter().any(|g| {
+                    g.id != game_id
+                        && crate::save_sets::load_active_profile(&data_dir, &g.id)
+                            .registry_keys
+                            .iter()
+                            .any(|other| other.enabled && reg_keys_overlap(&path, &other.path))
+                })
+            {
+                return Err("Another game already uses this registry location".into());
+            }
+            let mut local = windows::Permissions::editable(&data_dir, &game_id)?;
+            local.set_registry(&path, enabled)?;
+            local.write(&data_dir, &game_id)?;
+        }
         crate::save_sets::update_set_profile(&data_dir, &game_id, None, None, None, |profile| {
+            #[cfg(windows)]
+            if enabled && !profile.registry_keys.iter().any(|k| ci_eq(&k.path, &path)) {
+                profile.registry_keys.push(TrackedRegistryKey {
+                    path: path.clone(),
+                    source: TrackSource::Manual,
+                    enabled,
+                    last_seen_at: library::now(),
+                    shared_conflict: false,
+                });
+            }
             if let Some(key) = profile
                 .registry_keys
                 .iter_mut()
@@ -2279,20 +2508,7 @@ pub async fn reveal_save_location(
     }
     #[cfg(target_os = "android")]
     {
-        let folder = reveal_target_dir(&host).ok_or("path does not exist")?;
-        let imports_root = data_dir.join("imports");
-        match classify_android_reveal(&folder, &drive_c, &imports_root) {
-            Some(AndroidRevealTarget::DriveC(rel)) => {
-                crate::android::reveal_drive_folder(&app, &rel).await
-            }
-            Some(AndroidRevealTarget::Import(rel)) => {
-                crate::android::reveal_import(&app, &rel).await
-            }
-            Some(AndroidRevealTarget::External(dir)) => {
-                crate::android::reveal_folder(&app, &dir).await
-            }
-            None => Err("The system file manager cannot open this folder".into()),
-        }
+        reveal_android_path(&app, &host, &drive_c, &data_dir.join("imports")).await
     }
     #[cfg(not(any(desktop, target_os = "android")))]
     {
@@ -2316,13 +2532,111 @@ mod tests {
         fs::canonicalize(&dir).unwrap()
     }
 
+    // spec: HOST-SAVE-13
+    #[cfg(windows)]
+    #[test]
+    fn preview_resolves_only_local_targets_without_creating_or_persisting_them() {
+        let root = unique_dir("preview");
+        let candidate = TrackedCandidate {
+            anchor: Anchor::GameDir,
+            path: "slots".into(),
+            kind: LocationKind::Directory,
+            reason: CandidateReason::StaticProbe,
+            last_seen_at: 0,
+        };
+        let view = CandidateView::new(candidate.clone(), &root);
+        assert_eq!(view.resolved_path, Some(root.join("slots")));
+        assert!(!root.join("slots").exists());
+        assert!(
+            serde_json::to_value(&candidate)
+                .unwrap()
+                .get("resolvedPath")
+                .is_none()
+        );
+        let unsupported = CandidateView::new(
+            TrackedCandidate {
+                anchor: Anchor::DriveCRoot,
+                ..candidate
+            },
+            &root,
+        );
+        assert!(serde_json::to_value(unsupported).unwrap()["resolvedPath"].is_null());
+        fs::remove_dir(root).unwrap();
+    }
+
+    // spec: HOST-SAVE-13
+    #[cfg(windows)]
+    #[test]
+    fn existing_save_preview_is_bounded_and_never_grants_access() {
+        let root = unique_dir("existing");
+        let slots = root.join("slots");
+        fs::create_dir_all(slots.join("sub")).unwrap();
+        fs::write(slots.join("one.sav"), b"one").unwrap();
+        fs::write(slots.join("sub/two.sav"), b"second").unwrap();
+        fs::create_dir(root.join("outside")).unwrap();
+        fs::write(root.join("outside/other.sav"), b"outside").unwrap();
+        // Junctions do not need the symbolic link privilege.
+        let junction = std::process::Command::new("cmd.exe")
+            .current_dir(&root)
+            .args(["/d", "/c", "mklink", "/J", "slots\\link", "outside"])
+            .output()
+            .unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        assert!(windows::reparse(
+            &slots.join("link").symlink_metadata().unwrap()
+        ));
+        let candidate = TrackedCandidate {
+            anchor: Anchor::GameDir,
+            path: "slots".into(),
+            kind: LocationKind::Directory,
+            reason: CandidateReason::StaticProbe,
+            last_seen_at: 0,
+        };
+        let profile = SaveProfile {
+            candidates: vec![candidate.clone()],
+            ..Default::default()
+        };
+        save_profile(&root, "game", &profile).unwrap();
+        let path = profile_path(&root, "game").unwrap();
+        let before = fs::read(&path).unwrap();
+        let preview =
+            || serde_json::to_value(CandidateView::new(candidate.clone(), &root)).unwrap();
+        let view = preview();
+        assert_eq!(view["existingFiles"], 2);
+        assert_eq!(view["existingBytes"], 9);
+        assert_eq!(view["existingTruncated"], false);
+        assert!(windows::preview_existing(&slots.join("link/other.sav")).is_none());
+        let single = windows::preview_existing(&slots.join("one.sav")).unwrap();
+        assert_eq!((single.existing_files, single.existing_bytes), (1, 3));
+
+        let deep = slots.join("1/2/3/4/5/6/7/8");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("deep.sav"), b"deep").unwrap();
+        let view = preview();
+        assert_eq!(view["existingFiles"], 2);
+        assert_eq!(view["existingTruncated"], true);
+        let many = root.join("many");
+        fs::create_dir(&many).unwrap();
+        for i in 0..513 {
+            fs::write(many.join(i.to_string()), b"x").unwrap();
+        }
+        let bounded = windows::preview_existing(&many).unwrap();
+        assert_eq!((bounded.existing_files, bounded.existing_bytes), (512, 512));
+        assert!(bounded.existing_truncated);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(load_profile(&root, "game"), profile);
+        assert!(!path.with_file_name("windows-saves.json").exists());
+        assert_eq!(fs::read(slots.join("one.sav")).unwrap(), b"one");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn game(id: &str, folder: PathBuf, vndb_id: Option<&str>) -> LibraryGame {
         LibraryGame {
             id: id.into(),
             title: id.into(),
             folder,
             exe: "game.exe".into(),
-            vndb: vndb_id.map(|vid| crate::vndb::Novel {
+            vndb: vndb_id.map(|vid| crate::metadata::Novel {
                 id: vid.into(),
                 ..Default::default()
             }),
@@ -2956,6 +3270,24 @@ mod tests {
         fs::create_dir_all(game_dir.join("SaveData")).unwrap();
         fs::write(game_dir.join("demo_inst.xml"), "<xml/>").unwrap();
         fs::create_dir_all(drive_c.join("users/player/AppData/Roaming/SilkysPlus/demo")).unwrap();
+
+        // Populated bonus/reference CG save folders must never be probed or
+        // shadow an empty real `SaveData` folder.
+        for ignored in [
+            "全CG存档",
+            "通关存档",
+            "allcg_save",
+            "savedata_backup",
+            "クリアセーブ",
+        ] {
+            let dir = game_dir.join(ignored);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("slot01.sav"), b"bonus").unwrap();
+        }
+        assert!(is_known_save_dir_name("汉化存档"));
+        assert!(is_known_save_dir_name("Documents/Studio/Clear/savedata"));
+        assert!(!is_known_save_dir_name("全CG存档"));
+        assert!(!is_known_save_dir_name("FullCG_SaveData"));
 
         let probed = static_candidates(&game_dir, "demo.exe", &drive_c, 42);
         assert_eq!(probed.len(), 2);

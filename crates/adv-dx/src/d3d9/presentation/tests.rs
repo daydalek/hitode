@@ -7,6 +7,30 @@ use adv_device::gpu::{
     test_support::{self, Frame},
 };
 
+// spec: GFX-REC-5, GFX-SWAP-1
+#[test]
+fn translated_parts_keep_offsets_at_clipped_tile_and_image_edges() {
+    let rect = |x, y, w, h| Rect { x, y, w, h };
+    let mut damage = Region::empty((133, 77));
+    damage.add(rect(24, 8, 16, 1).into());
+    damage.add(rect(128, 74, 1, 1).into());
+    let logical = damage.clone();
+    let source = rect(41, 31, 116, 68);
+    let destination = rect(13, 7, 116, 68);
+    let mut scratch = Vec::new();
+    let parts = translated_parts(&damage, (32, 32), source, destination, &mut scratch);
+    assert!(parts.eq([
+        (rect(41, 31, 51, 25), rect(13, 7, 51, 25)),
+        (rect(156, 88, 1, 11), rect(128, 64, 1, 11)),
+    ]));
+    assert_eq!(damage, logical);
+    let native = translated_parts(&damage, (1, 1), source, destination, &mut scratch);
+    assert!(native.eq([
+        (rect(52, 32, 16, 8), rect(24, 8, 16, 8)),
+        (rect(156, 96, 1, 3), rect(128, 72, 1, 3)),
+    ]));
+}
+
 fn env(machine: &mut Machine<JitCpu>) -> Env<'_> {
     Env {
         context: machine.sys.current,
@@ -32,7 +56,10 @@ fn parameters() -> D3DPRESENT_PARAMETERS {
     }
 }
 fn packet<T: bytemuck::Pod>(env: &mut Env<'_>, value: T) -> GuestPtr<T> {
-    let pointer = GuestPtr::new(alloc(env, std::mem::size_of::<T>() as u32).unwrap());
+    let pointer = GuestPtr::new(
+        env.with_service_env(|e| alloc(e, std::mem::size_of::<T>() as u32))
+            .unwrap(),
+    );
     pointer.write(env.cpu, value).unwrap();
     pointer
 }
@@ -44,13 +71,13 @@ fn validate(
     window: u32,
     dirty: GuestPtr<()>,
 ) -> Result<(), u32> {
-    super::validate(env, parameters, source, destination, window, dirty).map(|_| ())
+    env.with_service_env(|e| super::validate(e, parameters, source, destination, window, dirty))
+        .map(|_| ())
 }
 
 #[test]
 fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
     let mut machine = super::super::tests::machine();
-    let env = env(&mut machine);
     for windowed in [0, 1] {
         for count in [0, 1] {
             let input = D3DPRESENT_PARAMETERS {
@@ -58,7 +85,9 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
                 BackBufferCount: count,
                 ..parameters()
             };
-            let output = normalize(&env, input, 0, None, false).unwrap();
+            let output = machine
+                .with_service_env(|e| normalize(e, input, 0, None, false))
+                .unwrap();
             assert_eq!(output.SwapEffect, 3);
             assert_eq!(output.BackBufferCount, 1);
             assert_eq!(output.Flags, 1);
@@ -75,11 +104,14 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
             ..parameters()
         },
     ] {
-        assert_eq!(normalize(&env, input, 0, None, false), Err(INVALID));
+        assert_eq!(
+            machine.with_service_env(|e| normalize(e, input, 0, None, false)),
+            Err(INVALID)
+        );
     }
     assert_eq!(
-        normalize(
-            &env,
+        machine.with_service_env(|e| normalize(
+            e,
             D3DPRESENT_PARAMETERS {
                 SwapEffect: 4,
                 ..parameters()
@@ -87,7 +119,7 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
             0,
             None,
             false,
-        ),
+        )),
         Err(UNAVAILABLE)
     );
 }
@@ -100,9 +132,8 @@ fn flip_and_discard_are_supported_without_copy_profile_but_copy_is_profile_gated
     install(&mut machine, provider).unwrap();
     assert!(machine.ext.get::<State>().copy);
     machine.ext.get_mut::<State>().copy = false;
-    let env = env(&mut machine);
     assert_eq!(
-        normalize(&env, parameters(), 0, None, false),
+        machine.with_service_env(|e| normalize(e, parameters(), 0, None, false)),
         Err(UNAVAILABLE)
     );
     for effect in [1, 2] {
@@ -111,7 +142,8 @@ fn flip_and_discard_are_supported_without_copy_profile_but_copy_is_profile_gated
             ..parameters()
         };
         assert_eq!(
-            normalize(&env, supported, 0, None, false)
+            machine
+                .with_service_env(|e| normalize(e, supported, 0, None, false))
                 .unwrap()
                 .SwapEffect,
             effect
@@ -125,13 +157,16 @@ fn flip_and_discard_are_supported_without_copy_profile_but_copy_is_profile_gated
 fn unavailable_creation_reports_requested_fields_and_absent_gpu_without_publication() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
-    let (factory, id) = object(
-        &mut env,
-        "IDirect3D9",
-        IID_FACTORY,
-        Payload::Factory(Dialect::D3D9),
-    )
-    .unwrap();
+    let (factory, id) = env
+        .with_service_env(|e| {
+            object(
+                e,
+                "IDirect3D9",
+                IID_FACTORY,
+                Payload::Factory(Dialect::D3D9),
+            )
+        })
+        .unwrap();
     let input = D3DPRESENT_PARAMETERS {
         SwapEffect: 4,
         BackBufferCount: 4,
@@ -145,7 +180,10 @@ fn unavailable_creation_reports_requested_fields_and_absent_gpu_without_publicat
     };
     let input_pointer = packet(&mut env, input);
     let output = packet(&mut env, 0xaabbccddu32);
-    let aliases = env.sys.objects.alias_count(com(&env).namespace());
+    let aliases = env
+        .sys
+        .objects
+        .alias_count(env.ext.get::<State>().com.namespace());
     assert!(matches!(
         create_device(
             &mut env,
@@ -210,8 +248,16 @@ fn unavailable_creation_reports_requested_fields_and_absent_gpu_without_publicat
                     && reason.contains("SwapEffect=3")
             )
     );
-    assert_eq!(com(&env).references(&env.sys.objects, id), Some(1));
-    assert_eq!(env.sys.objects.alias_count(com(&env).namespace()), aliases);
+    assert_eq!(
+        env.ext.get::<State>().com.references(&env.sys.objects, id),
+        Some(1)
+    );
+    assert_eq!(
+        env.sys
+            .objects
+            .alias_count(env.ext.get::<State>().com.namespace()),
+        aliases
+    );
     assert_eq!(output.read(env.cpu).unwrap(), 0);
 }
 
@@ -568,14 +614,14 @@ fn clipping_preserves_pixel_correspondence_and_original_stretch_edges() {
         let source = packet(&mut env, source);
         let destination = packet(&mut env, destination);
         assert_eq!(
-            super::validate(
-                &mut env,
+            env.with_service_env(|e| super::validate(
+                e,
                 parameters(),
                 source,
                 destination,
                 0,
                 GuestPtr::new(0)
-            ),
+            )),
             Ok(Some(Copy {
                 width: 16,
                 height: 12,
@@ -648,7 +694,7 @@ fn install_surfaces(env: &mut Env<'_>) {
         let copy = env.ext.get::<State>().provider.present_copy;
         copy(env, hwnd, surface, None, gpu)
     };
-    state.provider.presentation_serial = |ext| Some(ext.get::<Surfaces>().serial);
+    state.provider.presentation_serial = |ext, _, _| Some(ext.get::<Surfaces>().serial);
     state.provider.repeat = |ext, _| {
         let s = ext.get_mut::<Surfaces>();
         s.serial += 1;
@@ -662,13 +708,16 @@ fn flip_rotates_pixels_through_each_back_buffer_and_the_front() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
     install_surfaces(&mut env);
-    let (factory, _) = object(
-        &mut env,
-        "IDirect3D9",
-        IID_FACTORY,
-        Payload::Factory(Dialect::D3D9),
-    )
-    .unwrap();
+    let (factory, _) = env
+        .with_service_env(|e| {
+            object(
+                e,
+                "IDirect3D9",
+                IID_FACTORY,
+                Payload::Factory(Dialect::D3D9),
+            )
+        })
+        .unwrap();
     let input = packet(
         &mut env,
         D3DPRESENT_PARAMETERS {
@@ -692,10 +741,24 @@ fn flip_rotates_pixels_through_each_back_buffer_and_the_front() {
         Outcome::Return(0)
     ));
     let pointer = output.read(env.cpu).unwrap();
-    assert_eq!(device(&env, pointer).unwrap().parameters.SwapEffect, 2);
-    let back = |env: &Env<'_>, index| {
-        let id = device(env, pointer).unwrap().back_buffer_at(index).unwrap();
-        let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+    assert_eq!(
+        env.with_service_env(|e| device(e, pointer).unwrap().chain.parameters.SwapEffect),
+        2
+    );
+    let back = |env: &mut Env<'_>, index| {
+        let id = env.with_service_env(|e| {
+            device(e, pointer)
+                .unwrap()
+                .chain
+                .back_buffer_at(index)
+                .unwrap()
+        });
+        let Some(Payload::Resource(r)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity(&env.sys.objects, id)
+        else {
             unreachable!()
         };
         (
@@ -703,8 +766,8 @@ fn flip_rotates_pixels_through_each_back_buffer_and_the_front() {
             env.ext.get::<Surfaces>().targets[&r.surface.unwrap()].clone(),
         )
     };
-    let (first, a) = back(&env, 0);
-    let (second, b) = back(&env, 1);
+    let (first, a) = back(&mut env, 0);
+    let (second, b) = back(&mut env, 1);
     let gpu = env.ext.get_mut::<State>().gpu.as_mut().unwrap();
     gpu.clear(&a, Some([1.0, 0.0, 0.0, 1.0]), None).unwrap();
     gpu.clear(&b, Some([0.0, 1.0, 0.0, 1.0]), None).unwrap();
@@ -728,14 +791,14 @@ fn flip_rotates_pixels_through_each_back_buffer_and_the_front() {
         show(&mut env);
         let snapshot = env.ext.get::<Surfaces>().frames[index].clone();
         assert_eq!(&frame_pixels(&mut env, &snapshot), expected);
-        assert_eq!(back(&env, 0).0, first);
-        assert_eq!(back(&env, 1).0, second);
+        assert_eq!(back(&mut env, 0).0, first);
+        assert_eq!(back(&mut env, 1).0, second);
         if index == 0 {
-            let next = back(&env, 0).1;
+            let next = back(&mut env, 0).1;
             assert_eq!(pixels(&mut env, &next.image), green);
         }
     }
-    let recycled = back(&env, 1).1;
+    let recycled = back(&mut env, 1).1;
     assert_eq!(pixels(&mut env, &recycled.image), red);
 
     // With one back buffer, drawing the next frame must leave the front intact.
@@ -769,9 +832,9 @@ fn flip_rotates_pixels_through_each_back_buffer_and_the_front() {
         ));
         show(&mut env);
     }
-    let recycled = back(&env, 0).1;
+    let recycled = back(&mut env, 0).1;
     assert_eq!(pixels(&mut env, &recycled.image), red);
-    let front = device(&env, pointer).unwrap().flip_front.unwrap();
+    let front = env.with_service_env(|e| device(e, pointer).unwrap().chain.flip_front.unwrap());
     let image = env.ext.get::<Surfaces>().targets[&front].image.clone();
     assert_eq!(pixels(&mut env, &image), green);
 }
@@ -781,14 +844,20 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
     install_surfaces(&mut env);
-    let (factory, _) = object(
-        &mut env,
-        "IDirect3D9",
-        IID_FACTORY,
-        Payload::Factory(Dialect::D3D9),
-    )
-    .unwrap();
-    let aliases = env.sys.objects.alias_count(com(&env).namespace());
+    let (factory, _) = env
+        .with_service_env(|e| {
+            object(
+                e,
+                "IDirect3D9",
+                IID_FACTORY,
+                Payload::Factory(Dialect::D3D9),
+            )
+        })
+        .unwrap();
+    let aliases = env
+        .sys
+        .objects
+        .alias_count(env.ext.get::<State>().com.namespace());
     let input = packet(&mut env, parameters());
     let output = packet(&mut env, 0u32);
     assert!(matches!(
@@ -806,9 +875,12 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
     ));
     let pointer = output.read(env.cpu).unwrap();
     assert_ne!(pointer, 0);
-    assert_eq!(device(&env, pointer).unwrap().parameters.SwapEffect, 3);
+    assert_eq!(
+        env.with_service_env(|e| device(e, pointer).unwrap().chain.parameters.SwapEffect),
+        3
+    );
     assert_eq!(input.read(env.cpu).unwrap().SwapEffect, 3);
-    let surface = device(&env, pointer).unwrap().surface;
+    let surface = env.with_service_env(|e| device(e, pointer).unwrap().chain.surface);
     let target = env.ext.get::<Surfaces>().targets[&surface].clone();
     let expected = (0..16 * 12)
         .flat_map(|i| [i as u8, (i * 7) as u8, (i * 13) as u8, 255])
@@ -845,7 +917,7 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
     assert_eq!(pixels(&mut env, &target.image), expected);
     let snapshot = env.ext.get::<Surfaces>().frames[0].clone();
     assert_eq!(frame_pixels(&mut env, &snapshot), expected);
-    let front = device(&env, pointer).unwrap().front.unwrap();
+    let front = env.with_service_env(|e| device(e, pointer).unwrap().chain.front.unwrap());
     assert_ne!(front, surface);
     assert_eq!(env.ext.get::<Surfaces>().targets.len(), 2);
     // Rendering after Present changes the original target but not its frame snapshot.
@@ -926,7 +998,10 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
         reset(&mut env, GuestPtr::new(pointer), input),
         Outcome::Return(INVALID)
     ));
-    assert_eq!(device(&env, pointer).unwrap().front, Some(front));
+    assert_eq!(
+        env.with_service_env(|e| device(e, pointer).unwrap().chain.front),
+        Some(front)
+    );
     let front_target = env.ext.get::<Surfaces>().targets[&front].clone();
     assert_eq!(pixels(&mut env, &front_target.image), green);
     input.write(env.cpu, replacement).unwrap();
@@ -934,8 +1009,14 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
         reset(&mut env, GuestPtr::new(pointer), input),
         Outcome::Return(0)
     ));
-    assert_eq!(device(&env, pointer).unwrap().parameters, replacement);
-    assert_eq!(device(&env, pointer).unwrap().front, None);
+    assert_eq!(
+        env.with_service_env(|e| device(e, pointer).unwrap().chain.parameters),
+        replacement
+    );
+    assert_eq!(
+        env.with_service_env(|e| device(e, pointer).unwrap().chain.front),
+        None
+    );
     assert!(!env.ext.get::<Surfaces>().targets.contains_key(&front));
     assert_eq!(input.read(env.cpu).unwrap(), replacement);
     let replacement_target = env.ext.get::<Surfaces>().targets[&surface].clone();
@@ -956,9 +1037,20 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
         reset(&mut env, GuestPtr::new(pointer), input),
         Outcome::Return(INVALID)
     ));
-    assert_eq!(device(&env, pointer).unwrap().parameters, replacement);
-    assert_eq!(super::super::release(&mut env, pointer), 0);
-    assert_eq!(env.sys.objects.alias_count(com(&env).namespace()), aliases);
+    assert_eq!(
+        env.with_service_env(|e| device(e, pointer).unwrap().chain.parameters),
+        replacement
+    );
+    assert_eq!(
+        env.with_service_env(|e| super::super::release(e, pointer)),
+        0
+    );
+    assert_eq!(
+        env.sys
+            .objects
+            .alias_count(env.ext.get::<State>().com.namespace()),
+        aliases
+    );
     assert!(env.ext.get::<Surfaces>().targets.is_empty());
 
     assert!(env.ext.get::<State>().pending.is_empty());
@@ -971,13 +1063,16 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
     install_surfaces(&mut env);
-    let (factory, _) = object(
-        &mut env,
-        "IDirect3D9",
-        IID_FACTORY,
-        Payload::Factory(Dialect::D3D9),
-    )
-    .unwrap();
+    let (factory, _) = env
+        .with_service_env(|e| {
+            object(
+                e,
+                "IDirect3D9",
+                IID_FACTORY,
+                Payload::Factory(Dialect::D3D9),
+            )
+        })
+        .unwrap();
     let input = packet(&mut env, parameters());
     let output = packet(&mut env, 0u32);
     assert!(matches!(
@@ -994,7 +1089,7 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         Outcome::Return(0)
     ));
     let pointer = output.read(env.cpu).unwrap();
-    let back = device(&env, pointer).unwrap().surface;
+    let back = env.with_service_env(|e| device(e, pointer).unwrap().chain.surface);
     let target = env.ext.get::<Surfaces>().targets[&back].clone();
     let original = (0..16 * 12)
         .flat_map(|i| [i as u8, (i * 7) as u8, (i * 13) as u8, 255])
@@ -1027,7 +1122,7 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         ),
         Outcome::Return(0)
     ));
-    let front = device(&env, pointer).unwrap().front.unwrap();
+    let front = env.with_service_env(|e| device(e, pointer).unwrap().chain.front.unwrap());
     let front_target = env.ext.get::<Surfaces>().targets[&front].clone();
     let first_snapshot = env.ext.get::<Surfaces>().frames[0].clone();
 
@@ -1225,12 +1320,15 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         ),
         Outcome::Return(INVALID)
     ));
-    let submitted = device(&env, pointer).unwrap().frame.submitted.unwrap();
+    let submitted = env.with_service_env(|e| device(e, pointer).unwrap().chain.submitted.unwrap());
     assert_eq!(
         env.ext.get::<Surfaces>().targets[&submitted].image.id(),
         front_target.image.id()
     );
-    assert_eq!(device(&env, pointer).unwrap().front, Some(front));
+    assert_eq!(
+        env.with_service_env(|e| device(e, pointer).unwrap().chain.front),
+        Some(front)
+    );
     assert_eq!(env.ext.get::<Surfaces>().targets.len(), 2);
 
     env.ext.get_mut::<State>().provider.present_copy = publish;
@@ -1245,7 +1343,7 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         ),
         Outcome::Return(0)
     ));
-    let resized = device(&env, pointer).unwrap().frame.submitted.unwrap();
+    let resized = env.with_service_env(|e| device(e, pointer).unwrap().chain.submitted.unwrap());
     let targets = &env.ext.get::<Surfaces>().targets;
     assert_eq!(targets.len(), 2);
     assert_eq!(
@@ -1256,7 +1354,10 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         (8, 6)
     );
     assert!(env.ext.try_get::<ApiDiagnostics>().is_none());
-    assert_eq!(super::super::release(&mut env, pointer), 0);
+    assert_eq!(
+        env.with_service_env(|e| super::super::release(e, pointer)),
+        0
+    );
     assert!(env.ext.get::<Surfaces>().targets.is_empty());
     assert_eq!(frame_pixels(&mut env, &first_snapshot), original);
 }
@@ -1295,13 +1396,16 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
             Some(surface.is_some() && base == surface)
         };
     }
-    let (factory, _) = object(
-        &mut env,
-        "IDirect3D9",
-        IID_FACTORY,
-        Payload::Factory(Dialect::D3D9),
-    )
-    .unwrap();
+    let (factory, _) = env
+        .with_service_env(|e| {
+            object(
+                e,
+                "IDirect3D9",
+                IID_FACTORY,
+                Payload::Factory(Dialect::D3D9),
+            )
+        })
+        .unwrap();
     let mut p = parameters();
     p.PresentationInterval = 0;
     let input = packet(&mut env, p);
@@ -1320,7 +1424,7 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
         Outcome::Return(0)
     ));
     let pointer = output.read(env.cpu).unwrap();
-    let back = device(&env, pointer).unwrap().surface;
+    let back = env.with_service_env(|e| device(e, pointer).unwrap().chain.surface);
     // Present 1 creates and publishes the COPY front surface.
     assert!(matches!(
         present(
@@ -1333,19 +1437,23 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
         ),
         Outcome::Return(0)
     ));
-    let front = device(&env, pointer).unwrap().front.unwrap();
+    let front = env.with_service_env(|e| device(e, pointer).unwrap().chain.front.unwrap());
     assert_ne!(front, back);
     assert_eq!(env.ext.get::<BaseSource>().id, Some(front));
-    // Present 2 must check `front` (not `back`), seeing visible=true and pacing
-    // to the next 60 Hz boundary.
-    let outcome = present(
-        &mut env,
-        GuestPtr::new(pointer),
-        GuestPtr::new(0),
-        GuestPtr::new(0),
-        Handle(0),
-        GuestPtr::new(0),
-    );
+    // Presents must check `front` (not `back`), seeing visible=true: the second
+    // takes a display slot, and the third paces to its 60 Hz boundary.
+    let mut again = || {
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            GuestPtr::new(0),
+            GuestPtr::new(0),
+            Handle(0),
+            GuestPtr::new(0),
+        )
+    };
+    assert!(matches!(again(), Outcome::Return(0)));
+    let outcome = again();
     assert!(
         matches!(outcome, Outcome::Block { wait: Wait::Until(at), .. } if at > env.sys.clock.now_us()),
         "COPY present with hidden HWND whose front is base_source must pace"
@@ -1358,13 +1466,16 @@ fn stretched_copy_retains_back_buffer_and_clips_without_rescaling() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
     install_surfaces(&mut env);
-    let (factory, _) = object(
-        &mut env,
-        "IDirect3D9",
-        IID_FACTORY,
-        Payload::Factory(Dialect::D3D9),
-    )
-    .unwrap();
+    let (factory, _) = env
+        .with_service_env(|e| {
+            object(
+                e,
+                "IDirect3D9",
+                IID_FACTORY,
+                Payload::Factory(Dialect::D3D9),
+            )
+        })
+        .unwrap();
     let input = packet(&mut env, parameters());
     let output = packet(&mut env, 0u32);
     assert!(matches!(
@@ -1381,7 +1492,7 @@ fn stretched_copy_retains_back_buffer_and_clips_without_rescaling() {
         Outcome::Return(0)
     ));
     let pointer = output.read(env.cpu).unwrap();
-    let back = device(&env, pointer).unwrap().surface;
+    let back = env.with_service_env(|e| device(e, pointer).unwrap().chain.surface);
     let target = env.ext.get::<Surfaces>().targets[&back].clone();
     // Fill back buffer with solid blue (BGRA: 255, 0, 0, 255) and stretch it into the top-left 8x6 quadrant.
     let blue = [255u8, 0, 0, 255];
@@ -1423,7 +1534,7 @@ fn stretched_copy_retains_back_buffer_and_clips_without_rescaling() {
         ),
         Outcome::Return(0)
     ));
-    let front = device(&env, pointer).unwrap().front.unwrap();
+    let front = env.with_service_env(|e| device(e, pointer).unwrap().chain.front.unwrap());
     let front_target = env.ext.get::<Surfaces>().targets[&front].clone();
     let front_pixels = pixels(&mut env, &front_target.image);
     for y in 0..12 {
@@ -1498,5 +1609,8 @@ fn stretched_copy_retains_back_buffer_and_clips_without_rescaling() {
         assert_eq!(&after[..8], &green.repeat(2));
         assert_eq!(&after[8..], &before[8..]);
     }
-    assert_eq!(super::super::release(&mut env, pointer), 0);
+    assert_eq!(
+        env.with_service_env(|e| super::super::release(e, pointer)),
+        0
+    );
 }

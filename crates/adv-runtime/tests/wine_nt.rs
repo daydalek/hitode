@@ -41,7 +41,7 @@ fn probe_inspect(
         );
         return None;
     }
-    let wine::Wine { dist, probes } = wine::wine()?;
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-nt-{test}-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -339,7 +339,20 @@ fn k_security() {
 // spec: NT-SYS-1, NT-SYS-2, NT-SYS-3, NT-SYS-4, WINE-SYS-3, WINE-SRC-4, WINE-SRC-5, A64-MEM-13
 #[test]
 fn m_system() {
-    let Some((stop, text)) = probe("m_system", "nt_m_system.exe", |_, _| {}) else {
+    let Some((stop, text)) = probe("m_system", "nt_m_system.exe", |_, game| {
+        use adv_pe::{scn, write::DllWriter};
+        let mut writer = DllWriter::new("views.dll", 0x2000_0000);
+        let rw = scn::MEM_READ | scn::MEM_WRITE;
+        let shared = rw | 0x1000_0000;
+        for (name, value, flags) in [
+            (".first", 1, shared),
+            (".second", 2, shared),
+            (".private", 3, rw),
+        ] {
+            writer.section(name, vec![value], 4096, flags).unwrap();
+        }
+        std::fs::write(game.join("views.dll"), writer.finish().unwrap()).unwrap();
+    }) else {
         return;
     };
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
@@ -349,6 +362,7 @@ fn m_system() {
         &[
             "displaced-image-base",
             "legacy-image-base",
+            "shared-image-views",
             "restore-unprotected-thunk",
             "nx-processor-feature",
             "hook-five-bytes",
@@ -391,7 +405,7 @@ fn m_system() {
     );
 }
 
-// spec: WINE-SRC-6
+// spec: WINE-SRC-6, WINE-SES-17
 #[test]
 fn crashes_from_refused_slack_rerun_with_nop_slack() {
     const TEST: &str = "crashes_from_refused_slack_rerun_with_nop_slack";
@@ -409,9 +423,7 @@ fn crashes_from_refused_slack_rerun_with_nop_slack() {
         );
         return;
     }
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-nt-{TEST}-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -442,6 +454,28 @@ fn crashes_from_refused_slack_rerun_with_nop_slack() {
         let wake = adv_sync::WakeEvent::new().unwrap();
         let mut session = host.start(&config, wake, &options, |_| Ok(())).unwrap();
         let stop = session.run(Instant::now() + Duration::from_secs(seconds));
+        if arguments != "strict" {
+            let record = session
+                .machine
+                .ext
+                .try_get::<adv_runtime::wine::session::Record>()
+                .expect("terminal exception");
+            assert_eq!(record.code, 0xc0000005);
+            assert!(
+                session
+                    .machine
+                    .ext
+                    .try_get::<adv_runtime::wine::session::Postmortem>()
+                    .is_some()
+            );
+            assert!(
+                session
+                    .machine
+                    .ext
+                    .try_get::<adv_runtime::wine::session::Checkpoint>()
+                    .is_some()
+            );
+        }
         (stop, session.processes_spawned)
     };
     let chosen = || std::fs::read_to_string(prefix.join(".hitode-hotpatch")).unwrap_or_default();
@@ -460,18 +494,21 @@ fn crashes_from_refused_slack_rerun_with_nop_slack() {
     let (stop, processes) = run("strict", 60);
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
     assert_eq!(processes, 1);
-    // A crash that read no slack, or only slack its hook patched, goes on
-    // to the AeDebug debugger as before, and chooses nothing.
+    // Other crashes exit with their original status and no debugger process.
     let before = chosen();
     for arguments in ["plain", "accepting"] {
-        let (stop, _) = run(arguments, 10);
-        assert!(!matches!(stop, Stop::Exited(0)), "{arguments}: {stop:?}");
+        let (stop, processes) = run(arguments, 10);
+        assert!(
+            matches!(stop, Stop::Exited(0xc0000005)),
+            "{arguments}: {stop:?}"
+        );
+        assert_eq!(processes, 1);
         assert_eq!(chosen(), before, "{arguments}");
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-// spec: WINE-SYS-4, PROC-ISO-1, PROC-HANDLE-1, PROC-CREATE-2, PROC-CREATE-5, PROC-MEM-1, SRV-SYNC-3, A64-MEM-13
+// spec: WINE-SYS-4, NT-PROC-2, PROC-ISO-1, PROC-HANDLE-1, PROC-CREATE-2, PROC-CREATE-5, PROC-MEM-1, SRV-SYNC-3, A64-MEM-13
 #[test]
 fn children() {
     let Some((stop, text)) = probe_inspect(
@@ -508,6 +545,8 @@ fn children() {
             "wait_child",
             "child_exit",
             "create_suspended",
+            "child_session",
+            "session_query",
             "get_context",
             "set_context",
             "remote_allocate",
@@ -546,7 +585,65 @@ fn children() {
     );
 }
 
-// spec: WINE-GFX-5
+// spec: WINE-SRC-7, WINE-SRC-8, NT-PROC-5
+#[test]
+fn loader_indexes_and_tls() {
+    use adv_pe::{Import, ImportModule, ImportName, dir, scn, write::DllWriter};
+
+    let Some((stop, text)) = probe("loader_indexes_and_tls", "loader_indexes.exe", |_, game| {
+        // MSVC records 64 in the PE directory even when the x86 load config
+        // extends through SEHandlerTable and SEHandlerCount.
+        let base = 0x2000_0000;
+        let mut dll = DllWriter::new("handlers.dll", base);
+        let rva = dll.next_rva();
+        let mut config = vec![0; 76];
+        config[..4].copy_from_slice(&72u32.to_le_bytes());
+        config[64..68].copy_from_slice(&(base + rva + 72).to_le_bytes());
+        config[68..72].copy_from_slice(&1u32.to_le_bytes());
+        config[72..].copy_from_slice(&rva.to_le_bytes());
+        dll.section(".rdata", config, 76, scn::MEM_READ).unwrap();
+        dll.relocations(&[rva + 64]).unwrap();
+        let mut image = dll.finish().unwrap();
+        let nt = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+        let directory = nt + 24 + 96 + dir::LOAD_CONFIG * 8;
+        image[directory..directory + 4].copy_from_slice(&rva.to_le_bytes());
+        image[directory + 4..directory + 8].copy_from_slice(&64u32.to_le_bytes());
+        std::fs::write(game.join("handlers.dll"), image).unwrap();
+
+        let mut broken = DllWriter::new("broken.dll", base);
+        broken
+            .imports(&[ImportModule {
+                dll: "absent-dependency.dll".into(),
+                imports: vec![Import {
+                    name: ImportName::Ordinal(1),
+                    iat_rva: 0,
+                }],
+            }])
+            .unwrap();
+        std::fs::write(game.join("broken.dll"), broken.finish().unwrap()).unwrap();
+    }) else {
+        return;
+    };
+    assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
+    assert_checks(
+        &text,
+        "=ok",
+        &[
+            "tls_vector",
+            "module_tree",
+            "inverted_table",
+            "safe_seh",
+            "unload",
+            "failed_import",
+            "replace_vector",
+            "replace_slot",
+            "restore_vector",
+            "skip_loader",
+        ],
+    );
+}
+
+// spec: WINE-GFX-5, WINE-SRC-7
 #[test]
 fn the_desktop_answers_while_the_process_waits() {
     let Some((stop, text)) = probe(
@@ -563,6 +660,7 @@ fn the_desktop_answers_while_the_process_waits() {
         &[
             "loader_lock_desktop",
             "desktop_thread",
+            "desktop_tls",
             "sleep_wait",
             "blocking_wait",
             "sleep_no_dispatch",
@@ -639,6 +737,24 @@ fn heap_blocks_shrink_in_place() {
     );
 }
 
+// spec: WINE-SYS-19
+#[test]
+fn heap_blocks_absorb_short_overruns() {
+    let Some((stop, text)) = probe(
+        "heap_blocks_absorb_short_overruns",
+        "heap_overrun.exe",
+        |_, _| {},
+    ) else {
+        return;
+    };
+    assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
+    assert_checks(
+        &text,
+        "=ok",
+        &["plain", "small", "lfh_enabled", "lfh", "resized"],
+    );
+}
+
 // spec: WINE-SYS-17
 #[test]
 fn loader_reads_counted_names() {
@@ -688,6 +804,141 @@ fn loader_reads_counted_names() {
     );
 }
 
+// spec: WINE-SYS-18, NAT-BODY-22
+#[test]
+fn loader_retries_static_imports_after_a_search_miss() {
+    const TEST: &str = "loader_retries_static_imports_after_a_search_miss";
+    const CASE: &str = "ADV_STATIC_IMPORT_PROBE_CASE";
+    const NOT_FOUND: u32 = 0xc000_0135;
+    let names = [
+        (932, "あ.dll", b"\x82\xa0.dll"),
+        (936, "中.dll", b"\xd6\xd0.dll"),
+        (950, "字.dll", b"\xa6\x72.dll"),
+        (932, "ｶﾅ.dll", b"\xb6\xc5.dll"),
+        (932, "表.dll", b"\x95\x5c.dll"),
+    ];
+    let cases = [
+        ("fallback", 11),
+        ("original", 22),
+        ("broken", NOT_FOUND),
+        ("absent", NOT_FOUND),
+        ("interpreter", 11),
+        ("dynamic", 0),
+        ("later", 22),
+    ];
+    let Some(index) = std::env::var_os(CASE) else {
+        // The in-process Wine server is global. Give each launch its own process.
+        for (i, &(cp, name, _)) in names.iter().enumerate() {
+            for (j, &(case, _)) in cases.iter().enumerate() {
+                if i >= 3 && j != 0 {
+                    continue;
+                }
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CASE, (i * cases.len() + j).to_string())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "CP{cp} {name} {case}:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        return;
+    };
+    let index: usize = index.to_str().unwrap().parse().unwrap();
+    let (cp, name, raw) = names[index / cases.len()];
+    let (case, expected) = cases[index % cases.len()];
+    let wine::Wine { dist, probes } = wine::wine();
+    let root = std::env::temp_dir().join(format!("adv-nt-static-import-{}", std::process::id()));
+    let game = root.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    let exe = game.join("probe.exe");
+    let original: String = raw.iter().copied().map(char::from).collect();
+    let copy = |source: &str, target: &Path| std::fs::copy(probes.join(source), target).unwrap();
+    let patch = |source: &str, target: &Path, from: &[u8], to: &[u8]| {
+        let mut image = std::fs::read(probes.join(source)).unwrap();
+        let mut offsets = image
+            .windows(from.len())
+            .enumerate()
+            .filter_map(|(i, bytes)| bytes.eq_ignore_ascii_case(from).then_some(i));
+        let offset = offsets.next().expect("probe name placeholder");
+        assert!(
+            offsets.next().is_none(),
+            "duplicate name placeholder in {source}"
+        );
+        assert!(to.len() <= from.len());
+        image[offset..offset + from.len()].fill(0);
+        image[offset..offset + to.len()].copy_from_slice(to);
+        std::fs::write(target, image).unwrap();
+    };
+    let import = b"version.dll\0";
+    match case {
+        "later" => {
+            // The original name later in Wine's path beats the decoded app-local name.
+            let later = game.join("later");
+            std::fs::create_dir(&later).unwrap();
+            copy("static_import_widened.dll", &later.join(&original));
+            patch(
+                "static_import_parent.dll",
+                &game.join("static_import_parent.dll"),
+                import,
+                raw,
+            );
+            copy("static_import_search.exe", &exe);
+        }
+        "dynamic" => {
+            let widened: Vec<_> = raw.iter().flat_map(|&b| [b, 0]).collect();
+            patch(
+                "static_import_dynamic.exe",
+                &exe,
+                b"a\0b\0.\0d\0l\0l\0\0\0",
+                &widened,
+            );
+        }
+        _ => patch("static_import.exe", &exe, import, raw),
+    }
+    if case != "absent" {
+        copy("static_import_decoded.dll", &game.join(name));
+    }
+    match case {
+        "original" => {
+            copy("static_import_widened.dll", &game.join(&original));
+        }
+        "broken" => patch(
+            "static_import_broken.dll",
+            &game.join(&original),
+            import,
+            b"missing.dll",
+        ),
+        _ => {}
+    }
+    let config = Config {
+        dist: &dist,
+        prefix: &root.join("session"),
+        drive: None,
+        locale: adv_runtime::wine::session::locale(cp),
+        fonts: "",
+        exe: Some(&exe),
+        width: 640,
+        height: 480,
+        jit: case != "interpreter",
+        debug: "",
+        stdout: None,
+    };
+    let wake = adv_sync::WakeEvent::new().unwrap();
+    let mut session = Session::start(&config, wake, |_| Ok(())).unwrap();
+    let stop = session.run(Instant::now() + Duration::from_secs(30));
+    drop(session);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(
+        matches!(stop, Stop::Exited(code) if code == expected),
+        "expected {expected:#x}, got {stop:?}"
+    );
+}
+
 // spec: PROC-CLOCK-1, PROC-CLOCK-2
 #[test]
 fn time_skip_respects_external_waits_and_process_families() {
@@ -731,7 +982,9 @@ fn thread_control_with_time_skip() {
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
     assert_eq!(
         text.lines().collect::<Vec<_>>(),
-        ["ticked=1 suspended=0 frozen=1 resumed=1 ran=1 joined=0 code=3 waited=0 waiter=4"]
+        [
+            "ticked=1 suspended=0 frozen=1 resumed=1 ran=1 joined=0 code=3 waited=0 waiter=4 slept=258 sleeper=5"
+        ]
     );
 }
 
@@ -750,9 +1003,7 @@ fn probe_reg_create_key(test: &str, jit: bool) {
         );
         return;
     }
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-nt-{test}-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();

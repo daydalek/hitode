@@ -24,11 +24,37 @@ const REPERTOIRES: [(u32, Encoding, &str); 16] = [
     (31, Encoding::Symbol, "Symbol"),
 ];
 
+impl Encoding {
+    /// Index in the first OS/2 code page range word.
+    pub fn codepage_bit(self) -> Option<u32> {
+        REPERTOIRES
+            .iter()
+            .find_map(|&(bit, known, _)| (known == self).then_some(bit))
+    }
+}
+
 /// Whether a face's OS/2 code page flags declare `encoding`.
 pub(super) fn declares(codepages: u32, encoding: Encoding) -> bool {
+    encoding
+        .codepage_bit()
+        .is_some_and(|bit| codepages & (1 << bit) != 0)
+}
+
+/// Declared repertoires in callback order, with the guest ANSI charset first.
+pub(super) fn declared(
+    codepages: u32,
+    ansi: Encoding,
+) -> impl Iterator<Item = (u32, Encoding, &'static str)> {
     REPERTOIRES
         .iter()
-        .any(|&(bit, known, _)| known == encoding && codepages & (1 << bit) != 0)
+        .filter(move |&&(_, encoding, _)| encoding == ansi)
+        .chain(
+            REPERTOIRES
+                .iter()
+                .filter(move |&&(_, encoding, _)| encoding != ansi),
+        )
+        .copied()
+        .filter(move |&(bit, _, _)| codepages & (1 << bit) != 0)
 }
 
 /// The charsets a face enumerates for `query`; DEFAULT_CHARSET lists the
@@ -42,20 +68,9 @@ pub(super) fn repertoires(
     fallback: bool,
 ) -> Vec<EnumeratedFont> {
     let signature = font.signature.unwrap_or_default();
-    let repertoires = REPERTOIRES
-        .iter()
-        .filter(|&&(_, encoding, _)| encoding == ansi)
-        .chain(
-            REPERTOIRES
-                .iter()
-                .filter(|&&(_, encoding, _)| encoding != ansi),
-        )
-        .copied();
     let mut output = Vec::new();
-    for (bit, encoding, script) in repertoires {
-        if signature.codepages[0] & (1 << bit) == 0
-            || (query != Encoding::Automatic && query != encoding)
-        {
+    for (_, encoding, script) in declared(signature.codepages[0], ansi) {
+        if query != Encoding::Automatic && query != encoding {
             continue;
         }
         let mut entry = font.clone();

@@ -3,6 +3,9 @@
 //! resumes in ntdll.dll's `KiUserExceptionDispatcher`, which searches the
 //! vectored and frame handlers.
 
+#[path = "arch/amd64/exception.rs"]
+pub mod amd64;
+
 mod mapping;
 
 use adv_cpu::backend::{ArchitecturalState, GuestExt};
@@ -86,6 +89,34 @@ pub struct Record {
     pub information: [u32; 15],
 }
 
+// Keep the original registers for reporting only if Wine reaches AeDebug.
+// The dispatcher's CONTEXT lives on the faulting thread's stack until then.
+#[derive(Default)]
+struct DispatchFrames(std::collections::HashMap<u32, (u32, Record)>);
+
+/// Wine attempted to start its automatic debugger for this process.
+pub struct Postmortem;
+
+pub(crate) fn postmortem(env: &mut Env<'_>) {
+    env.ext.insert(Postmortem);
+    let Some((stack, record)) = env
+        .ext
+        .get_or_default::<DispatchFrames>()
+        .0
+        .remove(&env.context)
+    else {
+        return;
+    };
+    let mut bytes = [0; context::SIZE];
+    if let Ok(mut checkpoint) = env.checkpoint()
+        && env.cpu.read(stack + CONTEXT, &mut bytes).is_ok()
+        && context::decode(&bytes, &mut checkpoint.state).is_ok()
+    {
+        env.ext.insert(checkpoint);
+    }
+    env.ext.insert(record);
+}
+
 /// Where ntdll.dll takes exceptions and user APCs.
 #[derive(Clone, Copy)]
 pub struct Dispatchers {
@@ -167,9 +198,6 @@ pub fn deliver(env: &mut Env<'_>, event: Exception, mut checkpoint: Checkpoint) 
         record.information[0] = 0;
     }
     mapping::normalize_context(&record, &mut checkpoint.state);
-    if record.code == 0x8000_0004 && env.cpu.debug_registers()[4] & 0xf != 0 {
-        checkpoint.state.eflags |= 1 << 16;
-    }
     enter_dispatcher(env, checkpoint, &record, &[])
 }
 
@@ -300,6 +328,10 @@ fn enter_dispatcher(
     }
     debug_assert_eq!(env.cpu.read_u32(stack).ok(), Some(stack + RECORD));
 
+    env.ext
+        .get_or_default::<DispatchFrames>()
+        .0
+        .insert(env.context, (stack, record.clone()));
     let state = &mut checkpoint.state;
     state.regs[4] = stack;
     state.eip = dispatcher;
@@ -341,6 +373,9 @@ pub fn resume(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     };
     if let Err(error) = context::decode(&bytes, &mut state) {
         return Outcome::Fail(format!("NtContinue: {error}"));
+    }
+    if let Some(frames) = env.ext.try_get_mut::<DispatchFrames>() {
+        frames.0.remove(&env.context);
     }
     context::save_debug(env, env.context, &bytes);
     if alertable as u8 != 0 {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import ExeSelect from "../components/ExeSelect.svelte";
   import Icon from "../components/Icon.svelte";
   import PhoneImportEncoding from "../components/PhoneImportEncoding.svelte";
   import PhoneImportFooter from "../components/PhoneImportFooter.svelte";
@@ -8,6 +9,7 @@
   import PhoneImportSwitch from "../components/PhoneImportSwitch.svelte";
   import { InstallFlow } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId?: string | undefined } = $props();
   // svelte-ignore state_referenced_locally
@@ -15,11 +17,11 @@
 </script>
 
 <PhoneImportPage>
-  <PhoneImportHeader label={t("取消安装")} onclose={() => nav.back()} />
+  <PhoneImportHeader label={t("取消安装")} title={t("从光盘安装")} onclose={() => nav.back()} />
   <main class="scroll body fade">
     {#if flow.step === "识别"}
       <div>
-        <h1>{t("从光盘安装")}</h1>
+        <h1 class="phone-h1">{t("从光盘安装")}</h1>
         <div class="mono ell" style="margin-top: 6px">{flow.disc}</div>
       </div>
       <section class="card" aria-label={t("识别结果")}>
@@ -47,7 +49,7 @@
         </div>
         <div class="rw discs-head">
           <span class="k">{t("光盘")}</span>
-          <button class="quiet" style="margin-right: -12px; flex: 0 0 auto" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
+          <button class="quiet" style="margin-right: var(--outdent); flex: 0 0 auto" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
             {flow.addingDisc ? t("正在读取…") : t("添加…")}
           </button>
         </div>
@@ -60,7 +62,7 @@
                 <span class="ell disc-sub">{flow.discSummary(item)}</span>
               </div>
               {#if i > 0}
-                <button class="quiet" style="margin-right: -12px; flex: 0 0 auto" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
+                <button class="quiet" style="margin-right: var(--outdent); flex: 0 0 auto" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
               {/if}
             </div>
           {/each}
@@ -74,21 +76,14 @@
       <PhoneImportEncoding choices={flow.encs} value={flow.enc} compact onpick={(v) => flow.pickEnc(v)} />
     {:else if flow.step === "完成"}
       <div>
-        <h1 lang="ja">{flow.title}</h1>
+        <h1 lang={textLang(flow.title)}>{flow.title}</h1>
         <div class="hint" style="margin-top: 6px">{t("安装程序已结束")}</div>
       </div>
       {#if flow.exes.length}
         <section class="list" aria-label={t("游戏信息")}>
-          <div class="rw">
-            <span class="k" id="p-i-exe">{t("主程序")}</span>
-            <span class="selw">
-              <select class="mono-sel" aria-labelledby="p-i-exe" value={flow.exe} onchange={(e) => flow.pickExe(e.currentTarget.value)}>
-                {#each flow.exes as item (item.value)}
-                  <option value={item.value} selected={item.value === flow.exe}>{item.label}</option>
-                {/each}
-              </select>
-              <Icon name="chevron-down" size={12} stroke={1.6} />
-            </span>
+          <div class="rw exe">
+            <span class="k">{t("主程序")}</span>
+            <ExeSelect size="form" label={t("主程序")} options={flow.exes} value={flow.exe} onpick={(v) => flow.pickExe(v)} />
           </div>
         </section>
         <PhoneImportEncoding choices={flow.encs} value={flow.enc} compact onpick={(v) => flow.pickEnc(v)} />
@@ -172,6 +167,8 @@
     box-sizing: border-box;
     border-bottom: 1px solid var(--line);
   }
+  /* An installed path that does not fit takes its own line. */
+  .rw.exe { flex-wrap: wrap; gap: 6px 12px; }
   .rw .k {
     flex: 0 0 auto;
     font-size: 15px;
@@ -270,7 +267,7 @@
     text-overflow: ellipsis;
   }
   .fade {
-    animation: fade 0.22s ease;
+    animation: fade var(--motion-medium) ease;
   }
   @keyframes fade {
     from {

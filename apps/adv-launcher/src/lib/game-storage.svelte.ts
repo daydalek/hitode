@@ -1,9 +1,12 @@
 import { call, preview } from "./bridge";
 import { PREVIEW_IMPORTS } from "./fake";
+import { prefs } from "./prefs.svelte";
 import { DATA_DIR, removeFileFromSetups, setupUsesFile } from "./fake-settings";
+import { removeRuntimeComponent } from "./host";
 import { t } from "./i18n.svelte";
 import { library } from "./library.svelte";
 import { storageSize } from "./storage";
+import { isAssociatedManagedCopy } from "./managed-copy";
 
 export interface GameCopy {
   id: string;
@@ -15,8 +18,15 @@ export interface GameCopy {
 export interface ImportedFile {
   id: string;
   name: string;
-  kind: "disc" | "font" | "other";
+  kind: "disc" | "font" | "sound_bank" | "other";
   path: string;
+  bytes: number;
+}
+
+/** A runtime component downloaded on demand. */
+export interface InstalledComponent {
+  id: string;
+  version: string;
   bytes: number;
 }
 
@@ -28,6 +38,8 @@ export interface StorageSummary {
   /** Every game's screenshots (screenshot.rs). */
   screenshotsBytes: number;
   coverBytes: number;
+  /** `envBytes` includes them. */
+  components: InstalledComponent[];
 }
 
 /** One game's screenshot folder; storage lists only folders that hold one. */
@@ -74,20 +86,6 @@ const MB = 1_048_576;
 const GB = 1_073_741_824;
 
 class GameStorage {
-  orphanCoverBytes = $state(preview ? 262144 : 0);
-
-  async measureUnusedCovers() {
-    this.orphanCoverBytes = await call("cover_orphans", { remove: false }, this.orphanCoverBytes);
-  }
-
-  async cleanUnusedCovers() {
-    const freed = await call("cover_orphans", { remove: true }, this.orphanCoverBytes);
-    if (preview && this.summary) {
-      this.summary.coverBytes = Math.max(0, this.summary.coverBytes - freed);
-      this.orphanCoverBytes = 0;
-    }
-    await Promise.all([this.measureUnusedCovers(), this.refreshSummary()]);
-  }
   folders = $state<GameCopy[]>(preview ? [
     { id: "star-island", directory: `${PREVIEW_IMPORTS}/star-island`, name: "Star Island", bytes: 3.4 * GB },
     { id: "rainy-bookshop", directory: `${PREVIEW_IMPORTS}/rainy-bookshop`, name: "Rainy Bookshop", bytes: 2.1 * GB },
@@ -105,6 +103,9 @@ class GameStorage {
     cacheBytes: 148 * MB,
     screenshotsBytes: 36 * MB,
     coverBytes: 6 * MB,
+    components: [
+      { id: "wine-mono", version: "10.4.1", bytes: 225 * MB },
+    ],
   } : null);
 
   screenshots = $state<ScreenshotFolder[]>(preview ? [
@@ -122,11 +123,11 @@ class GameStorage {
   }
 
   get orphanFolders() {
-    return this.folders.filter((folder) => this.linked(folder).length === 0);
+    return this.folders.filter((folder) => this.associated(folder).length === 0);
   }
 
   get orphanFiles() {
-    return this.files.filter((file) => this.linkedFile(file).length === 0);
+    return this.files.filter((file) => file.path !== prefs.system.soundBank && this.linkedFile(file).length === 0);
   }
 
   /** Screenshots of games no longer in the library. */
@@ -211,6 +212,11 @@ class GameStorage {
     return library.games.filter((game) => !game.offline && this.contains(folder, game.path));
   }
 
+  /** Online games in this copy, plus missing games still pointing to this copy's old iOS container path. */
+  associated(folder: GameCopy) {
+    return library.games.filter((game) => isAssociatedManagedCopy(folder.directory, game));
+  }
+
   linkedFile(file: ImportedFile) {
     return library.games.filter((game) => setupUsesFile(game.id, file.path));
   }
@@ -223,7 +229,7 @@ class GameStorage {
   async removableCopy(gameId: string): Promise<RemovableCopy | null> {
     const location = await this.location(gameId).catch(() => null);
     if (!location || location.kind !== "copy" || !location.copy) return null;
-    const sharedWith = this.linked(location.copy).filter((item) => item.id !== gameId).length;
+    const sharedWith = this.associated(location.copy).filter((item) => item.id !== gameId).length;
     return { copy: location.copy, sharedWith };
   }
 
@@ -235,6 +241,18 @@ class GameStorage {
 
   async reveal(gameId: string | null, folder?: GameCopy) {
     await call("reveal_game_files", { gameId, copyId: gameId ? null : folder?.id ?? null }, undefined);
+  }
+
+  async removeComponent(id: string) {
+    if (preview) {
+      if (this.summary) {
+        const components = this.summary.components.filter((component) => component.id !== id);
+        this.summary = { ...this.summary, components };
+      }
+      return;
+    }
+    await removeRuntimeComponent(id);
+    await this.refreshSummary();
   }
 
   async clearCache() {

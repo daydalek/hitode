@@ -1,13 +1,18 @@
 //! Video Mixing Renderer (VMR-7) config/windowless interfaces and push-mode
 //! `IMemInputPin` reception on host `Role::VideoRenderer` filters.
 
-use adv_cpu::backend::Prot;
 use adv_device::media::{RawVideoOutput, VideoInfo};
 use adv_machine::{Conv, Env, Handle, Object, Outcome, Wait};
 
 use super::filter::INPUT;
-use super::video::window::Rect;
+use super::video::window::{Rect, writable};
 use super::*;
+
+mod pixels;
+use pixels::PixelFormat;
+#[cfg(feature = "gpu")]
+pub(crate) use pixels::yuv420_to_bgra;
+pub(crate) use pixels::{accepts_input, connects_input};
 
 pub(crate) const CLSID_VIDEO_MIXING_RENDERER: Iid = guid(
     0xb87b_eb7b,
@@ -265,11 +270,10 @@ const EC_COMPLETE: u32 = 1;
 const EC_ERRORABORT: u32 = 3;
 const E_FAIL: u32 = 0x8000_4005;
 const VFW_S_NO_STOP_TIME: u32 = 0x0004_0270;
-const VFW_E_INVALIDMEDIATYPE: u32 = 0x8004_0200;
+pub(super) const VFW_E_INVALIDMEDIATYPE: u32 = 0x8004_0200;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 const POLL_US: u64 = 10_000;
-const MAX_VIDEO_DIMENSION: u32 = 8192;
 
 pub(crate) struct Vmr {
     pub device: u32,
@@ -332,6 +336,13 @@ impl Vmr {
             sample_pool: Vec::new(),
             bgra_pool: Vec::new(),
         }
+    }
+
+    pub fn new_evr(env: &mut Env<'_>) -> Self {
+        let mut vmr = Self::new(env);
+        vmr.mode = VMR_MODE_WINDOWLESS;
+        vmr.streams = 1;
+        vmr
     }
 
     fn take_sample_buf(&mut self, len: usize) -> Vec<u8> {
@@ -414,87 +425,8 @@ pub(super) fn interface_methods(interface: &str) -> Option<&'static [(&'static s
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct PixelFormat {
-    sub: Iid,
-    width: u32,
-    height: u32,
-    top_down: bool,
-    frame_100ns: i64,
-}
-
-fn parse_video_format(mt: &MediaType) -> Option<PixelFormat> {
-    if mt.major != MEDIATYPE_VIDEO || mt.sub == amovie(0xe436_eb7a) {
-        return None;
-    }
-    let header_offset = if mt.format_type == FORMAT_VIDEOINFO && mt.format.len() >= 88 {
-        48
-    } else if mt.format_type == FORMAT_VIDEOINFO2 && mt.format.len() >= 112 {
-        72
-    } else {
-        return None;
-    };
-    let word = |at: usize| u32::from_le_bytes(mt.format[at..at + 4].try_into().unwrap());
-    let bmi_size = word(header_offset);
-    if bmi_size < 40 {
-        return None;
-    }
-    let width = word(header_offset + 4) as i32;
-    let raw_height = word(header_offset + 8) as i32;
-    if width <= 0 || raw_height == 0 {
-        return None;
-    }
-    let height = raw_height.unsigned_abs();
-    if width as u32 > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION {
-        return None;
-    }
-    let frame_100ns = i64::from_le_bytes(mt.format[40..48].try_into().unwrap());
-    let depth = (word(header_offset + 12) >> 16) as u16;
-    let sub = match depth {
-        32 => {
-            if mt.sub == MEDIASUBTYPE_ARGB32 {
-                MEDIASUBTYPE_ARGB32
-            } else {
-                MEDIASUBTYPE_RGB32
-            }
-        }
-        24 => MEDIASUBTYPE_RGB24,
-        16 if mt.sub == MEDIASUBTYPE_RGB565 => MEDIASUBTYPE_RGB565,
-        16 if mt.sub == MEDIASUBTYPE_RGB555 => MEDIASUBTYPE_RGB555,
-        16 if mt.sub == crate::dshow::MEDIASUBTYPE_UYVY => crate::dshow::MEDIASUBTYPE_UYVY,
-        _ => return None,
-    };
-    let top_down = raw_height < 0 || sub == crate::dshow::MEDIASUBTYPE_UYVY;
-    Some(PixelFormat {
-        sub,
-        width: width as u32,
-        height,
-        top_down,
-        frame_100ns,
-    })
-}
-
-pub(crate) fn accepts_input(mt: &MediaType) -> bool {
-    mt.major == MEDIATYPE_VIDEO
-        && matches!(mt.format_type, FORMAT_VIDEOINFO | FORMAT_VIDEOINFO2)
-        && [
-            GUID_NULL,
-            MEDIASUBTYPE_RGB32,
-            MEDIASUBTYPE_ARGB32,
-            MEDIASUBTYPE_RGB24,
-            MEDIASUBTYPE_RGB565,
-            MEDIASUBTYPE_RGB555,
-            crate::dshow::MEDIASUBTYPE_UYVY,
-        ]
-        .contains(&mt.sub)
-}
-
-pub(crate) fn connects_input(mt: &MediaType) -> bool {
-    parse_video_format(mt).is_some()
-}
-
 pub(crate) fn video_info_from_media_type(mt: &MediaType) -> Option<VideoInfo> {
-    let fmt = parse_video_format(mt)?;
+    let fmt = PixelFormat::parse(mt)?;
     let frame_rate = if fmt.frame_100ns > 0 {
         (10_000_000, fmt.frame_100ns.min(i64::from(i32::MAX)) as i32)
     } else {
@@ -534,17 +466,9 @@ pub(crate) fn show_windows(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome
 }
 
 pub(crate) fn release_window(env: &mut Env<'_>, this: u32) -> Option<Outcome> {
-    let filter = filter::host_pin(env, this)
-        .map(|pin| env.ext.get::<State>().pins[&pin].filter)
-        .or_else(|| canonical(env, this))?;
-    let f = state(env).filters.get(&filter)?;
-    let hwnd = f.vmr.as_ref()?.hwnd;
+    let filter = last_reference(env, this)?;
+    let hwnd = filter_vmr(env, filter)?.hwnd;
     if hwnd == 0 {
-        return None;
-    }
-    let com = state(env).com;
-    let id = com.identity::<Obj>(&env.sys.objects, filter)?;
-    if com.references(&env.sys.objects, id) != Some(1) {
         return None;
     }
     Some(video::window::user(
@@ -672,30 +596,21 @@ pub(crate) fn allocated(env: &mut Env<'_>, allocator: u32) -> Option<Outcome> {
         let v = filter_vmr(env, filter)?;
         (v.surface_allocator, v.cookie)
     };
-    let mt = {
-        let s = state(env);
-        s.filters[&filter]
-            .pins
-            .iter()
-            .find_map(|p| s.pins[p].mt.clone())?
-    };
-    let Some(scratch) = alloc(env, 112) else {
-        return Some(Outcome::Return(E_OUTOFMEMORY));
-    };
-    let bitmap = if mt.format_type == FORMAT_VIDEOINFO2 {
-        72
-    } else {
-        48
-    };
+    let mt = connected_type(env, filter)?;
+    let fmt = PixelFormat::parse(mt)?;
+    let (width, height) = (fmt.width, fmt.height);
+    // present_renderless writes the converted BGRA rows, including for UYVY input.
+    let rgb = MediaType::video_rgb(MEDIASUBTYPE_RGB32, width, height, fmt.frame_100ns);
     let word = |at: usize| u32::from_le_bytes(mt.format[at..at + 4].try_into().unwrap());
-    let width = word(bitmap + 4);
-    let height = word(bitmap + 8);
     let aspect = (
         word(24).wrapping_sub(word(16)),
         word(28).wrapping_sub(word(20)),
     );
     let Ok(count) = env.cpu.read_u32(env.arg(1)) else {
         return Some(Outcome::Return(E_POINTER));
+    };
+    let Some(scratch) = alloc(env, 112) else {
+        return Some(Outcome::Return(E_OUTOFMEMORY));
     };
     let raw: Vec<u8> = [
         0x14,
@@ -713,7 +628,7 @@ pub(crate) fn allocated(env: &mut Env<'_>, allocator: u32) -> Option<Outcome> {
     .flat_map(u32::to_le_bytes)
     .collect();
     let _ = env.cpu.write(scratch, &raw);
-    let _ = env.cpu.write(scratch + 40, &mt.format[bitmap..bitmap + 40]);
+    let _ = env.cpu.write(scratch + 40, &rgb.format[48..88]);
     let _ = env.cpu.write_u32(scratch + 80, count);
     Some(guest_call(
         env,
@@ -725,46 +640,81 @@ pub(crate) fn allocated(env: &mut Env<'_>, allocator: u32) -> Option<Outcome> {
                 free(env, scratch);
                 return Outcome::Return(hr);
             }
-            let surface = env.cpu.read_u32(scratch + 84).unwrap();
-            let count = env.cpu.read_u32(scratch + 80).unwrap();
-            let v = filter_vmr(env, filter).unwrap();
-            v.surfaces = vec![surface];
-            v.surface_next = count as usize - 1;
+            let surface = env.cpu.read_u32(scratch + 84).unwrap_or(0);
+            let count = env.cpu.read_u32(scratch + 80).unwrap_or(0);
+            if surface == 0 || count == 0 {
+                free(env, scratch);
+                return Outcome::Return(E_FAIL);
+            }
             guest_call(env, surface, 1, vec![], move |env, _| {
-                collect_surfaces(env, filter, scratch, count)
+                collect_surfaces(env, filter, scratch, count, vec![surface])
             })
         },
     ))
 }
 
-fn collect_surfaces(env: &mut Env<'_>, filter: u32, scratch: u32, count: u32) -> Outcome {
-    let v = filter_vmr(env, filter).unwrap();
-    if v.surfaces.len() == count as usize {
+/// Follow the flipping chain from the last of `surfaces`, all of them held, to
+/// `count`. The renderer presents through the whole chain or none of it.
+fn collect_surfaces(
+    env: &mut Env<'_>,
+    filter: u32,
+    scratch: u32,
+    count: u32,
+    mut surfaces: Vec<u32>,
+) -> Outcome {
+    if surfaces.len() == count as usize
+        && let Some(v) = filter_vmr(env, filter)
+    {
+        v.surface_next = surfaces.len() - 1;
+        v.surfaces = surfaces;
         free(env, scratch);
         return Outcome::Return(S_OK);
     }
-    let previous = *v.surfaces.last().unwrap();
+    let previous = *surfaces.last().unwrap();
     let _ = env.cpu.write(scratch + 88, &[0; 16]);
     let _ = env.cpu.write_u32(scratch + 88, 0x10);
+    let _ = env.cpu.write_u32(scratch + 84, 0);
     guest_call(
         env,
         previous,
         12,
         vec![scratch + 88, scratch + 84],
         move |env, hr| {
-            if hr != S_OK {
-                free(env, scratch);
-                return Outcome::Return(hr);
+            let surface = env.cpu.read_u32(scratch + 84).unwrap_or(0);
+            if hr == S_OK && surface != 0 {
+                surfaces.push(surface);
+                return collect_surfaces(env, filter, scratch, count, surfaces);
             }
-            let surface = env.cpu.read_u32(scratch + 84).unwrap();
-            filter_vmr(env, filter).unwrap().surfaces.push(surface);
-            collect_surfaces(env, filter, scratch, count)
+            free(env, scratch);
+            let hr = if hr == S_OK { E_FAIL } else { hr };
+            let calls = surfaces.into_iter().rev().map(|s| Call(s, 2, vec![]));
+            chain(
+                env,
+                calls.collect(),
+                Vec::new(),
+                Box::new(move |_, _| Outcome::Return(hr)),
+            )
         },
     )
 }
 
+pub(super) fn connected_type<'a>(env: &'a Env<'_>, filter: u32) -> Option<&'a MediaType> {
+    let s = env.ext.get::<State>();
+    s.filters[&filter]
+        .pins
+        .iter()
+        .map(|p| &s.pins[p])
+        .find(|p| p.peer != 0)?
+        .mt
+        .as_ref()
+}
+
 pub(crate) fn disconnect_calls(env: &mut Env<'_>, pin: u32) -> VecDeque<Call> {
     let filter = state(env).pins[&pin].filter;
+    // Renderless surfaces belong to the filter and remain live for its other inputs.
+    if connected_type(env, filter).is_some() {
+        return VecDeque::new();
+    }
     let Some(v) = filter_vmr(env, filter) else {
         return VecDeque::new();
     };
@@ -831,52 +781,8 @@ fn filter_vmr<'a>(env: &'a mut Env<'_>, filter: u32) -> Option<&'a mut Vmr> {
     state(env).filters.get_mut(&filter)?.vmr.as_mut()
 }
 
-fn writable(env: &Env<'_>, pointer: u32, len: u32) -> bool {
-    pointer != 0 && env.cpu.accessible(pointer, len, Prot::WRITE)
-}
-
-fn write_word(env: &mut Env<'_>, pointer: u32, value: u32) -> u32 {
+pub(super) fn write_word(env: &mut Env<'_>, pointer: u32, value: u32) -> u32 {
     if !writable(env, pointer, 4) || env.cpu.write_u32(pointer, value).is_err() {
-        E_POINTER
-    } else {
-        S_OK
-    }
-}
-
-fn read_rect(env: &Env<'_>, pointer: u32) -> Result<Rect, u32> {
-    if pointer == 0 {
-        return Err(E_POINTER);
-    }
-    let mut raw = [0u8; 16];
-    env.cpu.read(pointer, &mut raw).map_err(|_| E_POINTER)?;
-    let word = |at: usize| i32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
-    let (left, top, right, bottom) = (word(0), word(4), word(8), word(12));
-    let (Some(width), Some(height)) = (right.checked_sub(left), bottom.checked_sub(top)) else {
-        return Err(E_INVALIDARG);
-    };
-    Ok(Rect {
-        left,
-        top,
-        width,
-        height,
-    })
-}
-
-fn write_rect(env: &mut Env<'_>, pointer: u32, rect: Rect) -> u32 {
-    if !writable(env, pointer, 16) {
-        return E_POINTER;
-    }
-    let Some(right) = rect.left.checked_add(rect.width) else {
-        return E_INVALIDARG;
-    };
-    let Some(bottom) = rect.top.checked_add(rect.height) else {
-        return E_INVALIDARG;
-    };
-    let bytes: Vec<u8> = [rect.left, rect.top, right, bottom]
-        .into_iter()
-        .flat_map(i32::to_le_bytes)
-        .collect();
-    if env.cpu.write(pointer, &bytes).is_err() {
         E_POINTER
     } else {
         S_OK
@@ -892,7 +798,12 @@ pub(crate) fn call(env: &mut Env<'_>, face: Face, method: &str, this: u32) -> Op
     let result = match face {
         Face::VmrNotify => return Some(notify_call(env, filter, method)),
         Face::VmrFilterConfig => config_call(env, filter, method),
+        Face::VmrWindowlessControl if method == "GetCurrentImage" => {
+            return Some(windowless_image(env, filter));
+        }
         Face::VmrWindowlessControl => windowless_call(env, filter, method),
+        Face::VmrMisc if method == "GetMiscFlags" => 1,
+        Face::VmrStatistics => statistics_call(env, filter, method),
         Face::VmrOverlay if method == "GetWindowHandle" => {
             let hwnd = filter_vmr(env, filter)?.hwnd;
             write_word(env, env.arg(1), hwnd)
@@ -902,6 +813,19 @@ pub(crate) fn call(env: &mut Env<'_>, face: Face, method: &str, this: u32) -> Op
         _ => return None,
     };
     Some(Outcome::Return(result))
+}
+
+fn statistics_call(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
+    let graph = state(env).filters[&filter].graph;
+    let frames = state(env)
+        .graphs
+        .get(&graph)
+        .map_or(0, |g| g.video_shown.frames);
+    match method {
+        "FramesDrawn" => write_word(env, env.arg(1), frames),
+        "FramesDroppedInRenderer" => write_word(env, env.arg(1), 0),
+        _ => E_NOTIMPL,
+    }
 }
 
 fn config_call(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
@@ -1000,34 +924,32 @@ fn connected_info(env: &Env<'_>, filter: u32) -> (u32, Option<VideoInfo>) {
     let info = if graph != 0 {
         video::info(env, graph)
     } else {
-        state.filters[&filter]
-            .pins
-            .iter()
-            .find_map(|id| state.pins.get(id)?.mt.as_ref())
-            .and_then(video_info_from_media_type)
+        connected_type(env, filter).and_then(video_info_from_media_type)
     };
     (graph, info)
 }
 
-fn letterbox_destination(position: Rect, info: &VideoInfo) -> Option<Rect> {
-    if position.width <= 0 || position.height <= 0 || info.width == 0 || info.height == 0 {
-        return None;
+fn windowless_image(env: &mut Env<'_>, filter: u32) -> Outcome {
+    let output = env.arg(1);
+    if !writable(env, output, 4) {
+        return Outcome::Return(E_POINTER);
     }
-    let pw = i64::from(position.width);
-    let ph = i64::from(position.height);
-    let vw = i64::from(info.width);
-    let vh = i64::from(info.height);
-    let (w, h) = if pw * vh <= ph * vw {
-        (pw, (pw * vh / vw).max(1))
-    } else {
-        ((ph * vw / vh).max(1), ph)
-    };
-    Some(Rect {
-        left: ((pw - w) / 2) as i32,
-        top: ((ph - h) / 2) as i32,
-        width: w as i32,
-        height: h as i32,
-    })
+    let (graph, info) = connected_info(env, filter);
+    if graph == 0 {
+        return Outcome::Return(E_UNEXPECTED);
+    }
+    let image = info
+        .ok_or(VFW_E_NOT_CONNECTED)
+        .and_then(|info| video::window::current_image_dib(env, graph, &info));
+    match image {
+        Ok(image) => task::copy(env, image, move |env, dib| {
+            Outcome::Return(match dib {
+                0 => E_OUTOFMEMORY,
+                _ => write_word(env, output, dib),
+            })
+        }),
+        Err(error) => Outcome::Return(error),
+    }
 }
 
 fn windowless_call(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
@@ -1065,7 +987,7 @@ fn windowless_call(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
             }
             let (src_ptr, dst_ptr) = (env.arg(1), env.arg(2));
             let src = if src_ptr != 0 {
-                let r = match read_rect(env, src_ptr) {
+                let r = match Rect::read(env, src_ptr) {
                     Ok(r) => r,
                     Err(e) => return e,
                 };
@@ -1085,7 +1007,7 @@ fn windowless_call(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
                 None
             };
             let dst = if dst_ptr != 0 {
-                let r = match read_rect(env, dst_ptr) {
+                let r = match Rect::read(env, dst_ptr) {
                     Ok(r) => r,
                     Err(e) => return e,
                 };
@@ -1106,7 +1028,10 @@ fn windowless_call(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
             if let Some(dst) = dst {
                 g.video.position = Some(dst);
                 g.video.destination = (aspect == VMR_ARMODE_LETTER_BOX)
-                    .then(|| info.as_ref().and_then(|i| letterbox_destination(dst, i)))
+                    .then(|| {
+                        info.as_ref()
+                            .and_then(|i| dst.letterboxed(i.width.into(), i.height.into()))
+                    })
                     .flatten();
             }
             if info.is_some() {
@@ -1137,10 +1062,10 @@ fn windowless_call(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
                     },
                 )
             };
-            if src_ptr != 0 && write_rect(env, src_ptr, src_rect) != S_OK {
+            if src_ptr != 0 && src_rect.write(env, src_ptr) != S_OK {
                 return E_POINTER;
             }
-            if dst_ptr != 0 && write_rect(env, dst_ptr, abs_dst) != S_OK {
+            if dst_ptr != 0 && abs_dst.write(env, dst_ptr) != S_OK {
                 return E_POINTER;
             }
             S_OK
@@ -1188,31 +1113,6 @@ fn windowless_call(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
                 S_OK
             }
         }
-        "GetCurrentImage" => {
-            let output = env.arg(1);
-            if !writable(env, output, 4) {
-                return E_POINTER;
-            }
-            if graph == 0 {
-                return E_UNEXPECTED;
-            }
-            let Some(info) = info else {
-                return VFW_E_NOT_CONNECTED;
-            };
-            let bytes = match super::video::window::current_image_dib(env, graph, &info) {
-                Ok(bytes) => bytes,
-                Err(error) => return error,
-            };
-            let dib = adv_os::com::task_alloc(env, bytes.len() as u32);
-            if dib == 0 {
-                return E_OUTOFMEMORY;
-            }
-            if env.cpu.write(dib, &bytes).is_err() || env.cpu.write_u32(output, dib).is_err() {
-                adv_os::com::task_free(env, dib);
-                return E_POINTER;
-            }
-            S_OK
-        }
         "SetBorderColor" => {
             if graph == 0 {
                 return E_UNEXPECTED;
@@ -1257,6 +1157,14 @@ pub(crate) fn state_changed(env: &mut Env<'_>, filter: u32, value: u32, previous
         let s = state(env);
         s.filters[&filter].pins.iter().any(|p| s.pins[p].peer != 0)
     };
+    if previous == graph::STOPPED && value != graph::STOPPED {
+        let graph = state(env).filters[&filter].graph;
+        if filter_vmr(env, filter).is_some()
+            && let Some(g) = state(env).graphs.get_mut(&graph)
+        {
+            g.video_shown = video::Shown::default();
+        }
+    }
     let Some(v) = filter_vmr(env, filter) else {
         return;
     };
@@ -1318,7 +1226,8 @@ pub(crate) fn destroyed(env: &mut Env<'_>, vmr: Vmr) {
     env.sys.objects.close(vmr.wake);
 }
 
-/// Connected guest-fed `Role::VideoRenderer` filters expected to deliver EC_COMPLETE.
+/// Video renderers that report EC_COMPLETE themselves: those a guest feeds, and
+/// those nothing feeds. A splitter's session reports for the ones it feeds.
 pub(crate) fn renderers(env: &Env<'_>, graph: u32) -> u32 {
     let state = env.ext.get::<State>();
     state
@@ -1326,10 +1235,9 @@ pub(crate) fn renderers(env: &Env<'_>, graph: u32) -> u32 {
         .values()
         .filter(|f| f.graph == graph && f.role == super::filter::Role::VideoRenderer)
         .filter(|f| {
-            f.pins.iter().any(|p| {
-                let pin = &state.pins[p];
-                pin.dir == INPUT && (pin.peer == 0 || !state.pins.contains_key(&pin.peer))
-            })
+            let mut peers = f.pins.iter().map(|p| state.pins[p].peer);
+            let mut fed = peers.clone().filter(|&peer| peer != 0);
+            peers.all(|peer| peer == 0) || fed.any(|peer| !state.pins.contains_key(&peer))
         })
         .count() as u32
 }
@@ -1521,7 +1429,7 @@ fn receive_then(env: &mut Env<'_>, pin: u32, sample: u32, done: Done) -> Outcome
     if peer == 0 {
         return done(env, VFW_E_NOT_CONNECTED);
     }
-    let Some(fmt) = mt.as_ref().and_then(parse_video_format) else {
+    let Some(fmt) = mt.as_ref().and_then(PixelFormat::parse) else {
         return done(env, VFW_E_INVALIDMEDIATYPE);
     };
     let Some(f) = state(env).filters.get(&filter) else {
@@ -1546,7 +1454,7 @@ fn receive_then(env: &mut Env<'_>, pin: u32, sample: u32, done: Done) -> Outcome
         generation: v.stream_generation,
     };
     if let Some(s) = canonical(env, sample).and_then(|c| state(env).samples.get(&c).cloned()) {
-        let len = s.actual as usize;
+        let len = (s.actual as usize).min(fmt.image_len());
         let mut bytes =
             filter_vmr(env, filter).map_or_else(|| vec![0u8; len], |v| v.take_sample_buf(len));
         if len > 0 && env.cpu.read(s.buffer, &mut bytes).is_err() {
@@ -1567,16 +1475,25 @@ fn receive_then(env: &mut Env<'_>, pin: u32, sample: u32, done: Done) -> Outcome
             done,
         );
     }
-    read_guest_sample(env, filter, sample, move |env, result| match result {
-        Ok(read) => present_sample(env, delivery, fmt, read, done),
-        Err(hr) => done(env, hr),
-    })
+    let limit = fmt.image_len();
+    read_guest_sample(
+        env,
+        filter,
+        sample,
+        limit,
+        move |env, result| match result {
+            Ok(read) => present_sample(env, delivery, fmt, read, done),
+            Err(hr) => done(env, hr),
+        },
+    )
 }
 
+/// Read a guest sample's timestamps and up to `limit` bytes of its data.
 fn read_guest_sample(
     env: &mut Env<'_>,
     filter: u32,
     sample: u32,
+    limit: usize,
     then: impl FnOnce(&mut Env<'_>, Result<ReadSample, u32>) -> Outcome + 'static,
 ) -> Outcome {
     let Some(scratch) = alloc(env, 24) else {
@@ -1589,7 +1506,7 @@ fn read_guest_sample(
             return then(env, Err(if hr != S_OK { hr } else { E_POINTER }));
         }
         guest_call(env, sample, 11, vec![], move |env, actual| {
-            let len = (actual as i32).max(0) as usize;
+            let len = ((actual as i32).max(0) as usize).min(limit);
             let mut bytes = env
                 .ext
                 .try_get_mut::<State>()
@@ -1658,7 +1575,7 @@ fn present_sample(
     done: Done,
 ) -> Outcome {
     let mut bgra = filter_vmr(env, delivery.filter).map_or_else(Vec::new, Vmr::take_bgra_buf);
-    let conv = to_bgra_into(&sample.bytes, fmt, &mut bgra);
+    let conv = fmt.to_bgra_into(&sample.bytes, &mut bgra);
     if let Some(v) = filter_vmr(env, delivery.filter) {
         v.return_sample_buf(sample.bytes);
     }
@@ -1820,12 +1737,14 @@ fn present_renderless(
     let filter = delivery.filter;
     let v = filter_vmr(env, filter).unwrap();
     let (owner, presenter, cookie) = (v.surface_allocator, v.presenter, v.cookie);
-    let surface = v.surfaces[v.surface_next];
-    v.surface_next = if v.surface_next == 0 {
-        v.surfaces.len() - 1
-    } else {
-        v.surface_next - 1
+    let Some(&surface) = v.surfaces.get(v.surface_next) else {
+        v.return_bgra_buf(bgra);
+        return done(env, VFW_E_NOT_COMMITTED);
     };
+    v.surface_next = v
+        .surface_next
+        .checked_sub(1)
+        .unwrap_or(v.surfaces.len() - 1);
     let Some(scratch) = alloc(env, 124) else {
         return done(env, E_OUTOFMEMORY);
     };
@@ -1838,18 +1757,25 @@ fn present_renderless(
             free(env, scratch);
             return done(env, hr);
         }
-        let pitch = env.cpu.read_u32(scratch + 16).unwrap();
-        let pixels = env.cpu.read_u32(scratch + 36).unwrap();
-        for y in 0..fmt.height {
-            let row = y as usize * fmt.width as usize * 4;
-            let _ = env
-                .cpu
-                .write(pixels + y * pitch, &bgra[row..row + fmt.width as usize * 4]);
-        }
+        let pitch = env.cpu.read_u32(scratch + 16).unwrap_or(0);
+        let pixels = env.cpu.read_u32(scratch + 36).unwrap_or(0);
+        let row_bytes = fmt.width * 4;
+        let copied = pitch >= row_bytes
+            && bgra
+                .chunks_exact(row_bytes as usize)
+                .zip(0u32..)
+                .all(|(row, y)| {
+                    let line = y.checked_mul(pitch).and_then(|at| pixels.checked_add(at));
+                    line.is_some_and(|line| env.cpu.write(line, row).is_ok())
+                });
         if let Some(v) = filter_vmr(env, filter) {
             v.return_bgra_buf(bgra);
         }
         guest_call(env, surface, 32, vec![0], move |env, _| {
+            if !copied {
+                free(env, scratch);
+                return done(env, E_FAIL);
+            }
             if !delivery.current(env) {
                 free(env, scratch);
                 return done(env, S_FALSE);
@@ -1863,13 +1789,9 @@ fn present_renderless(
                     free(env, scratch);
                     return done(env, S_FALSE);
                 }
-                let mt = {
-                    let s = state(env);
-                    s.filters[&filter]
-                        .pins
-                        .iter()
-                        .find_map(|p| s.pins[p].mt.as_ref())
-                        .unwrap()
+                let Some(mt) = connected_type(env, filter) else {
+                    free(env, scratch);
+                    return done(env, VFW_E_NOT_CONNECTED);
                 };
                 let word =
                     |at: usize| u32::from_le_bytes(mt.format[at..at + 4].try_into().unwrap());
@@ -1919,117 +1841,33 @@ fn hold_sample(env: &mut Env<'_>, delivery: Delivery, done: Done) -> Outcome {
     )
 }
 
-fn to_bgra_into(src: &[u8], fmt: PixelFormat, dst: &mut Vec<u8>) -> Result<(), u32> {
-    let width = fmt.width as usize;
-    let height = fmt.height as usize;
-    let bpp = if fmt.sub == MEDIASUBTYPE_RGB32 || fmt.sub == MEDIASUBTYPE_ARGB32 {
-        4
-    } else if fmt.sub == MEDIASUBTYPE_RGB24 {
-        3
-    } else {
-        2
-    };
-    let src_stride = (width * bpp + 3) & !3;
-    if src.len() < src_stride * height {
-        return Err(E_INVALIDARG);
-    }
-    dst.resize(width * height * 4, 0);
-    for y in 0..height {
-        let src_y = if fmt.top_down { y } else { height - 1 - y };
-        let srow = &src[src_y * src_stride..src_y * src_stride + width * bpp];
-        let drow = &mut dst[y * width * 4..(y + 1) * width * 4];
-        if fmt.sub == MEDIASUBTYPE_RGB32 {
-            for (s, d) in srow
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(drow.as_chunks_mut::<4>().0.iter_mut())
-            {
-                d[0] = s[0];
-                d[1] = s[1];
-                d[2] = s[2];
-                d[3] = 0xff;
-            }
-        } else if fmt.sub == MEDIASUBTYPE_ARGB32 {
-            drow.copy_from_slice(srow);
-        } else if fmt.sub == MEDIASUBTYPE_RGB24 {
-            for (s, d) in srow
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(drow.as_chunks_mut::<4>().0.iter_mut())
-            {
-                d[0] = s[0];
-                d[1] = s[1];
-                d[2] = s[2];
-                d[3] = 0xff;
-            }
-        } else if fmt.sub == crate::dshow::MEDIASUBTYPE_UYVY {
-            for (s, d) in srow
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(drow.as_chunks_mut::<8>().0.iter_mut())
-            {
-                let u = i32::from(s[0]) - 128;
-                let y0 = (i32::from(s[1]) - 16).max(0);
-                let v = i32::from(s[2]) - 128;
-                let y1 = (i32::from(s[3]) - 16).max(0);
-                let r_off = 409 * v + 128;
-                let g_off = -100 * u - 208 * v + 128;
-                let b_off = 516 * u + 128;
-                for (i, yv) in [y0, y1].into_iter().enumerate() {
-                    let c = 298 * yv;
-                    d[i * 4] = ((c + b_off) >> 8).clamp(0, 255) as u8;
-                    d[i * 4 + 1] = ((c + g_off) >> 8).clamp(0, 255) as u8;
-                    d[i * 4 + 2] = ((c + r_off) >> 8).clamp(0, 255) as u8;
-                    d[i * 4 + 3] = 0xff;
-                }
-            }
-        } else if fmt.sub == MEDIASUBTYPE_RGB565 {
-            for (s, d) in srow
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(drow.as_chunks_mut::<4>().0.iter_mut())
-            {
-                let p = u16::from_le_bytes([s[0], s[1]]);
-                let r5 = ((p >> 11) & 0x1f) as u8;
-                let g6 = ((p >> 5) & 0x3f) as u8;
-                let b5 = (p & 0x1f) as u8;
-                d[0] = (b5 << 3) | (b5 >> 2);
-                d[1] = (g6 << 2) | (g6 >> 4);
-                d[2] = (r5 << 3) | (r5 >> 2);
-                d[3] = 0xff;
-            }
-        } else {
-            for (s, d) in srow
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(drow.as_chunks_mut::<4>().0.iter_mut())
-            {
-                let p = u16::from_le_bytes([s[0], s[1]]);
-                let r5 = ((p >> 10) & 0x1f) as u8;
-                let g5 = ((p >> 5) & 0x1f) as u8;
-                let b5 = (p & 0x1f) as u8;
-                d[0] = (b5 << 3) | (b5 >> 2);
-                d[1] = (g5 << 3) | (g5 >> 2);
-                d[2] = (r5 << 3) | (r5 >> 2);
-                d[3] = 0xff;
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use adv_cpu::backend::{Guest, GuestExt, Reg};
     use adv_device::surface::VideoLayer;
 
     use super::*;
-    use crate::dshow::tests::{DATA, STACK, activate, machine, method};
+    use crate::dshow::tests::{DATA, STACK, activate, env, exporting, machine, method};
+
+    const EC_PAUSED: u32 = 14;
+
+    /// Run the worker waiting for the renderer to pause and take its EC_PAUSED.
+    fn finish_pause(m: &mut adv_machine::Machine<adv_cpu::JitCpu>, events: u32) {
+        let (_, (graph, generation)) = m.ext.get_mut::<State>().cues.pop_first().unwrap();
+        assert!(matches!(
+            graph::finish_cue(&mut env(m), graph, generation),
+            Outcome::Return(0)
+        ));
+        assert_eq!(
+            method(
+                m,
+                "IMediaEventEx::GetEvent",
+                &[events, DATA, DATA + 4, DATA + 8, 0]
+            ),
+            S_OK
+        );
+        assert_eq!(m.cpu.read_u32(DATA).unwrap(), EC_PAUSED);
+    }
 
     fn query(m: &mut adv_machine::Machine<adv_cpu::JitCpu>, iface: u32, iid: Iid) -> u32 {
         m.cpu.write(DATA, &iid).unwrap();
@@ -2250,6 +2088,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn uyvy_requires_even_width_and_converts_every_pixel() {
+        for format_type in [FORMAT_VIDEOINFO, FORMAT_VIDEOINFO2] {
+            let mut mt = MediaType::video_uyvy(2, 2, 333_333);
+            let header = if format_type == FORMAT_VIDEOINFO2 {
+                mt.format.resize(112, 0);
+                mt.format.copy_within(48..88, 72);
+                mt.format[48..72].fill(0);
+                mt.format_type = format_type;
+                72
+            } else {
+                48
+            };
+            assert!(accepts_input(&mt));
+            assert!(connects_input(&mt));
+
+            let fmt = PixelFormat::parse(&mt).unwrap();
+            let source = [128, 16, 128, 235, 128, 235, 128, 16];
+            let mut bgra = vec![42; 16];
+            fmt.to_bgra_into(&source, &mut bgra).unwrap();
+            let black = [0, 0, 0, 255];
+            let white = [255; 4];
+            assert_eq!(bgra.as_chunks::<4>().0, &[black, white, white, black]);
+            let short = &source[..source.len() - 1];
+            assert_eq!(fmt.to_bgra_into(short, &mut bgra), Err(E_INVALIDARG));
+
+            mt.format[header + 4..header + 8].copy_from_slice(&3u32.to_le_bytes());
+            assert!(!accepts_input(&mt));
+            assert!(!connects_input(&mt));
+        }
+    }
+
     // spec: MEDIA-VIDEO-11
     #[test]
     fn old_vmr_sample_cannot_resume_after_a_complete_flush() {
@@ -2339,26 +2209,10 @@ mod tests {
     fn graph_startup_shows_only_windowed_auto_show_windows() {
         let (mut m, graph, _, _, pin, _) = setup_windowless();
         let filter = m.ext.get::<State>().pins[&pin].filter;
-        m.ext.insert(host::Host {
-            allocator: crate::interop::GuestAllocator {
-                allocate: |_, _| unreachable!(),
-                free: |_, _| unreachable!(),
-            },
-            open: |_, _, _| unreachable!(),
-            demux: |_, _, _| unreachable!(),
-            read: |_, _, _| unreachable!(),
-            close: |_, _| unreachable!(),
-            thread: |_, _| unreachable!(),
-            event: |_| unreachable!(),
-            signal: |_, _, _| unreachable!(),
-            post: |_, _| unreachable!(),
-            media_types: |_, _| unreachable!(),
-            sample: |_, _, _, _| unreachable!(),
-            export: |_, module, name| {
-                assert_eq!((module, name), ("user32.dll", "ShowWindow"));
-                Some(DATA + 2000)
-            },
-        });
+        m.ext.insert(exporting(|_, module, name| {
+            assert_eq!((module, name), ("user32.dll", "ShowWindow"));
+            Some(DATA + 2000)
+        }));
         let v = m
             .ext
             .get_mut::<State>()
@@ -2464,23 +2318,9 @@ mod tests {
     fn graph_video_window_stays_virtual_with_windowed_vmr() {
         let (mut m, graph, _, _, pin, _) = setup_windowless();
         let filter = m.ext.get::<State>().pins[&pin].filter;
-        m.ext.insert(host::Host {
-            allocator: crate::interop::GuestAllocator {
-                allocate: |_, _| unreachable!(),
-                free: |_, _| unreachable!(),
-            },
-            open: |_, _, _| unreachable!(),
-            demux: |_, _, _| unreachable!(),
-            read: |_, _, _| unreachable!(),
-            close: |_, _| unreachable!(),
-            thread: |_, _| unreachable!(),
-            event: |_| unreachable!(),
-            signal: |_, _, _| unreachable!(),
-            post: |_, _| unreachable!(),
-            media_types: |_, _| unreachable!(),
-            sample: |_, _, _, _| unreachable!(),
-            export: |_, module, name| panic!("unexpected USER call {module}!{name}"),
-        });
+        m.ext.insert(exporting(|_, module, name| {
+            panic!("unexpected USER call {module}!{name}")
+        }));
         let v = m
             .ext
             .get_mut::<State>()
@@ -2540,6 +2380,9 @@ mod tests {
     fn renderless_surfaces_are_allocated_on_properties_and_presented_by_the_guest() {
         let (mut m, _graph, _, _, pin, _) = setup_windowless();
         let filter = m.ext.get::<State>().pins[&pin].filter;
+        let input = MediaType::video_uyvy(2, 2, 333_333);
+        let fmt = PixelFormat::parse(&input).unwrap();
+        m.ext.get_mut::<State>().pins.get_mut(&pin).unwrap().mt = Some(input);
         let owner = DATA + 1800;
         let presenter = DATA + 1816;
         let owner_vt = DATA + 1900;
@@ -2550,7 +2393,7 @@ mod tests {
         m.cpu.write_u32(owner_vt + 12, 0x71000003).unwrap();
         m.cpu.write_u32(owner_vt + 20, 0x71000005).unwrap();
         m.cpu.write_u32(presenter_vt + 20, 0x73000005).unwrap();
-        for slot in [1, 12, 25, 32] {
+        for slot in [1, 2, 12, 25, 32] {
             m.cpu
                 .write_u32(surface_vt + slot * 4, 0x72000000 + slot)
                 .unwrap();
@@ -2568,6 +2411,55 @@ mod tests {
         v.cookie = 0xabacab;
         m.cpu.write_u32(DATA + 128, 5).unwrap();
         m.cpu.write_u32(STACK + 8, DATA + 128).unwrap();
+        let present = |m: &mut _| {
+            let delivery = Delivery {
+                filter,
+                graph: 0,
+                generation: 0,
+            };
+            present_renderless(
+                &mut crate::dshow::tests::env(m),
+                delivery,
+                fmt,
+                Some(0),
+                Some(333_333),
+                vec![0x55; 16],
+                Box::new(|_, hr| Outcome::Return(hr)),
+            )
+        };
+        // The chain ends early: what it gave goes back, and nothing presents.
+        let mut held = 0;
+        let mut outcome = allocated(&mut crate::dshow::tests::env(&mut m), DATA + 1850).unwrap();
+        while let Outcome::Call {
+            target, args, then, ..
+        } = outcome
+        {
+            let hr = match target {
+                0x71000003 => {
+                    m.cpu.write_u32(args[3], 2).unwrap();
+                    m.cpu.write_u32(args[4], surfaces[0]).unwrap();
+                    S_OK
+                }
+                0x72000001 => {
+                    held += 1;
+                    held
+                }
+                0x72000002 => {
+                    held -= 1;
+                    held
+                }
+                _ => E_FAIL,
+            };
+            let resume = adv_machine::Resume::Returned(hr);
+            outcome = then(&mut crate::dshow::tests::env(&mut m), resume);
+        }
+        assert!(matches!(outcome, Outcome::Return(E_FAIL)));
+        assert_eq!(held, 0);
+        assert!(matches!(
+            present(&mut m),
+            Outcome::Return(VFW_E_NOT_COMMITTED)
+        ));
+
         let mut outcome = allocated(&mut crate::dshow::tests::env(&mut m), DATA + 1850).unwrap();
         let mut attached = 0;
         loop {
@@ -2577,6 +2469,10 @@ mod tests {
                 } => {
                     if target == 0x71000003 {
                         assert_eq!(args[1], 0xabacab);
+                        let bitmap = m.cpu.read_u32(args[2] + 4).unwrap();
+                        assert_eq!(m.cpu.read_u16(bitmap + 14).unwrap(), 32);
+                        assert_eq!(m.cpu.read_u32(bitmap + 16).unwrap(), 0);
+                        assert_eq!(m.cpu.read_u32(bitmap + 20).unwrap(), 16);
                         assert_eq!(m.cpu.read_u32(args[2]).unwrap(), 0x14);
                         assert_eq!(m.cpu.read_u32(args[2] + 20).unwrap(), 5);
                         assert_eq!(m.cpu.read_u32(args[3]).unwrap(), 5);
@@ -2597,24 +2493,9 @@ mod tests {
                 _ => panic!("unexpected allocation outcome"),
             }
         }
-        let fmt =
-            parse_video_format(&MediaType::video_rgb(MEDIASUBTYPE_RGB32, 2, 2, 333_333)).unwrap();
         filter::set_state(&mut crate::dshow::tests::env(&mut m), filter, graph::PAUSED);
         let updates = m.ext.get_or_default::<Vec<Option<VideoLayer>>>().len();
-        let delivery = Delivery {
-            filter,
-            graph: 0,
-            generation: 0,
-        };
-        outcome = present_renderless(
-            &mut crate::dshow::tests::env(&mut m),
-            delivery,
-            fmt,
-            Some(0),
-            Some(333_333),
-            vec![0x55; 16],
-            Box::new(|_, hr| Outcome::Return(hr)),
-        );
+        outcome = present(&mut m);
         let mut callbacks = 0;
         loop {
             match outcome {
@@ -2872,6 +2753,10 @@ mod tests {
         let dib_ptr = m.cpu.read_u32(DATA + 96).unwrap();
         assert_ne!(dib_ptr, 0);
 
+        // The presented sample completes the pause.
+        let events = query(&mut m, graph, IID_IMEDIAEVENTEX);
+        finish_pause(&mut m, events);
+
         // Flush cancels delivery while Run + EndOfStream completes the graph.
         assert_eq!(method(&mut m, "IPin::BeginFlush", &[input_pin]), S_OK);
         assert!(matches!(
@@ -2899,7 +2784,6 @@ mod tests {
         );
         assert_ne!(m.cpu.read_u32(DATA + 100).unwrap(), 0);
         assert_eq!(method(&mut m, "IPin::EndOfStream", &[input_pin]), S_OK);
-        let events = query(&mut m, graph, IID_IMEDIAEVENTEX);
         assert_eq!(
             method(
                 &mut m,
@@ -2921,7 +2805,7 @@ mod tests {
         assert_ne!(m.cpu.read_u32(DATA + 104).unwrap(), 0);
     }
 
-    // spec: MEDIA-FAIL-3
+    // spec: MEDIA-FAIL-3, MEDIA-GRAPH-29
     #[test]
     fn paused_eos_defers_ec_complete_until_run_once() {
         const E_ABORT: u32 = 0x8000_4004;
@@ -2937,6 +2821,8 @@ mod tests {
             ),
             E_ABORT
         );
+        // The end of the stream completes the pause.
+        finish_pause(&mut m, events);
 
         // Emitting EC_COMPLETE happens once when entering RUNNING.
         assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
@@ -2953,14 +2839,18 @@ mod tests {
         // Pausing and running again without flushing or a new EOS does not repeat EC_COMPLETE.
         assert_eq!(method(&mut m, "IMediaControl::Pause", &[control]), S_OK);
         assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
-        assert_eq!(
-            method(
-                &mut m,
-                "IMediaEventEx::GetEvent",
-                &[events, DATA, DATA + 4, DATA + 8, 0]
-            ),
-            E_ABORT
-        );
+        for expected in [S_OK, E_ABORT] {
+            assert_eq!(
+                method(
+                    &mut m,
+                    "IMediaEventEx::GetEvent",
+                    &[events, DATA, DATA + 4, DATA + 8, 0]
+                ),
+                expected
+            );
+            let code = if expected == S_OK { EC_PAUSED } else { 0 };
+            assert_eq!(m.cpu.read_u32(DATA).unwrap(), code);
+        }
     }
 
     // spec: MEDIA-VIDEO-10
@@ -2985,7 +2875,7 @@ mod tests {
         };
         let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
         let out = captured.clone();
-        let mut outcome = read_guest_sample(&mut env, 0, sample_obj, move |_, res| {
+        let mut outcome = read_guest_sample(&mut env, 0, sample_obj, usize::MAX, move |_, res| {
             *out.borrow_mut() = Some(res);
             Outcome::Return(0)
         });

@@ -11,6 +11,9 @@
   let denied = $state(false);
   let error = $state("");
   const prompt = $derived(folderChoice.prompt);
+  /** The last prompt, still readable while its dialog leaves. */
+  let held = $state.raw<FolderChoicePrompt | null>(null);
+  $effect.pre(() => { if (prompt) held = prompt; });
 
   $effect(() => {
     void prompt?.mode;
@@ -49,12 +52,14 @@
 
 <dialog
   bind:this={dialog}
+  class="soft"
   class:phone={device.phone}
   aria-labelledby="folder-choice-title"
   oncancel={(e) => { e.preventDefault(); if (!busy) prompt?.resolve(null); }}
   onclick={(e) => { if (e.target === dialog && !busy) prompt?.resolve(null); }}
 >
-  {#if prompt}
+  {#if held}
+    {@const prompt = held}
     <div class="sheet">
       {#if device.phone}<span class="grab" aria-hidden="true"></span>{/if}
       {#if prompt.mode === "permission"}
@@ -76,6 +81,26 @@
               : t("复制到 Hitode")}
           </button>
           <button class="quiet" disabled={busy} onclick={() => prompt.resolve(null)}>{t("取消")}</button>
+        </div>
+      {:else if prompt.mode !== "copy"}
+        <div class="badge" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.2l2 2h8.8A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"></path></svg>
+        </div>
+        <h2 id="folder-choice-title" class="ttl">
+          {t(prompt.mode === "mismatch" ? "可能无法直接读取游戏文件夹" : prompt.mode === "empty" ? "点“打开”没有反应？" : "无法访问游戏文件夹")}
+        </h2>
+        <p class="line">
+          {t(prompt.mode === "mismatch"
+            ? "当前安装的包名与签名不一致，在“文件”里点“打开”可能没有反应。可以改为复制到 Hitode 后导入，副本会额外占用空间。"
+            : "当前签名可能不允许直接读取外部文件夹。可以改为复制到 Hitode 后导入，副本会额外占用空间。")}
+        </p>
+        <div class="acts">
+          <button class="primary" onclick={() => prompt.resolve("copy")}>{t("复制后导入")}</button>
+          {#if prompt.mode === "mismatch"}
+            <button class="quiet" onclick={() => prompt.resolve("direct")}>{t("直接选择")}</button>
+          {:else}
+            <button class="quiet" onclick={() => prompt.resolve(null)}>{t("取消")}</button>
+          {/if}
         </div>
       {:else}
         <div class="badge" aria-hidden="true">
@@ -102,10 +127,9 @@
 
 <style>
   dialog {
-    --tint: rgba(55, 103, 214, 0.12);
+    --tint: color-mix(in srgb, var(--accent) 13%, transparent);
     --badge: var(--accent);
-    --grab: rgba(24, 24, 22, 0.16);
-    --sheet: #ffffff;
+    --grab: var(--grab-fill);
     box-sizing: border-box;
     margin: auto;
     padding: 0;
@@ -117,19 +141,20 @@
     width: min(440px, calc(100% - 48px));
     overflow: visible;
   }
-  :global(:root[data-theme="dark"]) dialog {
-    --tint: rgba(91, 134, 232, 0.16);
-    --grab: rgba(255, 255, 255, 0.2);
-    --sheet: #1e1e20;
-  }
   dialog::backdrop {
-    background: rgba(0, 0, 0, 0.34);
+    background: var(--scrim);
   }
   dialog.phone {
     position: fixed;
     inset: auto 0 0 0;
     margin: 0;
     width: 100%;
+    opacity: 1;
+  }
+  dialog.phone:not([open]) { transform: translateY(100%); }
+  dialog.phone[open] { transition-duration: var(--motion-slow); }
+  @starting-style {
+    dialog.phone[open] { opacity: 1; transform: translateY(100%); }
   }
   .sheet {
     box-sizing: border-box;
@@ -146,7 +171,6 @@
     padding: 10px calc(var(--safe-right) + 24px) max(20px, var(--safe-bottom)) calc(var(--safe-left) + 24px);
     border-radius: 24px 24px 0 0;
     box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
-    animation: up 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .grab {
     width: 36px;
@@ -201,12 +225,5 @@
     padding: 0 16px;
     border-radius: 22px;
     font-size: 14px;
-  }
-  @keyframes up {
-    from { transform: translateY(100%); }
-    to { transform: none; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    dialog.phone .sheet { animation: none; }
   }
 </style>

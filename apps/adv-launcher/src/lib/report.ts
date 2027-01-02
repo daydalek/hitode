@@ -18,6 +18,15 @@ export const ISSUES = {
 export type Issue = keyof typeof ISSUES;
 export const PERF_ISSUES = ["stutter", "fast_forward", "first_launch", "loading", "audio_dropout", "input_latency"] as const;
 export type PerfIssue = (typeof PERF_ISSUES)[number];
+export const ISSUE_LABELS: Record<PerfIssue, string> = {
+  stutter: "卡顿",
+  fast_forward: "快进时卡",
+  first_launch: "首次启动慢",
+  loading: "加载慢",
+  audio_dropout: "声音断续",
+  input_latency: "输入延迟",
+};
+
 export type FailureAfter = "lt_1m" | "1m_10m" | "10m_1h" | "gt_1h";
 export type StopReason = "live_snapshot" | "guest_exit" | "guest_failure" | "host_error" | "panic" | "user_close" | "user_force_close";
 export type FailureKind = "api" | "nt_unsupported" | "missing_dll" | "cpu" | "host_error" | "host_panic" | "runtime";
@@ -34,7 +43,45 @@ export type Upscaler = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
 export type Scaling = "fit" | "integer" | "stretch" | "custom";
 export type FastForward = "hold" | "toggle";
 export type TouchMode = "direct" | "trackpad";
+export interface Tuning {
+  interpreter?: boolean;
+  speed?: boolean;
+  no_code_cache?: boolean;
+  no_tiering?: boolean;
+  no_region_linking?: boolean;
+  sync_compilation?: boolean;
+  no_row_batching?: boolean;
+  row_workers?: number | null;
+  no_time_skip?: boolean;
+  d3d9_sm3?: boolean;
+  no_audio?: boolean;
+  codec?: "native" | "guest" | "verify";
+}
+export type Region = "ja-JP" | "zh-CN" | "zh-TW" | "en-US";
+export type WindowsVersion = "win98" | "win2000" | "winxp" | "win7" | "win10";
+/** The Windows a game sees, as settings store it and the host takes it. */
+export interface GuestSystem {
+  /** Region and interface language; null follows the game's encoding. */
+  region?: Region | null;
+  /** `host` or a Windows time zone key; null follows the region. */
+  timeZone?: string | null;
+  windows?: WindowsVersion;
+  dateOffsetDays?: number;
+  variables?: [string, string][];
+  /** An imported SoundFont's path; null plays the bundled bank. */
+  soundBank?: string | null;
+}
+export interface ReportedSystem {
+  region?: Region;
+  time_zone?: "host" | "named";
+  windows?: WindowsVersion;
+  date_offset_days: number;
+  variables: number;
+  sound_bank: boolean;
+}
 export interface ReportSettings {
+  tuning?: Tuning & { debug?: boolean; damage_overlay?: boolean };
+  system?: ReportedSystem;
   upscaler?: Upscaler;
   scaling?: Scaling;
   fast_forward?: FastForward;
@@ -81,6 +128,7 @@ export interface ReportRun {
   exit_code?: string;
   processes: number;
   failed_is_child?: boolean;
+  crash?: "main" | "winedbg";
   dialogs_shown?: number;
   present_size?: [number, number];
 }
@@ -181,7 +229,78 @@ export interface Report {
   timeline?: ReportTimeline;
 }
 export type Situation = Issue | "ok";
+/** Local history metadata. Withdrawal credentials never enter the webview. */
+export interface ReportReceipt {
+  id: string;
+  gameId: string;
+  crashEnded?: number;
+  created: number;
+  issue: Issue | null;
+  pending: boolean;
+}
+
+export function crashReceipt(receipts: ReportReceipt[], gameId: string, ended: number): ReportReceipt | undefined {
+  return receipts.find((r) => r.gameId === gameId && r.crashEnded === ended);
+}
 export type ReportBase = Pick<Report, "dedupe_key" | "app" | "platform" | "game">;
+
+export const FEEDBACK_ADDRESS = "feedback@hitode.moe"; // privacy: allow the public project mailbox
+
+export const EDITION_LIMIT = 80;
+export const NOTE_LIMIT = 2000;
+export interface ReportMessage { edition: string; note: string }
+
+/** Keep draft fields separate even when the wire format needs a single note. */
+export function reportText(title: Omit<ReportTitle, "edition"> | null, edition: string, note: string) {
+  const message: ReportMessage = { edition: edition.trim(), note: note.trim() };
+  // Schema /3 only has a dedicated edition field inside a verified title.
+  const version = !title && message.edition ? `Game version and patches · ${message.edition}` : "";
+  const body = [version, message.note].filter(Boolean).join("\n");
+  // The validator counts Unicode scalar values. Avoid copying short notes on every edit.
+  const overflow = body.length > NOTE_LIMIT ? Math.max(0, Array.from(body).length - NOTE_LIMIT) : 0;
+  return {
+    message,
+    title: title ? { ...title, edition: message.edition } : null,
+    note: body || null,
+    overflow,
+    canSubmit: !!message.edition && message.edition.length <= EDITION_LIMIT && !overflow,
+  };
+}
+
+function savedMessage(report: Report): ReportMessage {
+  return { edition: report.title?.edition ?? "", note: report.note ?? "" };
+}
+
+/** Use only the reviewed fields, including for a title-free crash from history. */
+export function emailDraft(report: Report, symptom: string, t: (key: string) => string, message = savedMessage(report)) {
+  const { title, platform, app } = report;
+  const subject = ["[Hitode]", symptom, title?.name].filter(Boolean).join(" ").replace(/\s+/g, " ");
+  const body = [
+    t("游戏全名") + " · " + (title?.name || "____"),
+    t("游戏版本与补丁") + " · " + (message.edition || "____"),
+    "Hitode " + app.version + " (" + app.build + ") · " + platform.os + " " + platform.os_major,
+    "",
+    report.perf_issues?.map((key) => t(ISSUE_LABELS[key])).join(" · ") || symptom,
+    message.note || t("请描述实际发生的情况。"),
+    "",
+    t("复现步骤"),
+    "1. ",
+  ].join("\n");
+  return { subject, body };
+}
+
+/** Reopen the captured run without importing free text or local receipt data. */
+export function crashDraft(report: Report) {
+  const { dedupe_key, app, platform, game, run, timeline, failure, hang, diagnostics, perf, api_gaps } = report;
+  const base: ReportBase = { dedupe_key, app, platform, game };
+  const situation: Situation = report.issues[0] ?? (timeline?.frames ? "crash" : "no_start");
+  const summary = {
+    run: run ?? null, timeline: timeline ?? null, failure: failure ?? null,
+    hang: hang ?? null, diagnostics: diagnostics ?? null, perf: perf ?? null, api_gaps: api_gaps ?? null,
+  };
+  return { base, situation, summary };
+}
+
 export interface ReportInput {
   situation: Situation;
   title: ReportTitle | null;
@@ -196,6 +315,22 @@ export interface ReportInput {
   apiGaps: ReportApiGaps | null;
   timeline: ReportTimeline | null;
 }
+/** Only the runtime can distinguish a terminal exception from an ordinary exit. */
+export function gameCrashed({ run, failure }: { run?: ReportRun | null; failure?: ReportFailure | null }, stopped: boolean): boolean {
+  if (stopped || !failure || !run || (run.stop !== "guest_exit" && run.stop !== "guest_failure")) return false;
+  return run.crash === "winedbg" || (run.crash === "main" && !run.failed_is_child);
+}
+
+/** Only the player can say whether a slow or static game actually froze. */
+export function manualSituation(
+  { run, timeline, failure, hang }: Pick<ReportInput, "run" | "timeline" | "failure" | "hang">,
+  running: boolean,
+): Situation {
+  if (running || run?.stop === "live_snapshot" || run?.stop === "user_force_close" || run?.stop === "user_close") return "other";
+  if (failure) return timeline?.frames ? "crash" : "no_start";
+  return timeline?.frames || hang ? "other" : "no_start";
+}
+
 export function situationOutcome(situation: Situation): Outcome {
   if (situation === "ok") return "ok";
   return ["no_start", "freeze", "crash"].includes(situation) ? "failed" : "issues";
@@ -296,16 +431,17 @@ function compactJson(json: string): string | null {
   }
 }
 
+export const NEW_ISSUE = "https://github.com/hitode-project/hitode/issues/new?";
+
 /** Use GitHub's editable issue body: form dropdowns do not accept URL prefills. */
-export function issueDraft(report: Report, json: string): { url: string; attachReport: boolean } {
+export function issueDraft(report: Report, json: string, message = savedMessage(report)): { url: string; attachReport: boolean } {
   const symptoms = report.issues.map((issue) => ISSUES[issue]).join(", ") || "Runs normally / 能正常玩";
   const platform = { macos: "macOS", ios: "iOS / iPadOS", android: "Android" }[report.platform.os];
   const title = report.title ? `${report.title.name}: ${symptoms}` : symptoms;
-  const page = "https://github.com/hitode-project/hitode/issues/new?";
   const issue = (details: string, attachment: string) => {
     const fields = [
       ["Game / 游戏", report.title ? `${report.title.name} (https://vndb.org/${report.title.vndb})` : ""],
-      ["Patch / 补丁", report.title?.edition ?? ""],
+      ["Game version and patches / 游戏版本与补丁", message.edition],
       ["Platform / 平台", platform ?? report.platform.os],
       ["Device and Hitode version / 设备与 Hitode 版本", `${report.platform.model} · Hitode ${report.app.version} (${report.app.build})`],
       ["Symptom / 现象", symptoms],
@@ -313,9 +449,9 @@ export function issueDraft(report: Report, json: string): { url: string; attachR
       ["Report / 报告", attachment],
     ];
     const body = fields.map(([label, value]) => `### ${label}\n\n${value}`).join("\n\n");
-    return `${page}${new URLSearchParams({ title, body })}`;
+    return `${NEW_ISSUE}${new URLSearchParams({ title, body })}`;
   };
-  const note = report.note ?? "";
+  const note = message.note;
   const limit = 8000;
   const full = issue(note, `\`\`\`json\n${json}\n\`\`\``);
   if (full.length <= limit) return { url: full, attachReport: false };

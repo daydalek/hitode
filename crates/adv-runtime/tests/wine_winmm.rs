@@ -23,12 +23,10 @@ mod wine {
     ));
 }
 
-// spec: WINE-AUD-8, WINE-AUD-9, WINE-AUD-10, WINE-AUD-11
+// spec: WINE-AUD-8, WINE-AUD-9, WINE-AUD-10, WINE-AUD-11, WINE-AUD-14, WINE-AUD-15
 #[test]
 fn native_winmm_callbacks_sounds_and_forwarding() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-winmm-{}", std::process::id()));
     let game = root.join("probe");
     std::fs::create_dir_all(&game).unwrap();
@@ -53,7 +51,7 @@ fn native_winmm_callbacks_sounds_and_forwarding() {
     };
     let mut session =
         Session::start(&config, adv_sync::WakeEvent::new().unwrap(), |_| Ok(())).unwrap();
-    let system = root.join("prefix/drive_c/windows/system32");
+    let system = root.join("prefix/drive_c/windows/syswow64");
     let exports = |name| {
         adv_pe::Pe::parse(&std::fs::read(system.join(name)).unwrap())
             .unwrap()

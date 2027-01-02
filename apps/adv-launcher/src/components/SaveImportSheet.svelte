@@ -1,7 +1,11 @@
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
+  import { saveSetupProblem } from "../lib/save-sync.svelte";
   import { t } from "../lib/i18n.svelte";
+  import { nav } from "../lib/nav.svelte";
   import Icon from "./Icon.svelte";
   import { storageSize } from "../lib/storage";
+  import { segGlide } from "../lib/seg-glide";
   import {
     defaultImportSetName,
     executeImport,
@@ -20,15 +24,20 @@
     gameId: string;
     activeSetId: string;
     onclose: () => void;
+    onsetup?: (reason: unknown) => Promise<void>;
     onimported: () => Promise<void> | void;
   }
 
-  let { gameId, activeSetId, onclose, onimported }: Props = $props();
+  let { gameId, activeSetId, onclose, onimported, onsetup }: Props = $props();
 
   let paths = $state<string[]>([]);
   let plan = $state<ImportPlan | null>(null);
   let loading = $state(false);
   let running = $state(false);
+  $effect(() => nav.onBack(() => {
+    if (!running) onclose();
+    return true;
+  }));
   let error = $state("");
 
   let selectedFiles = $state<Record<string, boolean>>({});
@@ -59,7 +68,7 @@
     if (needsTarget && !overridePath.trim()) return false;
     const anyFile = plan.entries.some((f) => selectedFiles[f.sourceRel]);
     const anyReg = plan.regFiles.some((r) => selectedRegs[r.sourceRel]);
-    return anyFile || anyReg;
+    return anyFile || anyReg || (device.windowsNative && plan.packageRegistryKeys.length > 0);
   });
 
   async function loadPreview(nextPaths: string[], useOverride: boolean) {
@@ -87,7 +96,7 @@
       selectedFiles = fileMap;
 
       const regMap: Record<string, boolean> = {};
-      for (const r of nextPlan.regFiles) regMap[r.sourceRel] = r.selected;
+      for (const r of nextPlan.regFiles) regMap[r.sourceRel] = !device.windowsNative && r.selected;
       selectedRegs = regMap;
     } catch (e) {
       error = String(e);
@@ -159,7 +168,12 @@
       await onimported();
       onclose();
     } catch (e) {
-      error = String(e);
+      if (device.windowsNative && onsetup && saveSetupProblem(e)) {
+        onclose();
+        await onsetup(e);
+      } else {
+        error = String(e);
+      }
     } finally {
       running = false;
     }
@@ -214,7 +228,7 @@
                 <span>{formatAnchor(overrideAnchor)}</span>
                 <Icon name="chevron-down" size={12} stroke={1.6} />
                 <select bind:value={overrideAnchor} aria-label={t("目标目录")}>
-                  {#each ANCHORS as a (a)}
+                  {#each ANCHORS.filter(a => !device.windowsNative || (a !== "driveCRoot" && a !== "programFiles")) as a (a)}
                     <option value={a}>{formatAnchor(a)}</option>
                   {/each}
                 </select>
@@ -238,7 +252,7 @@
         {/if}
       </div>
 
-      {#if plan.entries.length || plan.regFiles.length}
+      {#if plan.entries.length || plan.regFiles.length || (device.windowsNative && plan.packageRegistryKeys.length)}
         <div class="list">
           {#each plan.entries as f (f.sourceRel)}
             {@const blocked = f.skipReason === "blocked_path" || f.skipReason === "target_required"}
@@ -263,12 +277,20 @@
             </label>
           {/each}
 
+          {#if device.windowsNative}
+            {#each plan.packageRegistryKeys as key (key)}
+              <div class="item"><span class="mono ellipsis name" title={key}>{key}</span><span class="size">{t("注册表")}</span></div>
+            {/each}
+            {#if plan.regFiles.length}
+              <p class="warn small">{t("Windows 只恢复存档包中已获准的游戏注册表项，不执行 .reg 文件。")}</p>
+            {/if}
+          {/if}
           {#each plan.regFiles as r (r.sourceRel)}
             <label class="item">
               <input
                 type="checkbox"
                 checked={!!selectedRegs[r.sourceRel]}
-                disabled={r.keys.length === 0}
+                disabled={device.windowsNative || r.keys.length === 0}
                 onchange={(e) => {
                   selectedRegs = { ...selectedRegs, [r.sourceRel]: e.currentTarget.checked };
                 }}
@@ -304,7 +326,7 @@
         {:else}
           <div class="row">
             <span class="lbl">{t("写入模式")}</span>
-            <div class="mode-seg">
+            <div class="seg mode-seg" {@attach segGlide}>
               <button class="seg-btn" class:on={mode === "replace"} onclick={() => (mode = "replace")}>{t("替换目录内存档")}</button>
               <button class="seg-btn" class:on={mode === "merge"} onclick={() => (mode = "merge")}>{t("合并写入")}</button>
             </div>
@@ -415,7 +437,7 @@
     border: 1px solid var(--line);
     border-radius: 8px;
     background: var(--pop);
-    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    transition: border-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease;
   }
   .target-field:focus-within,
   .name-field:focus-within {
@@ -447,7 +469,7 @@
     white-space: nowrap;
     cursor: pointer;
     box-sizing: border-box;
-    transition: border-color 0.15s ease, background-color 0.15s ease;
+    transition: border-color var(--motion-fast) ease, background-color var(--motion-fast) ease;
   }
   .select-box :global(svg) {
     color: var(--fg3);
@@ -519,6 +541,7 @@
     font-size: 11px;
   }
   .mode-seg {
+    isolation: isolate;
     display: inline-flex;
     padding: 2px;
     border-radius: 8px;
@@ -527,6 +550,8 @@
   }
   .seg-btn {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     padding: 4px 10px;
     border-radius: 6px;
     font-size: 12px;
@@ -534,9 +559,16 @@
     cursor: pointer;
   }
   .seg-btn.on {
-    background: var(--pop);
     color: var(--fg);
     font-weight: 500;
+  }
+  .seg-btn.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--pop);
   }
   .quiet.sm {
     display: inline-flex;
@@ -562,5 +594,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .seg-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 </style>

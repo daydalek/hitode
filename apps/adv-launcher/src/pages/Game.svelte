@@ -1,9 +1,13 @@
 <script lang="ts">
+  import { motionMs } from "../lib/reduced-motion";
   import { t } from "../lib/i18n.svelte";
   import { onMount, untrack } from "svelte";
+  import SubtitleHud from "../components/SubtitleHud.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
-  import { appearance, prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
-  import { filterOverride, gameFilter, setGameFilter } from "../lib/upscaling.svelte";
+  import SettingsDisclosure from "../components/SettingsDisclosure.svelte";
+  import DisplaySelect from "../components/DisplaySelect.svelte";
+  import { appearance, displayEffects, prefs, savePrefs, type DisplayEffects, type FastForward } from "../lib/prefs.svelte";
+  import { filterOverride, gameFilter, pictureSummary, setGameFilter } from "../lib/upscaling.svelte";
   import { playback } from "../lib/playback";
   import { clampVolume } from "../lib/game-audio";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
@@ -14,6 +18,7 @@
   import { pauser, runs } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { network, networkError } from "../lib/network.svelte";
   import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import { modal, onOverlayInput, region, shown, type Rect } from "../lib/overlay";
   import { screen, trackScreen, type GameLayout } from "../lib/screen.svelte";
@@ -36,6 +41,7 @@
   } from "../lib/custom-frame";
   import { gamepad } from "../lib/gamepad.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
+  import { segGlide } from "../lib/seg-glide";
   import GuestDialogs, { type GuestDialogSet } from "../components/GuestDialogs.svelte";
   import GuestMenuSheet, { type GuestMenu } from "../components/GuestMenu.svelte";
   import {
@@ -44,6 +50,7 @@
     keyProfiles,
     setGameKeyProfile,
   } from "../lib/key-layouts.svelte";
+  import { textLang } from "../lib/text-lang";
 
   /**
    * The in-game overlay. The native game view is under this transparent page;
@@ -60,7 +67,9 @@
 
   const game = $derived(library.get(gameId));
 
-  type View = "closed" | "menu" | "gamepad" | "radial" | "confirm";
+  type View = "closed" | "menu" | "gamepad" | "radial" | "subtitles" | "confirm";
+  let subtitleParent = $state<"closed" | "menu">("closed");
+  let subtitles: SubtitleHud;
   let view = $state<View>(untrack(() => runs.takePauseAfterReport(gameId)) ? "menu" : "closed");
   let gamepadPicking = $state(false);
   let radialPicking = $state(false);
@@ -79,10 +88,6 @@
   );
   /** The menu was opened by the back gesture; shows the edge hint briefly. */
   let backHint = $state<DrawerSide | null>(null);
-  const preferredSide = $derived(preferredDrawerSide(screen.layout));
-  let drawerSide = $state<DrawerSide>("right");
-  const drawerInset = $derived(drawerEdgeInset(screen.layout, drawerSide));
-  const gripInset = $derived(drawerEdgeInset(screen.layout, preferredSide));
   let pendingRecallHint = $state(false);
   let recallHint = $state(false);
   let textBar = $state(false);
@@ -100,6 +105,14 @@
   let customZoom = $state<number>(untrack(() => playback(gameId).customZoom));
   let naturalAspect = $state<number | null>(null);
   let ff = $state<FastForward>(untrack(() => playback(gameId).toggle ? "toggle" : "hold"));
+  let effects = $state<Partial<DisplayEffects>>(untrack(() => loadGameSetup(gameId, game?.codepage ?? 932).overrides));
+  function pickEffect<K extends keyof DisplayEffects>(key: K, value: DisplayEffects[K] | "inherit") {
+    const setup = loadGameSetup(gameId, game?.codepage ?? 932);
+    if (value === "inherit") delete setup.overrides[key];
+    else setup.overrides[key] = value;
+    effects = setup.overrides;
+    saveGameSetup(gameId, setup);
+  }
   let filterError = $state("");
   $effect(() => {
     const filter = gameFilter(gameId);
@@ -133,7 +146,7 @@
   $effect(() => {
     if (!gameView) return;
     const value = {
-      ...playback(gameId),
+      ...playback(gameId, undefined, effects),
       scale,
       customAspect,
       customZoom,
@@ -180,6 +193,7 @@
   /** Milliseconds between the presents of the last second, for the phone HUD. */
   let frames = $state<number[]>([]);
   let hudMini = $state(false);
+  let hudHeight = $state(0);
   $effect(() => {
     if (!gameView || !fps) return;
     const hud = phone;
@@ -316,32 +330,41 @@
 
   let vw = $state(typeof window !== "undefined" ? window.innerWidth : 844);
   let vh = $state(typeof window !== "undefined" ? window.innerHeight : 390);
+  const camera = import.meta.env.DEV && preview ? new URLSearchParams(location.search).get("cutout") : null;
   const previewLayout = $derived.by((): GameLayout | null => {
     if (gameView || !phone) return null;
+    const cutouts = [];
+    if (camera !== null) {
+      const hole = camera === "hole";
+      const depth = hole ? 26 : 36;
+      const span = hole ? 26 : 132;
+      const offset = hole ? 10 : 0;
+      cutouts.push(vw >= vh
+        ? { x: vw - depth - offset, y: (vh - span) / 2, width: depth, height: span }
+        : { x: (vw - span) / 2, y: offset, width: span, height: depth });
+    }
     const base = {
       width: vw,
       height: vh,
-      cutouts: [],
+      cutouts,
       cornerRadius: 20,
       gestures: { top: 0, right: 0, bottom: 21, left: 0 },
     };
-    if (scale === "stretch") {
-      return { ...base, game: { x: 0, y: 0, width: vw, height: vh } };
-    }
-    if (scale === "custom") {
-      return {
-        ...base,
-        game: customRect({ x: 0, y: 0, width: vw, height: vh }, customAspect, customZoom),
-      };
-    }
-    const gw = Math.min(vw, Math.round((vh * 4) / 3));
-    const gh = Math.min(vh, Math.round((gw * 3) / 4));
+    const area = contentArea(base);
+    if (scale === "stretch") return { ...base, game: area };
+    if (scale === "custom") return { ...base, game: customRect(area, customAspect, customZoom) };
+    const gw = Math.min(area.width, Math.round((area.height * 4) / 3));
+    const gh = Math.min(area.height, Math.round((gw * 3) / 4));
     return {
       ...base,
       game: { x: Math.round((vw - gw) / 2), y: Math.round((vh - gh) / 2), width: gw, height: gh },
     };
   });
   const effectiveLayout = $derived(screen.layout ?? previewLayout);
+  const preferredSide = $derived(preferredDrawerSide(effectiveLayout));
+  let drawerSide = $state<DrawerSide>("right");
+  const drawerInset = $derived(drawerEdgeInset(effectiveLayout, drawerSide));
+  const gripInset = $derived(drawerEdgeInset(effectiveLayout, preferredSide));
   $effect(() => {
     if (
       (scale === "fit" || scale === "int") &&
@@ -400,12 +423,31 @@
     if (view === "menu") void gamepad.checkBattery();
   });
 
+  /** The menu comes and goes in one piece; its panel slides or shrinks by `--away`. */
+  function pauseLayer(_node: Element) {
+    return { duration: motionMs("base"), css: (t: number, u: number) => `opacity: ${t}; --away: ${u}` };
+  }
+
+  /** The menu moved on to another of its panels, which then has an entrance of its own. */
+  let switched = $state(false);
+  let lastView: View = "closed";
+  $effect.pre(() => {
+    if (view === lastView) return;
+    switched = view !== "closed" && lastView !== "closed";
+    lastView = view;
+  });
+
   function openMenu(side?: DrawerSide) {
     drawerSide = side ?? preferredSide;
     textBar = false;
     editingKeys = false;
     editingFrame = false;
     view = "menu";
+  }
+
+  function openSubtitles() {
+    subtitleParent = view === "menu" ? "menu" : "closed";
+    view = "subtitles";
   }
 
   function openKeyEditor() {
@@ -435,6 +477,10 @@
     else if (editingKeys) editingKeys = false;
     else if (editingFrame) editingFrame = false;
     else if (forceAsk) forceAsk = false;
+    else if (subtitles.dismissLookup()) return true;
+    else if (view === "subtitles") {
+      if (subtitles.finishEditing()) view = subtitleParent;
+    }
     else if (view === "confirm") view = "menu";
     else if (view === "gamepad" || view === "radial") view = "menu";
     else if (view === "menu") view = "closed";
@@ -541,8 +587,8 @@
   const titleBar = $derived(gameView && !phone);
 
   onMount(() => {
-    void call("set_pause_available", { available: true }, null).catch(() => {});
     if (titleBar) {
+      void call("set_pause_available", { available: true }, null).catch(() => {});
       const title = untrack(() => game?.title) ?? null;
       void call("set_title_bar", { title }, null).catch(() => {});
     }
@@ -578,8 +624,10 @@
     });
     return () => {
       stopBackspace(true);
-      void call("set_pause_available", { available: false }, null).catch(() => {});
-      if (titleBar) void call("set_title_bar", { title: null }, null).catch(() => {});
+      if (titleBar) {
+        void call("set_pause_available", { available: false }, null).catch(() => {});
+        void call("set_title_bar", { title: null }, null).catch(() => {});
+      }
       stopPause();
       stopGamepadSys();
       stopGamepadLost();
@@ -643,6 +691,7 @@
   });
 
   function openTextBar() {
+    if (view === "subtitles" && !subtitles.finishEditing()) return;
     view = "closed";
     editingKeys = false;
     editingFrame = false;
@@ -738,9 +787,12 @@
 <div class="game" class:phone>
   {#if !gameView}
     <!-- Stand-in for the native game view when none is attached (browser, Linux). -->
-    {@const cg = scale === "custom" ? previewLayout?.game : null}
+    {#each previewLayout?.cutouts ?? [] as c}
+      <div class="camera" aria-hidden="true" style="left: {c.x}px; top: {c.y}px; width: {c.width}px; height: {c.height}px"></div>
+    {/each}
+    {@const cg = previewLayout?.game}
     <div
-      class="scene {cg ? '' : `f-${phone && scale === 'int' ? 'fit' : scale}`}"
+      class="scene {cg ? '' : `f-${scale}`}"
       style={cg ? `width: ${cg.width}px; height: ${cg.height}px` : undefined}
       aria-hidden="true"
     >
@@ -766,9 +818,9 @@
       <span class="damage-ratio producer" aria-label={`Damage: ${ratio(damageRatios[0])}`}>{ratio(damageRatios[0])}</span>
       <span class="damage-ratio upscale" aria-label={`Upscale recomputed: ${ratio(damageRatios[1])}`}>{ratio(damageRatios[1])}</span>
     </div>
-  {:else if fps && phone && screen.layout}
-    {@const g = screen.layout.game}
-    <button class="hud mono fade" style="left: {g.x + 10}px; top: {g.y + 10}px" class:mini={hudMini}
+  {:else if fps && phone && effectiveLayout}
+    {@const g = effectiveLayout.game}
+    <button class="hud mono fade" style="left: {g.x + 10}px; top: {g.y + 10}px" class:mini={hudMini} bind:clientHeight={hudHeight}
       aria-label={t("性能")} onclick={() => (hudMini = !hudMini)} {@attach region}>
       {#if hudMini}
         {frameStats.fps.toFixed(1)}
@@ -786,6 +838,16 @@
     <div class="fps mono" {@attach shown}>{measuredFps.toFixed(0)} FPS</div>
   {/if}
 
+  {#if network.waiting && !stopping}
+    {@const { trouble, detail } = network.waiting}
+    <div class="quitting network surface fade" role="status" {@attach region}>
+      <span>{trouble === null ? t("正在从网络读取…")
+        : trouble === "offline" ? detail === "network_unreachable" ? t("无法连接服务器，正在重试…") : `${networkError(detail)} ${t("正在重试…")}`
+        : networkError(trouble === "changed" ? "network_changed" : "network_storage")}</span>
+      <button class="quiet" onclick={leave}>{t("退出游戏")}</button>
+    </div>
+  {/if}
+
   {#if gameView && stopping}
     <div class="quitting surface fade" role="status" {@attach region}>
       {#if forceAsk}
@@ -801,14 +863,15 @@
   {/if}
 
   {#if view !== "closed"}
-    <div class="scrim fade" {@attach modal}>
+    <div class="scrim" transition:pauseLayer {@attach modal}>
       {#if view === "menu"}
         <div
           class="panel"
           class:floatingMenu
+          class:pause={!phone && !floatingMenu}
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="dialog"
@@ -817,7 +880,7 @@
         >
           <div class="head">
             <div class="title">
-              <h2 id="pz-title" lang="ja">{game?.title ?? t("游戏")}</h2>
+              <h2 id="pz-title" lang={textLang(game?.title ?? t("游戏"))}>{game?.title ?? t("游戏")}</h2>
               <div class="sub">{t("本次")} {sessionMinutes} {t("分钟")}</div>
             </div>
             {#if !phone && !floatingMenu}
@@ -878,6 +941,10 @@
               <button class="atile" aria-label={t("快捷轮盘")} onclick={() => (view = "radial")}>
                 <Icon name="radial" size={15} />
                 <span>{t(floating ? "轮盘" : "快捷轮盘")}</span>
+              </button>
+              <button class="atile" aria-label={t("字幕与翻译")} onclick={openSubtitles}>
+                <Icon name="captions" size={15} />
+                <span>{t("字幕")}</span>
               </button>
               <button class="atile" onclick={() => void takeScreenshot()}>
                 <Icon name="camera" size={15} />
@@ -952,11 +1019,20 @@
               <div class="sep"></div>
             {/if}
             <div class="rows">
-              <div class="prow">
-                <span>{t("超分辨率")}</span>
-                <UpscalingSelect value={filterOverride(gameId) ?? "inherit"} inherit={prefs.filter}
-                  onpick={(value) => setGameFilter(gameId, value)} />
-              </div>
+              <SettingsDisclosure label={t("画面效果")} value={pictureSummary(gameFilter(gameId), effects)}>
+                <div class="prow">
+                  <span>{t("超分辨率")}</span>
+                  <UpscalingSelect value={filterOverride(gameId) ?? "inherit"} inherit={prefs.filter}
+                    onpick={(value) => setGameFilter(gameId, value)} />
+                </div>
+                {#each displayEffects as { key, label, options } (key)}
+                  <div class="prow">
+                    <span>{t(label)}</span>
+                    <DisplaySelect label={t(label)} {options} value={effects[key] ?? "inherit"} inherit={prefs[key]}
+                      onpick={(v) => pickEffect(key, v)} />
+                  </div>
+                {/each}
+              </SettingsDisclosure>
               {#if filterError}<p role="alert">{filterError}</p>{/if}
             </div>
             <div class="sep"></div>
@@ -964,7 +1040,7 @@
             <div class="rows">
               <div class="prow">
                 <span>{t("画面")}</span>
-                <div class="seg" class:compact={scales.length > 3} role="group" aria-label={t("画面")}>
+                <div class="seg" {@attach segGlide} class:compact={scales.length > 3} role="group" aria-label={t("画面")}>
                   {#each scales as o (o.value)}
                     <button class:on={scale === o.value} aria-pressed={scale === o.value} onclick={() => pickScale(o.value)}>{o.label}</button>
                   {/each}
@@ -972,7 +1048,7 @@
               </div>
               <div class="prow">
                 <span>{t("快进键")}</span>
-                <div class="seg" role="group" aria-label={t("快进键")}>
+                <div class="seg" {@attach segGlide} role="group" aria-label={t("快进键")}>
                   {#each fastForwards as o (o.value)}
                     <button class:on={ff === o.value} aria-pressed={ff === o.value} onclick={() => pickFf(o.value)}>{o.label}</button>
                   {/each}
@@ -1065,6 +1141,10 @@
                 <span>{t("快捷轮盘…")}</span>
                 <span class="end"><Icon name="radial" /></span>
               </button>
+              <button class="qrow" onclick={openSubtitles}>
+                <span>{t("字幕与翻译")}</span>
+                <span class="end"><Icon name="captions" /></span>
+              </button>
               <button class="qrow" onclick={openTextBar}>
                 <span>{t("输入文字…")}</span>
                 <span class="end"><Icon name="keyboard" /></span>
@@ -1096,8 +1176,8 @@
         <div
           class="panel gamepad controller"
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="dialog"
@@ -1128,8 +1208,8 @@
         <div
           class="panel gamepad radial"
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="dialog"
@@ -1153,12 +1233,12 @@
             <RadialEditor {gameId} onpickingchange={(v) => (radialPicking = v)} />
           </div>
         </div>
-      {:else}
+      {:else if view === "confirm"}
         <div
           class="panel confirm"
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="alertdialog"
@@ -1212,6 +1292,7 @@
         profile={activeProfile}
         layout={effectiveLayout}
         editing={false}
+        onsubtitle={action => subtitles.shortcut(action)}
         latchCtrl={ff === "toggle"}
         onmenu={() => openMenu()}
         onkeyboard={openTextBar}
@@ -1237,6 +1318,21 @@
     </button>
   {/if}
 
+  <SubtitleHud
+    bind:this={subtitles}
+    {gameId}
+    {game}
+    codepage={game?.codepage ?? 932}
+    panel={view === "subtitles"}
+    playing={view === "closed" && !textBar && !editingKeys && !editingFrame && !dialogSet.dialogs.length && !stopping}
+    compact={phone && !touchHidden && prefs.touchControls}
+    frame={effectiveLayout?.game}
+    inset={fps && phone && effectiveLayout ? hudHeight + 18 : fps || damageRatios ? 44 : 0}
+    onopen={openSubtitles}
+    onback={subtitleParent === "menu" ? dismissLayer : undefined}
+    onresume={() => (view = "closed")}
+  />
+
   {#if gameView}
     <QuickRadial
       {gameId}
@@ -1255,6 +1351,7 @@
       onkeyboard={openTextBar}
       onhide={toggleHideControls}
       onscreenshot={() => void takeScreenshot()}
+      onsubtitle={action => subtitles.shortcut(action)}
     />
   {/if}
 
@@ -1408,6 +1505,14 @@
     color-scheme: dark;
     color: var(--fg);
   }
+  .camera {
+    position: absolute;
+    z-index: 100;
+    pointer-events: none;
+    border-radius: 16px;
+    background: black;
+    outline: 1px solid #555;
+  }
   .scene {
     position: relative;
     overflow: hidden;
@@ -1485,7 +1590,10 @@
     place-items: center;
     background: rgba(0, 0, 0, 0.55);
   }
+  /* While leaving, stay above the controls that come back. */
+  .scrim:global([inert]) { z-index: 1; }
   .panel {
+    scale: calc(1 - var(--away, 0) * 0.03);
     width: 320px;
     box-sizing: border-box;
     border-radius: 16px;
@@ -1499,6 +1607,14 @@
     font-size: 15px;
     line-height: 1.4;
     font-weight: 600;
+  }
+  .game:not(.phone) .pause {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 32px);
+  }
+  .pause .middle {
+    overflow-y: auto;
   }
   .title {
     display: flex;
@@ -1593,6 +1709,7 @@
     outline-offset: 2px;
   }
   .seg {
+    isolation: isolate;
     display: inline-flex;
     padding: 2px;
     border-radius: 9px;
@@ -1601,6 +1718,8 @@
   }
   .seg button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     height: 28px;
     padding: 0 10px;
@@ -1614,9 +1733,16 @@
     color: var(--fg);
   }
   .seg button.on {
-    background: var(--seg-on);
     color: var(--fg);
     font-weight: 500;
+  }
+  .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--seg-on);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
   }
   .sw {
@@ -1629,7 +1755,7 @@
     border-radius: 12px;
     background: var(--off);
     cursor: pointer;
-    transition: background 0.15s ease;
+    transition: background var(--motion-fast) ease;
   }
   .sw::after {
     content: "";
@@ -1641,7 +1767,7 @@
     border-radius: 9px;
     background: var(--knob);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
-    transition: transform 0.15s ease;
+    transition: transform var(--motion-fast) ease;
   }
   .sw.on {
     background: var(--accent-fill);
@@ -1788,7 +1914,7 @@
     color: var(--fg2);
     font-size: 12px;
     cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
   }
   .disc-chip:hover:not(:disabled) {
     background: var(--sel);
@@ -2061,7 +2187,7 @@
     outline-offset: 2px;
   }
   .pop {
-    animation: pop 0.18s ease;
+    animation: pop var(--motion-base) ease;
   }
   @keyframes pop {
     from {
@@ -2074,7 +2200,7 @@
     }
   }
   .fade {
-    animation: fade 0.18s ease;
+    animation: fade var(--motion-base) ease;
   }
   @keyframes fade {
     from {
@@ -2090,6 +2216,8 @@
   }
   .phone .panel {
     --panel-w: 300px;
+    scale: none;
+    translate: calc(var(--away, 0) * 32px);
     position: absolute;
     top: 0;
     right: 0;
@@ -2104,6 +2232,7 @@
     box-shadow: -16px 0 48px rgba(0, 0, 0, 0.45);
   }
   .phone .panel.left {
+    translate: calc(var(--away, 0) * -32px);
     left: 0;
     right: auto;
     width: min(100%, calc(var(--panel-w) + max(var(--safe-left), var(--drawer-inset, 0px))));
@@ -2211,7 +2340,7 @@
     text-overflow: ellipsis;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
   }
   .tchip:active {
     background: var(--sel);
@@ -2330,6 +2459,9 @@
     box-shadow: none;
     border-radius: 0;
   }
+  .panel.floatingMenu::-webkit-scrollbar {
+    display: none;
+  }
   .floatingMenu .head {
     padding: 24px 28px 8px;
     background: var(--panel);
@@ -2446,6 +2578,9 @@
     min-height: 0;
     overflow-y: auto;
     scrollbar-width: none;
+  }
+  .phone .middle::-webkit-scrollbar {
+    display: none;
   }
   .phone .rows {
     padding: 0 16px 6px;
@@ -2641,6 +2776,15 @@
   }
   .phone .drawer .rows { padding-inline: 16px; }
   .phone .drawer .prow { min-height: 46px; gap: 6px; flex-wrap: wrap; }
+  :global(.phone .rows .settings-disclosure) .prow {
+    min-height: 52px;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  :global(.phone .rows .settings-disclosure) .prow > span {
+    max-width: 38%;
+    white-space: normal;
+  }
   .phone .drawer .seg { max-width: 100%; flex-wrap: wrap; }
   .phone .drawer .seg button { border-radius: 99px; }
   .phone .drawer .sep { display: none; }
@@ -2770,6 +2914,15 @@
     font-size: 12px;
     white-space: nowrap;
   }
+  .network {
+    /* Half the screen is all that `left: 50%` would leave for the text. */
+    inset-inline: 12px;
+    width: fit-content;
+    max-width: 420px;
+    margin-inline: auto;
+    transform: none;
+    white-space: normal;
+  }
   .quitting span {
     margin-right: 4px;
     color: var(--fg2);
@@ -2780,6 +2933,14 @@
     font-size: 12px;
     letter-spacing: 0.02em;
     white-space: nowrap;
+  }
+  .quitting.network button {
+    flex: none;
+    height: 44px;
+  }
+  .quitting.network button {
+    height: 44px;
+    font-size: 14px;
   }
   .grip {
     all: unset;
@@ -2827,7 +2988,7 @@
     place-items: center;
     padding-right: 4px;
     box-sizing: border-box;
-    animation: back 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: back 0.5s var(--ease-enter);
   }
   .back.right {
     left: auto;
@@ -2835,7 +2996,7 @@
     border-radius: 38px 0 0 38px;
     padding-right: 0;
     padding-left: 4px;
-    animation: back-right 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: back-right 0.5s var(--ease-enter);
   }
   .back.right :global(svg) {
     transform: rotate(180deg);
@@ -2857,10 +3018,10 @@
     }
   }
   .slide {
-    animation: slide 0.2s ease;
+    animation: slide var(--motion-base) ease;
   }
   .slide.left {
-    animation: slide-left 0.2s ease;
+    animation: slide-left var(--motion-base) ease;
   }
   @keyframes slide {
     from {

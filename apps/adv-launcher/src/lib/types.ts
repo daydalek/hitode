@@ -1,13 +1,18 @@
-import type { RunSummary, Novel } from "./host";
+import type { RunSummary, Novel, Work } from "./host";
 
 /** Why a library entry cannot be launched right now. */
-export type Offline = "disk" | "missing";
+export type Offline = "disk" | "missing" | "unlinked";
 
 export interface Game {
   id: string;
   vndb?: Novel | null;
+  /** The linked work at sources other than VNDB; see metadata.ts. */
+  works?: Work[];
   coverUrl?: string | undefined;
   customCover?: string | null;
+  immersiveCover?: string | null;
+  /** Preferred large artwork for Immersive mode (custom immersive art, source banner, or cover). */
+  immersiveUrl?: string | undefined;
   title: string;
   brand: string;
   year: number;
@@ -25,6 +30,8 @@ export interface Game {
   favorite: boolean;
   nsfw: boolean;
   offline: Offline | null;
+  /** The files are on a removable volume, a network share or a server. */
+  external: boolean;
   /** Minutes played on each of the last 30 days, oldest first. */
   daily: number[];
   /** Seconds played per local day ("YYYY-MM-DD"), all of it; empty in the browser preview. */
@@ -41,3 +48,4 @@ export interface Game {
 }
 
 export type LibraryFilter = "all" | "recent" | "favorite" | "unstarted";
+export type PlayabilityFilter = "all" | "playable" | "unplayable";

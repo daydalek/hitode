@@ -4,17 +4,17 @@ use super::*;
 use adv_device::gpu::compile::Compile;
 
 pub(in crate::d3d9) fn warm(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     candidate: Option<(crate::shader::Stage, Id)>,
 ) {
     schedule(env, pointer, candidate, None);
 }
-pub(in crate::d3d9) fn declaration(env: &mut Env<'_>, pointer: u32, elements: &[[u8; 8]]) {
+pub(in crate::d3d9) fn declaration(env: &mut ServiceEnv<'_>, pointer: u32, elements: &[[u8; 8]]) {
     schedule(env, pointer, None, Some(elements));
 }
 fn schedule(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     candidate: Option<(crate::shader::Stage, Id)>,
     declaration: Option<&[[u8; 8]]>,
@@ -41,7 +41,7 @@ fn schedule(
     };
     let Ok(inputs) = (match declaration {
         Some(elements) => declaration_inputs(elements, vs),
-        None => super::inputs(env, pointer, vs),
+        None => super::inputs(env, &hot, vs),
     }) else {
         return;
     };
@@ -50,18 +50,26 @@ fn schedule(
     } else {
         hot.stages()
     };
+    let Ok(color) = color_features(
+        stages[1].as_ref().map(|s| s.0.as_ref()),
+        &hot.shaders.pixel_constants,
+        d.secondary_render_target.is_some(),
+    ) else {
+        return;
+    };
     let key = ProgramKey {
         vertex: ids[0],
         pixel: ids[1],
         inputs: inputs.iter().map(|i| (i.register, i.format)).collect(),
         second: cascade.second().is_some(),
         features: (hot.fixed.render[&152], hot.fixed.render[&28] != 0),
-        fixed: fixed_core::features(&hot.fixed, None, fixed::state_map::rules(&hot), cascade),
+        fixed: fixed_core::features(&hot.fixed, None, fixed::state_map::rules(&hot), cascade)
+            | color,
         fixed_vertex: None,
     };
     let streams_meta = hot.buffers.streams;
     let frequencies = hot.buffers.frequencies;
-    drop(hot);
+
     // The first draw is predicted to match the last one (triangle lists
     // before any); raster conversion and attachments are the draw's own.
     let (kind, up_stride) = env
@@ -73,11 +81,12 @@ fn schedule(
     let prediction = fixed::topology(kind)
         .ok()
         .and_then(|topology| fixed::prepare_state(env, pointer, topology, None).ok())
-        .map(|(target, _, lowered)| {
-            let state = lowered.state;
-            let textures = std::array::from_fn(|slot| texture(env, pointer, slot, &state).ok());
+        .map(|(target, _, raster)| {
+            let state = raster.lowered.state;
+            let textures = std::array::from_fn(|slot| texture(env, &hot, slot, &state).ok());
             (target, state, textures)
         });
+    drop(hot);
     let streams: Vec<_> = (0..16)
         .filter_map(|n| {
             let attributes: Vec<_> = inputs
@@ -365,7 +374,9 @@ mod tests {
         let pixel: [u32; 5] = [0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff];
         let mut pointers = Vec::new();
         for (tokens, vertex_stage) in [(&vertex[..], true), (&pixel[..], false)] {
-            let input = alloc(&mut env, tokens.len() as u32 * 4).unwrap();
+            let input = env
+                .with_service_env(|e| alloc(e, tokens.len() as u32 * 4))
+                .unwrap();
             env.cpu
                 .write(
                     input,
@@ -375,7 +386,7 @@ mod tests {
                         .collect::<Vec<_>>(),
                 )
                 .unwrap();
-            let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+            let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
             let status = if vertex_stage {
                 shaders::create_vertex(
                     &mut env,
@@ -409,9 +420,9 @@ mod tests {
         }
         assert_eq!(env.ext.get::<State>().programs.warming.len(), prepared);
         let elements = [[0, 0, 0, 0, 2, 0, 0, 0], [255, 0, 0, 0, 17, 0, 0, 0]];
-        let input = alloc(&mut env, 16).unwrap();
+        let input = env.with_service_env(|e| alloc(e, 16)).unwrap();
         env.cpu.write(input, &elements.concat()).unwrap();
-        let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+        let output = GuestPtr::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
         assert_eq!(
             crate::d3d9::declaration::create(
                 &mut env,
@@ -445,7 +456,7 @@ mod tests {
             .find(|(key, _)| {
                 key.vertex.is_some()
                     && key.pixel.is_some()
-                    && key.inputs == vec![(0, AttributeFormat::Float3)]
+                    && *key.inputs == [(0, AttributeFormat::Float3)]
             })
             .unwrap();
         assert!(key.vertex.is_some());

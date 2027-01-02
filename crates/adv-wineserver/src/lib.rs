@@ -8,7 +8,9 @@
 //!
 //! The server keeps its state in C globals, so one server runs per host
 //! process. It listens on Wine's usual master socket, which clients find
-//! through [`Server::socket_dir`]. The shim keeps request, reply and wait
+//! through [`Server::socket_dir`]. If the Android shell denies socket files,
+//! the server uses an abstract socket restricted to in-process clients.
+//! The shim keeps request, reply and wait
 //! bytes in shared memory, retaining the pipes as descriptor identities.
 //! Its close and SCM_RIGHTS wrappers keep each duplicate attached to its queue;
 //! clients use the same wrappers, serialized with the server by the execution owner.
@@ -20,6 +22,7 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -73,6 +76,13 @@ impl Tracing for NoTracing {
     }
 }
 
+/// Architecture of a new prefix. An existing system.reg supplies its own #arch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixArch {
+    Win32,
+    Win64,
+}
+
 pub struct Config {
     /// The Wine prefix; it must exist and belong to the current user.
     pub prefix: PathBuf,
@@ -116,6 +126,7 @@ pub struct Server {
 
 /// The strings the server reads through `getenv`, and its executable path.
 struct Environment {
+    arch: PrefixArch,
     prefix: CString,
     executable: CString,
     server_root: CString,
@@ -147,15 +158,23 @@ unsafe extern "C" {
         b: u32,
         c: u32,
         d: u32,
+        now: i64,
         out: *mut u32,
     ) -> c_int;
     fn hitode_server_close_handle(tid: u32, handle: u32) -> u32;
     fn hitode_server_file_position(
         tid: u32,
         handle: u32,
+        regular_only: c_int,
         create: extern "C" fn(i64) -> *mut c_void,
         release: extern "C" fn(*mut c_void),
     ) -> *const Cell<i64>;
+    fn hitode_server_duplicate_file(
+        tid: u32,
+        handle: u32,
+        access: *mut u32,
+        options: *mut u32,
+    ) -> i32;
     fn hitode_server_file_kind(tid: u32, handle: u32) -> i32;
     fn hitode_server_sync_fd(
         tid: u32,
@@ -209,7 +228,9 @@ pub unsafe fn keyboard_state(tid: u32, state: *mut u8) -> bool {
 }
 
 /// Snapshot or update an existing USER service state without a request.
-pub fn user_service(tid: u32, op: u32, args: [u32; 4]) -> Option<[u32; 4]> {
+/// With a monotonic time in 100 ns ticks, exclude future timers. Without
+/// one, leave matching timers to the server.
+pub fn user_service(tid: u32, op: u32, args: [u32; 4], now: Option<u64>) -> Option<[u32; 4]> {
     let mut out = [0; 4];
     // SAFETY: the execution owner serializes the server, with a complete output.
     let complete = unsafe {
@@ -220,6 +241,7 @@ pub fn user_service(tid: u32, op: u32, args: [u32; 4]) -> Option<[u32; 4]> {
             args[1],
             args[2],
             args[3],
+            now.map_or(-1, |ticks| ticks as i64),
             out.as_mut_ptr(),
         )
     };
@@ -234,6 +256,15 @@ pub fn sync_fd(tid: u32, handle: u32, access: u32, kind: i32) -> Result<i32, u32
     if status == 0 { Ok(fd) } else { Err(status) }
 }
 
+/// A duplicate of a cacheable disk file, with granted access and open options.
+pub fn duplicate_file(tid: u32, handle: u32) -> Option<(OwnedFd, u32, u32)> {
+    let (mut access, mut options) = (0, 0);
+    // SAFETY: the execution owner serializes clients with the suspended server.
+    let fd = unsafe { hitode_server_duplicate_file(tid, handle, &mut access, &mut options) };
+    // SAFETY: a successful dup transfers ownership of the new descriptor.
+    (fd >= 0).then(|| (unsafe { OwnedFd::from_raw_fd(fd) }, access, options))
+}
+
 /// File kind without transferring a Unix descriptor.
 pub fn file_kind(tid: u32, handle: u32) -> i32 {
     // SAFETY: clients and the server run serially on the execution owner.
@@ -243,6 +274,15 @@ pub fn file_kind(tid: u32, handle: u32) -> i32 {
 /// A cursor retained by the server fd until its final inherited/duplicate owner
 /// retires, even when no client has admitted a descriptor.
 pub fn file_position(tid: u32, handle: u32) -> Option<Rc<Cell<i64>>> {
+    cursor(tid, handle, false)
+}
+
+/// Only files whose client will use this cursor once it admits the descriptor.
+pub fn regular_file_position(tid: u32, handle: u32) -> Option<Rc<Cell<i64>>> {
+    cursor(tid, handle, true)
+}
+
+fn cursor(tid: u32, handle: u32, regular_only: bool) -> Option<Rc<Cell<i64>>> {
     extern "C" fn create(offset: i64) -> *mut c_void {
         Rc::into_raw(Rc::new(Cell::new(offset))).cast_mut().cast()
     }
@@ -252,7 +292,8 @@ pub fn file_position(tid: u32, handle: u32) -> Option<Rc<Cell<i64>>> {
     }
     // SAFETY: the execution owner serializes fd access; C retains its reference
     // until the server fd is destroyed, and returns a live Cell allocation.
-    let position = unsafe { hitode_server_file_position(tid, handle, create, release) };
+    let position =
+        unsafe { hitode_server_file_position(tid, handle, regular_only.into(), create, release) };
     if position.is_null() {
         return None;
     }
@@ -311,10 +352,21 @@ impl Server {
 
     /// Starts the server and runs it until it first waits.
     pub fn start(config: &Config, clock: &dyn Clock) -> Result<Server, Error> {
+        Self::start_with_arch(config, clock, PrefixArch::Win32)
+    }
+
+    /// Start with an explicit WINEARCH for a new prefix. Win64 supports both
+    /// AMD64 and i386 processes in the same object namespace.
+    pub fn start_with_arch(
+        config: &Config,
+        clock: &dyn Clock,
+        arch: PrefixArch,
+    ) -> Result<Server, Error> {
         let c_path = |path: &Path| {
             CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Path(path.to_owned()))
         };
         let environment = Environment {
+            arch,
             prefix: c_path(&config.prefix)?,
             server_root: c_path(&config.server_dir)?,
             executable: c_path(&config.install.join("wineserver"))?,
@@ -416,7 +468,7 @@ impl Server {
         self.state
     }
 
-    /// The directory holding the master socket named `socket`.
+    /// The server directory. It holds `socket` when the master uses a file.
     pub fn socket_dir(&self) -> Option<PathBuf> {
         // SAFETY: the server sets `server_dir` once, before it first waits,
         // and never frees it.
@@ -499,8 +551,10 @@ extern "C" fn hitode_host_getenv(name: *const c_char) -> *const c_char {
     // SAFETY: the server passes NUL-terminated names.
     match unsafe { CStr::from_ptr(name) }.to_bytes() {
         b"WINEPREFIX" => environment.prefix.as_ptr(),
-        // Hitode builds i386 prefixes only.
-        b"WINEARCH" => c"win32".as_ptr(),
+        b"WINEARCH" => match environment.arch {
+            PrefixArch::Win32 => c"win32".as_ptr(),
+            PrefixArch::Win64 => c"win64".as_ptr(),
+        },
         _ => std::ptr::null(),
     }
 }

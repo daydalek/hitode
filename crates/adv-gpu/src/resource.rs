@@ -207,7 +207,13 @@ impl Buffer {
     /// On a `Readback` buffer the call also makes completed GPU writes
     /// visible to the CPU, so take the mapping after the completion.
     pub fn mapped(&self) -> Option<std::ptr::NonNull<[u8]>> {
-        self.inner.mapped()
+        self.inner.mapped(self.desc().size)
+    }
+    /// Map a completed prefix with the same ordering as `mapped`. Only this
+    /// prefix needs cache invalidation when a larger readback buffer is reused.
+    pub fn mapped_prefix(&self, len: u64) -> Option<std::ptr::NonNull<[u8]>> {
+        assert!(len <= self.desc().size);
+        self.inner.mapped(len)
     }
     /// Make CPU writes to `ranges` of a `Shared` buffer visible to the GPU,
     /// before the submission that reads them. Free on coherent memory.
@@ -216,6 +222,10 @@ impl Buffer {
     }
     pub fn slice(&self, range: std::ops::Range<u64>) -> BufferSlice<'_> {
         self.inner.slice(range)
+    }
+    /// True for clones of the same allocation.
+    pub fn same_buffer(&self, other: &Self) -> bool {
+        self.inner.same(&other.inner)
     }
 }
 
@@ -273,4 +283,12 @@ pub struct SamplerDesc {
 pub struct Sampler {
     #[allow(dead_code)] // read by the backends
     pub(crate) inner: crate::imp::Sampler,
+}
+
+#[cfg(feature = "backend")]
+impl Sampler {
+    /// True for clones of the same interned object.
+    pub fn same_sampler(&self, other: &Self) -> bool {
+        self.inner.same(&other.inner)
+    }
 }

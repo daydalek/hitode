@@ -5,10 +5,12 @@
   import { t } from "../lib/i18n.svelte";
   import StorageRow from "./StorageRow.svelte";
   import { storageSize } from "../lib/storage";
+  import { readCovers } from "../lib/cover-storage";
 
+  let reclaimable = $state(0);
   onMount(() => {
     void gameStorage.refresh().catch(console.error);
-    void gameStorage.measureUnusedCovers().catch(console.error);
+    void readCovers().then((value) => (reclaimable = value.reclaimable)).catch(console.error);
   });
 
   const summary = $derived(gameStorage.summary);
@@ -56,7 +58,7 @@
       <span class="key"><i class="cache"></i>{t("缓存")} {storageSize(cacheBytes)}</span>
     </div>
   </div>
-  <StorageRow label={t("管理封面")} page="covers" bytes={coverBytes} unused={gameStorage.orphanCoverBytes} />
+  <StorageRow label={t("管理封面")} page="covers" bytes={coverBytes} unused={reclaimable} />
 {/if}
 
 <style>
@@ -74,7 +76,8 @@
     min-width: 0;
   }
   .total {
-    flex: 1;
+    flex: 1 0 auto;
+    white-space: nowrap;
     font-size: 22px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
@@ -97,7 +100,7 @@
     gap: 2px;
   }
   .usage span {
-    transition: width 0.3s ease;
+    transition: width var(--motion-panel) ease;
   }
   .files {
     background: var(--accent);

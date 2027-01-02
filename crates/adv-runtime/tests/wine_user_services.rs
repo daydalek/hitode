@@ -50,7 +50,7 @@ impl Resolver for Platform {
                     .is_some_and(|&(name, _)| name == "NtTestAlert")
                 {
                     let marker = env.cpu.read_u32(env.ctx().teb + 0x34).unwrap();
-                    if (0x5a17e80..0x5a17e94).contains(&marker) {
+                    if (0x5a17e80..0x5a17e96).contains(&marker) {
                         let calls = env.sys.host_calls;
                         let traced = env.sys.trace.enabled();
                         let audit = env.ext.get_or_default::<Audits>();
@@ -97,7 +97,7 @@ fn worker(reference: bool) {
         "user_services.exe"
     };
     let mut done = 0;
-    let Some((result, output)) = common::run_probe_engine(
+    let (result, output) = common::run_probe_engine(
         name,
         true,
         adv_runtime::wine::GRAPHICS_DRIVER,
@@ -117,16 +117,14 @@ fn worker(reference: bool) {
                 .map_or(0, |audit| audit.done);
         },
         true,
-    ) else {
-        return;
-    };
+    );
     eprintln!("{output}");
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"
     );
     assert!(output.contains("CHECK user:"));
-    assert_eq!(done, 1023);
+    assert_eq!(done, (1 << 11) - 1);
 }
 #[test]
 #[ignore = "isolated native worker"]
@@ -141,9 +139,7 @@ fn user_reference() {
 // spec: NAT-BODY-18, A64-CALL-5, A64-CALL-6, PROC-CLOCK-7
 #[test]
 fn user_services_preserve_windows_empty_queue_behavior() {
-    if wine::wine().is_none() {
-        return;
-    }
+    wine::wine();
     for name in ["user_native", "user_reference"] {
         let output = std::process::Command::new(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/test-timeout.sh"),

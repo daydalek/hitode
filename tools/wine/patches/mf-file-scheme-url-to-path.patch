@@ -1,15 +1,27 @@
 Subject: mf: convert file URLs to paths in the file scheme handler
 License: LGPL-2.1-or-later
-Modification date: 2026-11-07
 
-The resolver normalises bare paths to file: URLs (e.g. file:C:\\a.mp4), but
-file_stream_create() only stripped a literal "file://" prefix, so the URL
-string itself was passed to MFCreateFile() and every file open failed. Follow
-upstream Wine and resolve the URL to a local path with PathCreateFromUrlW()
-before opening it; link shlwapi for it.
+Media Foundation's source resolver normalizes local file paths into file: URLs
+(such as file:C:\\a.mp4 or percent-encoded file:/// URLs) before invoking the
+file scheme handler, as documented by Microsoft's IMFSourceResolver and
+PathCreateFromUrlW behavior and upstream Wine. Wine 11.0's file_stream_create()
+only stripped a literal "file://" prefix, so normalized file: URLs were passed
+verbatim to MFCreateFile() and failed to open.
 
-diff --git a/dlls/mf/Makefile.in b/dlls/mf/Makefile.in
-index d9f0123..927ff74 100644
+Resolve file: URLs with PathCreateFromUrlW() and link shlwapi; when the initial
+MAX_PATH stack buffer returns E_POINTER for an extended-length path, allocate
+the returned required length (+1 for NUL safety) and repeat the conversion
+while keeping ordinary bare local paths untouched.
+
+Why not host code (WINE-SRC-9): file_stream_create() is a static callback inside
+Wine's mf.dll scheme handler invoked through COM async work items. Replacing it
+from host code would require reimplementing mf.dll's private scheme handler and
+async result queue.
+
+Regression check: opening Media Foundation sources with file:C:\\..., percent-
+encoded file:/// URLs, >MAX_PATH file: URLs, and ordinary bare DOS paths must
+all reach MFCreateFile() with the decoded local path.
+
 --- a/dlls/mf/Makefile.in
 +++ b/dlls/mf/Makefile.in
 @@ -1,6 +1,6 @@
@@ -20,8 +32,6 @@ index d9f0123..927ff74 100644
  DELAYIMPORTS = evr urlmon user32
  
  EXTRADLLFLAGS = -Wb,--prefer-native
-diff --git a/dlls/mf/scheme_handler.c b/dlls/mf/scheme_handler.c
-index 7e92748..d049060 100644
 --- a/dlls/mf/scheme_handler.c
 +++ b/dlls/mf/scheme_handler.c
 @@ -23,6 +23,8 @@
@@ -33,19 +43,33 @@ index 7e92748..d049060 100644
  #include "evr.h"
  #include "mfidl.h"
  #include "mf_private.h"
-@@ -454,8 +456,13 @@ static const IMFAsyncCallbackVtbl scheme_handler_callback_vtbl =
+@@ -454,10 +456,26 @@
  
  static HRESULT file_stream_create(const WCHAR *url, DWORD flags, IMFByteStream **out)
  {
 -    if (!wcsnicmp(url, L"file://", 7))
 -        url += 7;
-+    WCHAR path[MAX_PATH];
-+    DWORD len;
+-    return MFCreateFile(flags & MF_RESOLUTION_WRITE ? MF_ACCESSMODE_READWRITE : MF_ACCESSMODE_READ,
++    WCHAR path[MAX_PATH], *alloc_path = NULL;
++    DWORD len = ARRAY_SIZE(path);
++    HRESULT hr;
 +
-+    len = ARRAY_SIZE(path);
-+    if (SUCCEEDED(PathCreateFromUrlW(url, path, &len, 0)))
-+        url = path;
++    hr = PathCreateFromUrlW(url, path, &len, 0);
++    if (hr == E_POINTER && len >= ARRAY_SIZE(path))
++    {
++        DWORD alloc_len = len + 1;
++        if (alloc_len < len || !(alloc_path = malloc(alloc_len * sizeof(*alloc_path))))
++            return E_OUTOFMEMORY;
++        hr = PathCreateFromUrlW(url, alloc_path, &alloc_len, 0);
++    }
 +
-     return MFCreateFile(flags & MF_RESOLUTION_WRITE ? MF_ACCESSMODE_READWRITE : MF_ACCESSMODE_READ,
++    if (SUCCEEDED(hr))
++        url = alloc_path ? alloc_path : path;
++
++    hr = MFCreateFile(flags & MF_RESOLUTION_WRITE ? MF_ACCESSMODE_READWRITE : MF_ACCESSMODE_READ,
              MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, url, out);
++    free(alloc_path);
++    return hr;
  }
+ 
+ HRESULT file_scheme_handler_construct(REFIID riid, void **obj)

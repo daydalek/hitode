@@ -1,6 +1,35 @@
-# Writing specs
+# Specifications
 
-Each file in `docs/spec/` states the conditions one subsystem must meet. A spec holds only rules that a test, a check or a review can refute. Rationale lives in the `//!` docs of the implementing modules, and trade-offs, process, evidence and plans in commit messages, pull requests and issues. `tools/spec/check_spec.py` checks this directory and runs from `tools/check.py`.
+Specs contain rules a test, check or review can refute. Keep rationale in module `//!` docs and decisions, evidence and plans in commits, pull requests or issues. `tools/check.py` runs `tools/spec/check_spec.py`.
+
+## Spec index
+
+Use the longest matching prefix. For example, `GFX-PASS` belongs to graphics frames.
+
+| ID prefix | Spec |
+|---|---|
+| `A64A` | [a64 engine architecture](a64-architecture.md) |
+| `A64`, `A64F` | [a64 engine](a64.md) |
+| `AND` | [Android player](android.md) |
+| `DEV` | [Device services and optical media](device.md) |
+| `EXEC` | [Execution](execution.md) |
+| `GFX-BLT`, `GFX-DDRAW`, `GFX-D3D7` | [DirectDraw and Direct3D 7](graphics-directdraw.md) |
+| `GFX-PASS`, `GFX-REC`, `GFX-PACE`, `GFX-SWAP`, `GFX-QUERY` | [Graphics frames](graphics-frames.md) |
+| `GFX` | [Programmable graphics](graphics.md) |
+| `HOST-LIB`, `HOST-RUN`, `HOST-VNDB`, `HOST-UPDATE`, `HOST-NET` | [Host library and network games](host-library.md) |
+| `HOST-SAVE` | [Host persistence and saves](host-saves.md) |
+| `HOST` | [Host shells](host.md) |
+| `IOS` | [iOS player](ios.md) |
+| `MEDIA` | [Audio and video API contracts](media.md) |
+| `NAT`, `CODEC` | [Wine native bodies](wine-native.md) |
+| `NT` | [Wine NT services](wine-nt.md) |
+| `PERS` | [Personality](personality.md) |
+| `PROC` | [Machine and guest processes](processes.md) |
+| `REPORT` | [Compatibility report](report.md) |
+| `SRV` | [Wine server](wine-server.md) |
+| `SYS` | [System libraries](system.md) |
+| `WIN32` | [Win32 personality](win32.md) |
+| `WINE` | [Wine userland](wine.md) |
 
 ## Entries
 
@@ -25,7 +54,7 @@ A table or a list may follow the fields as part of the rule. Three kinds of note
 
 ## IDs
 
-- An ID is `PREFIX-GROUP-N`, for example `A64-MEM-5`. Each file declares every prefix it uses on a separate `ID prefix:` line. Each prefix belongs to one file. Groups use uppercase letters and digits.
+- An ID is `PREFIX-GROUP-N`, for example `A64-MEM-5`. Each file declares every prefix it uses on a separate `ID prefix:` line. Each prefix belongs to one file. When its rules need several files, another file declares each group it holds, for example `ID prefix: GFX-REC`, and that group has no rules elsewhere. Groups use uppercase letters and digits.
 - IDs are never reused. To withdraw a rule, delete its text and move its ID to the `Withdrawn:` line at the end of the file.
 - Code and tests cite rules by ID, not by section. A test cites the rules it can refute with a `// spec: ID` line before the function; one line may list several IDs.
 

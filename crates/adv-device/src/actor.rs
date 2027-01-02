@@ -3,6 +3,7 @@
 //! through a second SPSC queue, so the callback never destroys heap buffers.
 use crate::{
     clock::{Anchor, PlaybackClock},
+    effects::{Chain, Effect},
     lane::{self, Sender, lane},
     mixer::{PcmBlock, PcmMetrics},
     owned::{OwnedItem, OwnedVoice},
@@ -135,7 +136,7 @@ pub enum AudioEvent {
     Done {
         source: u64,
         epoch: u64,
-        tag: u32,
+        tag: u64,
         /// Source frames of the epoch at the buffer's end.
         frames: u64,
     },
@@ -159,6 +160,7 @@ pub(crate) enum Retired {
     Pcm(PcmBlock),
     Samples(crate::queue::Samples),
     Converter(Converter),
+    Effects(Box<Chain>),
     Notices(Vec<(u32, u32)>),
     Slots(Vec<Option<Voice>>, Vec<u64>),
 }
@@ -833,6 +835,7 @@ impl AudioControl {
                 Retired::Pcm(v) => drop(v),
                 Retired::Samples(v) => drop(v),
                 Retired::Converter(v) => drop(v),
+                Retired::Effects(v) => drop(v),
                 Retired::Notices(v) => drop(v),
                 Retired::Slots(v, live) => drop((v, live)),
             }
@@ -1117,6 +1120,7 @@ impl AudioControl {
             source,
             Mark {
                 committed: false,
+                lock: (offset, len),
                 offset,
                 len,
                 now_us,
@@ -1124,10 +1128,14 @@ impl AudioControl {
         )
     }
     pub fn committed(&self, source: u64, offset: u32, len: u32) {
+        self.commit_piece(source, offset, len, (offset, len))
+    }
+    pub fn commit_piece(&self, source: u64, offset: u32, len: u32, lock: (u32, u32)) {
         self.mark(
             source,
             Mark {
                 committed: true,
+                lock,
                 offset,
                 len,
                 now_us: 0,
@@ -1189,6 +1197,15 @@ impl AudioControl {
             entry.frequency = frequency;
         }
         Ok(())
+    }
+    /// Run a ring's source frames through `effects`, in place of the ones
+    /// before. They start silent at each start and seek.
+    pub fn set_effects(&self, source: u64, effects: Option<Box<Chain>>) {
+        self.hand_ring(source, RingItem::Effects(effects));
+    }
+    /// Change the parameters of a ring's effect at `index`, of the same kind.
+    pub fn set_effect(&self, source: u64, index: usize, effect: Effect) {
+        self.hand_ring(source, RingItem::Effect(index, effect));
     }
     pub fn set_gain(&self, source: u64, gain: f32) {
         self.set_stereo_gain(source, [gain; 2])
@@ -1539,6 +1556,7 @@ pub struct StreamSink {
     state: Arc<SourceState>,
     gain: Arc<SourceShared>,
     shared: Arc<Shared>,
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) feeder: Arc<crate::feed::Feeder>,
 }
 impl StreamSink {
@@ -1591,6 +1609,7 @@ impl StreamSink {
             .set(gain, self.shared.sent.load(Ordering::Acquire));
     }
     /// Wake the execution thread.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) fn wake(&self) {
         if let Some(waker) = self.shared.waker.get() {
             waker.signal();
@@ -1934,6 +1953,9 @@ impl Engine {
             Command::RingItem(_, RingItem::Retune(_, converter))
             | Command::OwnedItem(_, OwnedItem::Retune(_, converter)) => {
                 self.retire(Retired::Converter(converter))
+            }
+            Command::RingItem(_, RingItem::Effects(Some(effects))) => {
+                self.retire(Retired::Effects(effects))
             }
             Command::OwnedItem(_, OwnedItem::Pcm(block, _)) => self.retire(Retired::Pcm(block)),
             _ => {}
@@ -2862,7 +2884,7 @@ mod tests {
         control.written(1, 500, 250);
         control.committed(1, 500, 250);
         reader.read(&mut [0.0; 20], 0);
-        let Some(Voice::Ring { voice, .. }) = reader.engine.voices[0].as_ref() else {
+        let Some(Voice::Ring { voice, .. }) = reader.engine.voices[0].as_mut() else {
             panic!("ring")
         };
         assert!(voice.lead_us().is_some());
@@ -3253,7 +3275,7 @@ mod tests {
                                 event,
                                 due_us,
                                 ..
-                            } => (source, generation, event, due_us),
+                            } => (source, generation, event.into(), due_us),
                             AudioEvent::Released { source } => (source, 0, 0, 0),
                             AudioEvent::Done {
                                 source,

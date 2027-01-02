@@ -3,9 +3,12 @@
   import { nav } from "../lib/nav.svelte";
   import GamepadGlyph from "./GamepadGlyph.svelte";
   import Icon from "./Icon.svelte";
+  import { segGlide } from "../lib/seg-glide";
+  import { pop } from "../lib/transitions";
   import {
     KEY_CATALOG,
     SHOT_BINDING,
+    SUBTITLE_BINDINGS,
     bindingCanLatch,
     bindingEquals,
     type KeyBinding,
@@ -30,7 +33,7 @@
   const EXTRA_ACTIONS = {
     gamepad: [SHOT_BINDING, RADIAL, FINE],
     "stick-key": [SHOT_BINDING, FINE],
-    radial: [SHOT_BINDING],
+    radial: [SHOT_BINDING, ...SUBTITLE_BINDINGS],
     pen: [SHOT_BINDING, RADIAL],
   } satisfies Record<string, KeyBinding[]>;
 
@@ -64,7 +67,7 @@
   const catalog = $derived<Record<KeyCategory, KeyBinding[]>>({
     ...KEY_CATALOG,
     system: [
-      ...KEY_CATALOG.system.filter((b) => b.kind === "sys"),
+      ...KEY_CATALOG.system.filter((b) => b.kind === "sys" && !b.sys.startsWith("subtitle-")),
       ...EXTRA_ACTIONS[actions],
       ...KEY_CATALOG.system.filter((b) => b.kind !== "sys"),
     ],
@@ -87,7 +90,7 @@
   $effect(() => nav.onBack(() => {
     onclose();
     return true;
-  }));
+  }, () => dialogEl));
 
   const keys = $derived(catalog[activeTab]);
   const canLatch = $derived(Boolean(entry && bindingCanLatch(entry.binding)));
@@ -126,7 +129,7 @@
     </div>
     <div class="head-right">
       {#if canLatch && entry}
-        <div class="seg" role="radiogroup" aria-label={t("触发方式")}>
+        <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("触发方式")}>
           <button type="button" class:on={!entry.latch} onclick={() => onlatch(false)}>{t("按住")}</button>
           <button type="button" class:on={entry.latch} onclick={() => onlatch(true)}>{t("切换")}</button>
         </div>
@@ -178,6 +181,7 @@
   <dialog
     bind:this={dialogEl}
     class="picker-dialog"
+    transition:pop
     onclose={onclose}
     onclick={(e) => {
       if (e.target === dialogEl) onclose();
@@ -379,6 +383,7 @@
     color: var(--on-accent);
   }
   .seg {
+    isolation: isolate;
     display: inline-flex;
     padding: 2px;
     border-radius: 8px;
@@ -387,6 +392,8 @@
   }
   .seg button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     height: 26px;
     padding: 0 9px;
@@ -398,8 +405,15 @@
     cursor: pointer;
   }
   .seg button.on {
-    background: var(--pop);
     color: var(--fg);
+  }
+  .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--pop);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
   }
   :global(:root[data-touch]) .back-btn {
@@ -414,5 +428,9 @@
     height: 30px;
     padding: 0 10px;
     font-size: 12.5px;
+  }
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 </style>

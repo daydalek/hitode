@@ -12,6 +12,7 @@ mod fast;
 mod locks;
 mod page_map;
 mod spans;
+mod witness;
 
 pub use fast::FastPermissions;
 pub use spans::WINDOW_SPAN_WORDS;
@@ -183,6 +184,7 @@ pub struct Memory {
     host_range: [Cell<HostRange>; 8],
     host_access: Cell<HostAccess>,
     host_diagnostics: bool,
+    witness: Option<Box<crate::poll_witness::Witness>>,
     /// Owner-specific validation stamp for Tier 0 page dependencies.
     pub(crate) code_generation: u64,
     /// Allocation identity survives moves and cannot alias a reused host address.
@@ -295,8 +297,17 @@ impl Memory {
             counts.tlb_misses += 1;
             self.host_access.set(counts);
         }
-        for page in first as usize..=last as usize {
-            self.include_host_page(&mut info, page);
+        if first == last {
+            self.include_host_page(&mut info, first as usize);
+        } else {
+            let pages = first as usize..=last as usize;
+            info.committed = !self.mapped[pages.clone()].contains(&false);
+            info.watched = self.watched[pages.clone()].contains(&true);
+            info.resident = self.resident_pages[pages.clone()].contains(&true);
+            for &perms in &self.perms[pages] {
+                info.protection &= perms;
+                info.flags |= perms;
+            }
         }
         if info.protection & SHARED != 0
             && let Some(SharedPage::Storage { storage, offset }) =
@@ -510,8 +521,8 @@ impl Memory {
     }
 
     /// Whether `addr` lies on an unwatched guest-writable ordinary page whose
-    /// window host page denies writes only because a sibling 4 KiB page in the
-    /// same host page is code-watched (A64-MEM-6).
+    /// window host page denies writes due to a watched or read-only sibling
+    /// (A64-MEM-6). The checked alias still enforces guest permissions.
     pub fn mixed_watched_sibling_store(&self, addr: u32) -> bool {
         #[cfg(unix)]
         {
@@ -538,7 +549,8 @@ impl Memory {
             }
             let slack = self.window_slack();
             let offset = slack + page * PAGE_SIZE;
-            if view.host_allows(offset, GuestAccess::Write) {
+            let host = self.reservation.as_ref().unwrap().ptr.as_ptr() as usize + offset;
+            if view.classify(host, GuestAccess::Write) != crate::FaultClassification::MixedPage {
                 return false;
             }
             let span = view.host_page_size() / PAGE_SIZE;
@@ -548,7 +560,12 @@ impl Memory {
             let last = (aligned + span)
                 .saturating_sub(slack_pages)
                 .min(self.watched.len());
-            (first..last).any(|sibling| sibling != page && self.watched[sibling])
+            (first..last).any(|sibling| {
+                sibling != page
+                    && (self.watched[sibling]
+                        || self.mapped[sibling]
+                            && self.perms[sibling] & (READ | WRITE | SHARED) == READ)
+            })
         }
         #[cfg(not(unix))]
         {
@@ -596,6 +613,7 @@ impl Memory {
             host_range: [const { Cell::new(HostRange::EMPTY) }; 8],
             host_access: Cell::new(HostAccess::default()),
             host_diagnostics: false,
+            witness: None,
             code_generation: origin,
             versions: vec![origin; len / PAGE_SIZE],
             watched: vec![false; len / PAGE_SIZE],
@@ -650,6 +668,7 @@ impl Memory {
             host_range: [const { Cell::new(HostRange::EMPTY) }; 8],
             host_access: Cell::new(HostAccess::default()),
             host_diagnostics: false,
+            witness: None,
             code_generation: origin,
             versions: vec![origin; len / PAGE_SIZE],
             watched: vec![false; len / PAGE_SIZE],
@@ -845,7 +864,9 @@ impl Memory {
             // snapshot says; stores still trap so the first one retires COPY.
             let protection = |page: usize| {
                 let perms = self.perms[page];
-                if perms & (SHARED | LINEAR) != SHARED {
+                if self.fast.trapped.contains(&page) {
+                    Ok(GuestPageProtection::NONE)
+                } else if perms & (SHARED | LINEAR) != SHARED {
                     GuestPageProtection::new(perms & 7, self.watched[page])
                 } else if self.private_copy_pages.get(page) == Some(&Some(true)) {
                     GuestPageProtection::new(perms & (READ | EXEC), self.watched[page])
@@ -910,10 +931,21 @@ impl Memory {
         let Ok(range) = self.range(addr, len) else {
             return false;
         };
-        let permission = if write { WRITE } else { READ };
-        !range.is_empty()
-            && self.computation_permissions(self.host_range(&range)) & permission != 0
-            && (!write || !self.writes_code(&range))
+        if range.is_empty() || self.window.is_none() {
+            return false;
+        }
+        // A64-MEM-14. One word grants up to 64 pages. Only writes touching
+        // a page containing code need a finer check of the actual bytes.
+        let pages = range.start / PAGE_SIZE..range.end.div_ceil(PAGE_SIZE);
+        let mut code = false;
+        for (word, mask) in bit_words(pages) {
+            let group = word * 3;
+            if self.plain_pages[group + usize::from(write)].get() & mask != mask {
+                return false;
+            }
+            code |= write && self.plain_pages[group + 2].get() & mask != 0;
+        }
+        !code || !self.writes_code(&range)
     }
 
     #[cfg(unix)]
@@ -1140,6 +1172,7 @@ impl Memory {
     /// Borrow ordinary exclusively owned storage. Shared device pages require
     /// read_into/read_data so no ordinary reference escapes over atomic bytes.
     pub fn read(&self, addr: u32, len: usize) -> Result<&[u8], String> {
+        self.witness_read(addr, len);
         let range = self.committed(addr, len)?;
         if self.overlays(&range) {
             return Err("shared bytes require an atomic copy".into());
@@ -1153,6 +1186,7 @@ impl Memory {
     /// Borrow writable ordinary storage while the execution owner is paused.
     /// A watched page always retains the normal store/invalidation path.
     pub fn writable_bytes(&mut self, addr: u32, len: usize) -> Option<&mut [u8]> {
+        self.witness_write(addr, len);
         let range = self.committed(addr, len).ok()?;
         let info = self.host_range(&range);
         if info.protection & WRITE == 0 || info.flags & SHARED != 0 || info.watched || info.resident
@@ -1186,6 +1220,7 @@ impl Memory {
     }
 
     pub fn read_data(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, String> {
+        self.witness_read(addr, len);
         let range = self.committed(addr, len)?;
         if self.overlays(&range) {
             let mut bytes = vec![0; len];
@@ -1225,6 +1260,7 @@ impl Memory {
 
     #[inline]
     pub fn read_into(&self, addr: u32, destination: &mut [u8]) -> Result<(), String> {
+        self.witness_read(addr, destination.len());
         let range = self.range(addr, destination.len())?;
         let info = self.host_range(&range);
         if !info.committed {
@@ -1362,13 +1398,103 @@ impl Memory {
 
     /// Whether `page` holds its bytes in the linear storage: it is not
     /// shared, or it is an owned private copy, whose SHARED bit is only a
-    /// store barrier (as `native_permissions` treats it).
+    /// store barrier (as `native_permissions` treats it), or only trapped.
     fn linear(&self, page: usize) -> bool {
-        self.perms[page] & SHARED == 0 || self.private_copy_pages.get(page) == Some(&Some(true))
+        self.perms[page] & SHARED == 0 || self.owns_linear(page)
+    }
+
+    /// Whether SHARED on `page` is a barrier over its own linear bytes.
+    fn owns_linear(&self, page: usize) -> bool {
+        self.private_copy_pages.get(page) == Some(&Some(true))
+            || self.fast.trapped.contains(&page)
+                && self.perms[page] & AUDIO == 0
+                && !self.shared_pages.contains_key(&page)
+    }
+
+    /// Whether `trap_pages` holds pages.
+    pub fn has_trapped_pages(&self) -> bool {
+        !self.fast.trapped.is_empty()
+    }
+
+    /// Whether an access touches a trapped page.
+    pub fn traps(&self, addr: u32, len: usize) -> bool {
+        self.has_trapped_pages()
+            && self.range(addr, len.max(1)).is_ok_and(|range| {
+                (range.start / PAGE_SIZE..=(range.end - 1) / PAGE_SIZE)
+                    .any(|page| self.fast.trapped.contains(&page))
+            })
+    }
+
+    /// Makes translated code leave every data access to `pages`, at most
+    /// four, and to no other page, to the interpreter (A64-MEM-15). Guest
+    /// permissions, code and the owner's own accesses are unaffected.
+    /// Trapped pages are soft pages: they carry SHARED and stay out of the
+    /// window. The owner calls this again before each entry, since a mapping
+    /// change drops the mark. Returns the pages trapped for the first time:
+    /// code that folded a word of theirs must be translated again.
+    pub fn trap_pages(&mut self, pages: impl Iterator<Item = u32>) -> Result<Vec<u32>, String> {
+        let mut slots = [0; 4];
+        let mut count = 0;
+        for page in pages {
+            if let Ok(range) = self.committed(page, PAGE_SIZE)
+                && !slots[..count].contains(&(range.start / PAGE_SIZE))
+            {
+                slots[count] = range.start / PAGE_SIZE;
+                count += 1;
+            }
+        }
+        let wanted = &slots[..count];
+        if self.fast.trapped == wanted && wanted.iter().all(|&page| self.perms[page] & SHARED != 0)
+        {
+            return Ok(Vec::new());
+        }
+        for page in std::mem::replace(&mut self.fast.trapped, wanted.to_vec()) {
+            if !wanted.contains(&page) {
+                let shared = self.perms[page] & AUDIO != 0
+                    || self.shared_pages.contains_key(&page)
+                    || self.private_copy_pages[page] == Some(true);
+                if !shared {
+                    Arc::make_mut(&mut self.perms)[page] &= !SHARED;
+                }
+                self.refresh_trap(page)?;
+            }
+        }
+        let mut first = Vec::new();
+        for &page in wanted {
+            Arc::make_mut(&mut self.perms)[page] |= SHARED;
+            self.refresh_trap(page)?;
+            if !self.fast.observed.contains(&page) {
+                self.fast.observed.push(page);
+                first.push((page * PAGE_SIZE) as u32);
+            }
+        }
+        Ok(first)
+    }
+
+    /// Whether translated code may take the word at `addr` as a constant,
+    /// which a page that was ever trapped does not allow.
+    pub fn foldable(&self, addr: u32, len: u32) -> bool {
+        self.fast.observed.is_empty()
+            || !(addr as usize / PAGE_SIZE..=(addr.wrapping_add(len - 1)) as usize / PAGE_SIZE)
+                .any(|page| self.fast.observed.contains(&page))
+    }
+
+    /// Republishes the access classes of `page` and ends current grants.
+    fn refresh_trap(&mut self, page: usize) -> Result<(), String> {
+        self.map_generation += 1;
+        self.epoch += 1;
+        self.code_generation += 1;
+        self.fast.invalidate(page..page + 1);
+        if !self.mapped[page] {
+            return Ok(());
+        }
+        self.update_plain_pages_bits(page..page + 1);
+        self.sync_window(page..page + 1)
     }
 
     /// Like `read`, but owned private copies are read too.
     pub fn read_linear(&self, addr: u32, len: usize) -> Result<&[u8], String> {
+        self.witness_read(addr, len);
         let range = self.committed(addr, len)?;
         if !range.is_empty()
             && !(range.start / PAGE_SIZE..=(range.end - 1) / PAGE_SIZE)
@@ -1409,6 +1535,9 @@ impl Memory {
     /// Use the pointer before any mapping, protection or code observation changes.
     #[inline]
     pub fn direct(&self, addr: u32, len: usize, write: bool) -> Option<*mut u8> {
+        if self.witness.is_some() {
+            self.witness_access(addr, len, write);
+        }
         if !self.is_attached() {
             return None;
         }
@@ -2036,9 +2165,19 @@ impl Memory {
     }
 
     pub fn copy(&mut self, source: u32, destination: u32, len: usize) -> Result<(), String> {
+        self.witness_read(source, len);
+        self.witness_write(destination, len);
         let src = self.committed(source, len)?;
         let dst = self.committed(destination, len)?;
-        if self.overlays(&src) || self.overlays(&dst) {
+        let shared = [&src, &dst].map(|range| self.overlays(range));
+        if shared == [true; 2] && len > PAGE_SIZE {
+            // Two views can share bytes at any distance, so no order of
+            // partial copies is safe.
+            let mut bytes = vec![0; len];
+            self.read_into(source, &mut bytes)?;
+            return self.write(destination, &bytes);
+        }
+        if shared != [false; 2] {
             let mut scratch = [0; PAGE_SIZE];
             let backwards =
                 destination > source && u64::from(destination) < u64::from(source) + len as u64;
@@ -2073,6 +2212,7 @@ impl Memory {
     }
 
     pub fn fill(&mut self, address: u32, pattern: &[u8], len: usize) -> Result<(), String> {
+        self.witness_write(address, len);
         let range = self.committed(address, len)?;
         if pattern.is_empty() {
             return Err("empty fill pattern".into());
@@ -2150,6 +2290,7 @@ impl Memory {
     /// validates mappings and updates executable-page versions. Guest stores
     /// must validate WRITE permission before using this operation.
     pub fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
+        self.witness_write(addr, bytes.len());
         let range = self.committed(addr, bytes.len())?;
         let info = self.host_range(&range);
         let overlays = info.flags & SHARED != 0;
@@ -2682,6 +2823,38 @@ mod file_page_tests {
         assert_eq!(shared, [0x55, 0xaa, 0x55, 0xaa]);
     }
 
+    // spec: A64-MEM-11
+    #[cfg(unix)]
+    #[test]
+    fn copies_between_views_of_one_file_read_their_source_first() {
+        const VIEW: usize = 8 * PAGE_SIZE;
+        const SHIFT: usize = 2 * PAGE_SIZE;
+        const LEN: usize = 5 * PAGE_SIZE + 3;
+        let pattern: Vec<u8> = (0..VIEW).map(|n| (n / 251 + n) as u8).collect();
+        for (from, to) in [(0, SHIFT), (SHIFT, 0)] {
+            let storage = SharedAllocation::new(VIEW).unwrap();
+            storage.store_bytes(0, &pattern);
+            let mut memory = Memory::reserve(0, 0x40000).unwrap();
+            for at in [0x10000, 0x20000] {
+                memory
+                    .map_shared_file(at, VIEW, storage.clone(), READ | WRITE, false)
+                    .unwrap();
+            }
+            // In both address orders of the two views.
+            for (source, target) in [(0x10000, 0x20000), (0x20000, 0x10000)] {
+                storage.store_bytes(0, &pattern);
+                memory
+                    .copy(source + from as u32, target + to as u32, LEN)
+                    .unwrap();
+                let mut got = vec![0; VIEW];
+                memory.read_into(0x10000, &mut got).unwrap();
+                let mut expected = pattern.clone();
+                expected.copy_within(from..from + LEN, to);
+                assert!(got == expected, "{source:x} {from:x}");
+            }
+        }
+    }
+
     #[test]
     fn failed_first_touch_is_a_memory_error_without_mutating_output() {
         let mut memory = Memory::reserve(0, 0x20000).unwrap();
@@ -2886,6 +3059,10 @@ mod window_tests {
                 let start = page * PAGE_SIZE;
                 let address = base + start as u32;
                 let observed = bit(bitmap, page, 2);
+                let permissions =
+                    memory.computation_permissions(memory.host_range(&(start..start + PAGE_SIZE)));
+                assert_eq!(bit(bitmap, page, 0), permissions & READ != 0);
+                assert_eq!(bit(bitmap, page, 1), permissions & WRITE != 0);
                 assert_eq!(
                     bit(bitmap, page, 0),
                     memory.computation_range(address, PAGE_SIZE, false),
@@ -2928,6 +3105,19 @@ mod window_tests {
             let first = (base as usize).next_multiple_of(host);
             let blocks = (base as usize + len - first) / host;
             let bytes = vec![0; host];
+            let start = first as u32;
+            let span = blocks * host;
+            memory.map(start, span, READ | WRITE).unwrap();
+            let middle = start + (64 * PAGE_SIZE) as u32;
+            memory.protect(middle, PAGE_SIZE, READ | EXEC).unwrap();
+            let info = memory.host_range(&memory.range(start + 1, span - 2).unwrap());
+            assert_eq!((info.protection, info.flags), (READ, READ | WRITE | EXEC));
+            assert!(!info.watched && info.committed);
+            memory.protect(middle, PAGE_SIZE, READ | WRITE).unwrap();
+            assert!(memory.writable_bytes(start, span).is_some());
+            memory.watch_code(middle, 1);
+            assert!(memory.writable_bytes(start, span).is_none());
+            memory.unmap(start, span).unwrap();
             let mut random = 0x713e_4a95_u64;
             check(&memory, bitmap, 0);
             for step in 1..=768 {
@@ -2997,7 +3187,11 @@ mod window_tests {
 
                 let start = address + ((random >> 32) as u32 % PAGE_SIZE as u32);
                 let width = 1 + (random >> 48) as usize % (2 * PAGE_SIZE);
-                for width in [1, width.min(len - (start - base) as usize)] {
+                for width in [
+                    1,
+                    width.min(len - (start - base) as usize),
+                    len - (start - base) as usize,
+                ] {
                     let range = memory.range(start, width).unwrap();
                     let writable = page_spans(range.clone()).all(|(page, _)| bit(bitmap, page, 1));
                     assert_eq!(
@@ -3094,6 +3288,27 @@ mod window_tests {
         let ptr = first.direct_read(0x10000, 4).unwrap();
         // SAFETY: `first` is attached again and owns this mapped readable span.
         assert_eq!(unsafe { std::slice::from_raw_parts(ptr, 4) }, b"firs");
+    }
+
+    // spec: A64-MEM-6
+    #[test]
+    fn read_only_sibling_promotes_only_legal_mixed_granule_stores() {
+        let base = 0x10000;
+        let mut memory = Memory::window_at_host_size(base, 16384, 16384).unwrap();
+        memory.map(base, 16384, READ | WRITE).unwrap();
+        assert!(!memory.mixed_watched_sibling_store(base + 4096));
+        memory.protect(base, 4096, READ).unwrap();
+        assert!(memory.mixed_watched_sibling_store(base + 4096));
+        assert!(!memory.mixed_watched_sibling_store(base));
+        assert!(memory.accessible(base + 4096, 1, WRITE));
+        assert!(!memory.accessible(base, 1, WRITE));
+        let view = memory
+            .reservation
+            .as_ref()
+            .unwrap()
+            .direct_fault_view()
+            .unwrap();
+        assert!(!view.host_allows(4096, crate::GuestAccess::Write));
     }
 
     // spec: A64-MEM-2, A64-MEM-4

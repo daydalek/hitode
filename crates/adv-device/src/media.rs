@@ -79,10 +79,20 @@ impl RgbFormat {
     }
 }
 
+/// How a guest renderer lays out the RGB pictures it takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgbLayout {
+    pub format: RgbFormat,
+    pub bottom_up: bool,
+    pub stride: usize,
+}
+
 #[cfg(all(feature = "gpu", feature = "media"))]
 pub(crate) struct CpuFrame {
     pub(crate) frame: ffmpeg_next::frame::Video,
     pub(crate) color: adv_gpu::present::YuvColor,
+    /// The picture the decode thread already converted for its renderer.
+    pub(crate) rgb: Option<planes::ReadyRgb>,
 }
 
 #[cfg(all(feature = "gpu", feature = "media"))]
@@ -161,6 +171,16 @@ impl VideoFrame {
                 return picture.write_rgb(format, bottom_up, stride, out);
             }
             if let Some(cpu) = &self.cpu {
+                let layout = RgbLayout {
+                    format,
+                    bottom_up,
+                    stride,
+                };
+                if let Some(rgb) = &cpu.rgb
+                    && rgb.copy(layout, out)
+                {
+                    return true;
+                }
                 return planes::write_rgb(&cpu.frame, cpu.color, format, bottom_up, stride, out);
             }
             false
@@ -172,8 +192,8 @@ impl VideoFrame {
         }
     }
 
-    /// Convert directly from decoded YUV planes into a top-down packed UYVY422 buffer.
-    /// Returns `false` when no native YUV planes are retained and callers should fall back.
+    /// Write top-down, limited-range BT.601 UYVY422 when the retained planes match.
+    /// Otherwise return `false`; the caller can convert via [`Self::bgra`].
     pub fn write_uyvy(&self, stride: usize, out: &mut [u8]) -> bool {
         #[cfg(all(feature = "gpu", feature = "media"))]
         {
@@ -243,6 +263,8 @@ pub struct Update {
     /// Only present when a new frame becomes due.
     pub video: Option<VideoFrame>,
     pub audio: Vec<AudioFrame>,
+    /// All PCM through the decoder's drain has been returned, even if playback continues.
+    pub audio_eof: bool,
     pub ended: bool,
     /// Next known video frame presentation timestamp in media microseconds.
     pub next_video_us: Option<u64>,
@@ -352,14 +374,14 @@ pub enum Decoded {
 /// on a worker thread allocates video pools on the session's device.
 #[derive(Clone, Default)]
 pub struct VideoDevice {
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", feature = "media"))]
     device: Option<adv_gpu::Device>,
 }
 
 impl VideoDevice {
     pub fn current() -> Self {
         Self {
-            #[cfg(feature = "gpu")]
+            #[cfg(all(feature = "gpu", feature = "media"))]
             device: crate::gpu::Gpu::current_device(),
         }
     }
@@ -609,15 +631,17 @@ impl Decoder {
     }
 
     /// Skip GPU presentable YUV buffer allocation and copies when pictures are
-    /// consumed only on the CPU (e.g. guest DirectShow renderers).
-    pub fn set_cpu_only(&mut self, cpu_only: bool) -> Result<(), Error> {
+    /// consumed only on the CPU (e.g. guest DirectShow renderers). With `rgb`,
+    /// the decode thread also converts them for [`VideoFrame::write_rgb`], so
+    /// the caller only copies.
+    pub fn set_cpu_only(&mut self, cpu_only: bool, rgb: Option<RgbLayout>) -> Result<(), Error> {
         #[cfg(feature = "media")]
         {
-            self.inner.set_cpu_only(cpu_only)
+            self.inner.set_cpu_only(cpu_only, rgb)
         }
         #[cfg(not(feature = "media"))]
         {
-            let _ = cpu_only;
+            let _ = (cpu_only, rgb);
             Err(Error::Unavailable)
         }
     }

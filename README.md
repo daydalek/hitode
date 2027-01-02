@@ -27,7 +27,7 @@ How many steps does it take to put an elephant in a fridge? Open the door, put i
 ## Features
 
 **One high-performance, power-efficient runtime for ARM platforms**
-- macOS (Apple silicon), iOS / iPadOS and Android share one runtime. Its custom x86 → ARM64 JIT compiles straight to ARM64 machine code, promotes hot loops through an SSA IR optimizer, and runs in a single process without cross-core TSO barriers—so one optimization helps all three platforms.
+- macOS (Apple silicon), iOS / iPadOS and Android share one runtime. Its custom x86/x64 → ARM64 JIT compiles straight to ARM64 machine code, promotes hot loops through an SSA IR optimizer, and runs in a single process without cross-core TSO barriers—so one optimization helps all three platforms.
 - Native Metal on Apple platforms and Vulkan on Android, with damage-based drawing, damage-limited GPU upscaling and frame reuse to keep power draw and heat low.
 
 **Compatible with the original games**
@@ -37,8 +37,10 @@ How many steps does it take to put an elephant in a fridge? Open the door, put i
 - Text encoding is detected per game (Japanese / Simplified Chinese), with Traditional Chinese (Big5) selectable. Supports bundled video playback, registry import, and disc images (up to four mounted ISO, UDF, BIN/CUE, CCD, MDS/MDF or NRG images, with disc install and in-game swapping).
 
 **Player**
-- Library with folder scanning, disc installation, [VNDB](https://vndb.org/) metadata and covers, and play statistics.
+- Library with folder scanning, disc installation, metadata and covers from [VNDB](https://vndb.org/), [NextMoe](https://developer.nextmoe.dev/docs) or [Bangumi](https://bgm.tv/), and play statistics.
 - Automatic save and registry tracking, multiple save sets and backups, and end-to-end encrypted sync over LAN or cloud (S3 / WebDAV).
+- Live subtitles read dialogue from the running game with adapted LunaHook engine readers, H-Codes or GDI text. Optional translation uses your own OpenAI, Gemini, Claude or compatible service, with glossaries and character names per game.
+- Tap a word in the original subtitles to look it up offline in Yomitan dictionaries you import. On macOS and Android, add it to Anki with its line and a screenshot.
 - Built-in GPU upscaling filters (Anime4K, CuNNy, ArtCNN, k7_modernAnime), gamepad mapping, and mobile touch gestures with custom on-screen keys.
 
 <p>
@@ -62,11 +64,15 @@ How many steps does it take to put an elephant in a fridge? Open the door, put i
 
 ## Which games run
 
-Hitode does not target particular games or engines. It implements the system features 32-bit Windows visual novels commonly use: GDI, DirectDraw, Direct3D 7, 9, 10 and 11 (with DXGI), DirectSound, DirectMusic (MIDI), XAudio2, WASAPI, OpenAL, DirectInput, and video through DirectShow, Windows Media and VfW. A game built on these has a chance to run as it is, whether it uses a commercial engine, any version of one, or a brand's in-house engine.
+Hitode does not target particular games or engines. It implements the system features 32-bit Windows visual novels commonly use: GDI, DirectDraw, Direct3D 7–11 (with DXGI), DirectSound, DirectMusic (MIDI), XAudio2, WASAPI, OpenAL, DirectInput, and video through DirectShow, Windows Media and VfW. A game built on these has a chance to run as it is, whether it uses a commercial engine, any version of one, or a brand's in-house engine.
 
-Not supported: 64-bit programs; programs that use Direct3D 12, Vulkan or OpenGL; programs that only run after bypassing a protector or DRM.
+64-bit programs are experimental, in both compatibility and performance. When you start one, the launcher offers to download the components it needs.
 
-To find out whether your game runs, import it and try. If it will not start, freezes, crashes, stutters or drains the battery, [tell us](https://github.com/hitode-project/hitode/issues/new?template=game-issue.yml) which game and what happened, ideally with the anonymous report the launcher creates. Issues with the same cause are grouped together, and the fix goes into the shared behavior, so one fix helps every similar game. Known problems are in the [issue list](https://github.com/hitode-project/hitode/issues?q=label%3Acompatibility); share the games that play well in [Discussions](https://github.com/hitode-project/hitode/discussions).
+Not supported: programs that use Direct3D 12 or OpenGL; programs that only run after bypassing a protector or DRM.
+
+Import your game and give it a try. Check [known issues](https://github.com/hitode-project/hitode/issues?q=label%3Acompatibility) before [reporting a problem](https://github.com/hitode-project/hitode/issues/new?template=game-issue.yml). Include the game title and what happened. Share games that run well in [Discussions](https://github.com/hitode-project/hitode/discussions).
+
+You can also submit reports anonymously or send feedback by email from the launcher.
 
 ## Platforms
 
@@ -92,7 +98,7 @@ Hitode has two parts: a **runtime** that runs Windows programs, and a **player**
 
 The approach follows console emulators: the game's own code runs unchanged, and Hitode provides the "hardware" it expects, namely a subset of Windows, graphics, audio and video devices, time and threads.
 
-Windows behavior comes from Wine, built together with the rest of Hitode; its modules run as guest code and cover the long tail. Everything the player feels is host code: audio mixing, MIDI, video decoding, DirectDraw and Direct3D (7, 9, 10 and 11), and the timing of all of them. The NT kernel, the Wine server and the drivers run in the same process, so the layers call each other directly. Where a Wine function's bytes are verified unchanged, a native body may run it as host code with the same result.
+Windows behavior comes from Wine, built together with the rest of Hitode; its modules run as guest code and cover the long tail. Everything the player feels is host code: audio mixing, MIDI, video decoding, DirectDraw and Direct3D (7–11), and the timing of all of them. The NT kernel, the Wine server and the drivers run in the same process, so the layers call each other directly. Where a Wine function's bytes are verified unchanged, a native body may run it as host code with the same result.
 
 The runtime also runs without the launcher. `adv-run` is its command-line entry point, for debugging and automated tests.
 
@@ -170,7 +176,7 @@ Hitode contains no game data. Please use copies of games you obtained legally.
 
 ## License
 
-Copyright © 2026 [ttyymm233](https://github.com/ttyymm233) and the Hitode contributors.
+Copyright © 2027 [ttyymm233](https://github.com/ttyymm233) and the Hitode contributors.
 
 Hitode is released under the [GNU General Public License, version 3 or any later version](COPYING). Anyone may use, modify and redistribute it, including for a fee, but distributing binaries requires providing the complete corresponding source under the same license.
 
@@ -178,6 +184,7 @@ Hitode is released under the [GNU General Public License, version 3 or any later
 
 Third-party parts keep their own licenses:
 
+- [LunaHook32.dll and LunaHook64.dll](docs/building.md#text-reader-dll) are Hitode's adaptations of LunaHook from [LunaTranslator](https://github.com/HIllya51/LunaTranslator) by HIllya51 and contributors under [GPLv3](https://github.com/HIllya51/LunaTranslator/blob/1cafa7beee2548a8ad82ff26151bab092378fc88/LICENSE). The readers include their license, attribution and source under `share/hitode/licenses/LunaHook/` and `share/hitode/licenses/LunaHook64/` respectively. The 64-bit reader ships only in the Win64 component.
 - `crates/adv-cpu-core/softfloat`: Berkeley SoftFloat 3e, BSD-3-Clause.
 - `vendor/cpal` (Apache-2.0), `vendor/naga` (Apache-2.0 OR MIT) and `vendor/symphonia-codec-adpcm` (MPL-2.0): patched upstream code.
 - `vendor/libtheora`: the decoder of Xiph libtheora 1.2.0, BSD-3-Clause, with local changes; see its `NOTICE`.

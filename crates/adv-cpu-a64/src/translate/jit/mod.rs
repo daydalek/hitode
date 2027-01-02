@@ -1072,6 +1072,12 @@ impl Translator<'_> {
         if let Next::Edge(edge) = inst.next {
             self.x87_before_edge();
             self.follow(edge);
+        } else if inst.next == Next::Fall && inst.taken.is_some() {
+            // The taken arm may have more work before the join.
+            let refund = self.trace.unused(index) - self.trace.owed(index + 1);
+            if refund != 0 {
+                self.emit(add_imm(X, X9, X9, refund, false));
+            }
         }
         self.x87_end_integer();
     }
@@ -1090,7 +1096,7 @@ impl Translator<'_> {
         };
         let inst = self.trace.insts[index];
         let before = match begin {
-            adv_cpu_core::probe::Begin::Before => PROBE_BEGIN,
+            adv_cpu_core::probe::Begin::Before | adv_cpu_core::probe::Begin::Owner => PROBE_BEGIN,
             adv_cpu_core::probe::Begin::AtCommit => 0,
         };
         let commit = if before == 0 {
@@ -1384,7 +1390,10 @@ impl Translator<'_> {
         }
         let point = self.asm.label();
         let source = self.trace.insts[from];
-        let count = source.resident_backedge(eip).then(|| self.asm.label());
+        let count = self
+            .trace
+            .discovery_edge(from, to)
+            .then(|| self.asm.label());
         if inline {
             self.asm.bind(point);
         }
@@ -2036,14 +2045,20 @@ impl Translator<'_> {
                     self.asm.b(target);
                     self.asm.bind(hot);
                     stubs::emit_save_light(self.asm);
+                    // A cyclic x87 run also keeps its status, control, IP and
+                    // opcode in v7 across the edge.
+                    let size = if x87.is_some() { 144 } else { 128 };
                     self.emit(stp_v(
                         VSize::Q,
                         Index::Pre,
                         VReg::new(24),
                         VReg::new(25),
                         SP,
-                        -128,
+                        -size,
                     ));
+                    if x87.is_some() {
+                        self.emit(str_v(VSize::Q, VReg::new(7), SP, 128));
+                    }
                     for i in 1..4 {
                         self.emit(stp_v(
                             VSize::Q,
@@ -2087,13 +2102,16 @@ impl Translator<'_> {
                             i32::from(i) * 32,
                         ));
                     }
+                    if x87.is_some() {
+                        self.emit(ldr_v(VSize::Q, VReg::new(7), SP, 128));
+                    }
                     self.emit(ldp_v(
                         VSize::Q,
                         Index::Post,
                         VReg::new(24),
                         VReg::new(25),
                         SP,
-                        128,
+                        size,
                     ));
                     stubs::emit_restore_light(self.asm);
                     self.asm.b(target);

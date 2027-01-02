@@ -7,7 +7,7 @@ use adv_display::{
 };
 use adv_gpu::{Device, Queue};
 use adv_sync::WakeEvent;
-pub use plan::Upscaler;
+pub use plan::{DisplayProfile, Upscaler};
 use std::{
     collections::VecDeque,
     sync::{
@@ -16,6 +16,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[derive(Clone, Copy, Default)]
+pub struct ViewSettings {
+    pub scaling: crate::Scaling,
+    pub dedither: bool,
+    pub profile: DisplayProfile,
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placement {
     pub rectangle: [f32; 4],
@@ -156,10 +162,15 @@ impl Ui {
             m.poke();
         }
     }
-    pub fn set_scaling(&mut self, value: crate::Scaling) {
+    pub fn set_view_settings(&mut self, value: ViewSettings) {
         let mut m = self.shared.settings.lock().unwrap();
-        if m.settings.placement != value {
-            m.settings.placement = value;
+        if m.settings.placement != value.scaling
+            || m.settings.dedither != value.dedither
+            || m.settings.profile != value.profile
+        {
+            m.settings.placement = value.scaling;
+            m.settings.dedither = value.dedither;
+            m.settings.profile = value.profile;
             m.dirty = true;
             m.poke();
         }
@@ -362,6 +373,8 @@ pub(crate) fn channel_with_cache(
         placement: plan::Placement::Fit,
         scale: 1.,
         upscaler: Upscaler::Off,
+        dedither: false,
+        profile: DisplayProfile::Original,
         background: [0.; 3],
         damage_overlay: false,
     };
@@ -408,7 +421,11 @@ pub(crate) fn channel_with_cache(
         },
     ))
 }
-#[cfg(any(target_os = "macos", all(test, feature = "media")))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "android",
+    all(test, feature = "media")
+))]
 pub(crate) fn headless(
     software: bool,
     view: (u32, u32),
@@ -754,7 +771,7 @@ fn statistics(
     };
     for (i, stage) in r.plan.stages.iter().enumerate() {
         let index = match stage {
-            plan::Stage::Ingest { .. } => 0,
+            plan::Stage::Ingest { .. } | plan::Stage::Dedither { .. } => 0,
             plan::Stage::Video { .. } => 1,
             plan::Stage::Output { .. } => 2,
             plan::Stage::Upscale { .. } => 3,
@@ -845,6 +862,8 @@ mod tests {
                     placement: crate::Scaling::Fit,
                     scale: 1.,
                     upscaler: Upscaler::Off,
+                    dedither: false,
+                    profile: DisplayProfile::Original,
                     background: [0.; 3],
                     damage_overlay: false,
                 },
@@ -871,20 +890,28 @@ mod tests {
         let shared = shared();
         let mut ui = ui(shared);
         ui.set_upscaler(Upscaler::Cunny);
-        ui.set_scaling(crate::Scaling::Stretch);
+        ui.set_view_settings(ViewSettings {
+            scaling: crate::Scaling::Stretch,
+            dedither: true,
+            profile: DisplayProfile::Trinitron,
+        });
         assert_eq!(
             ui.report_settings(),
             (adv_report::Upscaler::Cunny, adv_report::Scaling::Stretch)
         );
     }
 
-    // spec: HOST-VIEW-1
+    // spec: HOST-VIEW-1, HOST-VIEW-14
     #[test]
     fn settings_mailbox_reads_the_latest_complete_settings_and_retains_the_filter() {
         let shared = shared();
         let mut ui = ui(shared.clone());
         ui.set_upscaler(Upscaler::Artcnn);
-        ui.set_scaling(crate::Scaling::Integer);
+        ui.set_view_settings(ViewSettings {
+            scaling: crate::Scaling::Integer,
+            dedither: true,
+            profile: DisplayProfile::Ccfl,
+        });
         for n in 1..=100 {
             ui.update((n * 8, n * 6), 1.);
         }
@@ -892,6 +919,8 @@ mod tests {
         assert_eq!(s.view, (800, 600));
         assert_eq!(s.placement, crate::Scaling::Integer);
         assert_eq!(s.upscaler, Upscaler::Artcnn);
+        assert!(s.dedither);
+        assert_eq!(s.profile, DisplayProfile::Ccfl);
         let (device, mut queue) = open(false, None).unwrap();
         let (mut startup, _) = channel(
             device,
@@ -905,6 +934,12 @@ mod tests {
         .unwrap();
         startup.presenter.shared = shared;
         queue = startup.queue;
+        startup.presenter.update(&mut queue).unwrap();
+        // Disabling the effects restores direct presentation at native size.
+        ui.set_view_settings(ViewSettings {
+            scaling: crate::Scaling::Integer,
+            ..Default::default()
+        });
         startup.presenter.update(&mut queue).unwrap();
         assert!(startup.presenter.display.presentable((640, 480)));
     }
@@ -1309,42 +1344,32 @@ mod tests {
 
     // spec: HOST-VIEW-9
     #[test]
-    fn display_pipeline_cache_persists_and_reloads_across_sessions() {
+    fn display_pipeline_cache_respects_device_support_across_sessions() {
         let dir =
             std::env::temp_dir().join(format!("adv-shell-display-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (device, queue) = open(false, Some(dir.clone())).unwrap();
-        let wake = WakeEvent::new().unwrap();
-        let (startup, _ui) = channel_with_cache(
-            device.clone(),
-            queue,
-            Box::new(adv_display::compositor::HeadlessCompositor::new(
-                platform_caps(Some(&device)),
-            )),
-            (640, 480),
-            wake.clone(),
-            Some(&dir),
-        )
-        .unwrap();
-        drop(startup);
         let cache_file = display_pipeline_cache_path(&dir);
-        assert!(
-            cache_file.exists(),
-            "display pipeline cache should persist on presenter drop"
-        );
-        let (device2, queue2) = open(false, Some(dir.clone())).unwrap();
-        let (startup2, _ui2) = channel_with_cache(
-            device2.clone(),
-            queue2,
-            Box::new(adv_display::compositor::HeadlessCompositor::new(
-                platform_caps(Some(&device2)),
-            )),
-            (640, 480),
-            wake,
-            Some(&dir),
-        )
-        .unwrap();
-        drop(startup2);
+        assert!(!cache_file.try_exists().unwrap());
+        for _ in 0..2 {
+            let (device, queue) = open(false, Some(dir.clone())).unwrap();
+            let persists = device
+                .caps()
+                .features
+                .contains(adv_gpu::Features::PIPELINE_CACHE);
+            let compositor =
+                adv_display::compositor::HeadlessCompositor::new(platform_caps(Some(&device)));
+            let (startup, _ui) = channel_with_cache(
+                device,
+                queue,
+                Box::new(compositor),
+                (640, 480),
+                WakeEvent::new().unwrap(),
+                Some(&dir),
+            )
+            .unwrap();
+            drop(startup);
+            assert_eq!(cache_file.try_exists().unwrap(), persists);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

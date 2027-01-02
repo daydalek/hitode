@@ -34,8 +34,11 @@ fn create_texture(
     pool: i32,
     output: GuestPtr<u32>,
 ) -> Outcome {
-    // Compressed top levels hold whole blocks; smaller levels may not.
-    if format::is_compressed(format) && !(width.is_multiple_of(4) && height.is_multiple_of(4)) {
+    // Compressed top levels hold whole blocks; smaller levels may not. Direct3D
+    // 8 has no generated mipmaps.
+    if format::is_compressed(format) && !(width.is_multiple_of(4) && height.is_multiple_of(4))
+        || usage & resources::AUTOGEN != 0
+    {
         let _ = output.write(env.cpu, 0);
         return Outcome::Return(INVALID);
     }
@@ -79,7 +82,9 @@ fn unavailable_texture(
     output: GuestPtr<u32>,
     api: &'static str,
 ) -> u32 {
-    if output.write(env.cpu, 0).is_err() || device(env, this.addr()).is_none() {
+    if output.write(env.cpu, 0).is_err()
+        || !env.with_service_env(|env| device(env, this.addr()).is_some())
+    {
         return INVALID;
     }
     adv_abi::warn_unavailable(env, api, "cube and volume textures are unsupported");
@@ -180,12 +185,13 @@ fn create_image(
 }
 #[win32(d3d8, name = "IDirect3DSurface8::GetDesc", level = implement)]
 fn surface_desc(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<SurfaceDesc>) -> u32 {
-    let Some(r) =
-        resources::resource(env, this.addr()).filter(|r| r.kind == resources::Kind::Surface)
-    else {
+    let Some(desc) = env.with_service_env(|env| {
+        resources::resource(env, this.addr())
+            .filter(|r| r.kind == resources::Kind::Surface)
+            .map(|r| surface(r.desc))
+    }) else {
         return INVALID;
     };
-    let desc = surface(r.desc);
     output.write(env.cpu, desc).map_or(INVALID, |()| 0)
 }
 #[win32(d3d8, name = "IDirect3DTexture8::GetLevelDesc", level = implement)]
@@ -195,15 +201,14 @@ fn level_desc(
     level: u32,
     output: GuestPtr<SurfaceDesc>,
 ) -> u32 {
-    let Some(r) =
-        resources::resource(env, this.addr()).filter(|r| r.kind == resources::Kind::Texture)
-    else {
+    let Some(desc) = env.with_service_env(|env| {
+        resources::resource(env, this.addr())
+            .filter(|r| r.kind == resources::Kind::Texture)
+            .and_then(|r| r.levels.get(level as usize))
+            .map(|selected| surface(selected.desc))
+    }) else {
         return INVALID;
     };
-    let Some(selected) = r.levels.get(level as usize) else {
-        return INVALID;
-    };
-    let desc = surface(selected.desc);
     output.write(env.cpu, desc).map_or(INVALID, |()| 0)
 }
 /// The Direct3D 8 description, whose Size is the level's rows at a pitch

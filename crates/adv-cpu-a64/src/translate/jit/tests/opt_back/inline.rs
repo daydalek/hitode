@@ -31,6 +31,7 @@ fn assumptions(cpu: &CpuState) -> Assumed {
         top: cpu.x87.top() as u8,
         tags: cpu.x87.tag,
         esp_low: None,
+        forward: false,
         ebp: None,
         denormal: cpu.x87.status & 2 != 0,
         x87: false,
@@ -409,14 +410,17 @@ fn opt_inline_entry_equivalence() {
         (1 << 63, 17407),
     ];
     let mut counts = [0; 3];
-    for (mask, x87, mmx) in [
-        (0xffc0, true, false),
-        (u32::MAX, true, false),
-        (0xffc0, false, true),
+    let mut backward = 0;
+    for (mask, x87, mmx, forward) in [
+        (0xffc0, true, false, false),
+        (u32::MAX, true, false, false),
+        (0xffc0, false, true, false),
+        (0xffc0, false, false, true),
     ] {
         assumed.mxcsr_mask = mask;
         assumed.x87 = x87;
         assumed.mmx = mmx;
+        assumed.forward = forward;
         let lowered = back::lower_inline(&f, &assumed, &f.entry);
         let save = [
             add_imm(
@@ -513,6 +517,7 @@ fn opt_inline_entry_equivalence() {
             } else {
                 assert_eq!(reason, MISS, "iteration {iteration}");
                 counts[2] += 1;
+                backward += u32::from(forward && cpu.eflags & crate::facts::DIRECTION != 0);
             }
             if reason != NORMAL {
                 assert_state(&h, &cpu);
@@ -523,6 +528,7 @@ fn opt_inline_entry_equivalence() {
         }
     }
     assert!(counts.into_iter().all(|count| count > 0), "{counts:?}");
+    assert!(backward > 0);
 }
 
 // spec: A64F-FP-4, A64-OPT-6
@@ -614,7 +620,7 @@ fn opt_inline_negative_countdown_takes_the_tier1_budget_exit() {
     let entry = f.record(r.clone());
     let block = f.block(Some(Head { record: entry }));
     r.eflags = Some(Location::Constant(u64::from(cpu.eflags)));
-    r.eip = successor;
+    r.eip = successor.into();
     let exit = f.record(r);
     f.end(block, End::Exit(exit));
 
@@ -768,7 +774,7 @@ fn check_snapshots(h: &mut Harness, func: &Func, assumed: &Assumed, cpu: &CpuSta
     run.code.push(0);
     for ((mark, id), &link) in exits.iter().zip(ids).zip(&lowered.links) {
         let record = &lowered.records[id.0 as usize];
-        assert_eq!(record.eip, mark.eip);
+        assert_eq!(record.eip, u64::from(mark.eip));
         let target = run.target + mark.offset as usize;
         run.code[jump / 4] = b(target as i32 - jump as i32);
 

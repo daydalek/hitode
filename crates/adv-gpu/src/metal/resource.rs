@@ -57,7 +57,12 @@ pub(super) struct BufferData {
 }
 
 #[derive(Clone)]
-pub(crate) struct Sampler(#[allow(dead_code)] pub(super) Arc<Object<dyn MTLSamplerState>>);
+pub(crate) struct Sampler(pub(super) Arc<Object<dyn MTLSamplerState>>);
+impl Sampler {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 impl Device {
     pub(crate) fn create_image(&self, desc: &ImageDesc) -> Result<crate::Image> {
@@ -573,16 +578,19 @@ impl ImageView {
     }
 }
 impl Buffer {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub(crate) fn desc(&self) -> &BufferDesc {
         &self.0.desc
     }
-    pub(crate) fn mapped(&self) -> Option<NonNull<[u8]>> {
+    pub(crate) fn mapped(&self, len: u64) -> Option<NonNull<[u8]>> {
         if self.desc().memory == Memory::Device {
             return None;
         }
         Some(NonNull::slice_from_raw_parts(
             self.0.raw.contents().cast(),
-            self.desc().size as usize,
+            len as usize,
         ))
     }
     /// Shared storage is coherent.

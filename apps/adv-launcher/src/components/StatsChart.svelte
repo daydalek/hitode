@@ -18,10 +18,11 @@
   let { title, buckets, scale, labelEvery, selected, onselect, height = 160 }: Props = $props();
 
   /** Column under a mouse pointer; previews its value without selecting it. */
-  let hover = $state<number | null>(null);
+  let hovered = $state.raw<StatsBucket | null>(null);
+  const hover = $derived(hovered ? buckets.indexOf(hovered) : -1);
   let cols = $state<HTMLButtonElement[]>([]);
 
-  const shown = $derived(buckets[hover ?? selected] ?? buckets.at(-1));
+  const shown = $derived(buckets[hover >= 0 ? hover : selected] ?? buckets.at(-1));
   const xlabels = $derived.by(() => {
     const out: { pos: number; label: string }[] = [];
     for (let i = buckets.length - 1; i >= 0; i -= Math.max(1, labelEvery)) {
@@ -40,6 +41,7 @@
       : null;
     if (next === null) return;
     e.preventDefault();
+    hovered = null;
     const index = Math.min(last, Math.max(0, next));
     onselect(index);
     cols[index]?.focus();
@@ -58,7 +60,7 @@
         <div class="tick" style:bottom="{(t.value / scale.max) * 100}%"><span>{t.label}</span></div>
       {/each}
       <!-- Arrow keys move the selection; only the selected column is a tab stop. -->
-      <div class="cols" role="group" aria-label={title} onpointerleave={() => (hover = null)}>
+      <div class="cols" role="group" aria-label={title} onpointerleave={() => (hovered = null)}>
         {#each buckets as b, i (i)}
           <button
             bind:this={cols[i]}
@@ -71,7 +73,7 @@
             onclick={() => onselect(i)}
             {onkeydown}
             onpointerenter={(e) => {
-              if (e.pointerType === "mouse") hover = i;
+              if (e.pointerType === "mouse") hovered = b;
             }}
           >
             <span class="bar" style:height="{Math.min(100, (b.hours / scale.max) * 100)}%"></span>
@@ -123,6 +125,7 @@
   }
   .plot {
     position: relative;
+    contain: layout style;
   }
   .tick {
     position: absolute;
@@ -168,7 +171,7 @@
     border-radius: 3px 3px 0 0;
     background: var(--chart);
     opacity: 0.55;
-    transition: opacity 0.12s ease, background 0.12s ease;
+    transition: height var(--motion-slow) var(--ease-enter), opacity var(--motion-fast) ease, background-color var(--motion-fast) ease;
   }
   .col.hover .bar {
     opacity: 0.8;

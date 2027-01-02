@@ -1,5 +1,8 @@
+import { device } from "./device.svelte";
+import { acceptsProgram } from "./bridge";
 import { t } from "./i18n.svelte";
 import { call, inTauri } from "./bridge";
+import { prefs } from "./prefs.svelte";
 import { prepareCover, type CoverDraft } from "./cover-art";
 import {
   addToLibrary,
@@ -11,10 +14,14 @@ import {
   type Enc,
 } from "./fake-import";
 import { loadGameSetup, saveGameSetup } from "./fake-settings";
-import { libraryAdd, libraryAddInstall, libraryInspect, libraryInspectDisc, libraryInstalled, libraryPickFolder, libraryScan, libraryUpdate, type Codepage, type ExeCandidate, type FolderInspection, type LibraryGame, type Novel, type ScanFound } from "./host";
+import { libraryAdd, libraryAddInstall, libraryInspect, libraryInspectDisc, libraryInstalled, libraryPickFolder, libraryScan, libraryUpdate, type Codepage, type ExeCandidate, type FolderInspection, type LibraryGame, type ScanFound } from "./host";
 import { library } from "./library.svelte";
+import type { Candidate } from "./metadata";
+import { enrichAllowed, explainMetadata, linkWork } from "./metadata-link.svelte";
 import { nav } from "./nav.svelte";
-import { copyExternalFolder, storageSize, takeCopyableUri, type FolderPickOptions } from "./storage";
+import { network } from "./network.svelte";
+import { win64Prompt } from "./runtime-install.svelte";
+import { copyExternalFolder, storageSize, takeCopyableUri, takeNetworkFolder, type FolderPickOptions } from "./storage";
 
 // UI state of the three adding flows, shared by the desktop and phone pages.
 // Construct each class during component initialisation: they own effects.
@@ -66,28 +73,32 @@ export interface ScanRow {
   path: string;
   exe: string;
   /** Programs the user can pick instead of the suggested one. */
-  exes: string[];
+  exes: ExeCandidate[];
   inLib: boolean;
   noExe: boolean;
   /** No program was suggested; the row offers the others, unticked. */
   unsure: boolean;
   /** Only an installer was found. */
   setup: boolean;
+  /** Existing unlinked library entry this row will bind in place. */
+  linkTitle: string | null;
   found: ScanFound;
 }
 
 function scanRow(f: ScanFound): ScanRow {
-  const exe = f.exe ?? f.exes.find((e) => e.arch === "x86") ?? null;
+  const exe = f.exe ?? f.exes.find((e) => acceptsProgram(e.arch, device.windowsNative)) ?? null;
+  const linkTitle = f.linkGameId ? (f.linkGameTitle || f.title) : null;
   return {
     id: f.folder,
     name: f.title,
     path: f.relative || ".",
     exe: exe?.path ?? "",
-    exes: f.exes.filter((e) => e.arch === "x86").map((e) => e.path),
+    exes: f.exes.filter((e) => acceptsProgram(e.arch, device.windowsNative)),
     inLib: f.inLibrary !== null,
     noExe: exe === null && !f.setup,
-    unsure: f.exe === null && exe !== null,
+    unsure: f.exe === null && exe !== null && linkTitle === null,
     setup: f.setup,
+    linkTitle,
     found: f,
   };
 }
@@ -108,7 +119,6 @@ export class ScanPick {
   root = $state("");
   rows = $state<ScanRow[]>([]);
   depth = $state(2);
-  watch = $state(true);
   /** Results the user unticked. */
   off = $state<Record<string, boolean>>({});
   /** Encodings the user changed from the detected one. */
@@ -124,6 +134,7 @@ export class ScanPick {
   readonly pickable = $derived(this.list.filter((g) => !scanLocked(g)));
   readonly chosen = $derived(this.pickable.filter((g) => !this.off[g.id]));
   readonly allOn = $derived(this.chosen.length === this.pickable.length);
+  readonly canAdd = $derived(this.phase === "ready" && !this.adding && !this.done && this.chosen.length > 0);
   readonly addLabel = $derived(
     this.done ? t("已添加") : this.adding ? t("正在添加…") : this.chosen.length ? t("添加 {0} 个游戏", this.chosen.length) : t("添加"),
   );
@@ -165,11 +176,17 @@ export class ScanPick {
   async #run(): Promise<void> {
     const run = ++this.#scan;
     this.phase = "reading";
+    this.error = "";
+    this.rows = [];
     try {
       const found = inTauri ? await libraryScan(this.root, this.depth) : fakeScan(this.depth);
       if (run !== this.#scan) return;
       this.rows = found.map(scanRow);
-      this.off = Object.fromEntries(this.rows.filter((g) => g.unsure).map((g) => [g.id, true]));
+      // A folder can disappear at a shallower depth and return later.
+      for (const row of this.rows) {
+        this.off[row.id] ??= row.unsure;
+        if (!row.exes.some((e) => e.path === this.exe[row.id])) delete this.exe[row.id];
+      }
       this.phase = "ready";
     } catch (error) {
       if (run === this.#scan) this.#fail(error);
@@ -190,6 +207,15 @@ export class ScanPick {
     return g.found.exes.find((e) => e.path === (picked ?? g.exe)) ?? null;
   }
 
+  activeLink(g: ScanRow): { id: string; title: string } | null {
+    const id = g.found.linkGameId;
+    const targetExe = g.found.linkGameExe;
+    if (!id || !targetExe) return null;
+    const currentExe = this.exeOf(g)?.path;
+    if (!currentExe || currentExe.toLowerCase() !== targetExe.toLowerCase()) return null;
+    return { id, title: g.found.linkGameTitle || g.name };
+  }
+
   encOf(g: ScanRow): Enc {
     return this.enc[g.id] ?? encOfCodepage(this.exeOf(g)?.codepage ?? 932);
   }
@@ -200,7 +226,7 @@ export class ScanPick {
   }
 
   setDepth(n: number): void {
-    if (n === this.depth) return;
+    if (this.adding || this.done || (n === this.depth && this.phase !== "error")) return;
     this.depth = n;
     this.done = false;
     if (this.root) void this.#run();
@@ -228,26 +254,39 @@ export class ScanPick {
     this.installNote = g.id;
   }
 
-  /** Adds the ticked games one by one; a failure stops and is shown. */
+  /** Lock each committed row immediately so a retry starts at the failed one. */
   async add(): Promise<void> {
-    if (this.done || this.adding) return;
+    if (!this.canAdd) return;
     this.adding = true;
+    this.error = "";
+    const queue = this.chosen;
     try {
-      for (const g of this.chosen) {
+      if (!(await win64Prompt.ask(queue.filter((g) => this.exeOf(g)?.arch === "x64").length))) return;
+      for (const g of queue) {
+        if (this.#picker.signal.aborted) return;
         const exe = this.exeOf(g);
         if (!exe) continue;
         const codepage = CODEPAGES[this.encOf(g)];
+        const link = this.activeLink(g);
         if (inTauri) {
-          const added = await libraryAdd(g.found.folder, exe.path, codepage, g.name);
-          if (added) library.put(added);
+          const added = await libraryAdd(
+            g.found.folder,
+            exe.path,
+            codepage,
+            link ? link.title : g.name,
+            link ? link.id : "",
+          );
+          if (!added) throw new Error(t("读不到这个文件夹"));
+          library.put(added);
         } else {
-          addToLibrary(g.name, this.encOf(g), g.found.folder);
+          addToLibrary(g.name, this.encOf(g), g.found.folder, null, exe.path);
         }
+        g.inLib = true;
       }
       await library.refresh();
       this.done = true;
     } catch (error) {
-      this.#fail(error);
+      this.error = String(error);
     } finally {
       this.adding = false;
     }
@@ -260,8 +299,6 @@ export class ScanPick {
 export interface ExeRow {
   name: string;
   size: string;
-  /** 64-bit programs cannot run. */
-  disabled: boolean;
   candidate: ExeCandidate;
 }
 
@@ -275,34 +312,60 @@ export class ImportPick {
   exe = $state(-1);
   enc = $state<Enc>("ja");
   title = $state("");
-  /** The VNDB work the user chose; none links nothing. */
-  vndb = $state<Novel | null>(null);
+  /** The work the user chose at any source; none links nothing. */
+  work = $state<Candidate | null>(null);
   cover = $state.raw<CoverDraft | null>(null);
   /** Why linking the chosen work failed after the game was added. */
   linkError = $state("");
   adding = $state(false);
-  /** Library id once added; the button then starts the game. */
+  /** Library id once added. */
   addedId = $state<string | null>(null);
+  /** Only entries created by this visit can be edited from the import form. */
+  #created = $state<Record<string, string>>({});
+  /** A new network copy that no library entry uses yet. */
+  #unused: string | null = null;
+  #left = false;
 
   readonly exes = $derived<ExeRow[]>(
     (this.inspection?.exes ?? []).map((e) => ({
       name: e.path,
       size: sizeLabel(e.size),
-      disabled: e.arch === "x64",
       candidate: e,
     })),
   );
+  readonly editingId = $derived(this.#created[this.exes[this.exe]?.name ?? ""]);
   /** The library entry of the chosen program, if it was added before. */
   readonly chosenInLibrary = $derived(this.exes[this.exe]?.candidate.inLibrary ?? null);
+  /** The unlinked library entry this selection will bind in place. */
+  readonly linkedGame = $derived.by((): { id: string; title: string } | null => {
+    const info = this.inspection;
+    if (!info || info.inLibrary !== null || !info.linkGameId || !info.linkGameExe) return null;
+    const currentExe = this.exes[this.exe]?.name;
+    if (!currentExe || currentExe.toLowerCase() !== info.linkGameExe.toLowerCase()) return null;
+    return { id: info.linkGameId, title: info.linkGameTitle || info.title };
+  });
+  readonly addLabel = $derived(this.adding ? t("正在添加…")
+    : this.addedId && device.canLaunch ? t("开始游戏")
+    : this.addedId || this.chosenInLibrary !== null ? t("在游戏库中查看")
+    : this.editingId ? t("保存") : t("添加到游戏库"));
   /** No program that can run: the "没找到程序" state. */
-  readonly noExe = $derived(this.phase === "ready" && !this.exes.some((e) => !e.disabled));
+  readonly noExe = $derived(this.phase === "ready" && this.exes.length === 0);
   readonly encs = $derived(encChoices(this.title || (this.inspection?.title ?? "")));
   readonly canAdd = $derived(this.phase === "ready" && !this.noExe && this.exe >= 0 && this.title.trim() !== "" && !this.adding);
-  readonly canCopy = $derived(this.copyableUri !== null && this.phase === "ready" && !this.addedId && !this.adding);
+  readonly canCopy = $derived(this.copyableUri !== null && this.phase === "ready" && !this.editingId && !this.addedId && !this.adding);
 
   constructor() {
-    $effect(() => () => this.#picker.abort());
+    $effect(() => () => {
+      this.#picker.abort();
+      this.#left = true;
+      if (!this.adding) this.#discard();
+    });
     void this.pick();
+  }
+
+  #discard(): void {
+    if (this.#unused) void network.discard(this.#unused);
+    this.#unused = null;
   }
 
   /** Opens the folder picker; cancelling it the first time leaves the screen. */
@@ -314,7 +377,8 @@ export class ImportPick {
     const first = this.inspection === null;
     this.phase = "picking";
     try {
-      const folder = await pickFolder(copyOptions(controller.signal, (status) => (this.copyStatus = status)));
+      const fromNetwork = takeNetworkFolder();
+      const folder = fromNetwork ?? await pickFolder(copyOptions(controller.signal, (status) => (this.copyStatus = status)));
       const copyable = takeCopyableUri();
       if (controller.signal.aborted) return;
       this.copyStatus = "";
@@ -323,6 +387,8 @@ export class ImportPick {
         else this.phase = "ready";
         return;
       }
+      this.#discard();
+      this.#unused = fromNetwork;
       this.phase = "reading";
       const inspection = inTauri ? await libraryInspect(folder) : fakeInspection();
       if (!inspection) throw new Error(t("读不到这个文件夹"));
@@ -359,16 +425,17 @@ export class ImportPick {
       const inspection = inTauri ? await libraryInspect(folder) : fakeInspection();
       if (!inspection) throw new Error(t("读不到这个文件夹"));
       const previousExe = this.exes[this.exe]?.name.toLowerCase();
-      const customTitle = this.title.trim() !== "" && this.title !== this.inspection?.title ? this.title : null;
+      const defaultTitle = this.inspection?.linkGameTitle?.trim() || this.inspection?.title;
+      const customTitle = this.title.trim() !== "" && this.title !== defaultTitle ? this.title : null;
       const previousEnc = this.enc;
-      const previousVndb = this.vndb;
+      const previousWork = this.work;
       const previousCover = this.cover;
       this.#show(inspection, null);
       if (customTitle !== null) this.title = customTitle;
-      const sameExe = previousExe ? inspection.exes.findIndex((e) => e.arch !== "x64" && e.path.toLowerCase() === previousExe) : -1;
+      const sameExe = previousExe ? inspection.exes.findIndex((e) => e.path.toLowerCase() === previousExe) : -1;
       if (sameExe >= 0) this.exe = sameExe;
       this.enc = previousEnc;
-      this.vndb = previousVndb;
+      this.work = previousWork;
       this.cover = previousCover;
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -379,19 +446,18 @@ export class ImportPick {
 
   #show(inspection: FolderInspection, copyable: string | null): void {
     this.inspection = inspection;
+    this.#created = {};
     this.copyableUri = copyable;
-    this.title = inspection.title;
-    this.vndb = null;
+    this.title = inspection.linkGameTitle?.trim() || inspection.title;
+    this.work = null;
     this.cover = null;
     this.addedId = null;
-    const usable = inspection.exes.findIndex((e) => e.arch !== "x64");
-    const suggested = inspection.suggested;
-    this.exe = suggested !== null && inspection.exes[suggested]?.arch !== "x64" ? suggested : usable;
+    this.exe = inspection.suggested ?? (inspection.exes.length ? 0 : -1);
     this.enc = encOfCodepage(inspection.exes[this.exe]?.codepage ?? 932);
     this.phase = "ready";
   }
 
-  /** Any change after adding asks to add again with the new choices. */
+  /** A change after adding returns to editing this program's library entry. */
   #edit(apply: () => void): void {
     apply();
     this.addedId = null;
@@ -400,7 +466,7 @@ export class ImportPick {
   /** Choosing a program also takes its detected encoding. */
   pickExe(i: number): void {
     const row = this.exes[i];
-    if (!row || row.disabled) return;
+    if (!row) return;
     this.#edit(() => {
       this.exe = i;
       this.enc = encOfCodepage(row.candidate.codepage);
@@ -416,20 +482,21 @@ export class ImportPick {
     this.linkError = "";
     this.#edit(() => (this.cover = draft));
   }
-  setVndb(v: Novel | null): void {
+  setWork(work: Candidate | null): void {
     this.linkError = "";
-    if (v?.id !== this.vndb?.id) this.cover = null;
-    this.#edit(() => (this.vndb = v));
+    if (work?.id !== this.work?.id || work?.source !== this.work?.source) this.cover = null;
+    this.#edit(() => (this.work = work));
   }
 
-  /** Adds to the library; once added, starts the game instead. A program already added opens its entry. */
+  /** Start a newly added game where supported, otherwise show its library entry. */
   async add(): Promise<void> {
-    if (this.addedId) {
+    if (this.addedId && device.canLaunch) {
       nav.replace({ name: "launch", gameId: this.addedId });
       return;
     }
-    if (this.chosenInLibrary !== null) {
-      library.focus = this.chosenInLibrary;
+    const entry = this.addedId ?? this.chosenInLibrary;
+    if (entry !== null) {
+      library.focus = entry;
       nav.home();
       return;
     }
@@ -439,32 +506,48 @@ export class ImportPick {
     this.adding = true;
     this.linkError = "";
     try {
+      if (!this.editingId && !(await win64Prompt.ask(exe.candidate.arch === "x64" ? 1 : 0))) return;
       const title = this.title.trim();
-      const vn = this.vndb;
+      const work = this.work;
+      const vn = work?.novel ?? null;
       let custom = null;
       if (vn && this.cover) {
         try {
           custom = await prepareCover(vn, this.cover);
         } catch (error) {
-          this.linkError = String(error);
+          this.linkError = explainMetadata(error);
           return;
         }
       }
       if (inTauri) {
-        const added = await libraryAdd(inspection.folder, exe.name, CODEPAGES[this.enc], title);
-        if (added) this.addedId = library.put(added).id;
+        const codepage = CODEPAGES[this.enc];
+        const added = this.editingId
+          ? await libraryUpdate(this.editingId, { title, codepage })
+          : await libraryAdd(inspection.folder, exe.name, codepage, title, this.linkedGame?.id ?? "");
+        if (added) {
+          this.addedId = library.put(added).id;
+          this.#created[exe.name] = added.id;
+          this.#unused = null;
+        }
         // The game stays added if its metadata cannot be fetched.
-        if (added && vn) {
+        if (added && work) {
           try {
-            const linked = await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: vn.id, title, custom, useDefault: false }, null);
+            if (!vn) await linkWork(added.id, work, title);
+            const linked = vn && await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: vn.id, title, custom, useDefault: false, quality: prefs.coverQuality }, null);
             if (linked) library.put(linked);
+            enrichAllowed(added.id);
           } catch (error) {
-            this.linkError = String(error);
+            this.linkError = explainMetadata(error);
           }
         }
       } else {
         this.addedId = addToLibrary(title, this.enc, inspection.folder, vn, exe.name);
+        this.#created[exe.name] = this.addedId;
         const added = library.get(this.addedId);
+        if (added && work) {
+          if (!vn) await linkWork(added.id, work, title);
+          enrichAllowed(added.id);
+        }
         if (added && custom) {
           added.customCover = custom.data;
           added.coverUrl = custom.data;
@@ -476,6 +559,7 @@ export class ImportPick {
       this.phase = "error";
     } finally {
       this.adding = false;
+      if (this.#left) this.#discard();
     }
   }
 }
@@ -535,7 +619,7 @@ export class InstallFlow {
    * What the setup installed: in the install folder, or in a folder its
    * uninstall entry names when it was told to install elsewhere.
    */
-  exes = $state<{ value: string; label: string; codepage: Codepage; folder: string; exe: string }[]>([]);
+  exes = $state<{ value: string; label: string; arch: ExeCandidate["arch"]; codepage: Codepage; folder: string; exe: string }[]>([]);
   exe = $state("");
   enc = $state<Enc>("ja");
   readonly encs = $derived(encChoices(this.title));
@@ -584,11 +668,11 @@ export class InstallFlow {
     this.target = game.path;
     this.enc = encOfCodepage(game.codepage);
     try {
-      const found = await libraryScan(game.path, 3);
+      const found = inTauri ? await libraryScan(game.path, 3) : fakeScan(2);
       const exes = found.flatMap((f) =>
         f.exes.map((x) => {
           const path = [f.relative, x.path].filter(Boolean).join("/");
-          return { value: path, label: path, codepage: x.codepage, folder: game.path, exe: path };
+          return { value: path, label: path, arch: x.arch, codepage: x.codepage, folder: game.path, exe: path };
         }),
       );
       for (const program of await libraryInstalled(gameId)) {
@@ -596,7 +680,7 @@ export class InstallFlow {
           for (const x of f.exes) {
             const exe = [f.relative, x.path].filter(Boolean).join("/");
             const value = `${program.folder}/${exe}`;
-            exes.push({ value, label: `${program.name} · ${exe}`, codepage: x.codepage, folder: program.folder, exe });
+            exes.push({ value, label: `${program.name} · ${exe}`, arch: x.arch, codepage: x.codepage, folder: program.folder, exe });
           }
         }
       }

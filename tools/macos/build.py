@@ -42,21 +42,23 @@ def ndk_toolchain() -> Path:
 
 
 def configure(profile: dict, prefix: Path, mobile: str | None = None) -> list[str]:
+    sections = '-ffunction-sections -fdata-sections'
     if mobile == 'ios':
         sdk = subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], check=True,
                              capture_output=True, text=True).stdout.strip()
         flags = f"-arch arm64 -mios-version-min={profile['minimum_ios']}"
         target = ['--enable-cross-compile', '--target-os=darwin', '--arch=aarch64',
                   '--cc=xcrun --sdk iphoneos clang', f'--sysroot={sdk}',
-                  f'--extra-cflags={flags}', f'--extra-ldflags={flags}']
+                  f'--extra-cflags={flags} {sections}', f'--extra-ldflags={flags}']
     elif mobile == 'android':
-        tools = ndk_toolchain() / 'bin'
+        # FFmpeg embeds its configure arguments in every archive. Keep the
+        # checkout and the NDK path out of libraries shared with other hosts.
+        prefix = Path('/hitode-ffmpeg')
         target = ['--enable-cross-compile', '--target-os=android', '--arch=aarch64',
-                  f"--cc={tools}/aarch64-linux-android{profile['minimum_android']}-clang",
-                  f'--ar={tools}/llvm-ar', f'--nm={tools}/llvm-nm',
-                  f'--ranlib={tools}/llvm-ranlib', f'--strip={tools}/llvm-strip']
+                  f"--cc=aarch64-linux-android{profile['minimum_android']}-clang", f'--extra-cflags={sections}',
+                  '--ar=llvm-ar', '--nm=llvm-nm', '--ranlib=llvm-ranlib', '--strip=llvm-strip']
     else:
-        target = [f"--extra-cflags=-mmacosx-version-min={profile['minimum_macos']}",
+        target = [f"--extra-cflags=-mmacosx-version-min={profile['minimum_macos']} {sections}",
                   f"--extra-ldflags=-mmacosx-version-min={profile['minimum_macos']}"]
     media = ['--enable-demuxer=mov', '--enable-decoder=aac', '--enable-parser=aac']
     if mobile != 'android':
@@ -105,7 +107,12 @@ def static_ffmpeg(jobs: int, mobile: str | None = None) -> tuple[Path, str, dict
         raise ValueError('this build targets ARM macOS')
     profile = json.loads(PROFILE.read_text())
     # Isolate Cargo's native dependency cache from dynamic development builds.
-    key = hashlib.sha256(PROFILE.read_bytes() + json.dumps(configure(profile, Path('install'), mobile)).encode()).hexdigest()[:16]
+    config = configure(profile, Path('install'), mobile)
+    env = os.environ.copy()
+    if mobile == 'android':
+        env['PATH'] = str(ndk_toolchain() / 'bin') + os.pathsep + env['PATH']
+        config.append(str(ndk_toolchain()))
+    key = hashlib.sha256(PROFILE.read_bytes() + json.dumps(config).encode()).hexdigest()[:16]
     base = ROOT / f"target/{mobile or 'macos'}-ffmpeg" / key
     source = base / f"ffmpeg-{profile['version']}"
     prefix = base / 'install'
@@ -122,9 +129,10 @@ def static_ffmpeg(jobs: int, mobile: str | None = None) -> tuple[Path, str, dict
             subprocess.run([str(a) for a in args], check=True, stdout=log, stderr=subprocess.STDOUT, **kwargs)
         if not source.exists():
             run('tar', '-xf', archive, '-C', base)
-        run(source / 'configure', *configure(profile, prefix, mobile), cwd=source)
-        run('make', f'-j{jobs}', cwd=source)
-        run('make', 'install', cwd=source)
+        run(source / 'configure', *configure(profile, prefix, mobile), cwd=source, env=env)
+        run('make', f'-j{jobs}', cwd=source, env=env)
+        install = [f'prefix={prefix}'] if mobile == 'android' else []
+        run('make', 'install', *install, cwd=source, env=env)
     for library in ['avcodec', 'avformat', 'avutil', 'swresample', 'swscale']:
         if not (prefix / 'lib' / f'lib{library}.a').is_file():
             raise ValueError('static FFmpeg build is incomplete')
@@ -158,10 +166,18 @@ def build(jobs: int, ffmpeg_only: bool, mobile: str | None = None) -> dict:
             wine = (f"export ADV_WINE_DIST={shlex.quote(str(Path(wine_dist).resolve()))}\n"
                     if wine_dist else '')
             libclang = os.environ.get('LIBCLANG_PATH', '/Library/Developer/CommandLineTools/usr/lib')
+            # Xcode may drop the release profile chosen when creating the wrapper.
+            # Preserve it as a fallback, allowing explicit Cargo overrides later.
+            defaults = ''
+            if mobile == 'ios':
+                for name in ('CARGO_PROFILE_RELEASE_STRIP', 'CARGO_PROFILE_RELEASE_DEBUG'):
+                    if value := os.environ.get(name):
+                        defaults += f'export {name}=${{{name}:-{shlex.quote(value)}}}\n'
             wrapper.write_text('#!/bin/sh\n'
                                f"export FFMPEG_DIR='{prefix}'\n"
                                f"{wine}"
                                f"export LIBCLANG_PATH={shlex.quote(libclang)}\n"
+                               f"{defaults}"
                                "export CARGO_PROFILE_RELEASE_STRIP=\"${CARGO_PROFILE_RELEASE_STRIP:-symbols}\"\n"
                                "if [ \"$CARGO_PROFILE_RELEASE_STRIP\" = 'symbols' ]; then\n"
                                "  export CARGO_PROFILE_RELEASE_DEBUG=\"${CARGO_PROFILE_RELEASE_DEBUG:-0}\"\n"

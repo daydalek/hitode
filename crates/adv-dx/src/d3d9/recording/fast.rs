@@ -17,13 +17,13 @@ struct Key {
     state: u128,
     attachments: (Option<Id>, Option<Id>, key::TargetKey),
     texture: Option<(Id, ImageId, u8, u32)>,
-    samples: SmallVec<[Content; 4]>,
+    samples: crate::record::damage::Inputs<Content>,
 }
 
 pub(super) struct Input {
     key: Key,
     target: Target,
-    address: u32,
+    address: u64,
     available: u32,
     vertices: u32,
 }
@@ -90,11 +90,17 @@ impl<K, V> GenerationalCache<K, V> {
 }
 
 impl<K: Eq + Hash, V> GenerationalCache<K, V> {
-    fn get_current(&self, key: &K) -> Option<&V> {
+    fn get_current<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
         self.states.get(key).map(|slot| &slot.value)
     }
 
-    fn promote(&mut self, key: &K) -> Option<&V> {
+    fn promote<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
         if self.previous.is_empty() {
             return None;
         }
@@ -152,6 +158,88 @@ impl<K: Eq + Hash, V> GenerationalCache<K, V> {
     }
 }
 
+/// Index order survives changes to vertex positions, constants and targets.
+/// A digest indexes the bytes, which are verified before reuse.
+#[derive(Default)]
+pub(in crate::d3d9) struct IndexCache {
+    narrow: Orders,
+    wide: Orders,
+}
+
+#[derive(Default)]
+struct Orders {
+    table: GenerationalCache<u128, (Box<[u8]>, buffers::Indices)>,
+    missed: bool,
+    reused: bool,
+    cold_frame: bool,
+    rest: u8,
+    skip: u8,
+}
+
+impl IndexCache {
+    /// Allow two consecutive frames to demonstrate reuse. Streams of unique
+    /// orders then skip hashing and retention for progressively longer runs.
+    pub(super) fn finish(&mut self) {
+        for orders in [&mut self.narrow, &mut self.wide] {
+            if orders.skip != 0 {
+                orders.skip -= 1;
+            } else if orders.reused {
+                orders.rest = 0;
+                orders.cold_frame = false;
+            } else if orders.missed {
+                if orders.cold_frame {
+                    orders.table.clear();
+                    orders.rest = (orders.rest * 2).clamp(1, 64);
+                    orders.skip = orders.rest;
+                }
+                orders.cold_frame = !orders.cold_frame;
+            }
+            orders.missed = false;
+            orders.reused = false;
+        }
+    }
+
+    pub(in crate::d3d9) fn capture(
+        &mut self,
+        raw: &[u8],
+        width: usize,
+        decode: impl FnOnce() -> buffers::Indices,
+    ) -> buffers::Indices {
+        let bytes = raw.len() + raw.len() / width * 4;
+        if bytes > MAX_ENTRY_BYTES {
+            return decode();
+        }
+        let orders = if width == 2 {
+            &mut self.narrow
+        } else {
+            &mut self.wide
+        };
+        if orders.skip != 0 {
+            return decode();
+        }
+        let key = xxhash_rust::xxh3::xxh3_128(raw);
+        let table = &mut orders.table;
+        if let Some(hit) = table
+            .get_current(&key)
+            .filter(|(saved, _)| saved.as_ref() == raw)
+            .map(|(_, indices)| indices.clone())
+            .or_else(|| {
+                table
+                    .promote(&key)
+                    .filter(|(saved, _)| saved.as_ref() == raw)
+                    .map(|(_, indices)| indices.clone())
+            })
+        {
+            orders.reused = true;
+            return hit;
+        }
+        orders.missed = true;
+        let indices = decode();
+        table.insert(key, (raw.into(), indices.clone()), bytes);
+        indices
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Cache(GenerationalCache<Key, Cached>);
 
@@ -184,8 +272,7 @@ fn base_retained_bytes(p: &key::Prepared, program: &adv_device::gpu::Programmabl
         .map_or(0, |indices| std::mem::size_of_val(indices.as_slice()));
     let attributes = std::mem::size_of_val(program.streams[0].attributes.as_slice());
     let textures = std::mem::size_of_val(program.textures.as_slice());
-    let hazards =
-        std::mem::size_of_val(p.reads.as_slice()) + std::mem::size_of_val(p.writes.as_slice());
+    let hazards = std::mem::size_of_val(&*p.reads) + std::mem::size_of_val(p.writes.as_slice());
     std::mem::size_of::<Key>()
         + std::mem::size_of::<Cached>()
         + constants
@@ -204,14 +291,14 @@ pub(super) fn eligible(hot: &HotDevice) -> bool {
 }
 
 pub(super) fn input(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     owner: Id,
     request: (i32, u32, reuse::Mode),
-    up: Option<u32>,
+    up: Option<u64>,
 ) -> Option<Input> {
     let (kind, count, mode) = request;
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner) else {
         return None;
     };
     #[cfg(test)]
@@ -220,7 +307,7 @@ pub(super) fn input(
     }
     if d.needs_reset
         || d.gpu_lost
-        || d.secondary_render_targets[0].is_some()
+        || d.secondary_render_target.is_some()
         || d.frame.active.is_some()
         || trace::capturing()
         || !matches!(kind, 1 | 4..=6)
@@ -236,7 +323,7 @@ pub(super) fn input(
         reuse::Mode::Bound(start) => {
             let stream = hot.buffers.streams[0];
             let Payload::Buffer(buffer) =
-                com(env).get_identity(&env.sys.objects, stream.buffer?)?
+                com(env).get_identity(&env.services.objects, stream.buffer?)?
             else {
                 return None;
             };
@@ -248,17 +335,17 @@ pub(super) fn input(
                 .checked_add(stream.offset)?;
             (
                 stream.stride,
-                buffer.storage.checked_add(offset)?,
+                buffer.storage.checked_add(u64::from(offset))?,
                 buffer.len.checked_sub(offset)?,
             )
         }
-        reuse::Mode::Indexed => return None,
+        reuse::Mode::Indexed(_) | reuse::Mode::IndexedUp(_, _) => return None,
     };
     if stride == 0 || stride > 2048 || !stride.is_multiple_of(4) {
         return None;
     }
     let texture = if let Some(id) = hot.texture.filter(|_| hot.stages().samples(0)) {
-        let Payload::Resource(resource) = com(env).get_identity(&env.sys.objects, id)? else {
+        let Payload::Resource(resource) = com(env).get_identity(&env.services.objects, id)? else {
             return None;
         };
         if resources::sampling_blocked(env, resource) {
@@ -271,7 +358,7 @@ pub(super) fn input(
     };
     let mut target = targets::draw_target_of(env, d).ok()?;
     let needs_depth = hot.fixed.render[&7] != 0 || hot.fixed.render[&52] != 0;
-    let attachments_head = (d.render_target.or(d.back_buffer), d.depth_stencil);
+    let attachments_head = (d.render_target.or(d.chain.back_buffer), d.depth_stencil);
     let binding_ok = key::binding_matches(d);
     let (state, hashed) = {
         drop(hot);
@@ -280,7 +367,7 @@ pub(super) fn input(
     let cached_samples = binding_ok
         .then(|| d.frame.binding_cache.as_ref().map(|b| &b.samples))
         .flatten()
-        .map(|s| (s.len() <= 4).then(|| SmallVec::from_slice(s)));
+        .cloned();
     if needs_depth {
         target = depth::attach(env, pointer, target).ok()?;
     }
@@ -293,15 +380,10 @@ pub(super) fn input(
         env.ext.get_mut::<State>().frames.draw_key_hashes += 1;
     }
     let samples = match cached_samples {
-        Some(Some(samples)) => samples,
-        Some(None) => return None,
+        Some(samples) => samples,
         None => {
             key::bind(env, owner).ok()?;
-            let samples = &frame(env, owner).binding_cache.as_ref()?.samples;
-            if samples.len() > 4 {
-                return None;
-            }
-            SmallVec::from_slice(samples)
+            frame(env, owner).binding_cache.as_ref()?.samples.clone()
         }
     };
     Some(Input {
@@ -320,13 +402,13 @@ pub(super) fn input(
 }
 
 pub(super) fn remember(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     owner: Id,
     pointer: u32,
     input: Input,
     p: &key::Prepared,
 ) {
-    if p.reads.len() > 4 {
+    if p.skipped_placement {
         return;
     }
     let Operation::Draw(draw) = &p.operation else {
@@ -426,24 +508,25 @@ pub(super) fn remember(
 }
 
 pub(super) fn capture(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     owner: Id,
     input: &Input,
 ) -> Option<(key::Prepared, Range<usize>)> {
     let com = com(env);
-    let Some(Payload::Device(d)) = com.get_identity_mut(&mut env.sys.objects, owner) else {
+    let Some(Payload::Device(d)) = com.get_identity_mut(&mut env.services.objects, owner) else {
         return None;
     };
     let f = &mut d.frame;
+    let mem = env.vm.mem();
     if let Some(cached) = f.fast.get_current(&input.key) {
-        return capture_cached(env.cpu, &mut f.vertices, &f.core.damage, input, cached);
+        return capture_cached(mem, &mut f.vertices, &f.core.damage, input, cached);
     }
     let cached = f.fast.promote(&input.key)?;
-    capture_cached(env.cpu, &mut f.vertices, &f.core.damage, input, cached)
+    capture_cached(mem, &mut f.vertices, &f.core.damage, input, cached)
 }
 
 fn capture_cached(
-    cpu: &dyn adv_cpu::backend::Guest,
+    mem: &dyn adv_cpu::GuestMem,
     vertices: &mut Vec<u8>,
     damage: &crate::record::damage::Analysis,
     input: &Input,
@@ -457,11 +540,13 @@ fn capture_cached(
         .as_ref()
         .is_some_and(|i| i.shares_storage(&input.target.image))
         || input.available < cached.bytes
-        || adv_abi::guest::check_range(cpu, input.address, cached.bytes, Prot::READ).is_err()
+        || mem
+            .check_read(input.address, u64::from(cached.bytes))
+            .is_err()
     {
         return None;
     }
-    let raw = cpu.shared_bytes(input.address, cached.bytes as usize)?;
+    let raw = mem.shared_bytes(input.address, cached.bytes as usize)?;
     let program = draw.programmable.as_ref().unwrap();
     let fixed = draw.fixed_vertex.as_ref().unwrap();
     let clip_count = program
@@ -580,6 +665,35 @@ pub(super) fn materialize(draw: &mut fixed::Draw, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: GFX-REC-1
+    #[test]
+    fn changing_index_orders_rest_and_recover_cross_frame_hits() {
+        let mut cache = IndexCache::default();
+        let capture = |cache: &mut IndexCache, value: u16| {
+            cache.capture(&value.to_le_bytes(), 2, || {
+                buffers::Indices::new([u32::from(value)].into_iter())
+            })
+        };
+        for i in 0..2 {
+            capture(&mut cache, i);
+            cache.finish();
+        }
+        assert_eq!(cache.narrow.skip, 1);
+        capture(&mut cache, 3);
+        assert!(cache.narrow.table.states.is_empty());
+        cache.finish();
+        capture(&mut cache, 4);
+        cache.finish();
+        assert_eq!(
+            cache
+                .capture(&4u16.to_le_bytes(), 2, || unreachable!())
+                .first,
+            4
+        );
+        cache.finish();
+        assert_eq!(cache.narrow.rest, 0);
+    }
 
     fn lookup<'a, K: Eq + Hash, V>(
         cache: &'a mut GenerationalCache<K, V>,

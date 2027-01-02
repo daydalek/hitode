@@ -94,6 +94,8 @@ Comparing against the last publication keeps every slot's damage history complet
 **Rule**: UpdateTexture MUST validate and snapshot matching mip levels before submission. Busy or failed updates MUST retain reservations and restore dirty marks for retry. Completion MUST update guest shadows.
 **Verification**: Test
 
+An AUTOGENMIPMAP destination takes only the source level that matches its level zero. The transaction completes after its sublevels are derived.
+
 ### DEV-UPDATE-2 Snapshot semantics
 
 **Rule**: BGRA8 and A8 upload and shadow writeback MUST share an immutable snapshot; A8 texels MUST expand to black BGRA on the GPU. X8R8G8B8 MUST preserve original X bytes in the shadow while normalizing GPU alpha separately.
@@ -123,6 +125,7 @@ Comparing against the last publication keeps every slot's damage history complet
 
 **Rule**: DirectSound and waveOut MUST share mixing and playback time. Stable PCM views, generations, and retirement acknowledgments MUST prevent reads from retired or reused storage.
 With live output, the mixer MUST stage up to 30 ms or half the buffer, and write MUST follow committed bytes. Without live output, a playing write cursor MUST lead play by that window, and an ended buffer's cursors MUST match.
+An explicit Unlock MUST replace unconsumed staged PCM in the committed range only when the original Lock starts ahead of play and excludes play. Its exclusive end MAY equal play. Both pieces of a wrapped Lock MUST use that same range test.
 A stopped buffer's cursors MUST both hold where it stopped, and Play MUST resume there.
 A one-shot buffer MUST report itself stopped, with both cursors at 0, once the mixer's end for its playback reached the device position.
 DirectShow graph time and WASAPI's IAudioClock MUST follow the heard position: the device position less the output latency, never stepping back. Graph time MUST count from the device position at its start or seek, so video waits out the output latency. Host-rendered graph audio MUST be timed by the device position since that start, a latency ahead of graph time. IAudioClock MUST stay within the frames written.
@@ -131,11 +134,17 @@ Started sources and the device position MUST hold while a real output has no run
 A device stream opening MUST wait for the execution thread to release the mixer, without giving up. A running stream whose callbacks stop for 500 ms MUST close as failed, returning the mixer to the execution thread.
 With a real output, creating a buffer, voice or stream, or opening an output, MUST open the device ahead of playback. A source waiting for a device MUST request it at once, and without audio calls the device MUST stay closed.
 A device block MUST visit only the sources it renders or still owes a pass, so stopped buffers cost the callback nothing.
+For an all-zero stream since converter initialization or reset, the resampler MAY omit filter products. It MUST consume the same input and advance the same fractional phase. Silence after a signal MUST preserve the filter tail.
 **Verification**: Test
 
 A process's first CoreAudio query takes 100 to 200 ms. On macOS, mounting a real output makes that query on a short-lived thread, keeping it out of the first device open.
 
 DirectSound cursors, natural ends and notifications come from the mixer in every timeline, with or without a device. Until the mixer mixes a new generation, its play cursor holds at the generation's start.
+For GFX-PACE-1, DirectSound MUST track contexts supplying partial preloads or
+writing during playback, including through another buffer sharing the storage.
+A full preload while stopped MUST NOT identify a refill writer.
+Protection MUST last while any buffer the context feeds is playing and end
+on stop, natural end or release of the last such buffer.
 
 The device worker publishes the output latency beyond the callback buffer on each open and check, never from the callback. On macOS it sums the device latency, safety offset and output stream latency. iOS reads the audio session's output latency. Android takes the frames AAudio read less its presented timestamp carried forward to now, and 0 until the stream has one; each callback adds the frames AAudio holds beyond its own buffer.
 
@@ -177,10 +186,10 @@ An explicit stop MUST discard that source's pending samples. A running source MU
 
 ### DEV-VIDEO-1 Native packet decoding
 
-**Rule**: Whole-packet Theora replacements MAY own opaque decoder state after complete library-family admission.
+**Rule**: Whole-packet Theora replacements MAY own opaque decoder state after admission under CODEC-MAP-1.
 They MUST preserve output pixels, return values, counters, seek controls, lifecycle and callback order.
 Guest stream I/O and presentation clocks MUST remain guest-controlled.
-Recognition MUST validate complete function/table fingerprints and relocation relationships, independent of game addresses.
+Recognition MUST be independent of game addresses: a complete function and table fingerprint with its relocation relationships, or a proof under CODEC-PROOF-1.
 Callback continuations MUST publish completed rows before returning control to guest code.
 Workers MAY stage packets, reconstruct disjoint fragment bands, and filter disjoint native planes.
 Workers MUST finish a frame before guest observation and MUST NOT access guest CPU state or memory.
@@ -213,6 +222,12 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 **Verification**: Test
 **Basis**: Wine dsound `dsound`, `dsound8` and `propset` tests, which pass on Windows.
 
+### DEV-AUDIO-13 DirectSound capabilities
+
+**Rule**: `IDirectSound::GetCaps` MUST report Windows 11's flags, rates and buffer counts for its playback device. `DSCAPS_EMULDRIVER` MUST stay clear, because games warn about an emulated driver.
+**Verification**: Test
+**Basis**: Windows 11.
+
 ### DEV-AUDIO-10 DirectSound buffer descriptions
 
 **Rule**: `CreateSoundBuffer` MUST reject inconsistent descriptions with `DSERR_INVALIDPARAM` in Windows's order, keeping `DSERR_BADFORMAT` for consistent unmixable formats. Lengths MUST round up to whole frames, and `GetFormat` MUST return formats as given, set on primaries only from DSSCL_PRIORITY. Each device MUST keep one primary buffer, without `IDirectSoundBuffer8`, alive at zero references until the device ends.
@@ -230,6 +245,24 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 **Rule**: Volume, pan and frequency methods MUST fail with `DSERR_CONTROLUNAVAIL` when the buffer lacks the control, in Windows's order of checks. A primary buffer's frequency MUST be unavailable, and a deferred buffer MUST report `DSBSTATUS_LOCSOFTWARE` once its voice is acquired. A listener MUST reject front and top vectors at no angle to each other.
 **Verification**: Test
 **Basis**: Wine dsound `dsound`, `ds3d` and `ds3d8` tests, which pass on Windows.
+
+### DEV-AUDIO-14 DirectSound effect sound
+
+**Rule**: Gargle, chorus, flanger, echo, distortion, compressor, parametric equalizer and Waves reverb MUST sound as Windows 11's do for the same parameters. Each effect's output MUST stop at full scale before the next effect.
+**Verification**: Test
+**Basis**: Windows 11, by its output for synthetic signals.
+
+### DEV-AUDIO-15 DirectSound effect chains
+
+**Rule**: A buffer's effects MUST process each source frame once, before its playback rate, volume and pan. Their past MUST last across the loop's end and end at each start and seek. New parameters MUST act at once on a playing buffer.
+**Verification**: Test
+**Basis**: Windows 11.
+
+### DEV-AUDIO-16 DirectSound effect objects
+
+**Rule**: `SetFX`, `GetObjectInPath` and `AcquireResources` MUST return Windows 11's results, which leave out the I3DL2 reverb. A failed effect MUST remove the whole chain. An effect object MUST keep its parameters while held, refuse any outside the documented limits, and lower filter frequencies to a third of the rate.
+**Verification**: Test
+**Basis**: Windows 11.
 
 ### DEV-AUDIO-5 Owned PCM timing
 
@@ -260,14 +293,16 @@ Replacement caches stay below observable API entry points and drop on any change
 ### DEV-FONT-4 Missing family fallback
 
 **Rule**: Portable enumeration and logical font queries for a missing named family MUST keep the requested name while reporting the substitute face. Hosts MUST record a diagnostic when this happens. A full enumeration MUST likewise report each standard Windows family the host lacks, named in the guest UI language when Windows localizes it.
+Outline metrics MUST name the family as enumeration does, except for the aliases Windows registers as font substitutes, which report the real family.
 A catalog substitute missing the requested CJK charset’s sample glyph MUST lose its catalog priority in both selection and enumeration.
 When generic fallbacks tie for that request, a face mapping the sample glyph MUST take precedence over one that lacks it.
-An automatic substitute for SimHei MUST use regular weight for lighter requests.
+An automatic substitute for a standard Windows family MUST use regular weight for lighter requests.
+This weight rule MUST also cover Shift JIS family names decoded under ANSI code page 936 without changing the requested name or charset.
 **Verification**: Test
 
 ### DEV-FONT-5 Full family enumeration
 
-**Rule**: Enumerating without a family name MUST report each family once, preferring its regular style, and once per character set for extended enumeration. Host-private families, whose names start with a period, and unnamed faces MUST be left out.
+**Rule**: Enumerating without a family name MUST report each family once, preferring its regular style, and once per character set for extended enumeration. Legacy family enumeration MUST report the first declared charset in extended enumeration order, preferring the guest ANSI charset. Host-private families, whose names start with a period, and unnamed faces MUST be left out.
 **Verification**: Test
 
 ### DEV-FONT-6 Windows font layer

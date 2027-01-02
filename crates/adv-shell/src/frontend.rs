@@ -305,9 +305,9 @@ impl Ui {
             .map(crate::display::Ui::report_settings)
     }
     #[cfg(host_view)]
-    pub(crate) fn set_scaling(&mut self, value: crate::Scaling) {
+    pub(crate) fn set_view_settings(&mut self, value: crate::ViewSettings) {
         if let Some(native) = &mut self.native {
-            native.set_scaling(value);
+            native.set_view_settings(value);
         }
         self.repaint = true;
         self.wake.signal();
@@ -380,6 +380,11 @@ impl Ui {
         self.execution_wake.signal_frontend();
         Ok(())
     }
+    /// Hand the session an event as the window's pump does.
+    #[cfg(test)]
+    pub(crate) fn send(&mut self, event: window::Event) {
+        self.deliver(Delivery::Input(event)).unwrap();
+    }
     /// Telemetry never wakes execution and can occupy at most 128 queue slots.
     /// Saturation is counted; key releases and close/focus events keep the reserve.
     fn metric(&mut self, event: Delivery) {
@@ -440,6 +445,9 @@ impl Ui {
                 #[cfg(host_view)]
                 window::Event::AudioSuspended(_)
                 | window::Event::Volume(_)
+                | window::Event::Subtitles(_)
+                | window::Event::SubtitleDelay(_)
+                | window::Event::TextHook(..)
                 | window::Event::AudioDuck(_)
                 | window::Event::Paused(_)
                 | window::Event::Disc(..)

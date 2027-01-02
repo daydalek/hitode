@@ -9,10 +9,11 @@
 
 use adv_cpu::backend::{GuestExt, Reg};
 use adv_machine::layout::teb;
-use adv_machine::{Conv, Env, Outcome};
+use adv_machine::{Conv, CtxId, Env, Outcome};
 use adv_nt::memory::{self, Memory};
 use adv_nt::process::Ntdll;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,10 @@ pub fn function(name: &str) -> Option<Function> {
         "gethostname" => (cdecl(2), gethostname),
         "getaddrinfo" => (cdecl(4), getaddrinfo),
         "gethostbyname_r" => (cdecl(6), gethostbyname_r),
+        "__res_state" => (cdecl(0), res_state),
+        "__res_init" => (cdecl(0), res_init),
+        "__h_errno_location" => (cdecl(0), h_errno_location),
+        "res_query" => (cdecl(5), res_query),
         "hypot" => (cdecl(4), hypot),
         "roundf" => (cdecl(1), roundf),
         "sincos" => (cdecl(4), sincos),
@@ -228,14 +233,39 @@ fn asprintf(env: &mut Env<'_>) -> Outcome {
 /// integer, fixed-point, character, string and pointer conversions.
 fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, String> {
     let format = string(env, format, MAX_STRING)?;
-    let mut next = |env: &Env<'_>| {
-        let value = env
-            .cpu
-            .read_u32(args)
-            .map_err(|error| format!("argument at {args:#x}: {error}"));
-        args += 4;
-        value
-    };
+    format_args(
+        env,
+        &format,
+        false,
+        |env, wide, _| {
+            let mut word = || {
+                let value = env
+                    .cpu
+                    .read_u32(args)
+                    .map_err(|error| format!("argument at {args:#x}: {error}"));
+                args += 4;
+                value.map(u64::from)
+            };
+            let low = word()?;
+            Ok(if wide { low | word()? << 32 } else { low })
+        },
+        |env, ptr, limit| string(env, ptr as u32, limit),
+        |env, ptr, count| {
+            env.cpu
+                .write_u32(ptr as u32, count)
+                .map_err(|error| format!("%n at {ptr:#x}: {error}"))
+        },
+    )
+}
+
+pub(crate) fn format_args<T>(
+    env: &mut T,
+    format: &[u8],
+    lp64: bool,
+    mut next: impl FnMut(&T, bool, bool) -> Result<u64, String>,
+    string: impl Fn(&T, u64, usize) -> Result<Vec<u8>, String>,
+    store: impl Fn(&mut T, u64, u32) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(&c) = format.get(at) {
@@ -269,7 +299,7 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
         };
         let width = if format.get(at) == Some(&b'*') {
             at += 1;
-            let width = next(env)? as i32;
+            let width = next(env, false, false)? as i32;
             left |= width < 0;
             width.unsigned_abs() as usize
         } else {
@@ -279,7 +309,7 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
             at += 1;
             if format.get(at) == Some(&b'*') {
                 at += 1;
-                usize::try_from(next(env)? as i32).ok()
+                usize::try_from(next(env, false, false)? as i32).ok()
             } else {
                 Some(number(&mut at))
             }
@@ -291,7 +321,8 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
             at += 1;
         }
         let length = &format[start..at];
-        let wide = matches!(length, b"ll" | b"L" | b"q" | b"j");
+        let wide = matches!(length, b"ll" | b"L" | b"q" | b"j")
+            || lp64 && matches!(length, b"l" | b"z" | b"t");
         let Some(&conversion) = format.get(at) else {
             break;
         };
@@ -316,8 +347,7 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
         match conversion {
             b'%' => out.push(b'%'),
             b'f' | b'F' if length.is_empty() || length == b"l" => {
-                let low = next(env)?;
-                let value = f64::from_bits(u64::from(low) | u64::from(next(env)?) << 32);
+                let value = f64::from_bits(next(env, true, true)?);
                 let format = format!(
                     "%{}{}{}{}{}*.*{}\0",
                     if left { "-" } else { "" },
@@ -357,12 +387,7 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
                 out.extend_from_slice(&text[..size]);
             }
             b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
-                let raw = if wide {
-                    let low = next(env)?;
-                    u64::from(low) | u64::from(next(env)?) << 32
-                } else {
-                    u64::from(next(env)?)
-                };
+                let raw = next(env, wide, false)?;
                 let signed = matches!(conversion, b'd' | b'i');
                 let value: i128 = match (length, signed) {
                     (b"hh", true) => (raw as i8).into(),
@@ -402,11 +427,11 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
                 pad(&mut out, &digits, prefix, zero && precision.is_none());
             }
             b'c' => {
-                let c = next(env)? as u8;
+                let c = next(env, false, false)? as u8;
                 pad(&mut out, &[c], b"", false);
             }
             b's' => {
-                let address = next(env)?;
+                let address = next(env, false, false)?;
                 let mut text = if address == 0 {
                     b"(null)".to_vec()
                 } else {
@@ -418,7 +443,7 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
                 pad(&mut out, &text, b"", false);
             }
             b'p' => {
-                let address = next(env)?;
+                let address = next(env, false, false)?;
                 if address == 0 {
                     pad(&mut out, b"(nil)", b"", false);
                 } else {
@@ -426,10 +451,8 @@ fn print(env: &mut Env<'_>, format: u32, mut args: u32) -> Result<Vec<u8>, Strin
                 }
             }
             b'n' => {
-                let address = next(env)?;
-                env.cpu
-                    .write_u32(address, out.len() as u32)
-                    .map_err(|error| format!("%n at {address:#x}: {error}"))?;
+                let address = next(env, false, false)?;
+                store(env, address, out.len() as u32)?;
             }
             other => return Err(format!("unsupported conversion %{}", other as char)),
         }
@@ -481,13 +504,8 @@ fn classes(c: u8) -> u16 {
     classes
 }
 
-fn ctype(env: &mut Env<'_>) -> Result<Ctype, String> {
-    if let Some(&ctype) = env.ext.try_get::<Ctype>() {
-        return Ok(ctype);
-    }
-    // Both tables, then the two pointers.
-    let (upper_at, pointers_at) = (384 * 2, 384 * 6);
-    let mut bytes = vec![0; pointers_at + 8];
+pub(crate) fn fill_ctype(bytes: &mut [u8]) {
+    let upper_at = 384 * 2;
     for index in 0..384 {
         let c = (index as i32 - 128) as u8;
         bytes[index * 2..index * 2 + 2].copy_from_slice(&classes(c).to_le_bytes());
@@ -498,6 +516,16 @@ fn ctype(env: &mut Env<'_>) -> Result<Ctype, String> {
         };
         bytes[upper_at + index * 4..upper_at + index * 4 + 4].copy_from_slice(&upper.to_le_bytes());
     }
+}
+
+fn ctype(env: &mut Env<'_>) -> Result<Ctype, String> {
+    if let Some(&ctype) = env.ext.try_get::<Ctype>() {
+        return Ok(ctype);
+    }
+    // Both tables, then the two pointers.
+    let (upper_at, pointers_at) = (384 * 2, 384 * 6);
+    let mut bytes = vec![0; pointers_at + 8];
+    fill_ctype(&mut bytes);
     let memory = env.ext.get_or_default::<Memory>();
     let base = memory::allocate_committed(env.cpu, &mut env.sys.vm, memory, bytes.len() as u32)
         .ok_or("no memory for the character tables")?;
@@ -592,11 +620,11 @@ fn gethostname(env: &mut Env<'_>) -> Outcome {
 }
 
 /// glibc's `EAI_NONAME`.
-const EAI_NONAME: i32 = -2;
+pub const EAI_NONAME: i32 = -2;
 /// glibc's `HOST_NOT_FOUND`.
-const HOST_NOT_FOUND: i32 = 1;
+pub(crate) const HOST_NOT_FOUND: i32 = 1;
 /// glibc's `EFAULT`.
-const EFAULT: u32 = 14;
+pub(crate) const EFAULT: u32 = 14;
 
 /// A session resolves no names: the guest sees a machine without a network.
 fn getaddrinfo(_: &mut Env<'_>) -> Outcome {
@@ -618,6 +646,72 @@ fn gethostbyname_r(env: &mut Env<'_>) -> Outcome {
         return Outcome::Return(EFAULT);
     }
     Outcome::Return(0)
+}
+
+/// glibc's `RES_INIT | RES_RECURSE | RES_DEFNAMES | RES_DNSRCH`.
+const RES_OPTIONS: u32 = 0x2c1;
+/// The size of glibc's i386 `struct __res_state`, which `h_errno` follows.
+const RES_STATE_SIZE: u32 = 512;
+
+/// Each thread's resolver state, by context.
+#[derive(Default)]
+struct Resolver(HashMap<CtxId, u32>);
+
+fn resolver(env: &mut Env<'_>) -> Result<u32, Outcome> {
+    let context = env.context;
+    if let Some(&state) = env.ext.get_or_default::<Resolver>().0.get(&context) {
+        return Ok(state);
+    }
+    let memory = env.ext.get_or_default::<Memory>();
+    let state = memory::allocate_committed(env.cpu, &mut env.sys.vm, memory, 0x1000)
+        .ok_or_else(|| Outcome::Fail("__res_state: no memory".into()))?;
+    env.ext
+        .get_or_default::<Resolver>()
+        .0
+        .insert(context, state);
+    Ok(state)
+}
+
+fn res_state(env: &mut Env<'_>) -> Outcome {
+    resolver(env).map_or_else(|fail| fail, Outcome::Return)
+}
+
+/// Without a configured server, glibc names the one at 127.0.0.1.
+fn res_init(env: &mut Env<'_>) -> Outcome {
+    let state = match resolver(env) {
+        Ok(state) => state,
+        Err(fail) => return fail,
+    };
+    let fields = [
+        5, // retrans
+        2, // retry
+        RES_OPTIONS,
+        1,           // nscount
+        0x3500_0002, // nsaddr_list[0]: AF_INET, port 53
+        0x0100_007f,
+    ]
+    .map(u32::to_le_bytes);
+    match env.cpu.write(state, fields.as_flattened()) {
+        Ok(()) => Outcome::Return(0),
+        Err(_) => Outcome::Return(u32::MAX),
+    }
+}
+
+fn h_errno_location(env: &mut Env<'_>) -> Outcome {
+    resolver(env).map_or_else(|fail| fail, |state| Outcome::Return(state + RES_STATE_SIZE))
+}
+
+/// A session resolves no names.
+fn res_query(env: &mut Env<'_>) -> Outcome {
+    match resolver(env) {
+        Ok(state) => {
+            let _ = env
+                .cpu
+                .write_u32(state + RES_STATE_SIZE, HOST_NOT_FOUND as u32);
+            Outcome::Return(u32::MAX)
+        }
+        Err(fail) => fail,
+    }
 }
 
 // Mathematics.
@@ -748,6 +842,31 @@ mod tests {
             search_path(None, "libexample.so".into()),
             Path::new("libexample.so")
         );
+    }
+
+    // spec: WINE-SES-4
+    #[test]
+    fn the_resolver_names_only_loopback_and_finds_no_host() {
+        let mut machine = Machine::new(
+            Cpu::new(PARK_ADDR, false).unwrap(),
+            crate::Platform,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        machine
+            .visit_context(None, |env| {
+                let Outcome::Return(state) = res_state(env) else {
+                    panic!("no state");
+                };
+                assert!(matches!(res_init(env), Outcome::Return(0)));
+                assert_eq!(env.cpu.read_u32(state + 8).unwrap() & 1, 1);
+                assert_eq!(env.cpu.read_u32(state + 12).unwrap(), 1);
+                assert_eq!(env.cpu.read_u32(state + 20).unwrap(), 0x0100_007f);
+                assert!(matches!(res_query(env), Outcome::Return(u32::MAX)));
+                assert!(matches!(h_errno_location(env), Outcome::Return(at)
+                        if env.cpu.read_u32(at).unwrap() == HOST_NOT_FOUND as u32));
+            })
+            .unwrap();
     }
 
     // spec: WINE-UNIX-5

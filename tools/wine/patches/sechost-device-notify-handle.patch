@@ -1,6 +1,25 @@
 Subject: sechost: validate device notification handles under the list lock
 License: LGPL-2.1-or-later
 
+On Windows, UnregisterDeviceNotification / I_ScUnregisterDeviceNotification
+validates the HDEVNOTIFY handle and fails cleanly with FALSE and
+ERROR_INVALID_HANDLE for NULL, stale, or already-unregistered handles (per
+Microsoft's UnregisterDeviceNotification documentation). Wine 11.0 blindly cast
+the handle to `struct device_notify *`, unlinked it, and freed it, causing
+heap corruption or access violations when a program unregisters a device
+notification twice during shutdown.
+
+Established from Microsoft's UnregisterDeviceNotification contract and
+inspection of Wine 11.0's dlls/sechost/service.c.
+
+Why not host code (WINE-SRC-9): `device_notify_list` and `service_cs` are
+file-static state inside Wine's sechost.dll; validating handle membership under
+sechost's lock requires accessing those private structures inside sechost.
+
+Regression check: calling UnregisterDeviceNotification with NULL, a bogus
+handle, or a previously unregistered handle returns FALSE with
+GetLastError() == ERROR_INVALID_HANDLE without corrupting the list or heap.
+
 --- a/dlls/sechost/service.c
 +++ b/dlls/sechost/service.c
 @@ -2182,17 +2182,21 @@

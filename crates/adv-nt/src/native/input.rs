@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
 /// Wine 11 i386 `struct window_surface` field offsets (DWARF).
@@ -38,8 +39,12 @@ pub struct UserState {
     surfaces: RefCell<Vec<u32>>,
     dirty: RefCell<Vec<(u32, DirtySurface)>>,
     has_dirty: Cell<bool>,
+    flush_pending: Arc<AtomicBool>,
 }
 impl UserServices {
+    pub fn set_frame_flush(&mut self, pending: Arc<AtomicBool>) {
+        Rc::get_mut(&mut self.0).unwrap().flush_pending = pending;
+    }
     pub fn pending(&self, context: u32) -> Rc<Cell<u32>> {
         let mut pending = self.0.pending.borrow_mut();
         let length = pending.len().max(context as usize + 1);
@@ -109,6 +114,12 @@ impl UserServices {
     }
 }
 
+/// NtUserGetKeyState on an existing queue. Wine creates a missing queue.
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+pub fn queue_key_state(tid: u32, key: u32) -> Option<u32> {
+    adv_wineserver::key_state(tid, key).map(|state| (state & 0x81) as i8 as i32 as u32)
+}
+
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 mod bodies {
     use super::*;
@@ -121,6 +132,29 @@ mod bodies {
         }
         // SAFETY: the installed driver retains this shared allocation for the run.
         Ok(unsafe { &*pointer })
+    }
+
+    fn timed_user<M: Mem>(mem: &M, op: u32, args: [u32; 4]) -> Result<[u32; 4], Stop> {
+        let services = mem.services();
+        // Wine can publish pending software frames when a peek or wait yields.
+        let now = if matches!(op, 4 | 5)
+            && state(mem)?
+                .flush_pending
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            None
+        } else {
+            // SAFETY: the execution owner retains the clock for this call.
+            unsafe { adv_machine::Clock::body_time(services.clock, services.epoch_us) }
+        };
+        let out =
+            adv_wineserver::user_service(services.thread, op, args, now).ok_or(Stop::Guest)?;
+        // The full queue path reads the clock. Keep the next tick visible
+        // to the polling round even when the guest only peeks (PROC-CLOCK-6).
+        if out[1] != 0 {
+            unsafe { adv_machine::service::clock_read(services) };
+        }
+        Ok(out)
     }
 
     fn events<M: Mem>(mem: &mut M, mask: u32, check_surfaces: bool) -> Result<(), Stop> {
@@ -194,7 +228,7 @@ mod bodies {
         if key < 256 {
             events(mem, 0x1cff, false)?;
         }
-        let out = adv_wineserver::user_service(mem.services().thread, 0, [key, 0, 0, 0])
+        let out = adv_wineserver::user_service(mem.services().thread, 0, [key, 0, 0, 0], None)
             .ok_or(Stop::Guest)?;
         if out[3] != 0 {
             return error(mem, out[3]);
@@ -209,8 +243,8 @@ mod bodies {
     }
     fn cursor_pos<M: Mem>(mem: &mut M, [at, ..]: [u32; 7]) -> Result<Ret, Stop> {
         state(mem)?; // The installed driver has one 96-DPI logical/physical desktop.
-        let out =
-            adv_wineserver::user_service(mem.services().thread, 1, [0; 4]).ok_or(Stop::Guest)?;
+        let out = adv_wineserver::user_service(mem.services().thread, 1, [0; 4], None)
+            .ok_or(Stop::Guest)?;
         if out[3] != 0 {
             return error(mem, out[3]);
         }
@@ -234,8 +268,7 @@ mod bodies {
             return error(mem, 1004);
         }
         events(mem, flags, flags & 0x20 == 0)?;
-        let out = adv_wineserver::user_service(mem.services().thread, 2, [flags, 0, 0, 0])
-            .ok_or(Stop::Guest)?;
+        let out = timed_user(mem, 2, [flags, 0, 0, 0])?;
         if out[0] == 0 {
             unsafe { adv_machine::service::event_read(mem.services()) };
         } else {
@@ -245,8 +278,8 @@ mod bodies {
     }
     fn input_state<M: Mem>(mem: &mut M, _: [u32; 7]) -> Result<Ret, Stop> {
         events(mem, 7, true)?;
-        let out =
-            adv_wineserver::user_service(mem.services().thread, 3, [0; 4]).ok_or(Stop::Guest)?;
+        let out = adv_wineserver::user_service(mem.services().thread, 3, [0; 4], None)
+            .ok_or(Stop::Guest)?;
         if out[0] == 0 {
             unsafe { adv_machine::service::event_read(mem.services()) };
         } else {
@@ -262,9 +295,7 @@ mod bodies {
         // Windows dispatches sent messages despite filters, and does not call
         // GETMESSAGE/FOREGROUNDIDLE hooks for an empty result.
         events(mem, 0x1cff & !0x20, true)?;
-        let out =
-            adv_wineserver::user_service(mem.services().thread, 4, [window, first, last, flags])
-                .ok_or(Stop::Guest)?;
+        let out = timed_user(mem, 4, [window, first, last, flags])?;
         if out[3] != 0 {
             return error(mem, out[3]);
         }
@@ -284,8 +315,7 @@ mod bodies {
         // NtUserMsgWaitForMultipleObjectsEx always flushes dirty window surfaces
         // before waiting, even when mask includes QS_PAINT (0x20).
         events(mem, 0x1cff, true)?;
-        let out = adv_wineserver::user_service(mem.services().thread, 5, [mask, flags, 0, 0])
-            .ok_or(Stop::Guest)?;
+        let out = timed_user(mem, 5, [mask, flags, 0, 0])?;
         let mut result = Ret::from(out[0]);
         result.yield_now = unsafe { adv_machine::service::empty_peek(mem.services()) };
         Ok(result)
@@ -294,13 +324,13 @@ mod bodies {
     adv_cpu::body!(pub(crate) KEY_STATE = key_state, inputs: &[Input::Stack(0)], outputs: EAX, pop: 4);
 
     fn key_state<M: Mem>(mem: &mut M, [key, ..]: [u32; 7]) -> Result<Ret, Stop> {
-        let state = adv_wineserver::key_state(mem.services().thread, key).ok_or(Stop::Guest)?;
+        let state = queue_key_state(mem.services().thread, key).ok_or(Stop::Guest)?;
         if state & 0x80 == 0 {
             unsafe { adv_machine::service::event_read(mem.services()) };
         } else {
             unsafe { adv_machine::service::work(mem.services()) };
         }
-        Ok(Ret::from((state & 0x81) as i8 as i32 as u32))
+        Ok(Ret::from(state))
     }
 
     adv_cpu::body!(pub(crate) KEYBOARD_STATE = keyboard_state, inputs: &[Input::Stack(0)], outputs: EAX, pop: 4);

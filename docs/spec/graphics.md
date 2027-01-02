@@ -1,183 +1,8 @@
-# DirectDraw and programmable graphics
+# Programmable graphics
 
 ID prefix: GFX
 
-This spec covers shared CPU compositing, the DirectDraw and Direct3D 9 API front ends, and the private Direct3D 11 API front end. It includes capabilities, shaders, vertex input, samplers, buffers, caches and numerical behavior. `adv-dx` and the GPU renderer in `adv-device` implement them.
-
-## DirectDraw
-
-### GFX-BLT-1 Measured DirectDraw Blt rules
-
-**Rule**: DirectDraw Blt MUST select display-driver rules only when both surfaces declare video memory. It MUST use the GPU executor only when both participating rectangles are GPU-current. Both executors MUST match the measured stretch, mirror, conversion, key, fill, bounds and overlap results.
-**Verification**: Test
-**Basis**: Windows DirectDraw Blt probe
-
-Unclipped out-of-bounds or inverted rectangles return DDERR_INVALIDRECT for Blt and BltFast and leave the destination intact.
-
-### GFX-DDRAW-1 Lock and clipper state
-
-**Rule**: WRITEONLY Lock and Unlock MUST retain shared busy-state and write-version semantics. Primary Blt MUST refresh a window clipper's geometry after window movement without requiring reattachment. GetClipper MUST return the attached clipper with a new reference, or DDERR_NOCLIPPERATTACHED without writing the output.
-**Verification**: Test
-
-### GFX-DDRAW-2 Device identity
-
-**Rule**: COM activation and DirectDraw exports MUST share the device owner. Activated devices MUST require Initialize and describe only the virtual adapter.
-**Verification**: Test
-
-### GFX-DDRAW-3 Focus window
-
-**Rule**: SETFOCUSWINDOW MUST retain the device's focus HWND.
-**Verification**: Review — no dedicated test asserts the stored focus-window identity.
-
-### GFX-DDRAW-4 Source color keys
-
-**Rule**: GetCaps MUST report only DDCKEYCAPS_SRCBLT in dwCKeyCaps. SetColorKey MUST store a raw point for source Blt and reject range, destination and overlay key values with DDERR_NOCOLORKEYHW. Blt and BltFast MUST compare the selected source pixel under its format mask and follow the measured RGB555 storage-bit behavior.
-**Verification**: Test
-**Basis**: Windows DirectDraw Blt probe
-
-Failed SetColorKey calls retain the previous key. A destination-keyed Blt returns E_INVALIDARG and leaves the destination intact.
-
-### GFX-DDRAW-5 Vertical blank
-
-**Rule**: The virtual adapter MUST complete WaitForVerticalBlank without waiting for host scanout. Event requests MUST return DDERR_UNSUPPORTED.
-**Verification**: Review — the return depends only on the event flag.
-**Basis**: Wine 11 DirectDraw
-
-### GFX-DDRAW-6 Exclusive mode and primaries
-
-**Rule**: A primary surface MUST outlive the DirectDraw object that created it. Exclusive fullscreen mode of another object MUST detach that primary, whose IsLost then returns DDERR_SURFACELOST. The new object MUST then set display modes and create its own primary.
-**Verification**: Test
-**Basis**: Measured on Windows 11
-
-### GFX-DDRAW-7 Clip lists
-
-**Rule**: A clip list MUST limit Blt and color fills to its rectangles and allow a destination that extends past the surface. Clipped Blt MUST round each clipped edge into source space before applying the stretch rule. BltFast to a surface with a clipper MUST return DDERR_BLTFASTCANTCLIP, and window clippers MUST refuse clip lists.
-**Verification**: Test
-**Basis**: Measured on Windows 11
-
-### GFX-DDRAW-8 GDI surface
-
-**Rule**: FlipToGDISurface MUST flip the primary's chain until its front shows the memory the primary was created with, and return DD_OK when it already does. A DirectDraw object without its own primary MUST get DDERR_NOTFOUND.
-**Verification**: Test
-**Basis**: Wine 11 DirectDraw
-
-### GFX-DDRAW-9 Scan-line queries
-
-**Rule**: GetScanLine MUST validate device state and writable output pointers on legacy and modern vtables. The virtual 60 Hz adapter MUST use display height and machine time that progresses during virtual-time polling. Its scan MUST include one blanking row, returning DDERR_VERTICALBLANKINPROGRESS without writing output.
-**Verification**: Test
-**Basis**: Microsoft `IDirectDraw7::GetScanLine`; the virtual scan model follows the existing raster-status model.
-
-### GFX-DDRAW-10 Window-backed primary copies
-
-**Rule**: Windowed primary copies without a clipper MUST translate screen coordinates using their owning device's current window content origin. Movement, including ancestor movement for child windows, MUST refresh the screen origin without another SetCooperativeLevel call. Offscreen destinations and exclusive-mode primaries MUST retain surface-local coordinates.
-**Verification**: Test
-**Basis**: DirectDraw primary screen coordinates mapped onto the virtual adapter's window-backed surface.
-
-### GFX-DDRAW-11 Unspecified cooperative window
-
-**Rule**: Each windowed primary copy with no cooperative window or clipper MUST resolve geometry from the current presented game window. Successful copies MUST submit their frames to that resolved window. Clearing a clipper window MUST NOT resolve a fallback window or resize the primary.
-**Verification**: Test
-**Basis**: Microsoft `IDirectDraw7::SetCooperativeLevel` permits a null window in normal mode.
-
-### GFX-DDRAW-12 Device timing, memory and status queries
-
-**Rule**: `GetVerticalBlankStatus`, `GetMonitorFrequency` and `GetAvailableVidMem` MUST validate the device and output pointers and agree with the virtual scan and video-memory caps. `Compact`, `TestCooperativeLevel` and `RestoreAllSurfaces` MUST reflect exclusive-mode ownership and restore lost surfaces owned by the device. `GetCaps` MUST report `DDCAPS_READSCANLINE`.
-**Verification**: Test
-**Basis**: Measured on Windows 11 DirectDraw 7.
-
-### GFX-DDRAW-13 Clipper, DC and surface metadata queries
-
-**Rule**: `DirectDrawCreateClipper` and `DirectDrawEnumerateExA`/`W` MUST construct clippers and enumerate the virtual display. `IDirectDraw7::{GetGDISurface, GetSurfaceFromDC}` and `IDirectDrawClipper::{GetClipList, IsClipListChanged}` MUST query live surfaces, leased DCs and clip regions. `IDirectDrawSurface7::{GetDDInterface, PageLock, PageUnlock, GetUniquenessValue, ChangeUniquenessValue, GetCaps}` MUST maintain surface links and counters.
-**Verification**: Test
-**Basis**: Measured on Windows 11 DirectDraw 7.
-
-### GFX-DDRAW-14 Surface storage
-
-**Rule**: `CreateSurface` MUST map more guest storage when no free block of the surface store holds the surface. It MUST return `E_OUTOFMEMORY` only when no mapping is possible. Released storage MUST be reused before the store maps more.
-**Verification**: Test
-**Basis**: Windows places system-memory surfaces in the process address space without a fixed pool.
-
-### GFX-DDRAW-15 Surface descriptors
-
-**Rule**: `CreateSurface` MUST check a descriptor's capabilities, counts, size and format in the order Windows does and fail with the same error. Missing caps, size and format MUST come from the display mode, and memory placement MUST be reported as on a hardware adapter. `GetSurfaceDesc`, `GetCaps` and `GetPixelFormat` MUST report the completed descriptor.
-**Verification**: Test
-**Basis**: Wine ddraw `ddraw1`–`ddraw7` and `dsurface` tests, which pass on Windows.
-
-### GFX-DDRAW-16 Attached surfaces
-
-**Rule**: Complex surfaces MUST build Windows's flip rings and halving mipmap chains, owned by the root and found by capability. `Flip` MUST rotate memory along the ring or swap with a reachable target. Attaching, detaching, enumeration and guest-memory surfaces, including `SetSurfaceDesc`, MUST follow Windows's checks and references.
-**Verification**: Test
-**Basis**: Wine ddraw `ddraw1`–`ddraw7` tests, which pass on Windows.
-
-### GFX-DDRAW-17 Surface private data
-
-**Rule**: `IDirectDrawSurface7::{SetPrivateData, GetPrivateData, FreePrivateData}` MUST store copied bytes or `DDSPD_IUNKNOWNPOINTER` interfaces per surface and GUID. `GetPrivateData` MUST return `DDERR_MOREDATA` with the required size when the buffer is too small, and `DDERR_EXPIRED` after `DDSPD_VOLATILE` data expires. Stored COM interfaces MUST receive `AddRef` on storage and retrieval and `Release` on replacement, freeing, and surface destruction.
-**Verification**: Test
-**Basis**: Microsoft `IDirectDrawSurface7::{SetPrivateData, GetPrivateData, FreePrivateData}`.
-
-### GFX-DDRAW-18 Surface duplication, enumeration and managed texture state
-
-**Rule**: `IDirectDraw7::DuplicateSurface` MUST create a distinct surface sharing the source's memory and reject primary, 3D, overlay and complex surfaces with `DDERR_CANTDUPLICATE`. `IDirectDraw7::EnumSurfaces` MUST validate flags and descriptors, enumerate matching existing surfaces with new references, and support `DDENUMSURFACES_CANBECREATED`. `IDirectDrawSurface7::{SetPriority, GetPriority, SetLOD, GetLOD}` MUST retain priority and mipmap-clamped LOD on managed root textures and return `DDERR_INVALIDOBJECT` otherwise.
-**Verification**: Test
-**Basis**: Microsoft DirectDraw 7 `DuplicateSurface`, `EnumSurfaces`, `SetPriority` and `SetLOD`.
-
-## DirectDraw 3D
-
-### GFX-D3D7-1 Interface identity and reachability
-
-**Rule**: DirectDrawCreate MUST supply three distinct Direct3D 1–3 faces and DirectDrawCreateEx MUST supply Direct3D7, sharing the owning DirectDraw count. Surface-owned textures and Device1 faces MUST share the surface count, and created devices and child objects MUST follow their measured face and attachment ownership rules. The production DirectDraw registry MUST refuse the Direct3D IIDs until the complete front is installed.
-**Verification**: Test
-**Basis**: Windows Direct3D legacy and Direct3D7 semantics probes
-
-### GFX-D3D7-2 Device classes
-
-**Rule**: Device7 MUST enumerate RGB, HAL and T&L HAL in that order, and legacy Direct3D MUST enumerate RGB then HAL. The RGB device MUST retain its texture limit, point rounding, terminal line pixel and combiner decisions while sharing HAL rasterization. An unsupported RGB texture cascade MUST return D3DERR_UNSUPPORTEDCOLORARG from ValidateDevice and report one pass.
-Legacy EnumDevices MUST return the descriptor layout for its interface version. GetCaps MUST report the runtime descriptor size while writing only to the caller's declared extent.
-**Verification**: Test
-**Basis**: Windows Direct3D7 semantics and pixel probes
-
-### GFX-D3D7-3 Fixed-function state
-
-**Rule**: Device7 MUST preserve raw render-state values and use the measured selector acceptance rules for its device class. State blocks MUST capture and apply only their member slots. Legacy faces MUST translate vertex types, handles and viewport-owned lights into the shared registers.
-RGB MUST apply line stipple in least-significant-bit order and respect LASTPIXEL. HAL and T&L HAL MUST retain the line pattern value without stippling.
-Legacy viewport transforms MUST preserve the caller's screen XYZ fields for clipped vertices. Unclipped calls MUST preserve the caller's clip flags and homogeneous output.
-Execute buffers MUST provide a stable guest address, reject execution while locked, and process state, vertices, branches and primitives in instruction order. SPAN MUST leave pixels unchanged. Execute MUST report the device's clip status and extent after successful playback.
-**Verification**: Test
-**Basis**: Windows Direct3D legacy and Direct3D7 semantics probes
-
-### GFX-D3D7-4 Texture color keys
-
-**Rule**: Enabled color keying MUST discard a fragment when a contributing filter tap matches the raw source key. HAL MUST compare the bits in the texture's format masks. RGB MUST compare all stored bits.
-**Verification**: Test
-**Basis**: Windows Direct3D7 color-key probe
-
-### GFX-D3D7-5 Shared surface access
-
-**Rule**: Device7 MUST admit immutable draw inputs and access shared surface residency for every texture read and render-target write. DirectDraw locks MUST see recorded GPU writes. A recorded write MUST make the CPU copy stale only in the cells it executes.
-Flip MUST exchange each chain member's memory together with its GPU copy, so a flipped-in target presents what was drawn into it.
-Packed targets MUST use native blendable attachments where available. The BGRA fallback MUST convert to the packed precision at surface access. HAL MUST preserve the `DITHERENABLE` value without changing the packed blend result.
-**Verification**: Test
-
-### GFX-D3D7-6 Surface loss and restoration
-
-**Rule**: Exclusive mode changes, deactivation and exit from exclusivity MUST lose video memory while preserving system memory and managed textures. Lost surfaces MUST reject Blt and Flip, and Lock MUST accept only primary, back and depth surfaces. On lost targets, Device7 MUST refuse BeginScene and EndScene and suppress Clear, DrawPrimitive and SetTexture until Restore succeeds in the creation mode.
-**Verification**: Test
-**Basis**: Windows DirectDraw lost-surface probe
-
-### GFX-D3D7-7 Device limits
-
-**Rule**: HAL and T&L HAL creation MUST reject render targets with any dimension over 2048. The texture extent MUST be capped by the device class limit of 1024 for RGB and 16384 for HAL and T&L HAL.
-**Verification**: Test
-**Basis**: Windows DirectDraw desktop and Direct3D7 semantics probes
-
-### GFX-D3D7-8 Presentation damage
-
-**Rule**: Device7 MUST keep recorded commands queued across EndScene and DirectDraw queries, then plan them at presentation (GFX-REC-5). Flip MUST publish only the cells changed since the previous presentation. Frames with unknown damage MUST execute whole and publish the whole surface.
-**Verification**: Test
-
-A Flip of a chain with a recorded target presents. So does a Blt or BltFast of a recorded target to a nonflipping primary. Other DirectDraw calls execute the recording as a surface access.
-Draw identities change with every CPU write to sampled textures and their mip levels. A frame repeating the previous one skips execution once every chain image holds it. A Flip then also skips the exchange and publication.
-Damage is unknown when a Flip frame does not begin by overwriting its whole target, or writes another chain member. It is also unknown after a CPU write to a surface with damage history or to a chain member.
+This spec covers shared CPU compositing, the Direct3D 8 and 9 API front ends, and the private Direct3D 11 API front end. It includes capabilities, shaders, vertex input, samplers, buffers, caches and numerical behavior. `adv-dx` and the GPU renderer in `adv-device` implement them. DirectDraw and Direct3D 7 are in [graphics-directdraw.md](graphics-directdraw.md). Render passes, frame recording and presentation are in [graphics-frames.md](graphics-frames.md).
 
 ## Direct3D 9 factory
 
@@ -204,16 +29,20 @@ Damage is unknown when a Flip frame does not begin by overwriting its whole targ
 - Failed `ResetEx` makes `CheckDeviceState` report device loss until a successful reset. `TestCooperativeLevel` still succeeds. Hidden or minimized destinations report `S_PRESENT_OCCLUDED` independently of refresh pacing. When another device owns fullscreen, the occluded device MUST NOT publish a frame.
 - Ex render targets, depth surfaces and plain surfaces with zero extra usage follow the base creation rules. A single-level DEFAULT depth texture MUST supply a depth surface whose binding keeps the texture alive.
 
+### GFX-D3D9-4 Pure devices
+
+**Rule**: `CreateDevice` MUST accept `D3DCREATE_PUREDEVICE` with hardware vertex processing and reject it with software or mixed. A pure device MUST answer every call as an ordinary hardware device does, state queries included.
+**Verification**: Test
+**Basis**: Windows 11 creates the device and returns the same results and values from its `Get*` methods and state blocks with and without the flag.
+
 ## Direct3D 8
 
-Direct3D 8 is a dialect of the Direct3D 9 front: the same objects answer the
-Direct3D 8 interfaces, and only the calls whose words or meaning differ have
-their own handlers.
+Direct3D 8 is a dialect of the Direct3D 9 front. The same objects answer the Direct3D 8 interfaces. Only calls whose words or meaning differ have their own handlers.
 
 ### GFX-D3D8-1 Factory, identity and slots
 
 **Rule**: `Direct3DCreate8` MUST accept SDK versions 120 and 220, and its objects MUST answer only the Direct3D 8 interface IDs. Every Direct3D 8 slot MUST have a handler, and a slot with the Direct3D 9 method's stack words and meaning MUST use that handler. Device caps MUST be the Direct3D 9 caps prefix, capped at vs.1.1, ps.1.4 and 96 vertex shader constants.
-A compressed texture's top level MUST hold whole blocks. A level's reported Size MUST be its rows at a pitch aligned to four bytes.
+Neither Caps2 nor CheckDeviceFormat may advertise automatic mipmap generation. A compressed texture's top level MUST hold whole blocks. A level's reported Size MUST be its rows at a pitch aligned to four bytes.
 **Verification**: Test
 **Basis**: d3d8.h (mingw-w64); Windows 11 d3d8.dll dialect probe
 
@@ -253,250 +82,14 @@ System memory to a default surface MUST upload, and default to default MUST copy
 **Rule**: Apple ARM programmable draws MUST use native Metal through `adv-gpu`, preserving shader semantics and command order. The GPU owner MUST make every submission and preserve resource completion dependencies.
 **Verification**: Test
 
-## GPU render passes
+### GFX-VK-1 Win64 Vulkan
 
-### GFX-PASS-1 Deferred full clears
-
-**Rule**: Full-target color clears MUST become load-action clears in the next compatible draw pass. Partial and padded-target clears MUST preserve bounded drawing semantics.
-Full-target clips MUST preserve full-clear load actions for equal-sized attachments.
-Pending clears MUST resolve before target changes, copies, readbacks, uploads, dispatches, presentation, frame completion, or external queue submissions.
-Retained resources MUST keep pending clears valid after callers release their target handles.
+**Rule**: Win64 Vulkan calls MUST retain full-width guest pointers and report the current Win32 drawable area in pixels. Buffer copies MUST observe coherent mapped writes before submission and expose results after fence completion. Dynamic rendering MUST publish the acquired swap chain image through the shared surface store in queue order.
 **Verification**: Test
 
-### GFX-PASS-2 Optional depth and stencil
+Buffer updates capture their source bytes when recorded. On Win64, packed A8B8G8R8 UNORM images use the same byte order and image capabilities as R8G8B8A8 UNORM.
 
-**Rule**: Draw passes MUST omit unused depth/stencil attachments unless clearing them or retaining an already attached depth/stencil image. When no depth attachment is bound, Metal fragment pipelines MUST omit fragment-depth output while retaining other outputs.
-Fragment-depth outputs MUST retain bound depth attachments.
-A draw requiring depth/stencil MUST reopen a color-only pass without adding a submission. Attached contents MUST retain Store actions across frames.
-The executor MUST report passes, color loads, depth loads, and clears merged into draw passes.
-**Verification**: Test
-
-Consecutive programmable draws may share a pass when the attachment views,
-area, load and store actions, and backend setup are compatible. Each draw
-retains its own bindings and raster state. Queries, predication, storage
-writes, image aliases and packed Vulkan storage windows require separate passes.
-
-### GFX-PASS-3 Deferred depth and stencil clears
-
-**Rule**: Depth and stencil clears MUST wait on their depth image until a pass attaches it. Whole-image clears MUST become that pass's load actions; partial clears MUST execute as bounded draws before the first draw that tests or writes depth or stencil.
-A clear that cannot absorb a waiting one MUST execute the waiting one first. Deferring a clear MUST end a pass that already attaches the image. Depth images MUST NOT be observable except through attachment.
-Queued clear regions MUST retain their admission-time clip; subsequent drawing clips MUST NOT narrow them when they are materialized.
-Clipped clears MUST retain depth/stencil deferral independently of their color writes. Repeated equal clears inside a pending region MUST NOT materialize an otherwise unused attachment.
-**Verification**: Test
-
-## D3D9 frame recording
-
-### GFX-REC-1 Ordered recording and flush boundaries
-
-**Rule**: D3D9 MUST validate new recorded commands synchronously and flush before Present, readback, GPU waits, Reset, release, or recording limits. Busy continuations MUST resume the unexecuted suffix without replaying successful commands. Execution-time device failure MUST persist until Reset and be reported by Present or TestCooperativeLevel.
-**Verification**: Test
-
-Recorded programmable draws capture guest streams and neutral geometry once, before the guest can mutate or release their sources. Immutable vertices and register snapshots are shared with bounds and sampling analysis. Backend byte packing and point expansion occur only when surviving commands execute. Binding dependencies are cached until binding changes or resource destruction. Content writes resolve a slot once and index its current/base versions directly; retired slots can be reused.
-
-Flush limits are 4096 commands or 64 MiB of upload and vertex data. Readback boundaries include GetRenderTargetData, GetFrontBufferData, GPU LockRect and GetDC; GetFrontBufferData captures the presented front surface or rejects invalid destinations.
-
-### GFX-REC-2 Complete content identities and repeated frames
-
-**Rule**: Content identities MUST include every output-affecting command input, exact float bits, and sampled subresource versions. Elision MUST require unchanged predicted contents for every written resource, unchanged presentation parameters, and no intervening presentation from another front. Elided frames MUST preserve guest completion counters, return values, and pacing while issuing no GPU commands or publications.
-**Verification**: Test
-
-Full clears and full copies replace previous dependencies; partial clears, partial copies and draws retain them. Whole-image upload snapshots are identified by their texels and replace previous pixel dependencies. Partial uploads receive fresh identities and preserve earlier writes. A partial flush or a private presentation without the shared output prevents elision of that frame. DISCARD presentation may rotate independently reconstructible targets; destination-dependent frames preserve writable contents using an immutable GPU snapshot.
-Clear identities MUST include only the selected value and extent of each written color, depth or stencil component. Draws MUST read only the enabled depth/stencil tests.
-Draws MUST track texture dependencies only for samplers read by the active shader pair or fixed stages. POSITIONT bypasses vertex shader reads. Changing an unused texture binding MUST preserve draw reuse.
-Unchanged setters MUST preserve their state category generations and keys. State changes MUST advance the affected generations and maintain history-independent category identities. Fixed-state categories retain shared immutable maps and complete content keys. Identical map insertions preserve that category's key; arbitrary mutable access invalidates it.
-Fixed-state category reads MUST use dense SDK selector tables, and state-block membership and copying MUST use bounded slot bitmaps without per-member heap allocation.
-Fixed draws MUST retain their raw vertex streams and index order. Vertex buffer draws MUST see guest-writable stream contents when they are admitted.
-
-### GFX-REC-3 Asynchronous pixel verification
-
-**Rule**: `ADV_VERIFY_FRAMES=1` MUST execute full frames and asynchronously compare unchanged pixels with the previous readback. Mismatches MUST warn and increment Diagnostics. Diagnostics MUST expose command counts, flush reasons, eliminated frames, verification mismatches, full/clipped executions, and accumulated redraw fractions.
-**Verification**: Test
-
-Diagnostics count successful submissions and input vertices, including instances, repeated scissors and early flushes; Busy attempts add nothing. Per-present backbuffer areas distinguish changed cells, executed cells and executed cells outside the change. A captured frame reports these areas and submission counts per allocation, generation and attachment aspect. Whole-chain counts distinguish external reads of intermediate retained versions from late demand.
-
-D3D11 verification reads back the full presentation image on the GPU owner and compares completed frames in submission order. Verification readbacks complete independently of the guest call.
-
-On-demand counters MUST report logical commands, physical draws with and without coalescing, and admissions by recording path per completed frame.
-
-### GFX-REC-4 Conservative damage and bounds
-
-**Rule**: Each target subresource MUST accumulate recording-time differences, including sampled content and retained destination dependencies. Changed, added, or removed entries MUST damage both old and new bounds. Damage MUST be a cell region (DEV-FRAME-5) without promoting bounded damage to the whole target based on coverage alone.
-**Verification**: Test
-
-At most 64 vertices supply bounds. Fixed draws read XYZRHW positions or apply world, view and projection to the position alone. Programmable draws run only the statements their position and point size depend on, in the scalar vertex shader interpreter with float inputs. Perspective division and viewport mapping precede one-pixel raster margins, point-size expansion, and viewport/guest-scissor intersection. Nonpositive w, nonfinite values, excessive vertices, unsupported inputs or instructions use full-target bounds. Clears, copies and uploads use their destination rectangles. Clear MUST intersect each requested rectangle with the viewport and enabled scissor, preserving pixels between rectangles. An empty intersection writes nothing. Across a suspension, all rectangles MUST retain the original color and depth-stencil bindings. Size/format changes and Reset invalidate history. Reads of targets written in the frame, including targets uploaded after an earlier read, extend their producers' execution instead (GFX-REC-5).
-Clears and copies MUST compare their written region independently of its old destination values, including partial clears of padded depth/stencil attachments. Draws bounded inside an earlier clear, copy, or upload in the same generation also compare independently of pre-frame destination values. Proven reads of regions overwritten in both generations, or of a settled target before its first write, propagate those differences. Attachment histories MUST use their own extent; execution clips MUST remain inside the logical color view. Depth and stencil changes MUST contribute to required execution and tested draws without directly enlarging published color damage. A proven attachment read MUST propagate the changes of the version it reads at the same pixel coordinates.
-Sampled writes with unchanged command inputs MAY realign past removed writes and compare their source changes, while retaining the removed writes' bounds.
-
-Intermediate color damage MUST propagate through proven axis-aligned copies and texture sampling, including scale, reversal and filter footprints; histories MUST resolve each read against the writes preceding it and accumulate allocation age separately. Local sampling proofs require constant positive homogeneous w and bound the error from axis-aligned interpolation at every vertex. Sampling uses the base level without mip filtering. Mirror addressing is proven within the base period. Fragment coordinates MUST be affine in one direct varying component, through register moves and additions or multiplications by defined or draw constants; mappings may overshoot the source by one texel. Repeat addressing includes the adjacent periods. Fixed-function writes without an alpha test do not depend on sampled color for depth or stencil. Dependent or projected reads, derivatives, control flow, centroid inputs and unsupported geometry MUST retain full consuming-draw bounds.
-
-### GFX-REC-5 Clipped execution and buffer age
-
-**Rule**: Present MUST replay the recording once in record order, running each write once per disjoint scissor of its own plan. Reads MUST bind the version they met when recorded, and every executed pixel MUST read inputs holding those versions there. Clip state MUST clear after execution, including Busy and failure paths.
-**Verification**: Test
-
-Each allocation carries the cells where it differs from its content's current version. Every change marks them in all allocations of that content, and executing an allocation clears its own. An allocation that never held the content, or is stale everywhere, redraws fully. A content's last proven overwrite starts its final chain, which ends the frame settled. Its writes share one scissor set covering the stale cells, cells later writes read from earlier chain versions, and cells earlier versions wrote in place. Earlier versions are transient and execute only the cells their readers need. Reads of the final version need nothing, since the allocation holds it outside the chain's scissors. Writes putting several final chains in one command share their scissors. The plan walks the writes backward once, cutting each write's scissors before asking its inputs. Changes are computed per generation and matched to the previous frame's generation by their first write. A generation appending to a known retained version changes at most where its writes drew. An external read of an intermediate final-chain version executes that storage's chain whole. A late demand on writes the pass already cut executes that chain whole and replans, at most once per chain. Scissors are at most eight disjoint rectangles covering the needed cells; more coarsen the cells, and inputs follow the coarsened scissors. Group execution scissors align outward to `lcm(CELL, granularity)` clamped to the target extent, where `granularity` is the GPU's render-area granularity. Proven reads use the inverse sampling mapping; clamped edges reach every coordinate beyond them, and wrapped reads include both edges. A busy write resumes after the scissors it finished. Nonrotating targets are current after every frame. Clears, including depth and stencil, and copies respect the clip; uploads run without scissors once their written cells are covered by the chain. Early flushes that only execute (readback, waits, the command limit) keep damage history and run their writes whole. The chains those writes belong to execute whole that frame; lock, DC, Reset and Release flushes invalidate the history. A render-target readback executes only the writes the observed version depends on, and those keeping their order with them. Those are reads before their writes and earlier writes of what they write. A clear runs only the aspects needed; the other writes stay recorded, in order, for presentation. A readback skips the flush when its version repeats the previous frame's final version write for write. None of those writes may have executed yet, and the slot then already holds the version. DISCARD rotation requires an initial full overwrite so replay reconstructs stale slots exactly. Accumulating frames restore the last logical backbuffer when necessary and keep the snapshot path. Early reads restore that baseline too. Diagnostic verification executes full frames while still computing damage and reading the actual presented allocation. No presentation cadence or audio behavior changes.
-Immutable snapshot presentation MUST preserve known color damage, just as rotating presentation does. Draws whose conservative bounds do not intersect the required execution region MUST be omitted before backend submission.
-Changes to presentation rectangles MUST preserve rendering history while preventing unchanged-frame elision.
-COPY MUST preserve front-buffer pixels outside its destination. It MUST reuse overlap with the same source mapping where the retained front and the backbuffer delta are known. New coverage and a changed mapping require copying the affected destination pixels. A new front or a changed publication source requires full published damage.
-
-D3D11 MUST enqueue presentation without waiting for GPU completion. Outside verification, it MUST copy only recorded output damage when the previous publication remains current. A Present without output writes MUST preserve pacing and completion counts without a copy or publication when that publication remains current.
-The Wine session publishes DXGI frames through its shared surface store and
-frame accounting. A present blocked by GPU queue admission resumes on a host
-wake.
-
-### GFX-REC-6 D3D9 unchanged calls
-
-**Rule**: Binding setters and state-block Capture and Apply that change nothing MUST return D3D_OK before validation, reference transfers or command recording. Calls MUST take their full handler while recording, for invalid objects, and when SetTexture would restore managed residency or flush dirty levels.
-**Verification**: Test
-
-| Methods | Unchanged when |
-|---|---|
-| SetTexture, SetStreamSource, SetIndices, SetVertexShader, SetPixelShader, SetVertexDeclaration, SetFVF | The incoming object identity, and any offset, stride or FVF, equal the bound state. |
-| StateBlock Capture, Apply | Every captured value equals the device state. |
-
-Hot state setters, getters, scene boundaries, and unchanged bindings or state blocks may run as direct bodies over shared state. Recording, invalid objects, binding changes, managed-texture flushes, and the first unavailable rejection of each option fall back to the full handler, which reports it; repeated rejections return directly.
-
-### GFX-REC-7 Shader constant ranges and content hashing
-
-**Rule**: Translation MUST cache external register usage, excluding shader-local definitions. Fingerprints, copies and uploads MUST process only those ranges while preserving exact bits and uniform layout. Recording MUST retain complete xxh3-128 identities, and the executor MUST reserve aligned complete binding windows before writing.
-**Verification**: Test
-
-Usage includes implicit matrix rows, int/bool operands and legacy bump parameters. Relative float addressing covers all 256 float registers except local definitions. Constants, vertices and indices use 128-bit content keys. Whole-image upload snapshots hash their texels during capture unless a large texture's sampled probe changed from its previous upload. Partial uploads, changed probes, and fills use admission identities. Insufficient storage wraps before the complete binding window exceeds the buffer. Immutable snapshots retain only used registers, reuse unchanged captures across writes to unused registers and serve CPU damage interpretation directly. Complete constant blocks are materialized only on demand; CPU interpretation agrees with complete constants.
-
-Direct3D 11 constant updates write aligned windows in the upload ring shared
-with Direct3D 9. Draws and dispatches retain the selected offset and length
-through GPU completion. A binding shorter than the shader's block uses a
-zero-padded window in that ring.
-
-Direct3D 11 captures the dynamic index range and the vertex and instance
-ranges determined at draw admission in aligned upload ring windows. Read-only
-dynamic buffer views with whole-word lengths use the same windows for draws
-and dispatches when the shadow is current. Capturing a view leaves pending
-native uploads intact. A device reuses a window for the same shadow revision
-and byte range until Present.
-Recorded commands and submissions hold their own leases through GPU completion.
-GPU-resident index buffers and indirect arguments with resource bounds stay on
-the GPU. Expanded indirect draws read arguments at an ordered boundary when one
-or both dimensions lack a resource bound and report the readback in diagnostic
-builds.
-
-Direct3D 11 dynamic maps preserve untouched bytes in a fixed guest shadow.
-A GPU write makes that shadow stale, and the next map refreshes it at an
-ordered, counted readback. Maps with a current shadow take constant time.
-Sampling a GPU-backed dynamic texture records an upload from pooled staging
-memory when the shadow is newer. Uploads update the same GPU image in draw
-order, so earlier draws still read their original contents. Metal and Vulkan
-keep native views by description for the lifetime of their texture.
-ResolveSubresource requires a default-usage destination.
-
-### GFX-REC-8 Frontend work counters
-
-**Rule**: Diagnostic counter builds MUST report retained bytes and lookups per draw, entries per successful StateBlock Apply, and dead frame/pass eliminations. They MUST report publication damage, queue submissions, upload and readback bytes, and constant-time maps for front-end comparisons. Ordinary builds MUST compile out work instrumentation.
-**Verification**: Test
-
-The diagnostic Cargo feature is `adv-dx/d3d9-counters`. Retained payloads are counted per command, including shared snapshots; cumulative recorded bytes do not measure resident memory or memory traffic. Recording limits continue to use the logical upload size. The D3D11 report
-also counts shadow bytes copied into the ring, captures reused, and buffer, image
-view, and device-memory creations on the shared GPU device since D3D11 attachment.
-On Vulkan it counts newly allocated descriptor sets, descriptor update calls
-and descriptor push calls. Metal counts memory backing owned buffers, textures
-and presentable surfaces. Vulkan counts new allocator blocks and imported
-device memory.
-
-### GFX-REC-9 Dead target writes
-
-**Rule**: Only operations whose every output is fully overwritten before any read MAY be eliminated, and a clear MUST drop exactly the components so overwritten. Partial flushes, uploads, partial overwrites, and preserved attachment aspects MUST retain their dependencies. Verification mode MUST execute the complete reference command stream.
-**Verification**: Test
-
-A pass is a contiguous group of writes to one target allocation. Backward
-liveness tracks logical resource levels and attachment aspects. Dead frames use
-GFX-REC-2; these and dead writes are the only whole-frame/operation omissions.
-Damage clipping remains a conservative region optimization under GFX-REC-4/5.
-
-### GFX-REC-10 Detached render-target readback
-
-**Rule**: GetRenderTargetData into a plain system-memory surface MUST queue its copy in submission order and return before completion. LockRect, GetDC, surface export and another readback into that surface MUST wait for the copy first. Texture-level destinations and a busy readback lane MUST keep the blocking path.
-Blocking readbacks MUST preserve the source pixels before another guest context can write them.
-**Verification**: Test
-
-Readbacks into an unchanged destination baseline MUST transfer only the source damage since that baseline. Unknown damage MUST transfer the whole target. The background worker MUST copy and convert mapped staging pixels before the owner publishes them to guest memory. Execution reports MUST include GPU readback bytes and bytes per completed frame.
-
-### GFX-REC-11 Versioned frame recording
-
-**Rule**: State writes MUST maintain history-independent 128-bit identities, preserving state-block membership and exact values. Eligible unchanged draws MUST reuse previous-frame identities and preparation, checking guest-writable bytes and realigning after insertions or removals. Reuse MUST preserve commands, conservative damage, and pixels, and unavailable histories and flush boundaries MUST retain full preparation.
-**Verification**: Test
-
-Steady draws MUST reuse state, command and output-version identities without rehashing draw keys. DrawPrimitiveUP MUST compare the referenced bytes before reusing their immutable capture. A target whose retained entries are dropped unused, at frame end or by a flush, rests. The first such frame rests for none, later ones for 1, 2, 4… up to 64 frames, while its draws record directly. It then retains entries for one frame and attempts again. Any reuse ends the rest.
-
-Eligible direct fixed-layout captures MUST copy and hash stream bytes and gather bounds and sampling inputs in one visit per vertex. Warmed frame storage MUST admit these draws without allocations.
-
-### GFX-REC-13 Coalesced draw execution
-
-**Rule**: Adjacent commands in the execution plan with equal pipeline state, target and read versions MUST share a GPU draw when none reads an earlier write. Recording, versions and damage MUST stay per command.
-**Verification**: Test
-
-Runs require equal effective scissors and fit within the existing neutral draw limits. Inclusive line endpoints keep their ordered submissions. A run of one retains its original topology and indices.
-
-### GFX-PACE-1 Vsync-locked refresh boundaries
-
-**Rule**: Host-paced Present boundaries MUST fall on host vsyncs without repaying missed frames, and guest-timed Presents MUST skip the refresh wait. At display rates within 1% of a whole multiple of the guest rate, on-time boundaries MUST be exactly that many vsyncs apart. Other rates MUST snap the guest's rational cadence to the nearest vsync after now.
-**Verification**: Test
-
-A Present is guest-timed when its thread armed a one-shot WinMM event since
-the previous Present and its latest message wait in that interval waited for
-either that event or mouse button messages. The compositor still presents on its
-own refresh cycle. A surface supplying the compositor's base image uses visible
-refresh pacing even when its device window is hidden. With a host frame clock
-attached and no input held, `D3DPRESENT_INTERVAL_IMMEDIATE` lets the first
-Present in a 60 Hz display slot return immediately and caps subsequent Presents
-in the same slot at that slot's vsync boundary, throttling uncapped render loops
-without double-pacing self-timed 60 Hz games or headless runs.
-
-`WaitForVBlank` waits for the next refresh. Ex `DONOTWAIT` returns
-`D3DERR_WASSTILLDRAWING` when a previous boundary or the frame budget
-prevents admission. A busy submission MUST preserve pending commands without
-advancing the refresh boundary or replaying completed work. The latency setting accepts 1–30 within the shared
-queue limit, with zero restoring the default of three.
-
-### GFX-SWAP-1 Implicit swap chain
-
-**Rule**: `GetSwapChain(0)` MUST return one stable, AddRef'd `IDirect3DSwapChain9` identity retained internally until device destruction. Its presentation, backbuffer, display mode and front-buffer capture methods MUST use the device's existing behavior, including pacing and damage. Higher indices MUST return `D3DERR_INVALIDCALL`, and additional swap chains MUST return `D3DERR_NOTAVAILABLE`.
-**Verification**: Test
-
-`QueryInterface` supports `IUnknown` and `IDirect3DSwapChain9`. On Ex devices
-the same object supports `IDirect3DSwapChain9Ex` and counts successful
-presentations through both interfaces. Fullscreen `DONOTFLIP` waits without
-publishing or incrementing the count. Public references
-retain the device; `GetDevice` adds a device reference. `GetPresentParameters`
-returns the normalized device parameters, including after Reset. `CreateDevice`
-and `Reset` accept and preserve the advisory `D3DPRESENTFLAG_VIDEO` bit.
-Both `GetRasterStatus` methods use the host display phase, or machine-clock
-refresh phase, with one modeled blanking line after the visible rows; sustained
-busy-wait polling yields in bounded timed steps up to the vertical blank
-boundary and delivers `InVBlank` on wakeup so narrow blanking windows are not
-missed. Nonzero Present flags are unsupported.
-After Present, both GetFrontBufferData methods MUST capture the last successfully submitted image for DISCARD, FLIP and COPY. Later writes stay invisible until submission. The destination MUST be an unlocked A8R8G8B8 system-memory surface matching the submitted extent.
-Windowed presentation accepts source and destination rectangles independently of swap effect. Clipping a stretched presentation MUST retain the original sampling coordinates. Partial updates MUST preserve pixels outside the visible destination from the last successful submission, including after a full-frame Present or a failed update.
-
-### GFX-QUERY-1 Nonblocking queries
-
-**Rule**: `CreateQuery` MUST support EVENT, OCCLUSION, TIMESTAMP, TIMESTAMPFREQ and TIMESTAMPDISJOINT, including support probes with a null output pointer. `GetData` MUST return `S_FALSE` until issued recording work is submitted, with `D3DGETDATA_FLUSH` attempting submission without blocking the guest thread. Other query types MUST return `D3DERR_NOTAVAILABLE`.
-**Verification**: Test
-**Basis**: Microsoft Direct3D 9 [queries](https://learn.microsoft.com/en-us/windows/win32/direct3d9/queries).
-
-| Query | Issue flags | Result |
-|---|---|---|
-| EVENT | END | BOOL TRUE after submission of work recorded through Issue. |
-| OCCLUSION | BEGIN, END | DWORD sum of render-target pixel areas for accepted draws inside the bracket, rather than depth-tested fragment counts. Clears and copies do not contribute. |
-| TIMESTAMP | END | UINT64 host monotonic nanoseconds, sampled at Issue. |
-| TIMESTAMPFREQ | END | UINT64 frequency of 1,000,000,000 Hz. |
-| TIMESTAMPDISJOINT | BEGIN, END | BOOL FALSE. |
-
-Queries expose their type, data size and AddRef'd owning device through COM.
-Repeated BEGIN restarts the bracket; GetData during a bracket returns S_FALSE.
-Zero-size GetData polls status without copying data. Nonzero sizes match the
-query's data size, and only zero or D3DGETDATA_FLUSH is accepted for GetData flags.
-New queries are signaled with an unspecified initial answer. Completed queries
-retain their answer until reissued; later recorded work does not delay them.
+The shader front preserves the byte offsets and array strides of push constants and uniform buffers by lowering both to read-only storage bindings. It assembles vectors at scalar-aligned offsets from their individual components.
 
 ## DXGI
 
@@ -528,6 +121,7 @@ DXGI output ownership uses the same exclusive-mode owner as DirectDraw and DXGI 
 DXGI fullscreen gamma capabilities write 256 equally spaced control points between zero and one, preserving the unused positions. Gamma programming round-trips the full control structure. Scanout uses the first 256 points without scale or offset. Desktop duplication rejects null metadata buffers with `E_INVALIDARG` and preserves the required-size output.
 
 A Win32 desktop process can create a composition chain with a hardware or software device. Its buffers have no window until a compositor attaches the chain.
+Flip-model swap chains MUST keep back-buffer zero identity across presentations. Views created from `GetBuffer(0)` target every subsequent presented frame until `ResizeBuffers`.
 The D3D11 device exposes one DXGI device face through IDXGIDevice3.
 The session delivers EnqueueSetEvent after the earlier graphics work completes.
 
@@ -544,10 +138,10 @@ The session delivers EnqueueSetEvent after the earlier graphics work completes.
 
 ### GFX-CAP-1 Honest capabilities
 
-**Rule**: Caps and creation results MUST describe executable guest capabilities. Unsupported shader or declaration combinations MUST fail explicitly rather than succeed without drawing.
+**Rule**: Caps and creation results MUST describe executable guest capabilities. Unsupported shader or declaration combinations MUST fail explicitly. D3D9 MUST report two simultaneous render targets with independent bit depths and post-pixel-shader blending.
 **Verification**: Test
 
-For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on plain surfaces, sampled textures, dynamic textures and render targets. Restoring a managed texture MUST preserve its sampling format and alpha interpretation.
+For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on plain surfaces, sampled textures, dynamic textures and render targets. Restoring a managed texture MUST preserve its sampling format and alpha interpretation. D3D9 draws and clears require equally sized, distinct color targets. The viewport follows slot 0, and unbinding slots 2 and 3 is a no-op. Blending MUST use each target’s destination alpha, treating opaque formats as alpha one.
 
 ### GFX-CAP-2 Shader versions
 
@@ -556,7 +150,7 @@ For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on p
 
 ### GFX-CAP-3 Excluded resources
 
-**Rule**: The Direct3D 9 front MUST refuse Shader Model 4+, geometry and tessellation shaders, N-patches, and shader ProcessVertices. Cube textures, volume textures, additional swap chains, extra MRTs, and software-VP large constants MUST NOT be advertised as implemented by that front.
+**Rule**: The Direct3D 9 front MUST refuse Shader Model 4+, geometry and tessellation shaders, N-patches, and shader ProcessVertices. It MUST NOT advertise cube textures, volume textures, slots beyond the second render target, or software-VP large constants.
 **Verification**: Test
 
 ### GFX-CAP-4 Direct3D 11 capability derivation
@@ -575,13 +169,7 @@ Vulkan uses cached sets when the heap indices exceed the push budget or a push
 layout exceeds `maxPushDescriptors`. Descriptor indexing provides the larger
 descriptor limits, and read-only storage buffers
 can share a packed window on devices without descriptor indexing.
-For compact shaders outside the bindless heap, Vulkan numbers descriptors
-consecutively after packing. Both stages, descriptor writes and dynamic offsets
-use the same pipeline-wide order. For compact shaders on the Vulkan heap,
-a runtime array length query uses the bound slice's element count, including
-when several slices share a descriptor. Storage atomics and component pointers
-into writable storage vectors select classic descriptor sets for the pipeline.
-Whole-vector stores remain eligible for heap binding.
+For compact shaders outside the bindless heap, Vulkan numbers descriptors consecutively after packing. Both stages, descriptor writes and dynamic offsets use the same pipeline-wide order. For compact shaders on the Vulkan heap, a runtime array length query uses the bound slice's element count, including when several slices share a descriptor. The heap rewrite converts dynamic array indices to unsigned 32-bit values before adding the slice offset. For fixed-size structures with multiple members, the offset applies to the whole structure, including fields alongside an array. When the device’s storage offset alignment does not guarantee whole blocks, Vulkan uses descriptor sets with byte offsets. Storage atomics and component pointers into writable storage vectors select classic descriptor sets for the pipeline. Whole-vector stores remain eligible for heap binding. Vulkan loads storage structures and arrays member by member, and a vector lane through its whole vector, so every load remains eligible. Constant vector lanes become scalar constants, and clip distances are written in a built-in block. Adreno's compiler requires these forms.
 
 ### GFX-CAP-5 Direct3D 11 format capabilities
 
@@ -592,7 +180,7 @@ Device creation derives format support from the same backing selection used for 
 
 Typed UAVs use the native storage view when the format supports the shader's operations. The executor copies between the selected image subresources and a linear buffer around dispatches and draws that require it. An A8 storage view writes alpha through the physical red channel.
 
-Filtering can combine point samples from a format that lacks native linear filtering. Mip generation and resolve can combine texel or sample loads. Expanded packed resolves quantize their result to the guest channel widths.
+Filtering can combine point samples from a format that lacks native linear filtering. Mip generation and resolve can combine texel or sample loads. Vulkan resolves copy between images, and a view in another format averages samples in that format. Expanded packed resolves quantize their result to the guest channel widths.
 
 Vulkan float32 color attachments without native blending use ordered input attachment reads on supporting drivers. This path runs at one sample per pixel and preserves the attachment's float32 storage.
 
@@ -640,9 +228,9 @@ apply the border color per tap, and cube gathers address across face boundaries.
 | Private data | GUID keys own copied bytes or a `D3DSPD_IUNKNOWN` interface; insufficient buffers return `D3DERR_MOREDATA` and the required size; null outputs query size successfully. |
 | Priority | SetPriority returns the previous value; default-pool resources always return zero. PreLoad is a no-op. |
 | Device and parent queries | GetDevice and GetDirect3D return AddRef'd interfaces; resource type matches the concrete object. |
-| Texture levels | GetLevelCount reports the stored mip count, or one for AUTOGENMIPMAP. Managed LOD clamps to the mip range and returns its previous value; other pools return zero. |
-| Mipmap generation | The default filter is LINEAR; POINT and LINEAR round-trip. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
-| Device queries | One implicit swap chain. ValidateDevice checks the same active texture operations and arguments as drawing. It reports one pass or rejects an unsupported active argument. |
+| Texture levels | GetLevelCount reports the stored mip count, or one for AUTOGENMIPMAP, whose sublevels have no interface, lock or description. Managed LOD clamps to the mip range and returns its previous value; other pools return zero. |
+| Mipmap generation | Caps2 advertises automatic mipmap generation. The default filter is LINEAR and both POINT and LINEAR round-trip. CreateTexture accepts AUTOGENMIPMAP with zero or one level for sampled textures in the default and managed pools and render-target textures in the default pool. BGRA8 and BGRX8 storage get a full chain. Other supported formats keep one level and CheckDeviceFormat reports `D3DOK_NOAUTOGEN`. After a level-zero write or a filter change, the sublevels reflect the new contents and filter by the next draw that samples mipmaps. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
+| Device queries | `GetNumberOfSwapChains` counts only the implicit swap chain. ValidateDevice checks the same active texture operations and arguments as drawing. It reports one pass or rejects an unsupported active argument. |
 | Stored-only state | Gamma ramps, clip status, palettes, current palette, cursor visibility and cursor position belong to the device. ShowCursor returns previous visibility. |
 | Exclusions | Software rasterizer registration returns `D3DERR_NOTAVAILABLE`; P8 textures and GFX-CAP-3 exclusions remain unsupported. |
 
@@ -655,12 +243,12 @@ apply the border color per tap, and cube gathers address across face boundaries.
 
 ### GFX-SHADER-2 Creation translation
 
-**Rule**: Shader creation MUST resolve translation before drawing, including reuse of successful cached results. An untranslatable object MUST retain an explicit draw failure instead of producing a successful no-op.
+**Rule**: Shader creation MUST resolve translation before drawing, including reuse of successful cached results. An untranslatable object MUST retain an explicit draw failure instead of producing a successful no-op. A draw MUST decline an unproven color output mask rather than writing a default value.
 **Verification**: Review — parser and binding tests do not cover creating an accepted but untranslatable object and then drawing it.
 
-### GFX-SHADER-3 Objects and constants
+### GFX-SHADER-3 Objects, constants and color outputs
 
-**Rule**: Shader binding MUST validate stage and device ownership while retaining bound objects independently of public references. GetFunction and constant access MUST validate complete ranges and preserve stored bits, including BOOL words.
+**Rule**: Shader binding MUST validate stage and device ownership while retaining bound objects independently of public references. GetFunction and constant access MUST validate complete ranges and preserve stored bits, including BOOL words. [ps_3_0](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx9-graphics-reference-asm-ps-registers-output-color) MUST preserve bound attachments unwritten on the active static path without discarding other color, depth or stencil effects.
 **Verification**: Test
 
 ### GFX-SHADER-4 State blocks and Reset
@@ -803,7 +391,7 @@ A shader is dependent when a UAV load or atomic result influences an output, a d
 
 ### GFX-STAGE-5 Geometry shader raster routing
 
-**Rule**: Each primitive MUST use the viewport, scissor and attachment slice selected by the leading geometry shader output vertex. For a Texture3D render-target view, attachment indices MUST be relative to the view’s first W slice at its mip. A render-target clear MUST cover every W slice in the view.
+**Rule**: Each primitive MUST use the viewport, scissor and attachment slice selected by the leading geometry shader output vertex. Unread viewport and render-target array indices in a pixel shader signature MUST NOT require fragment inputs. Texture3D attachment indices MUST be relative to the view’s first W slice at its mip, and clears MUST cover all its slices.
 **Verification**: Test
 
 ### GFX-STAGE-6 Output merger sample mask
@@ -843,8 +431,8 @@ A clipped primitive can execute whole or in pieces. Each invocation sees the cov
 **Rule**: Pixels in formats stored by the GPU MUST be copied once from guest memory into GPU staging memory, reaching textures by GPU copy. Replayable snapshots MUST own their buffers independently of command chunks and upload-ring capacity. Buffers MUST be reused only after GPU completion.
 **Verification**: Test
 
-- The staging pool MUST choose the smallest free buffer that fits.
-- The pool MUST retain at most 64 MiB of free buffers.
+- The staging pool MUST choose the smallest free buffer that fits and has the required memory class.
+- The pool MUST retain at most 64 MiB of free buffers. Optional shader copies MUST leave the ordinary storage descriptor budget available.
 
 ### GFX-SAMPLER-5 Luminance textures
 
@@ -968,21 +556,33 @@ A disabled color operation or an unbound texture selected by the first color arg
 **Verification**: Test
 **Basis**: Wine d3d9 `colorfill_test`, which passes on Windows.
 
+Even-sized DEFAULT plain surfaces in I420, IYUV, YV12 and NV12 expose contiguous planes in guest memory with a luma pitch equal to the width. Unlock converts the sampling image even when the planes span several host allocations, preserving the original bytes for subsequent locks. StretchRect accepts these sources for A8R8G8B8 and X8R8G8B8 destinations.
+
+Plain surfaces with native texels stage dirty regions in packed rows. An outstanding upload MUST NOT require a copy of the entire CPU baseline to update a smaller region. Pending uploads MUST retain immutable pixels through GPU completion. Whole tiles may share immutable rows from up to 16 retained uploads per surface for the next CPU comparison. A partial tile update MUST preserve the baseline outside the lock. Retained staging capacity for these comparisons MUST stay within twice the total size of the covered tiles, counting edge tiles at full size.
+
 R5G6B5 render targets MUST retain 5/6/5 precision for GPU sampling and CPU readback. Clear and ColorFill MUST truncate the same channel bits. Capability checks and creation require backing that supports rendering, blending and filtered sampling.
+
+### GFX-COPY-5 Scaling into plain surfaces
+
+**Rule**: StretchRect MUST return `D3DERR_INVALIDCALL` when it would scale into an offscreen plain surface. `IDirectXVideoProcessor::VideoProcessBlt` MUST scale into the surfaces of its video service, whose descriptions report no render-target usage.
+**Verification**: Test
+**Basis**: Observed on Windows 11.
+
+The host draws `VideoProcessBlt` in place of Wine's `dxva2` (NAT-BODY-23).
 
 ### GFX-STATE-1 Neutral fixed state
 
 **Rule**: Defaults, setters, and queries MUST agree for DITHERENABLE, COLORVERTEX, WRAP0–WRAP7, and AMBIENT. Enabling dithering or texture-coordinate wrapping MUST fail explicitly. AMBIENT MUST accept and preserve every DWORD value.
 **Verification**: Test
 
-Withdrawn: GFX-CACHE-6, GFX-NUM-2, GFX-NUM-3, GFX-NUM-4, GFX-NUM-5, GFX-REC-12
+Withdrawn: GFX-CACHE-6, GFX-NUM-2, GFX-NUM-3, GFX-NUM-4, GFX-NUM-5
 
 ### GFX-CACHE-8 Persistent pipeline identity
 
 **Rule**: Actual pipeline recipes MUST persist per game, partitioned by backend, driver identity and target format. Recipes MUST include shader content, texture visibility, vertex layouts and immutable render state. Missing, corrupt or incompatible archives MUST fall back to identical demand compilation.
 **Verification**: Test — warm restart, content keys, corruption and version/driver rejection.
 
-Every save writes the current recipes. A driver archive unchanged since its last serialization, or loaded and unextended, repeats that payload.
+Every save writes the current recipes. A supported driver archive unchanged since its last serialization, or loaded and unextended, repeats that payload.
 
 ### GFX-CACHE-9 Recipe budgets
 

@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { popStar } from "../lib/star";
+  import { MediaQuery } from "svelte/reactivity";
+  import { fade, fly } from "svelte/transition";
+  import { dialogFocus } from "../lib/dialog-focus";
   import { t } from "../lib/i18n.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   let cover = $state(false);
@@ -7,11 +11,13 @@
   import EditTitle from "./EditTitle.svelte";
   let editing = $state(false);
   import Icon from "./Icon.svelte";
-  import { device } from "../lib/device.svelte";
+  import { lastGame } from "../lib/last-game.svelte";
   import { library } from "../lib/library.svelte";
   import { gameStorage, removeConfirmText, type RemovableCopy } from "../lib/game-storage.svelte";
   import { nav, type Route } from "../lib/nav.svelte";
   import type { Game } from "../lib/types";
+  import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
 
   // The phone "更多操作" sheet over the game detail page.
   interface Props {
@@ -44,9 +50,13 @@
     return () => { active = false; };
   });
 
+  const centered = new MediaQuery("(max-height: 540px) and (min-width: 540px), (min-width: 700px)");
+  const subdialog = $derived(cover || metadata || editing);
+
   function back() {
     if (removing) return true;
-    if (metadata) metadata = false;
+    if (cover) cover = false;
+    else if (metadata) metadata = false;
     else if (editing) editing = false;
     else if (view === "confirm") {
       view = "menu";
@@ -56,15 +66,21 @@
     return true;
   }
 
-  $effect(() => nav.onBack(back));
+  $effect(() => nav.onBack(back, () => sheet));
 
   let drag: { id: number; x: number; y: number } | null = null;
+  let dragging = $state(false);
   let offset = $state(0);
 
   function dragStart(event: PointerEvent & { currentTarget: HTMLElement }) {
-    if ((!device.simulated && device.platform !== "ios") || !event.isPrimary || event.button !== 0) return;
+    if (centered.current || !event.isPrimary || event.button !== 0) return;
     drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
-    event.currentTarget.setPointerCapture(event.pointerId);
+    dragging = true;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer.
+    }
   }
 
   function dragMove(event: PointerEvent) {
@@ -74,10 +90,12 @@
   }
 
   function dragEnd(event: PointerEvent) {
+    if (event.type === "lostpointercapture" && event.target !== event.currentTarget) return;
     if (drag?.id !== event.pointerId) return;
     const dy = event.clientY - drag.y;
     const dismiss = event.type === "pointerup" && dy >= 64 && dy > Math.abs(event.clientX - drag.x);
     drag = null;
+    dragging = false;
     offset = 0;
     if (dismiss) back();
   }
@@ -86,11 +104,11 @@
   $effect(() => {
     // Closing a nested editor removes the focused input. Put Escape and
     // keyboard navigation back on the underlying sheet.
-    if (!editing && !metadata) sheet?.focus({ preventScroll: true });
+    if (!subdialog) sheet?.focus({ preventScroll: true });
   });
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === "Escape" && !e.isComposing && !editing && !metadata) {
+    if (e.key === "Escape" && !sheet?.inert && !e.defaultPrevented && !e.isComposing && !subdialog) {
       e.preventDefault();
       back();
     }
@@ -98,6 +116,7 @@
 
   function go(route: Route) {
     library.focus = returnTo;
+    lastGame.id = game.id;
     nav.go(route);
     onclose();
   }
@@ -119,34 +138,65 @@
 
 </script>
 
+<svelte:window {onkeydown} />
+
 {#if cover}<CoverEditor {game} onclose={() => (cover = false)} />{/if}
 {#if metadata}<Vndb {game} onclose={() => (metadata = false)} />{/if}
 
 {#if editing}<EditTitle {game} onclose={() => (editing = false)} />{/if}
 
+{#if !subdialog}
 <div class="pm">
-  <button class="scrim" aria-label={t("关闭")} onclick={back}></button>
-    <div class="sheet" role="dialog" aria-modal="true" aria-label={t("更多操作")} tabindex="-1" bind:this={sheet} {onkeydown} style:translate={offset ? `0 ${offset}px` : undefined}>
-      <div class="grab-area" class:draggable={device.platform === "ios" || device.simulated} aria-hidden="true"
+  <button class="scrim" aria-label={t("关闭")} onclick={back} transition:fade|global={{ duration: motionMs("base") }}></button>
+    <div
+      class="sheet"
+      class:dragging
+      role="dialog"
+      aria-modal="true"
+      aria-label={t("更多操作")}
+      tabindex="-1"
+      {@attach dialogFocus}
+      bind:this={sheet}
+      style:translate={offset ? `0 ${offset}px` : undefined}
+      transition:fly|global={{ y: centered.current ? 14 : 260, duration: motionMs(centered.current ? "base" : "medium") }}
+    >
+      <div class="grab-area" class:draggable={!centered.current} aria-hidden="true"
         onpointerdown={dragStart} onpointermove={dragMove} onpointerup={dragEnd} onpointercancel={dragEnd} onlostpointercapture={dragEnd}>
         <div class="grab"></div>
       </div>
       {#if view === "menu"}
-        <div lang="ja" class="name">{game.title}</div>
+        <div lang={textLang(game.title)} class="name">{game.title}</div>
         <div role="menu" aria-label={t("更多操作")} class="items">
           {#if !inDetail}
             <button class="si" role="menuitem" onclick={() => go({ name: "game-settings", gameId: game.id })}>
               <span class="ic"><Icon name="sliders" size={20} stroke={1.3} /></span>
               <span>{t("此游戏的设置…")}</span>
             </button>
-            <button class="si" role="menuitemcheckbox" aria-checked={game.favorite} onclick={() => void library.toggleFavorite(game.id)}>
+            <button class="si" role="menuitemcheckbox" aria-checked={game.favorite}
+              onclick={(event) => { popStar(event.currentTarget.querySelector("svg"), !game.favorite); void library.toggleFavorite(game.id); }}>
               <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
               <span>{t("收藏")}</span>
               <span class="r ck" class:on={game.favorite}><Icon name="check" size={20} stroke={1.7} /></span>
             </button>
           {/if}
-          <button class="si" role="menuitem" onclick={() => cover = true}>{t("更换封面")}</button>
-          <button class="si" role="menuitem" onclick={() => metadata = true}><span>VNDB</span><span>{t("搜索／关联资料…")}</span></button>
+          {#if game.offline === "unlinked"}
+            <button class="si" role="menuitem" disabled={!!library.relocating} onclick={() => { onclose(); void library.relocate(game.id); }}>
+              <span class="ic"><Icon name="folder" size={20} /></span>
+              <span>{t("关联本机文件夹…")}</span>
+            </button>
+          {/if}
+          <button class="si" role="menuitem" onclick={() => cover = true}>
+            <span class="ic"><Icon name="image" size={20} stroke={1.3} /></span>
+            <span>{t("更换封面")}</span>
+          </button>
+          <button class="si" role="menuitem" onclick={() => go({ name: "game-review", gameId: game.id })}>
+            <span class="ic"><Icon name="review" size={20} /></span>
+            <span>{t("游玩记录与评价")}</span>
+          </button>
+          <button class="si" role="menuitem" onclick={() => metadata = true}>
+            <span class="ic"><Icon name="search" size={20} stroke={1.3} /></span>
+            <span>{t("搜索／关联资料…")}</span>
+          </button>
           <button class="si" role="menuitem" onclick={() => (editing = true)}>
             <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>
             <span>{t("编辑标题…")}</span>
@@ -184,55 +234,46 @@
       {/if}
     </div>
 </div>
+{/if}
 
 <style>
-  /* Tokens of the phone manage board that app.css does not define. */
   .pm {
     display: contents;
-    --sheet: #ffffff;
-    --press: rgba(24, 24, 22, 0.06);
-    --seg-on: #ffffff;
-    --knob: #ffffff;
-    --off: rgba(24, 24, 22, 0.2);
-    --scrim: rgba(0, 0, 0, 0.32);
-  }
-  :global(:root[data-theme="dark"]) .pm {
-    --sheet: #1e1e20;
-    --press: rgba(255, 255, 255, 0.06);
-    --seg-on: #3a3a3e;
-    --knob: #ececea;
-    --off: rgba(255, 255, 255, 0.2);
-    --scrim: rgba(0, 0, 0, 0.55);
   }
 
   .scrim {
     all: unset;
     position: fixed;
     inset: 0;
-    z-index: 20;
+    z-index: var(--z-sheet);
     background: var(--scrim);
     cursor: pointer;
-    animation: fade 0.2s ease-out;
   }
   .sheet {
     position: fixed;
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 21;
+    z-index: calc(var(--z-sheet) + 1);
     box-sizing: border-box;
     max-width: 480px;
     margin: 0 auto;
     max-height: calc(100% - var(--safe-top) - 8px);
     overflow: auto;
     padding: 6px max(10px, var(--safe-right)) max(var(--safe-bottom), 16px) max(10px, var(--safe-left));
-    border-radius: 22px 22px 0 0;
+    border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
     background: var(--sheet);
     color: var(--fg);
-    box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
+    box-shadow: var(--sheet-shadow);
     outline: none;
     scrollbar-width: none;
-    animation: up 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: translate var(--motion-medium) var(--ease-enter);
+  }
+  .sheet::-webkit-scrollbar {
+    display: none;
+  }
+  .sheet.dragging {
+    transition: none;
   }
   @keyframes pop {
     from {
@@ -277,10 +318,10 @@
     background: var(--line);
   }
   .name {
+    flex: none;
     height: 36px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    line-height: 36px;
+    text-align: center;
     padding: 0 14px;
     font-size: 13px;
     color: var(--fg3);
@@ -312,7 +353,9 @@
   }
   .si .ic {
     flex: 0 0 auto;
+    width: 20px;
     display: grid;
+    place-items: center;
     color: var(--fg2);
   }
   .si .r {
@@ -326,6 +369,7 @@
   .ck {
     color: var(--accent);
     opacity: 0;
+    transition: opacity var(--motion-fast) ease;
   }
   .ck.on {
     opacity: 1;
@@ -410,7 +454,6 @@
       border-radius: 18px;
       border: 1px solid var(--line);
       box-shadow: 0 20px 54px rgba(0, 0, 0, 0.32);
-      animation: pop 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
     }
     .grab-area,
     .menu-cancel {
@@ -418,6 +461,7 @@
     }
     .name {
       height: 30px;
+      line-height: 30px;
       font-size: 12.5px;
     }
     .si {

@@ -188,7 +188,7 @@ fn current_installable_bundle() -> Option<PathBuf> {
 }
 
 fn fetch_latest() -> Result<Option<Release>, String> {
-    let response = crate::vndb::client()?
+    let response = crate::metadata::client()?
         .get(LATEST)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
@@ -277,6 +277,7 @@ fn download_client() -> Result<reqwest::blocking::Client, String> {
             attempt.follow()
         }
     });
+    // not-android: only macOS updates itself.
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(25))
         .timeout(Duration::from_secs(600))

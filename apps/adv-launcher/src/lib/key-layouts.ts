@@ -6,13 +6,26 @@ function cornerInset(radius: number, depth: number): number {
   return radius - Math.sqrt(radius * radius - d * d);
 }
 
+export const SUBTITLE_BINDINGS = [
+  { kind: "sys", sys: "subtitle-translate", label: "翻译本句" },
+  { kind: "sys", sys: "subtitle-history", label: "字幕回看" },
+  { kind: "sys", sys: "subtitle-hide", label: "字幕显隐" },
+] as const;
+export type SubtitleAction = (typeof SUBTITLE_BINDINGS)[number]["sys"];
+/** The shortcuts of the macOS application menu (src-tauri/src/menu.rs). */
+export const MAC_SHORTCUTS: Record<SubtitleAction, string> = {
+  "subtitle-translate": "⌘⇧T",
+  "subtitle-history": "⌘⇧Y",
+  "subtitle-hide": "⌘⇧U",
+};
+
 /**
  * `radial` holds the quick radial open and `fine` slows the cursor while
  * held; only a controller button can bind them (a pen shortcut may open the
  * radial). `shot` saves a screenshot of the game; the quick radial, a pen
  * shortcut and a controller button can bind it, not an on-screen key.
  */
-export type SystemKeyKind = "menu" | "hide" | "kbd" | "radial" | "fine" | "shot";
+export type SystemKeyKind = "menu" | "hide" | "kbd" | "radial" | "fine" | "shot" | SubtitleAction;
 
 /** The screenshot action, as the quick radial and the key pickers offer it. */
 export const SHOT_BINDING: KeyBinding = { kind: "sys", sys: "shot", label: "截图" };
@@ -164,12 +177,15 @@ export function defaultRadialSlots(): RadialSlots {
   ];
 }
 
+const subtitleActions = SUBTITLE_BINDINGS.map(b => b.sys);
+const radialActions: SystemKeyKind[] = ["shot", ...subtitleActions];
+
 export function normalizeRadialSlots(raw: unknown): RadialSlots | null {
   if (!Array.isArray(raw)) return null;
   return Array.from({ length: 8 }, (_, i) => {
     const entry: unknown = raw[i];
     if (!entry || typeof entry !== "object") return null;
-    const binding = validBinding((entry as Record<string, unknown>).binding, ["shot"]);
+    const binding = validBinding((entry as Record<string, unknown>).binding, radialActions);
     if (!binding) return null;
     return { binding, latch: Boolean((entry as Record<string, unknown>).latch) && bindingCanLatch(binding) };
   });
@@ -279,6 +295,7 @@ export const KEY_CATALOG: Record<KeyCategory, KeyBinding[]> = {
     { kind: "vk", vk: 0x6c, label: "Num ," },
   ],
   system: [
+    ...SUBTITLE_BINDINGS,
     { kind: "sys", sys: "menu", label: "菜单" },
     { kind: "sys", sys: "hide", label: "显隐" },
     { kind: "sys", sys: "kbd", label: "键盘" },
@@ -526,7 +543,8 @@ function validBinding(raw: unknown, extra: SystemKeyKind[] = []): KeyBinding | n
   }
   const sys = b.sys as SystemKeyKind;
   if (b.kind === "sys" && (sys === "menu" || sys === "hide" || sys === "kbd" || extra.includes(sys))) {
-    return { kind: "sys", sys, label: b.label };
+    // Saved layouts keep the label of their time.
+    return { kind: "sys", sys, label: SUBTITLE_BINDINGS.find(key => key.sys === sys)?.label ?? b.label };
   }
   return null;
 }
@@ -551,7 +569,7 @@ function validItem(raw: unknown, fallbackIdx: number): OverlayItem | null {
     };
   }
   if (it.type === "key") {
-    const binding = validBinding(it.binding);
+    const binding = validBinding(it.binding, subtitleActions);
     if (!binding) return null;
     return {
       id,

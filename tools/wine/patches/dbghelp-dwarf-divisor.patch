@@ -1,6 +1,23 @@
 Subject: dbghelp: fail safely on zero DWARF divisors
 License: LGPL-2.1-or-later
 
+During DWARF location-expression evaluation in Wine 11.0's dbghelp, register-
+dependent operands can be unavailable during symbol loading and evaluate to
+zero on the stack. Executing DW_OP_div or DW_OP_mod without checking the stack
+depth and divisor raises STATUS_INTEGER_DIVIDE_BY_ZERO and crashes the guest
+instead of rejecting the expression as too complex, whereas Windows dbghelp
+never faults on malformed or unresolvable debug expressions.
+
+Established by inspecting Wine 11.0's dlls/dbghelp/dwarf.c DWARF expression
+evaluator alongside the other stack-checked operators.
+
+Why not host code (WINE-SRC-9): eval_expression() is a static interpreter loop
+inside Wine's dbghelp.dll operating on private DWARF context structs; a host
+native body would have to duplicate dbghelp's DWARF parser and symbol tables.
+
+Regression check: evaluating DW_OP_div or DW_OP_mod with an empty stack or a
+zero divisor returns loc_err_too_complex instead of trapping with divide-by-zero.
+
 --- a/dlls/dbghelp/dwarf.c
 +++ b/dlls/dbghelp/dwarf.c
 @@ -1032,8 +1032,18 @@

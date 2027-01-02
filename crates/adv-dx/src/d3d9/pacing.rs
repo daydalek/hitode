@@ -30,16 +30,14 @@ pub(super) fn deadline(
     u64::try_from(boundary).map(Some).map_err(|_| ())
 }
 
-/// Same-slot refresh cap for `D3DPRESENT_INTERVAL_IMMEDIATE` when a live host
-/// frame clock is attached (GFX-PACE-1, HOST-SES-8).
+/// When a Present returns, None at once, and the end of the display slot its
+/// frame takes (GFX-PACE-1, HOST-SES-8).
 ///
-/// The first present in a display slot returns immediately (`wait = None`) so
-/// self-timed 60 Hz games and idle wakes pay zero delay and never double-pace.
-/// A second present arriving before that slot ends (`now < previous`) waits
-/// until `previous` and advances the tracked slot end to the following vsync,
-/// capping uncapped spin-rendering loops at 60 Hz without burning CPU/GPU on
-/// frames the display discards.
-pub(super) fn immediate_slot(
+/// The driver queues a frame, so a Present waits only while the frame before
+/// it still holds its slot (`now < previous`), and then takes the next one.
+/// Frames that keep up are paced by the display; a late one does not wait for
+/// a vsync before the guest starts the next.
+pub(super) fn take_slot(
     now: u64,
     hz: u32,
     vsync: Option<(std::time::Duration, std::time::Duration)>,
@@ -146,59 +144,79 @@ impl RasterPoll {
     }
 }
 
-fn raster_display(env: &Env<'_>, owner: Option<Id>) -> (u32, u32) {
+fn raster_display(env: &ServiceEnv<'_>, owner: Option<Id>) -> (u32, u32) {
     if let Some(id) = owner
-        && let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, id)
+        && let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, id)
     {
-        let (_, height, hz) = capabilities::effective_display(env, d.parameters);
+        let (_, height, hz) = capabilities::effective_display(env, d.chain.parameters);
         return (height, hz);
     }
     let (_, height, hz) = (env.ext.get::<State>().provider.display)(env.ext);
     (height, hz)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RasterOutput {
+    Win32(GuestPtr<[u32; 2]>),
+    Win64(adv_abi::guest::GuestPtr64<[u32; 2]>),
+}
+
+impl RasterOutput {
+    fn write(self, env: &mut ServiceEnv<'_>, value: [u32; 2]) -> Result<(), ()> {
+        let addr = match self {
+            Self::Win32(out) => u64::from(out.addr()),
+            Self::Win64(out) => out.addr(),
+        };
+        env.vm
+            .mem_mut()
+            .write(addr, bytemuck::bytes_of(&value))
+            .map_err(drop)
+    }
+}
+
 pub(super) fn raster_status(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     owner: Option<Id>,
     output: GuestPtr<[u32; 2]>,
-) -> Outcome {
+) -> ServiceOutcome {
+    raster_status_op(env, owner, RasterOutput::Win32(output))
+}
+
+pub(super) fn raster_status_op(
+    env: &mut ServiceEnv<'_>,
+    owner: Option<Id>,
+    output: RasterOutput,
+) -> ServiceOutcome {
     let provider = env.ext.get::<State>().provider;
     let (height, hz) = raster_display(env, owner);
     let vsync = (provider.vsync)(env.ext);
-    let now = env.sys.clock.now_us();
+    let now = env.services.clock.now_us();
     let (blank, line) = crate::pacing::scanline(height, hz, now, vsync);
     if blank {
         env.ext.get_mut::<State>().raster_poll.reset();
-        return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+        return ServiceOutcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
     }
-    if output.write(env.cpu, [0, line]).is_err() {
-        return Outcome::Return(INVALID);
+    if output.write(env, [0, line]).is_err() {
+        return ServiceOutcome::Return(INVALID);
     }
     let ctx = env.context;
     let streak = env.ext.get_mut::<State>().raster_poll.record(ctx, now);
     if streak < RASTER_POLL_STREAK {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     if (provider.fast_forward)(env.ext) {
         if streak == RASTER_POLL_STREAK && height > 0 {
-            // Deliver a near-bottom visible scanline once before vblank so both
-            // scanline-threshold loops and vblank loops exit cleanly in fast-forward.
-            return Outcome::Return(
-                output
-                    .write(env.cpu, [0, height - 1])
-                    .map_or(INVALID, |()| 0),
+            return ServiceOutcome::Return(
+                output.write(env, [0, height - 1]).map_or(INVALID, |()| 0),
             );
         }
         env.ext.get_mut::<State>().raster_poll.reset();
-        return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+        return ServiceOutcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
     }
     let Some(vblank_us) = crate::pacing::next_vblank_us(height, hz, now, vsync) else {
         env.ext.get_mut::<State>().raster_poll.reset();
-        return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+        return ServiceOutcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
     };
-    // When jumping across the last visible band toward vblank, pause once just
-    // before vblank so scanline-threshold waiters observe a near-bottom line
-    // before the blanking row delivers [1, 0].
     let pre_vblank_us = vblank_us.saturating_sub(200);
     let wake_us = if now.saturating_add(RASTER_POLL_STEP_US) >= vblank_us
         && vblank_us.saturating_sub(now) > 300
@@ -207,12 +225,12 @@ pub(super) fn raster_status(
     } else {
         vblank_us.min(now.saturating_add(RASTER_POLL_STEP_US))
     };
-    env.sys.keep_exact_deadline();
-    Outcome::block_timed(Wait::Until(wake_us), move |env, _| {
-        let now = env.sys.clock.now_us();
+    env.services.mark_exact_deadline();
+    ServiceOutcome::block_timed(Wait::Until(wake_us), move |env, _| {
+        let now = env.services.clock.now_us();
         if now >= vblank_us {
             env.ext.get_mut::<State>().raster_poll.reset();
-            return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+            return ServiceOutcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
         }
         let provider = env.ext.get::<State>().provider;
         let (height, hz) = raster_display(env, owner);
@@ -220,34 +238,214 @@ pub(super) fn raster_status(
         let (blank, line) = crate::pacing::scanline(height, hz, now, vsync);
         if blank {
             env.ext.get_mut::<State>().raster_poll.reset();
-            Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0))
+            ServiceOutcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0))
         } else {
             env.ext.get_mut::<State>().raster_poll.last_us = now;
-            Outcome::Return(output.write(env.cpu, [0, line]).map_or(INVALID, |()| 0))
+            ServiceOutcome::Return(output.write(env, [0, line]).map_or(INVALID, |()| 0))
         }
     })
 }
 
+/// One ordinary queue slot plus the maximum extra wait allowed by GFX-PACE-1.
+const MAX_EXTRA: u32 = 7;
+const WINDOW: u32 = MAX_EXTRA + 1;
+
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    pub end: u64,
+    pub hz: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Extension {
+    pub slot: Slot,
+    pub extra: u32,
+}
+
+impl Extension {
+    fn deadline(
+        self,
+        now: u64,
+        vsync: Option<(std::time::Duration, std::time::Duration)>,
+    ) -> Option<u64> {
+        let mut at = self.slot.end;
+        for _ in 1..self.extra {
+            at = take_slot(now, self.slot.hz, vsync, Some(at)).ok()?.1?;
+        }
+        Some(at)
+    }
+}
+
+/// Count completed Presents, independently of snapped vsync timestamps.
+/// A run starts with a new image and ends at the next change.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Run {
+    repeats: u32,
+    extra: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Cadence {
+    current: Run,
+    previous: Run,
+    period: Option<u32>,
+    check_earlier: bool,
+}
+
+impl Cadence {
+    pub(super) fn publish(&mut self, paced: bool) {
+        if !paced || self.current.repeats == 0 {
+            *self = Self::default();
+            return;
+        }
+        let run = std::mem::take(&mut self.current);
+        let last = std::mem::replace(&mut self.previous, run);
+        let count = run.repeats.saturating_add(1);
+        // Only two ordinary runs with different counts can establish a
+        // prediction. A wait never increases it, even if it took many vsyncs.
+        self.check_earlier = run.extra != 0 && run == last;
+        self.period = if run.extra != 0 {
+            // A useful wait must save Presents. For two identical shortened
+            // runs, wake one slot earlier next time. If the count stays the
+            // same across different waits, treat it as Present-driven.
+            self.period.filter(|&period| {
+                count < period && (run.repeats != last.repeats || self.check_earlier)
+            })
+        } else if last.extra == 0 && last.repeats != 0 && last.repeats != run.repeats {
+            Some(count.min(last.repeats.saturating_add(1)))
+        } else {
+            None
+        };
+    }
+
+    pub(super) fn extra(&mut self) -> u32 {
+        let run = &mut self.current;
+        run.repeats = run.repeats.saturating_add(1);
+        // Always preserve a single repeat, even across a cadence change.
+        if run.repeats == 1 {
+            return 0;
+        }
+        let extra = if run.repeats >= WINDOW && run.repeats > self.previous.repeats {
+            // No change by the end of a full observation window or by
+            // the previous run length. Bound each further wait separately.
+            MAX_EXTRA
+        } else if run.extra == 0
+            && let Some(period) = self.period
+        {
+            let remaining = period.saturating_sub(run.repeats);
+            if remaining <= 1 {
+                return 0;
+            }
+            remaining.min(MAX_EXTRA) - u32::from(self.check_earlier)
+        } else {
+            return 0;
+        };
+        run.extra = run.extra.saturating_add(extra);
+        extra
+    }
+}
+
+struct RepeatWait {
+    event: adv_machine::Handle,
+    input: bool,
+}
+
+/// Wake presenters immediately on host input, including a tap released
+/// before the guest can drain its event queue.
+pub fn interrupt_repeat(sys: &mut adv_machine::Sys, ext: &mut Ext) {
+    if let Some(wait) = ext.try_get_mut::<RepeatWait>() {
+        wait.input = true;
+        sys.set_event(wait.event);
+    }
+}
+
+/// Pure 64-bit [`interrupt_repeat`] operating directly on [`adv_machine::Services`].
+pub fn interrupt_repeat_services(services: &mut adv_machine::Services, ext: &mut Ext) {
+    if let Some(wait) = ext.try_get_mut::<RepeatWait>() {
+        wait.input = true;
+        services.set_event(wait.event);
+    }
+}
+
+pub(super) fn take_input(ext: &mut Ext) -> bool {
+    ext.try_get_mut::<RepeatWait>()
+        .is_some_and(|wait| std::mem::take(&mut wait.input))
+}
+
+/// Only the presenting context waits. The ordinary slot stays unchanged
+/// so input never owes missed slots.
+pub(super) fn repeat(env: &mut ServiceEnv<'_>, extension: Extension) -> Option<ServiceOutcome> {
+    if !env.services.has_frame_pacer()
+        || env.services.frame_pacer_input_held()
+        || take_input(env.ext)
+    {
+        return None;
+    }
+    let now = env.services.clock.now_us();
+    // PROC-MACH-8: charge guest references on the same clock as audio traps.
+    let horizon = (u64::from(WINDOW) * 1_000_000).div_ceil(u64::from(extension.slot.hz));
+    if extension.slot.end <= now
+        || env
+            .services
+            .last_audio_service_us()
+            .is_some_and(|at| now.saturating_sub(at) <= horizon)
+        || env
+            .ext
+            .try_get::<crate::dsound::Sound>()
+            .is_some_and(|s| s.feeds_playback(&env.services.objects, env.context, now))
+    {
+        return None;
+    }
+    let at = extension.deadline(now, (env.ext.get::<State>().provider.vsync)(env.ext))?;
+    let handle = if let Some(wait) = env.ext.try_get_mut::<RepeatWait>() {
+        env.services.reset_event(wait.event);
+        wait.event
+    } else {
+        let event = env.services.objects.insert(adv_machine::Object::Event {
+            manual_reset: true,
+            signaled: false,
+        });
+        if event == 0 {
+            return None;
+        }
+        env.ext.insert(RepeatWait {
+            event,
+            input: false,
+        });
+        event
+    };
+    env.services.mark_exact_deadline();
+    Some(ServiceOutcome::block(
+        Wait::Object {
+            handle,
+            deadline: Some(at),
+        },
+        |_, _| ServiceOutcome::Return(0),
+    ))
+}
+
 pub(super) fn finish(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     deadline: Option<u64>,
     result: u32,
     fast_forward: bool,
-) -> Outcome {
+) -> ServiceOutcome {
     if fast_forward {
         // Present acceleration is independent of idle virtual-time jumping:
         // another runnable guest must not hold the rendering thread at 60 Hz.
-        return Outcome::Return(result);
+        return ServiceOutcome::Return(result);
     }
     match deadline {
-        Some(time) if time > env.sys.clock.now_us() => {
+        Some(time) if time > env.services.clock.now_us() => {
             // This remains the single Machine timed-wait path. GPU fence/object
             // waits retain their distinct, non-skippable completion semantics.
             // Display boundaries are not timer ticks.
-            env.sys.keep_exact_deadline();
-            Outcome::block_then_return(Wait::Until(time), result)
+            env.services.mark_exact_deadline();
+            ServiceOutcome::block(Wait::Until(time), move |_, _| {
+                ServiceOutcome::Return(result)
+            })
         }
-        _ => Outcome::Return(result),
+        _ => ServiceOutcome::Return(result),
     }
 }
 
@@ -269,6 +467,125 @@ mod tests {
         occluded: bool,
         held: Arc<AtomicBool>,
     }
+
+    // spec: GFX-PACE-1, GFX-REC-2
+    #[test]
+    fn counted_animation_keeps_ordinary_slots_even_after_a_static_image() {
+        for display in [60u64, 72, 90, 120, 144] {
+            for hold in 1..=8 {
+                for still in [0, 10] {
+                    let mut cadence = Cadence::default();
+                    let mut now = 0;
+                    let mut previous = None;
+                    let period = 1_000_000_000u64.div_ceil(display);
+                    for i in 0..240 {
+                        now += 3000;
+                        let grid = Some((
+                            std::time::Duration::from_nanos(now * 1000 % period),
+                            std::time::Duration::from_nanos(period),
+                        ));
+                        let (wake, end) = take_slot(now, 60, grid, previous).unwrap();
+                        let end = end.unwrap();
+                        previous = Some(end);
+                        let changed = i == 0 || (i >= still && (i - still) % hold == 0);
+                        let extra = if changed {
+                            cadence.publish(true);
+                            0
+                        } else {
+                            cadence.extra()
+                        };
+                        if i >= still {
+                            assert_eq!(
+                                extra, 0,
+                                "{display} Hz, hold {hold}, lead {still}, frame {i}"
+                            );
+                        }
+                        if extra == 0 {
+                            now = wake.unwrap_or(now);
+                        } else {
+                            now = Extension {
+                                slot: Slot { end, hz: 60 },
+                                extra,
+                            }
+                            .deadline(now, grid)
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // spec: GFX-PACE-1
+    #[test]
+    fn repeated_redraws_recover_after_an_unpaced_present() {
+        let mut c = Cadence::default();
+        c.publish(true);
+        c.publish(false);
+        assert_eq!(c.extra(), 0);
+        assert!((4..60).any(|_| c.extra() != 0));
+    }
+
+    // spec: GFX-PACE-1, GFX-REC-2
+    #[test]
+    fn only_unextended_runs_can_change_the_observed_period() {
+        let mut c = Cadence::default();
+        for count in [7, 8] {
+            c.publish(true);
+            for _ in 1..count {
+                assert_eq!(c.extra(), 0);
+            }
+        }
+        for count in [3, 4, 3, 4] {
+            c.publish(true);
+            assert_eq!(c.extra(), 0);
+            assert_eq!(c.extra(), 5);
+            for _ in 3..count {
+                assert_eq!(c.extra(), 0);
+            }
+        }
+        c.publish(true);
+        c.publish(true);
+        for _ in 1..WINDOW {
+            assert_eq!(c.extra(), 0);
+        }
+        assert_eq!(c.extra(), MAX_EXTRA);
+    }
+    // spec: GFX-PACE-1
+    #[test]
+    fn a_new_counted_animation_replaces_a_slow_cadence() {
+        for hold in 2..=16 {
+            let mut c = Cadence::default();
+            for count in [7, 8, hold, hold, hold] {
+                c.publish(true);
+                for _ in 1..count {
+                    c.extra();
+                }
+            }
+            for _ in 0..50 {
+                c.publish(true);
+                for _ in 1..hold {
+                    assert_eq!(c.extra(), 0, "hold {hold}");
+                }
+            }
+        }
+    }
+    // spec: GFX-PACE-1
+    #[test]
+    fn equal_counts_across_different_waits_discard_the_prediction() {
+        let mut c = Cadence::default();
+        let mut draw = |count| {
+            c.publish(true);
+            (1..count).map(|_| c.extra()).sum::<u32>()
+        };
+        assert_eq!(draw(7), 0);
+        assert_eq!(draw(8), 0);
+        assert_eq!(draw(3), 5);
+        assert_eq!(draw(3), 5);
+        assert_eq!(draw(3), 4);
+        assert_eq!(draw(3), 0);
+    }
+
     fn fixture(
         jit: bool,
         interval: u32,
@@ -289,7 +606,7 @@ mod tests {
             )
             .unwrap();
             let held = mode.held.load(Ordering::Acquire);
-            finish(env, at, 0, held)
+            crate::run_service_with(env, |env| finish(env, at, 0, held))
         });
         registry.add("pacing", "release", Conv::Stdcall { argc: 0 }, |env| {
             env.ext.get::<Mode>().held.store(false, Ordering::Release);
@@ -596,14 +913,14 @@ mod tests {
     #[test]
     fn immediate_same_slot_cap_throttles_spinners_without_double_pacing_self_timed_games() {
         // Uncapped spinner presenting every 1 ms locks to 1 frame per 60 Hz slot.
-        let (wait1, mut slot) = immediate_slot(1_000, 60, None, None).unwrap();
+        let (wait1, mut slot) = take_slot(1_000, 60, None, None).unwrap();
         assert_eq!(wait1, None);
         assert_eq!(slot, Some(16_667));
-        let (wait2, next_slot) = immediate_slot(2_000, 60, None, slot).unwrap();
+        let (wait2, next_slot) = take_slot(2_000, 60, None, slot).unwrap();
         assert_eq!(wait2, Some(16_667));
         assert_eq!(next_slot, Some(33_334));
         // Frame 3 arrives 1 ms after waking at 16_667 -> waits for 33_334 (exact 60 Hz).
-        let (wait3, next_slot) = immediate_slot(17_667, 60, None, next_slot).unwrap();
+        let (wait3, next_slot) = take_slot(17_667, 60, None, next_slot).unwrap();
         assert_eq!(wait3, Some(33_334));
         assert_eq!(next_slot, Some(50_000));
 
@@ -611,31 +928,31 @@ mod tests {
         slot = None;
         let mut t = 1_000u64;
         for _ in 0..10 {
-            let (wait, next) = immediate_slot(t, 60, None, slot).unwrap();
+            let (wait, next) = take_slot(t, 60, None, slot).unwrap();
             assert_eq!(wait, None, "self-timed frame at t={t} must not wait");
             slot = next;
             t += 17_000;
         }
 
         // Slightly early Sleep(16) wake waits only the remaining sub-ms to phase-lock.
-        let (wait, next) = immediate_slot(1_000, 60, None, None).unwrap();
+        let (wait, next) = take_slot(1_000, 60, None, None).unwrap();
         assert_eq!(wait, None);
         assert_eq!(next, Some(16_667));
-        let (wait, next) = immediate_slot(16_200, 60, None, next).unwrap();
+        let (wait, next) = take_slot(16_200, 60, None, next).unwrap();
         assert_eq!(wait, Some(16_667));
         assert_eq!(next, Some(33_334));
-        let (wait, _) = immediate_slot(33_500, 60, None, next).unwrap();
+        let (wait, _) = take_slot(33_500, 60, None, next).unwrap();
         assert_eq!(wait, None);
 
         // Slow 25 ms frame never repays missed slots.
-        let (wait, next) = immediate_slot(1_000, 60, None, None).unwrap();
+        let (wait, next) = take_slot(1_000, 60, None, None).unwrap();
         assert_eq!(wait, None);
-        let (wait, _) = immediate_slot(26_000, 60, None, next).unwrap();
+        let (wait, _) = take_slot(26_000, 60, None, next).unwrap();
         assert_eq!(wait, None);
 
         // With a 120 Hz host vsync grid, same-slot waits stay locked to 60 Hz vsyncs.
         let period = std::time::Duration::from_nanos(8_333_333);
-        let (wait, next) = immediate_slot(
+        let (wait, next) = take_slot(
             1_000,
             60,
             Some((std::time::Duration::from_micros(1_000), period)),
@@ -644,7 +961,7 @@ mod tests {
         .unwrap();
         assert_eq!(wait, None);
         let slot_end = next.unwrap();
-        let (wait2, next2) = immediate_slot(
+        let (wait2, next2) = take_slot(
             2_000,
             60,
             Some((std::time::Duration::from_micros(2_000), period)),
@@ -659,6 +976,45 @@ mod tests {
         );
     }
 
+    // spec: GFX-PACE-1, HOST-SES-8
+    #[test]
+    fn late_frames_never_wait_and_no_mix_of_frames_beats_the_refresh_rate() {
+        for rate in [0u32, 60, 90, 120, 144, 165] {
+            // Frames of fixed work, then of every mix of fast and late work.
+            for work in [1_000u64, 10_000, 17_000, 25_000, 40_000, 0] {
+                let mut seed = 0x9e37_79b9_u32;
+                let (mut now, mut previous) = (5_000u64, None);
+                let (start, mut frames) = (now, 0u64);
+                while now < start + 60_000_000 {
+                    let vsync = (rate != 0).then(|| {
+                        let period = 1e6 / f64::from(rate);
+                        let since = now as f64 % period;
+                        [since, period].map(|us| std::time::Duration::from_nanos((us * 1e3) as u64))
+                    });
+                    let vsync = vsync.map(|[since, period]| (since, period));
+                    let (wait, next) = take_slot(now, 60, vsync, previous).unwrap();
+                    assert_eq!(wait, previous.filter(|&end| end > now), "{rate} Hz");
+                    frames += 1;
+                    previous = next;
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let mixed = [1_000, 9_000, 17_000, 30_000][(seed >> 30) as usize];
+                    now = wait.unwrap_or(now) + if work == 0 { mixed } else { work };
+                }
+                let elapsed = now - start;
+                // Allow the initial queued frame and the fractional final
+                // slot. The allowance must not grow with elapsed time.
+                assert!(
+                    frames * 1_000_000 <= elapsed * 60 + 2_000_000,
+                    "{frames} frames of {work} us in {elapsed} us at {rate} Hz"
+                );
+                if work >= 17_000 {
+                    // Nothing but the guest's own work paces late frames.
+                    assert!(elapsed <= frames * (work + 700), "{work} us at {rate} Hz");
+                }
+            }
+        }
+    }
+
     // spec: GFX-SWAP-1
     #[test]
     fn raster_status_spin_waits_for_vblank_and_delivers_even_after_timer_overshoot() {
@@ -667,7 +1023,7 @@ mod tests {
         let mut registry = Registry::default();
         registry.add("test", "raster", Conv::Stdcall { argc: 1 }, |env| {
             let out = GuestPtr::new(env.arg(0));
-            raster_status(env, None, out)
+            crate::run_service_with(env, |env| raster_status(env, None, out))
         });
         registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
             Outcome::ExitProcess(0)
@@ -737,7 +1093,7 @@ mod tests {
         let mut registry = Registry::default();
         registry.add("test", "raster", Conv::Stdcall { argc: 1 }, |env| {
             let out = GuestPtr::new(env.arg(0));
-            raster_status(env, None, out)
+            crate::run_service_with(env, |env| raster_status(env, None, out))
         });
         registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
             Outcome::ExitProcess(0)

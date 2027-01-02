@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout_at};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 // Keep all files in a DDI set at the same upstream revision, including the mirror.
@@ -37,29 +38,54 @@ pub async fn enable(
     // debugger gets a fresh one.
     let (major, minor) = local_version();
     let cryptex = uses_cryptex(major, minor);
-    let (port, remote) = find_service(&pairing, ports, progress).await?;
-    let mut tunnel = Tunnel::open(remote).await?;
-    progress("checkingDdi");
-    if !ddi_mounted(&mut tunnel, cryptex).await? {
-        let directory = download_ddi(cache, cryptex, progress).await?;
-        progress("mounting");
-        mount_ddi(&mut tunnel, cryptex, &directory).await?;
-    }
-    tunnel.adapter.close().await?;
+    let end = Instant::now() + Duration::from_secs(240);
+    // Five seconds to drain replies, three to detach and two to close.
+    let work = end - Duration::from_secs(10);
+    let (port, remote) = timeout_at(work, find_service(&pairing, ports, progress)).await??;
+    let mut tunnel = Tunnel::open(remote, work).await?;
+    let mounted = timeout_at(work, async {
+        progress("checkingDdi");
+        if !ddi_mounted(&mut tunnel, cryptex).await? {
+            let directory = download_ddi(cache, cryptex, progress).await?;
+            progress("mounting");
+            mount_ddi(&mut tunnel, cryptex, &directory).await?;
+        }
+        Result::Ok(())
+    })
+    .await;
+    let close = timeout_at(end, tunnel.adapter.close()).await;
+    mounted??;
+    close??;
+
     progress("connecting");
-    let remote = pair(&pairing, port).await.map_err(Miss::into_error)?;
-    let mut tunnel = Tunnel::open(remote).await?;
-    // StikJIT holds the instruments hub open while it debugs.
-    let _hub = RemoteServerClient::connect_rsd(&mut tunnel.adapter, &mut tunnel.rsd).await?;
-    let mut debugger = gdb::Debugger::connect_rsd(&mut tunnel.adapter, &mut tunnel.rsd).await?;
-    gdb::attach(&mut debugger, pid, major >= 26, progress).await?;
-    tunnel.adapter.close().await?;
+    let remote = timeout_at(work, pair(&pairing, port))
+        .await?
+        .map_err(Miss::into_error)?;
+    let mut tunnel = Tunnel::open(remote, work).await?;
+    let result: Result<()> = async {
+        // StikJIT holds the instruments hub open while it debugs.
+        let _hub = timeout_at(
+            work,
+            RemoteServerClient::connect_rsd(&mut tunnel.adapter, &mut tunnel.rsd),
+        )
+        .await??;
+        let mut debugger = timeout_at(
+            work,
+            gdb::Debugger::connect_rsd(&mut tunnel.adapter, &mut tunnel.rsd),
+        )
+        .await??;
+        gdb::attach(&mut debugger, pid, major >= 26, progress, work).await
+    }
+    .await;
+    let close = timeout_at(end, tunnel.adapter.close()).await;
+    result?;
+    close??;
     Ok(port)
 }
 
 type Remote = RemotePairingClient<RpPairingSocket<TcpStream>>;
 
-/// This device as LocalDevVPN routes it, the only route here.
+/// This device as reached through the local loopback VPN.
 const DEVICE: &str = "10.7.0.1";
 
 /// Connecting and answering a handshake are local and take milliseconds.
@@ -84,8 +110,8 @@ impl Miss {
 
 /// Finds this device's RemotePairing service (IOS-JIT-2): the launcher's
 /// candidates first, then, as Henge does, every open port in the dynamic
-/// range. lockdownd always listens, so it tells whether LocalDevVPN routes
-/// at all; without a route the search fails at once.
+/// range. A failed lockdown connection tells us the device is unreachable,
+/// but cannot distinguish an inactive VPN from a broken route.
 async fn find_service(
     pairing: &RpPairingFile,
     candidates: &[u16],
@@ -100,7 +126,7 @@ async fn find_service(
         }
     }
     if let Err(why) = connect(crate::LOCKDOWN_PORT).await {
-        return Err(format!("LocalDevVPN unreachable: {why}; {}", misses.join("; ")).into());
+        return Err(format!("{DEVICE} unreachable: {why}; {}", misses.join("; ")).into());
     }
     progress("scanning");
     // Below the 256 descriptors iOS grants an extension by default.
@@ -142,7 +168,7 @@ async fn pair(pairing: &RpPairingFile, port: u16) -> std::result::Result<Remote,
 }
 
 /// The ports of `batch` that accept a connection. Closed ports answer at
-/// once through LocalDevVPN, so a batch takes milliseconds.
+/// once through the loopback VPN, so a batch takes milliseconds.
 async fn open_ports(batch: &[u16]) -> Vec<u16> {
     let mut probes = tokio::task::JoinSet::new();
     for &port in batch {
@@ -167,22 +193,37 @@ struct Tunnel {
 }
 
 impl Tunnel {
-    async fn open(mut remote: Remote) -> Result<Self> {
-        let listener = remote.create_tcp_listener().await?;
-        let tunnel =
-            connect_tls_psk_tunnel_native(connect_vpn(listener).await?, remote.encryption_key())
-                .await?;
-        let rsd_port = tunnel.info.server_rsd_port;
-        let client_address = tunnel.info.client_address.parse()?;
-        let server_address = tunnel.info.server_address.parse()?;
-        let mut adapter = Adapter::new(
-            Box::new(tunnel.into_inner()),
-            client_address,
-            server_address,
-        )
-        .to_async_handle();
-        let rsd = RsdHandshake::new(adapter.connect(rsd_port).await?).await?;
-        Ok(Self { adapter, rsd })
+    async fn open(mut remote: Remote, deadline: Instant) -> Result<Self> {
+        let (mut adapter, rsd_port) = timeout_at(deadline, async {
+            let listener = remote.create_tcp_listener().await?;
+            let tunnel = connect_tls_psk_tunnel_native(
+                connect_vpn(listener).await?,
+                remote.encryption_key(),
+            )
+            .await?;
+            let rsd_port = tunnel.info.server_rsd_port;
+            let client_address = tunnel.info.client_address.parse()?;
+            let server_address = tunnel.info.server_address.parse()?;
+            let adapter = Adapter::new(
+                Box::new(tunnel.into_inner()),
+                client_address,
+                server_address,
+            )
+            .to_async_handle();
+            Result::Ok((adapter, rsd_port))
+        })
+        .await??;
+        let handshake = timeout_at(deadline, async {
+            Result::Ok(RsdHandshake::new(adapter.connect(rsd_port).await?).await?)
+        })
+        .await;
+        if !matches!(handshake, Ok(Ok(_))) {
+            let _ = adapter.close().await;
+        }
+        Ok(Self {
+            adapter,
+            rsd: handshake??,
+        })
     }
 }
 
@@ -238,13 +279,15 @@ async fn mount_ddi(tunnel: &mut Tunnel, cryptex: bool, directory: &Path) -> Resu
     Ok(())
 }
 
-/// Connects to this device through LocalDevVPN, which is the only route here.
+/// RemotePairing has already established that the loopback route works.
 async fn connect_vpn(port: u16) -> Result<TcpStream> {
     match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((DEVICE, port))).await {
         Ok(Ok(socket)) => Ok(socket),
-        Ok(Err(error)) => Err(format!("LocalDevVPN unreachable: {error} (port {port})").into()),
+        Ok(Err(error)) => {
+            Err(format!("RemotePairing tunnel connection failed: {error} (port {port})").into())
+        }
         Err(_) => {
-            Err(format!("LocalDevVPN unreachable: connection timed out (port {port})").into())
+            Err(format!("RemotePairing tunnel connection failed: timed out (port {port})").into())
         }
     }
 }
@@ -285,7 +328,7 @@ pub fn ddi_present(cache: &Path, cryptex: bool) -> bool {
 }
 
 /// Downloads the missing files of the DDI set. It needs no tunnel, so users
-/// can fetch it before LocalDevVPN takes the VPN slot from their usual one.
+/// can fetch it before the loopback VPN takes the VPN slot from their usual one.
 pub async fn download_ddi(
     cache: &Path,
     cryptex: bool,

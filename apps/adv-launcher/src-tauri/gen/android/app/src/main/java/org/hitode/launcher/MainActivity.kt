@@ -11,6 +11,7 @@ import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.hardware.BatteryState
+import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -27,6 +28,7 @@ import java.net.Inet4Address
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import android.os.Bundle
 import android.os.Environment
@@ -47,6 +49,7 @@ import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.BackEventCompat
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
@@ -57,6 +60,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 
 /** The air actions res/xml/spen_remote_actions.xml declares, on KEYCODE_BUTTON_1 onwards. */
 private const val SPEN_AIR_ACTIONS = 8
+private val DPAD_KEYS = KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT
 
 @Keep
 class MainActivity : TauriActivity() {
@@ -83,6 +87,7 @@ class MainActivity : TauriActivity() {
     private var previousOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var previousKeepScreenOn = false
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val displayManager by lazy { getSystemService(DisplayManager::class.java) }
     private val inputManager by lazy { getSystemService(InputManager::class.java) }
     private val nsdManager by lazy { getSystemService(NsdManager::class.java) }
     private val wifiManager by lazy { applicationContext.getSystemService(WifiManager::class.java) }
@@ -137,10 +142,17 @@ class MainActivity : TauriActivity() {
         override fun onInputDeviceChanged(deviceId: Int) = syncGamepadDevice(deviceId)
         override fun onInputDeviceRemoved(deviceId: Int) = removeGamepadDevice(deviceId)
     }
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = applyPreferredRefreshRate()
+        override fun onDisplayChanged(displayId: Int) = applyPreferredRefreshRate()
+        override fun onDisplayRemoved(displayId: Int) = applyPreferredRefreshRate()
+    }
 
     private data class TrackedGamepad(
         val stableId: String,
         val name: String,
+        /** A whole keyboard as well: its arrow keys stay keys. */
+        val keyboard: Boolean,
         var hatUp: Boolean = false,
         var hatDown: Boolean = false,
         var hatLeft: Boolean = false,
@@ -195,8 +207,27 @@ class MainActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            acceptPairingLink(intent)
+        }
+        applyGameBars()
+        applyPreferredRefreshRate()
+        displayManager?.registerDisplayListener(displayListener, mainHandler)
         inputManager?.registerInputDeviceListener(gamepadListener, mainHandler)
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        acceptPairingLink(intent)
+    }
+
+    private fun acceptPairingLink(intent: Intent) {
+        if (intent.action != Intent.ACTION_VIEW) return
+        val uri = intent.dataString ?: return
+        if (org.hitode.storage.isPairingUri(uri)) nativePairingLink(uri)
+    }
+
+    private external fun nativePairingLink(uri: String)
 
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
@@ -210,6 +241,10 @@ class MainActivity : TauriActivity() {
         launcherBack.isEnabled = enabled
         if (enabled) onBackPressedDispatcher.addCallback(this, launcherBack)
         else launcherBack.remove()
+    }
+
+    fun setSubtitleMenu(items: String) {
+        container?.subtitleMenu?.update(items)
     }
 
     fun openIssueInBrowser(url: String): Boolean {
@@ -292,7 +327,7 @@ class MainActivity : TauriActivity() {
     }
 
     fun reapplyGameBars() {
-        if (gameMode) applyGameBars()
+        applyGameBars()
     }
 
     private fun applyGameBars() {
@@ -300,7 +335,39 @@ class MainActivity : TauriActivity() {
         bars.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (gameMode) bars.hide(WindowInsetsCompat.Type.systemBars())
-        else bars.show(WindowInsetsCompat.Type.systemBars())
+        else {
+            bars.show(WindowInsetsCompat.Type.navigationBars())
+            bars.hide(WindowInsetsCompat.Type.statusBars())
+        }
+    }
+
+    /** Opt into the active display's highest refresh rate (built-in or external). */
+    private fun applyPreferredRefreshRate() {
+        runCatching {
+            val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val currentMode = currentDisplay.mode ?: return
+            val bestMode = currentDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+            val params = window.attributes
+            @Suppress("DEPRECATION")
+            val sameRate = params.preferredRefreshRate == bestMode.refreshRate
+            if (params.preferredDisplayModeId != bestMode.modeId || !sameRate) {
+                params.preferredDisplayModeId = bestMode.modeId
+                @Suppress("DEPRECATION")
+                params.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = params
+            }
+        }
     }
 
     private fun requestAudioFocus() {
@@ -327,6 +394,7 @@ class MainActivity : TauriActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        applyPreferredRefreshRate()
         if (gameMode) requestAudioFocus()
         updateGameState()
         runCatching { nativeSystemDeviceName(readSystemDeviceName()) }
@@ -358,7 +426,10 @@ class MainActivity : TauriActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && gameMode) applyGameBars()
+        if (hasFocus) {
+            applyGameBars()
+            applyPreferredRefreshRate()
+        }
         // AND-APP-14: a system panel the pen's side button summoned takes that press.
         if (!hasFocus) nativeFocusLost()
     }
@@ -389,6 +460,7 @@ class MainActivity : TauriActivity() {
         }
         nativeDestroy()
         stopGamepadTick()
+        displayManager?.unregisterDisplayListener(displayListener)
         inputManager?.unregisterInputDeviceListener(gamepadListener)
         unregisterNoisyReceiver()
         if (gameMode) abandonAudioFocus()
@@ -399,9 +471,10 @@ class MainActivity : TauriActivity() {
         if (device.isVirtual) return false
         val src = device.sources
         val hasGamepad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-        if (hasGamepad) return true
+        // A keyboard or its receiver may call itself a gamepad: it needs the buttons.
+        if (hasGamepad && !hasLetters(device)) return true
         val hasJoystick = (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
-        if (!hasJoystick) return false
+        if (!hasGamepad && !hasJoystick) return false
         return device.hasKeys(
             KeyEvent.KEYCODE_BUTTON_A,
             KeyEvent.KEYCODE_BUTTON_B,
@@ -409,6 +482,10 @@ class MainActivity : TauriActivity() {
             KeyEvent.KEYCODE_BUTTON_Y,
         ).any { it }
     }
+
+    /** The device is a whole keyboard, whose arrow keys are not a D-pad. */
+    private fun hasLetters(device: InputDevice): Boolean =
+        device.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
 
     private fun detectGamepadStyle(device: InputDevice): Int {
         val name = device.name.orEmpty().lowercase()
@@ -440,7 +517,7 @@ class MainActivity : TauriActivity() {
             stableId = "$baseId#$idx"
             idx++
         }
-        trackedGamepads[deviceId] = TrackedGamepad(stableId, name)
+        trackedGamepads[deviceId] = TrackedGamepad(stableId, name, hasLetters(device))
         nativeGamepadConnected(stableId, name, detectGamepadStyle(device))
     }
 
@@ -535,7 +612,7 @@ class MainActivity : TauriActivity() {
         val tracked = trackedGamepads[event.deviceId]
         if (tracked != null) {
             val idx = mapGamepadKeyCode(event.keyCode)
-            if (idx >= 0) {
+            if (idx >= 0 && !(tracked.keyboard && event.keyCode in DPAD_KEYS)) {
                 if (event.repeatCount == 0 && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
                     nativeGamepadButton(tracked.stableId, idx, event.action == KeyEvent.ACTION_DOWN)
                 }
@@ -556,6 +633,13 @@ class MainActivity : TauriActivity() {
             }
             return true
         }
+        // AND-APP-20: a hardware keyboard plays the game unless the overlay
+        // claims it. Back and the volume keys are never the game's.
+        if ((event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) &&
+            nativeKey(event.keyCode, event.action == KeyEvent.ACTION_DOWN, event.repeatCount > 0)
+        ) {
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
 
@@ -564,6 +648,24 @@ class MainActivity : TauriActivity() {
      * send air actions; the feature does not tell whether this one can.
      */
     fun hasSpen(): Boolean = packageManager.hasSystemFeature("com.sec.feature.spen_usp")
+
+    fun cryptCredentials(scope: String, data: ByteArray, encrypt: Boolean): ByteArray? =
+        DeviceCredentials.crypt(scope, data, encrypt)
+
+    private val ankiPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        ankiAnswers.offer(it)
+    }
+
+    /** Runs on a native worker, which waits for the player's answer. */
+    fun anki(note: String?): String {
+        if (note != null) return AnkiDroid.add(this, JSONObject(note))
+        if (AnkiDroid.status(this) == "permission") {
+            ankiAnswers.clear()
+            mainHandler.post { ankiPermission.launch(AnkiDroid.PERMISSION) }
+            ankiAnswers.take()
+        }
+        return AnkiDroid.status(this)
+    }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val tracked = trackedGamepads[event.deviceId]
@@ -1139,6 +1241,9 @@ class MainActivity : TauriActivity() {
     companion object {
         private const val LAN_NSD_SERVICE_TYPE = "_hitode-sync._tcp"
         private const val LEGACY_RESOLVE_TIMEOUT_MS = 1500L
+
+        // Outlives an activity that is recreated while the question is open.
+        private val ankiAnswers = LinkedBlockingQueue<Boolean>()
     }
 
     external fun nativeScreen(
@@ -1152,8 +1257,12 @@ class MainActivity : TauriActivity() {
     external fun nativeRouteTouch(xCss: Float, yCss: Float): Boolean
     external fun nativeTouch(pointer: Int, action: Int, x: Float, y: Float, radius: Float)
     external fun nativePen(action: Int, x: Float, y: Float, eraser: Boolean, buttons: Int)
+    external fun nativeMouse(x: Float, y: Float, buttons: Int)
+    external fun nativeWheel(notches: Float)
+    external fun nativeKey(code: Int, down: Boolean, repeat: Boolean): Boolean
     external fun nativeFocusLost()
     external fun nativeSpenAction(action: Int)
+    external fun nativeSubtitleMenu(action: String)
     external fun nativePause()
     external fun nativeBack(edge: Int)
     external fun nativeResume()

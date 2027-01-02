@@ -11,12 +11,13 @@ pub(in crate::d3d9) use state_map::{
     stage_value, transform_slot,
 };
 use state_map::{to_scissor, to_viewport};
+use std::rc::Rc;
 
 pub(super) type CapturedSpans = Vec<CapturedSpan>;
 
 #[derive(Clone)]
 pub(super) struct CapturedSpan {
-    pub address: u32,
+    pub address: u64,
     pub length: usize,
     pub raw_key: u64,
     bytes: adv_device::gpu::VertexBytes,
@@ -39,30 +40,46 @@ impl CapturedSpan {
     }
 }
 
+/// Raster state and fixed parameters independent of vertex storage, shader
+/// registers and current content versions.
+pub(super) struct Raster {
+    fixed_key: u128,
+    layout: core_fixed::Layout,
+    bias: Option<u32>,
+    pub lowered: core_fixed::Lowered,
+    pub raster_key: u128,
+    pub parameters: [[u32; 4]; 40],
+}
+
 pub(super) struct CachedFixed {
     state: Fixed,
+    raster: std::cell::RefCell<Option<Rc<Raster>>>,
     pub(super) captures: std::cell::RefCell<Option<CapturedSpans>>,
 }
 impl CachedFixed {
     pub(super) fn new(dialect: Dialect, width: u32, height: u32) -> Self {
         Self {
             state: state_map::defaults(dialect, width, height),
+            raster: Default::default(),
             captures: Default::default(),
         }
     }
     pub(super) fn capture_stream(
         &self,
-        env: &Env<'_>,
-        address: u32,
+        env: &ServiceEnv<'_>,
+        address: u64,
         length: u32,
         repack: Option<(usize, usize)>,
     ) -> Result<adv_device::gpu::VertexBytes, u32> {
         use std::borrow::Cow;
-        let raw = if let Some(bytes) = env.cpu.shared_bytes(address, length as usize) {
+        let raw = if let Some(bytes) = env.vm.mem().shared_bytes(address, length as usize) {
             Cow::Borrowed(bytes)
         } else {
             let mut bytes = vec![0; length as usize];
-            env.cpu.read(address, &mut bytes).map_err(|_| INVALID)?;
+            env.vm
+                .mem()
+                .read(address, &mut bytes)
+                .map_err(|_| INVALID)?;
             Cow::Owned(bytes)
         };
         let (bytes, raw_key) = if let Some((stride, aligned)) = repack {
@@ -133,6 +150,7 @@ pub(super) struct Draw {
     pub vertices: Arc<Vec<Vertex>>,
     pub texcoords: Option<(usize, Arc<Vec<[f32; 4]>>)>,
     pub state: DrawState,
+    pub raster_key: Option<u128>,
     pub programmable: Option<Arc<adv_device::gpu::ProgrammableDraw>>,
     pub recording_key: u128,
     pub program_key: u128,
@@ -177,8 +195,13 @@ pub(super) fn register(registry: &mut Registry) {
         registry.register(api);
     }
 }
-pub(super) fn update_fixed(env: &mut Env<'_>, pointer: u32, setting: Result<Setting, u32>) -> u32 {
-    let Some(Payload::Device(d)) = com(env).get_mut::<Payload>(&mut env.sys.objects, pointer)
+pub(super) fn update_fixed(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    setting: Result<Setting, u32>,
+) -> u32 {
+    let Some(Payload::Device(d)) =
+        com(env).get_mut::<Payload>(&mut env.services.objects, pointer.into())
     else {
         return INVALID;
     };
@@ -203,15 +226,17 @@ fn apply_fixed(d: &mut Device, setting: Setting, force: bool) {
     }
 }
 
-pub(super) fn current<'a>(env: &'a Env<'_>, pointer: u32) -> Option<std::cell::Ref<'a, Fixed>> {
+pub(super) fn current<'a>(
+    env: &'a ServiceEnv<'_>,
+    pointer: u32,
+) -> Option<std::cell::Ref<'a, Fixed>> {
     Some(std::cell::Ref::map(
         device(env, pointer)?.hot.borrow(),
         |h| &*h.fixed,
     ))
 }
-#[win32(d3d9,name="IDirect3DDevice9::SetFVF",level=state)]
-pub(super) fn set_fvf(env: &mut Env<'_>, this: GuestPtr<()>, fvf: u32) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+pub(super) fn set_fvf_op(env: &mut ServiceEnv<'_>, this: u32, fvf: u32) -> u32 {
+    let Some(d) = device(env, this) else {
         return INVALID;
     };
     // Any FVF is state; draws reject one without a fixed-function layout.
@@ -226,16 +251,16 @@ pub(super) fn set_fvf(env: &mut Env<'_>, this: GuestPtr<()>, fvf: u32) -> u32 {
         }
         hot.buffers.declaration.is_some()
     };
-    let set_raw = |env: &mut Env<'_>, force: bool| {
+    let set_raw = |env: &mut ServiceEnv<'_>, force: bool| {
         if let Some(Payload::Device(d)) =
-            com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+            com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
         {
             apply_fixed(d, Setting::Fvf(fvf), force);
         }
     };
     set_raw(env, false);
     let device = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
     if let Some(code) = super::shaders::stateblocks::record_declaration(env, device, None) {
         if code == 0 {
@@ -253,7 +278,11 @@ pub(super) fn set_fvf(env: &mut Env<'_>, this: GuestPtr<()>, fvf: u32) -> u32 {
     }
     0
 }
-pub(super) fn layout(env: &Env<'_>, pointer: u32) -> Result<Layout, Rejected> {
+#[win32(d3d9,name="IDirect3DDevice9::SetFVF",level=state)]
+pub(super) fn set_fvf(env: &mut Env<'_>, this: GuestPtr<()>, fvf: u32) -> u32 {
+    env.with_service_env(|env| set_fvf_op(env, this.addr(), fvf))
+}
+pub(super) fn layout(env: &ServiceEnv<'_>, pointer: u32) -> Result<Layout, Rejected> {
     let d = device(env, pointer).ok_or_else(|| rejected(INVALID, "invalid device interface"))?;
     let hot = d.hot.borrow();
     match hot.buffers.declaration {
@@ -266,7 +295,7 @@ pub(super) fn layout(env: &Env<'_>, pointer: u32) -> Result<Layout, Rejected> {
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetFVF",level=implement)]
 pub(super) fn get_fvf(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
-    let Some(fvf) = current(env, this.addr()).map(|f| f.fvf) else {
+    let Some(fvf) = env.with_service_env(|env| current(env, this.addr()).map(|f| f.fvf)) else {
         return INVALID;
     };
     if output.write(env.cpu, fvf).is_ok() {
@@ -275,17 +304,12 @@ pub(super) fn get_fvf(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u3
         INVALID
     }
 }
-#[win32(d3d9,name="IDirect3DDevice9::SetRenderState",level=state)]
-pub(super) fn set_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, value: u32) -> u32 {
-    let result = update_fixed(
-        env,
-        this.addr(),
-        state_map::render(Dialect::D3D9, state, value),
-    );
+pub(super) fn set_render_op(env: &mut ServiceEnv<'_>, this: u32, state: i32, value: u32) -> u32 {
+    let result = update_fixed(env, this, state_map::render(Dialect::D3D9, state, value));
     if result == UNAVAILABLE
         && matches!(state, 8 | 9 | 26 | 128..=135 | 151 | 167 | 184 | 198..=205)
     {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::SetRenderState",
             &format!("unsupported render state; State={state:#x}; Value={value:#x}"),
@@ -293,9 +317,15 @@ pub(super) fn set_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, valu
     }
     result
 }
+#[win32(d3d9,name="IDirect3DDevice9::SetRenderState",level=state)]
+pub(super) fn set_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, value: u32) -> u32 {
+    env.with_service_env(|env| set_render_op(env, this.addr(), state, value))
+}
 #[win32(d3d9,name="IDirect3DDevice9::GetRenderState",level=implement)]
 fn get_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, output: GuestPtr<u32>) -> u32 {
-    let Some(value) = current(env, this.addr()).and_then(|f| f.render.get(&state).copied()) else {
+    let Some(value) = env.with_service_env(|env| {
+        current(env, this.addr()).and_then(|f| f.render.get(&state).copied())
+    }) else {
         return INVALID;
     };
     if output.write(env.cpu, value).is_ok() {
@@ -304,21 +334,20 @@ fn get_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, output: GuestPt
         INVALID
     }
 }
-#[win32(d3d9,name="IDirect3DDevice9::SetTextureStageState",level=state)]
-pub(super) fn set_stage(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
+pub(super) fn set_stage_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
     stage: u32,
     kind: i32,
     value: u32,
 ) -> u32 {
     let result = update_fixed(
         env,
-        this.addr(),
+        this,
         state_map::stage(Dialect::D3D9, stage, kind, value),
     );
     if result == UNAVAILABLE && matches!(kind, 1..=6 | 11 | 24) {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::SetTextureStageState",
             &format!(
@@ -328,6 +357,16 @@ pub(super) fn set_stage(
     }
     result
 }
+#[win32(d3d9,name="IDirect3DDevice9::SetTextureStageState",level=state)]
+pub(super) fn set_stage(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    stage: u32,
+    kind: i32,
+    value: u32,
+) -> u32 {
+    env.with_service_env(|env| set_stage_op(env, this.addr(), stage, kind, value))
+}
 #[win32(d3d9,name="IDirect3DDevice9::GetTextureStageState",level=implement)]
 fn get_stage(
     env: &mut Env<'_>,
@@ -336,9 +375,9 @@ fn get_stage(
     kind: i32,
     output: GuestPtr<u32>,
 ) -> u32 {
-    let Some(value) =
+    let Some(value) = env.with_service_env(|env| {
         current(env, this.addr()).and_then(|f| stage_value(&f, Dialect::D3D9, stage, kind))
-    else {
+    }) else {
         return INVALID;
     };
     if output.write(env.cpu, value).is_ok() {
@@ -346,6 +385,15 @@ fn get_stage(
     } else {
         INVALID
     }
+}
+pub(super) fn set_sampler_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    sampler: u32,
+    kind: i32,
+    value: u32,
+) -> u32 {
+    update_fixed(env, this, state_map::sampler(sampler, kind, value))
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetSamplerState",level=state)]
 pub(super) fn set_sampler(
@@ -355,7 +403,7 @@ pub(super) fn set_sampler(
     kind: i32,
     value: u32,
 ) -> u32 {
-    update_fixed(env, this.addr(), state_map::sampler(sampler, kind, value))
+    env.with_service_env(|env| set_sampler_op(env, this.addr(), sampler, kind, value))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetSamplerState",level=implement)]
 fn get_sampler(
@@ -365,8 +413,9 @@ fn get_sampler(
     kind: i32,
     output: GuestPtr<u32>,
 ) -> u32 {
-    let Some(value) = current(env, this.addr()).and_then(|f| sampler_value(&f, sampler, kind))
-    else {
+    let Some(value) = env.with_service_env(|env| {
+        current(env, this.addr()).and_then(|f| sampler_value(&f, sampler, kind))
+    }) else {
         return INVALID;
     };
     if output.write(env.cpu, value).is_ok() {
@@ -380,15 +429,19 @@ fn set_viewport(env: &mut Env<'_>, this: GuestPtr<()>, viewport: GuestPtr<D3DVIE
     let Ok(v) = viewport.read(env.cpu) else {
         return INVALID;
     };
-    let Ok(target) = super::targets::draw_target(env, this.addr()) else {
+    env.with_service_env(|env| change_viewport(env, this.addr(), v))
+}
+pub(super) fn change_viewport(env: &mut ServiceEnv<'_>, this: u32, viewport: D3DVIEWPORT9) -> u32 {
+    let Ok(size) = super::targets::primary_size(env, this) else {
         return INVALID;
     };
-    let size = (target.image.width(), target.image.height());
-    update_fixed(env, this.addr(), state_map::viewport(v, size))
+    update_fixed(env, this, state_map::viewport(viewport, size))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetViewport",level=implement)]
 fn get_viewport(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<D3DVIEWPORT9>) -> u32 {
-    let Some(v) = current(env, this.addr()).map(|f| to_viewport(f.viewport)) else {
+    let Some(v) =
+        env.with_service_env(|env| current(env, this.addr()).map(|f| to_viewport(f.viewport)))
+    else {
         return INVALID;
     };
     if output.write(env.cpu, v).is_ok() {
@@ -402,11 +455,16 @@ fn set_scissor(env: &mut Env<'_>, this: GuestPtr<()>, rect: GuestPtr<RECT>) -> u
     let Ok(rect) = rect.read(env.cpu) else {
         return INVALID;
     };
-    update_fixed(env, this.addr(), state_map::scissor(rect))
+    env.with_service_env(|env| change_scissor(env, this.addr(), rect))
+}
+pub(super) fn change_scissor(env: &mut ServiceEnv<'_>, this: u32, rect: RECT) -> u32 {
+    update_fixed(env, this, state_map::scissor(rect))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetScissorRect",level=implement)]
 fn get_scissor(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<RECT>) -> u32 {
-    let Some(v) = current(env, this.addr()).map(|f| to_scissor(f.scissor)) else {
+    let Some(v) =
+        env.with_service_env(|env| current(env, this.addr()).map(|f| to_scissor(f.scissor)))
+    else {
         return INVALID;
     };
     if output.write(env.cpu, v).is_ok() {
@@ -428,10 +486,20 @@ fn set_transform(
     let Ok(matrix) = matrix.read(env.cpu) else {
         return INVALID;
     };
+    env.with_service_env(|env| change_transform(env, this.addr(), Setting::Transform, slot, matrix))
+}
+/// Set or multiply transform `slot`, as `setting` says.
+pub(super) fn change_transform(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    setting: fn(core_fixed::Transform, [f32; 16]) -> Setting,
+    slot: core_fixed::Transform,
+    matrix: [f32; 16],
+) -> u32 {
     if matrix.iter().any(|v| !v.is_finite()) {
         return INVALID;
     }
-    update_fixed(env, this.addr(), Ok(Setting::Transform(slot, matrix)))
+    update_fixed(env, this, Ok(setting(slot, matrix)))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetTransform",level=implement)]
 fn get_transform(
@@ -443,7 +511,9 @@ fn get_transform(
     let Some(slot) = transform_slot(kind) else {
         return INVALID;
     };
-    let Some(matrix) = current(env, this.addr()).map(|f| f.transforms[slot as usize]) else {
+    let Some(matrix) =
+        env.with_service_env(|env| current(env, this.addr()).map(|f| f.transforms[slot as usize]))
+    else {
         return INVALID;
     };
     if output.write(env.cpu, matrix).is_ok() {
@@ -459,35 +529,39 @@ fn multiply_transform(
     kind: i32,
     matrix: GuestPtr<[f32; 16]>,
 ) -> u32 {
-    let Some(slot) = transform_slot(kind) else {
-        adv_abi::warn_unavailable(
-            env,
-            "IDirect3DDevice9::MultiplyTransform",
-            "unsupported transform slot",
-        );
-        return UNAVAILABLE;
+    let slot = match env.with_service_env(|env| multiplied_slot(env, kind)) {
+        Ok(slot) => slot,
+        Err(code) => return code,
     };
     let Ok(matrix) = matrix.read(env.cpu) else {
         return INVALID;
     };
-    if matrix.iter().any(|v| !v.is_finite()) {
-        return INVALID;
-    }
-    update_fixed(
-        env,
-        this.addr(),
-        Ok(Setting::MultiplyTransform(slot, matrix)),
-    )
+    env.with_service_env(|env| {
+        change_transform(env, this.addr(), Setting::MultiplyTransform, slot, matrix)
+    })
+}
+pub(super) fn multiplied_slot(
+    env: &mut ServiceEnv<'_>,
+    kind: i32,
+) -> Result<core_fixed::Transform, u32> {
+    transform_slot(kind).ok_or_else(|| {
+        adv_abi::warn_unavailable_service(
+            env,
+            "IDirect3DDevice9::MultiplyTransform",
+            "unsupported transform slot",
+        );
+        UNAVAILABLE
+    })
 }
 /// Draw-bound buffers supply every declared input stream. UP callers still
 /// supply only their explicit stream-zero pointer through prepare_checked.
 pub(super) fn prepare_bound(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     kind: i32,
     count: u32,
     start: u32,
-    indices: Option<&[u32]>,
+    indices: Option<&buffers::Indices>,
 ) -> Result<Draw, u32> {
     programmable::prepare(env, pointer, kind, count, None, indices, start)
 }
@@ -506,7 +580,7 @@ pub(super) fn primitive_length(kind: i32, count: u32) -> Result<u32, u32> {
     }
     .ok_or(INVALID)
 }
-pub(super) fn empty_draw(env: &Env<'_>, pointer: u32, kind: i32) -> Result<(), u32> {
+pub(super) fn empty_draw(env: &ServiceEnv<'_>, pointer: u32, kind: i32) -> Result<(), u32> {
     let d = device(env, pointer).ok_or(INVALID)?;
     if !d.hot.borrow().scene || d.needs_reset || !matches!(kind, 1..=6) {
         return Err(INVALID);
@@ -516,13 +590,13 @@ pub(super) fn empty_draw(env: &Env<'_>, pointer: u32, kind: i32) -> Result<(), u
     Ok(())
 }
 pub(super) fn prepare(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     kind: i32,
     count: u32,
-    data: GuestPtr<u8>,
+    data: u64,
     stride: u32,
-    indices: Option<&[u32]>,
+    indices: Option<&buffers::Indices>,
 ) -> Result<Draw, u32> {
     programmable::prepare(env, pointer, kind, count, Some((data, stride)), indices, 0)
 }
@@ -564,11 +638,11 @@ pub(super) fn prepare_lines(
 }
 
 pub(super) fn prepare_state(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     pointer: u32,
     topology: Topology,
     vertex: Option<core_fixed::VertexProgram>,
-) -> Result<(Target, Option<Image>, core_fixed::Lowered), Rejected> {
+) -> Result<(Target, Option<Image>, Rc<Raster>), Rejected> {
     let d = device(env, pointer).ok_or(INVALID)?;
     let hot = d.hot.borrow();
     let f = &hot.fixed;
@@ -584,7 +658,7 @@ pub(super) fn prepare_state(
     let stages = hot.stages();
     stages.validate()?;
     let (image, lod) = if let Some(id) = hot.texture.filter(|_| stages.samples(0)) {
-        let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+        let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
             return Err(rejected(
                 INVALID,
                 "bound texture no longer has a resource owner",
@@ -623,8 +697,28 @@ pub(super) fn prepare_state(
         texture: image.as_ref().map(|image| (image.mip_levels(), lod)),
         stages,
     };
+    let fixed_key = hot.fixed_draw_key();
+    let bias = hot.zbias_scale.map(f32::to_bits);
+    if let Some(raster) = f.raster.borrow().as_ref()
+        && raster.fixed_key == fixed_key
+        && raster.bias == bias
+        && raster.layout == layout
+    {
+        return Ok((target, image, raster.clone()));
+    }
     let lowered = core_fixed::lower(f, &layout, state_map::rules(&hot))?;
-    Ok((target, image, lowered))
+    let raster_key = recording::raster_key(lowered.state);
+    let parameters = programmable::raster_parameters(f, stages, &lowered);
+    let raster = Rc::new(Raster {
+        fixed_key,
+        layout,
+        bias,
+        lowered,
+        raster_key,
+        parameters,
+    });
+    *f.raster.borrow_mut() = Some(raster.clone());
+    Ok((target, image, raster))
 }
 
 pub(super) fn topology(kind: i32) -> Result<Topology, u32> {
@@ -665,26 +759,46 @@ fn draw_up(
     data: GuestPtr<u8>,
     stride: u32,
 ) -> Outcome {
+    crate::run_service_with(env, |env| {
+        draw_up_op(
+            env,
+            this.addr(),
+            kind,
+            count,
+            u64::from(data.addr()),
+            stride,
+        )
+    })
+}
+
+pub(super) fn draw_up_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    kind: i32,
+    count: u32,
+    data: u64,
+    stride: u32,
+) -> ServiceOutcome {
     if count == 0 {
-        if let Err(error) = empty_draw(env, this.addr(), kind) {
-            return Outcome::Return(error);
+        if let Err(error) = empty_draw(env, this, kind) {
+            return ServiceOutcome::Return(error);
         }
-        super::buffers::clear_up_bindings(env, this.addr(), false);
-        return Outcome::Return(0);
+        super::buffers::clear_up_bindings(env, this, false);
+        return ServiceOutcome::Return(0);
     }
-    let outcome = dirty::flush_bound(env, this.addr(), move |env| {
-        recording::up(env, this.addr(), kind, count, data.addr(), stride, |env| {
-            prepare(env, this.addr(), kind, count, data, stride, None)
+    let outcome = dirty::flush_bound(env, this, move |env| {
+        recording::up(env, this, kind, count, data, stride, |env| {
+            prepare(env, this, kind, count, data, stride, None)
         })
     });
-    if let Outcome::Return(error) = &outcome
+    if let ServiceOutcome::Return(error) = &outcome
         && *error != 0
     {
-        let reason = if let Some(device) = device(env, this.addr()) {
+        let reason = if let Some(device) = device(env, this) {
             if !device.hot.borrow().scene {
                 "draw outside BeginScene/EndScene"
             } else if *error == UNAVAILABLE
-                && layout(env, this.addr()).is_ok_and(|l| {
+                && layout(env, this).is_ok_and(|l| {
                     l.streams[0] != 0
                         || (l.color.is_some() && l.streams[1] != 0)
                         || l.normal.is_some_and(|(stream, _)| stream != 0)
@@ -702,16 +816,16 @@ fn draw_up(
         } else {
             "invalid device interface"
         };
-        warn_draw_rejected(env, this.addr(), kind, data, stride, *error, reason);
+        warn_draw_rejected(env, this, kind, data, stride, *error, reason);
     }
     outcome
 }
 
 fn warn_draw_rejected(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     kind: i32,
-    data: GuestPtr<u8>,
+    data: u64,
     stride: u32,
     code: u32,
     reason: &str,
@@ -720,11 +834,11 @@ fn warn_draw_rejected(
     warn_rejected(env, api, pointer, kind, data, stride, code, reason);
 }
 fn warn_rejected(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     api: &str,
     pointer: u32,
     kind: i32,
-    data: GuestPtr<u8>,
+    data: u64,
     stride: u32,
     code: u32,
     reason: &str,
@@ -747,12 +861,11 @@ fn warn_rejected(
     );
     // Do not include primitive count or vertex contents in the warning key:
     // repeated failed batches share one bounded diagnostic and a repeat count.
-    adv_abi::warn_unavailable(
+    adv_abi::warn_unavailable_service(
         env,
         api,
         &format!(
-            "{reason}; HRESULT={code:#x}, primitive={kind}, data={:#x}, stride={stride}; {state}",
-            data.addr(),
+            "{reason}; HRESULT={code:#x}, primitive={kind}, data={data:#x}, stride={stride}; {state}",
         ),
     );
 }
@@ -797,16 +910,20 @@ mod tests {
         };
         let (device, owner, _, _) = super::super::tests::setup(&mut env);
         let this = GuestPtr::new(device);
-        let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, owner)
+        let Some(Payload::Device(d)) = env
+            .ext
+            .get::<State>()
+            .com
+            .get_identity_mut(&mut env.sys.objects, owner)
         else {
             panic!("test device");
         };
         d.hot.borrow_mut().scene = true;
-        let original = current(&env, device).unwrap().render[&152];
+        let original = env.with_service_env(|e| current(e, device).unwrap().render[&152]);
         assert_eq!(set_render(&mut env, this, 152, 1), 0);
         // Rejection happens before vertex access or queued GPU work.
         assert_eq!(
-            prepare(&mut env, device, 5, 1, GuestPtr::new(0), 16, None).err(),
+            env.with_service_env(|e| prepare(e, device, 5, 1, 0, 16, None).err()),
             Some(UNAVAILABLE)
         );
         assert_eq!(set_render(&mut env, this, 152, original), 0);
@@ -826,7 +943,7 @@ mod tests {
         };
         let (device, _, _, _) = super::super::tests::setup(&mut env);
         let this = GuestPtr::new(device);
-        let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+        let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
         assert_eq!(get_render(&mut env, this, 29, output), 0);
         assert_eq!(output.read(env.cpu).unwrap(), 0);
         assert_eq!(set_fvf(&mut env, this, 0x44), 0);

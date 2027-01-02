@@ -213,6 +213,7 @@ fn asf_rewind_restarts_at_the_first_packet() {
     assert!(pass(&mut decoder) == first);
 }
 
+// spec: MEDIA-STREAM-11
 #[test]
 fn movie_audio_decodes_half_second_ahead() {
     // 1 s ASF movie with 22050 Hz mono audio: a single request at t=0 must
@@ -220,6 +221,7 @@ fn movie_audio_decodes_half_second_ahead() {
     let movie = include_bytes!("fixtures/asf_movie.wmv").to_vec();
     let mut decoder = Decoder::open_memory(movie).unwrap();
     let first = decoder.frame_at(0).unwrap();
+    assert!(!first.audio_eof);
     let samples: usize = first.audio.iter().map(|frame| frame.samples.len()).sum();
     let last = first.audio.last().expect("expected decoded movie audio");
     let end_us = last.pts_us
@@ -229,4 +231,41 @@ fn movie_audio_decodes_half_second_ahead() {
         end_us >= 500_000 && samples >= 8_000,
         "expected >= 500 ms audio frontier, got end_us={end_us} ({samples} samples)"
     );
+    let tail = decoder.frame_at(800_000).unwrap();
+    assert!(tail.audio_eof && !tail.ended && !tail.audio.is_empty());
+    assert!(decoder.frame_at(900_000).unwrap().audio.is_empty());
+    decoder.seek(0).unwrap();
+    assert!(!decoder.frame_at(0).unwrap().audio_eof);
+}
+
+/// Two seconds of 44.1 kHz stereo at 16 bits, encoded losslessly by Windows'
+/// own encoder: silence except for a noisy tone from 1.0 s to 1.5 s. The
+/// silence shares one packet, so the decoder's packet of delay is 1.2 s here.
+#[test]
+fn lossless_movie_audio_keeps_its_place() {
+    let clip = include_bytes!("fixtures/lossless.wma").to_vec();
+    let mut decoder = Decoder::open_memory(clip).unwrap();
+    assert_eq!(decoder.info().audio.as_ref().unwrap().codec, "wmalossless");
+    let mut samples = Vec::new();
+    for time in (0..=2_500_000).step_by(100_000) {
+        let update = decoder.frame_at(time).unwrap();
+        for frame in update.audio {
+            let position = samples.len() as u64 / 2 * 1_000_000 / 44_100;
+            assert!(
+                frame.pts_us.abs_diff(position) <= 2_000,
+                "{} at {position}",
+                frame.pts_us
+            );
+            samples.extend(frame.samples);
+        }
+        if update.ended {
+            break;
+        }
+    }
+    assert_eq!(samples.len(), 88_200 * 2);
+    let loud = |sample: &f32| sample.abs() > 0.001;
+    let first = samples.iter().position(loud).unwrap() / 2;
+    let last = samples.iter().rposition(loud).unwrap() / 2;
+    assert!((44_100..44_110).contains(&first), "{first}");
+    assert!((66_140..66_150).contains(&last), "{last}");
 }

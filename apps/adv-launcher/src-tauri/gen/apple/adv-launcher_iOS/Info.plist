@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleExecutable</key>
@@ -15,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.4</string>
+	<string>0.3.7</string>
 	<key>CFBundleVersion</key>
-	<string>0.3.4</string>
+	<string>0.3.7</string>
 	<key>GCSupportsGameMode</key>
 	<true/>
 	<key>LSApplicationCategoryType</key>
@@ -30,10 +32,28 @@
 	<array>
 		<string>_remotepairing._tcp</string>
 		<string>_hitode-sync._tcp</string>
+		<string>_smb._tcp</string>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>hitode-pair</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Scan a pairing QR code on another Hitode device to sync saves over your local network.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Verify your identity before revealing, copying or exporting saved API keys.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect on the local network for LocalDevVPN JIT and LAN save sync.</string>
+	<string>Use the local network for JIT through a local loopback VPN, game save sync, games on your own server and translation services you configure.</string>
+	<key>UIApplicationSupportsIndirectInputEvents</key>
+	<true/>
 	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>UIStatusBarHidden</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>

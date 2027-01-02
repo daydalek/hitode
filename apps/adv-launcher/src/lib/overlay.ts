@@ -1,3 +1,4 @@
+import { device } from "./device.svelte";
 import { call } from "./bridge";
 
 /**
@@ -8,7 +9,8 @@ import { call } from "./bridge";
  *
  * - `regions`: the viewport rectangles of elements marked with
  *   `{@attach region}`, in CSS pixels from the top-left corner;
- * - `modal`: some element marked with `{@attach modal}` is visible, so every
+ * - `modal`: some element marked with `{@attach modal}` is visible and not
+ *   inert, as a layer is while it leaves, so every
  *   press belongs to the overlay;
  * - `wantsKeyboard`: a modal layer is open, or focus is in an overlay dialog or editable control;
  * - `visible`: the overlay draws something over the game: a region, a modal
@@ -42,6 +44,8 @@ let gameActive = false;
 let frame = 0;
 let lastSent = "";
 let listening = false;
+let observer: MutationObserver | null = null;
+const onActivity = () => schedule();
 const listeners = new Set<(input: OverlayInput) => void>();
 
 const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => schedule());
@@ -81,7 +85,8 @@ export function shown(node: Element): () => void {
 /** Switches between the game screen (regions apply) and every other screen (the webview takes all input). */
 export function setGameActive(active: boolean): void {
   gameActive = active;
-  listen();
+  if (active) listen();
+  else unlisten();
   schedule();
 }
 
@@ -128,16 +133,20 @@ export function describe(): OverlayInput {
     if (rect) rects.push(rect);
   }
   rects.sort((a, b) => a.y - b.y || a.x - b.x || a.width - b.width || a.height - b.height);
-  const isModal = [...modals].some(visible);
+  // A layer on its way out is inert: input is the game's again, though the
+  // layer still draws.
+  const layers = [...modals].filter(visible);
+  const isModal = layers.some((layer) => !(layer as HTMLElement).inert);
   return {
     regions: rects,
     modal: isModal,
     wantsKeyboard: isModal || editable(document.activeElement) || !!document.activeElement?.closest("[data-overlay-keyboard]"),
-    visible: rects.length > 0 || isModal || [...shownElements].some(visible),
+    visible: rects.length > 0 || layers.length > 0 || [...shownElements].some(visible),
   };
 }
 
-function schedule(): void {
+/** Publish the regions again. Needed where they move without a change of size or class, as when only text changed. */
+export function schedule(): void {
   if (frame || typeof requestAnimationFrame === "undefined") return;
   frame = requestAnimationFrame(flush);
 }
@@ -149,7 +158,7 @@ function flush(): void {
   if (text !== lastSent) {
     lastSent = text;
     for (const listener of listeners) listener(input);
-    void call("set_overlay_input", { input }, null).catch((error: unknown) => {
+    if (device.embedded) void call("set_overlay_input", { input }, null).catch((error: unknown) => {
       console.error("set_overlay_input failed", error);
       lastSent = "";
     });
@@ -168,19 +177,34 @@ function settling(): boolean {
 }
 
 function listen(): void {
-  if (listening) return;
+  if (listening || typeof window === "undefined" || typeof document === "undefined") return;
   listening = true;
-  const update = () => schedule();
-  window.addEventListener("resize", update);
-  document.addEventListener("scroll", update, { capture: true, passive: true });
-  document.addEventListener("focusin", update);
-  document.addEventListener("focusout", update);
-  document.addEventListener("transitionrun", update);
-  document.addEventListener("animationstart", update);
-  new MutationObserver(update).observe(document.documentElement, {
-    subtree: true,
-    childList: true,
-    attributes: true,
-    attributeFilter: ["class", "style", "hidden", "open"],
-  });
+  window.addEventListener("resize", onActivity);
+  document.addEventListener("scroll", onActivity, { capture: true, passive: true });
+  document.addEventListener("focusin", onActivity);
+  document.addEventListener("focusout", onActivity);
+  document.addEventListener("transitionrun", onActivity);
+  document.addEventListener("animationstart", onActivity);
+  if (typeof MutationObserver !== "undefined") {
+    observer = new MutationObserver(onActivity);
+    observer.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["class", "style", "hidden", "open", "inert"],
+    });
+  }
+}
+
+function unlisten(): void {
+  if (!listening) return;
+  listening = false;
+  window.removeEventListener("resize", onActivity);
+  document.removeEventListener("scroll", onActivity, true);
+  document.removeEventListener("focusin", onActivity);
+  document.removeEventListener("focusout", onActivity);
+  document.removeEventListener("transitionrun", onActivity);
+  document.removeEventListener("animationstart", onActivity);
+  observer?.disconnect();
+  observer = null;
 }

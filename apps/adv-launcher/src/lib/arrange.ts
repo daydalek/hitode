@@ -1,4 +1,4 @@
-import type { Game } from "./types";
+import type { Game, PlayabilityFilter } from "./types";
 
 // Library order and grid density as pure functions; the library screens own
 // the pointer handling (card-drag.ts) and the animation (reflow.ts).
@@ -32,15 +32,55 @@ export function lastPlayedGame<T extends Pick<Game, "lastPlayed">>(games: readon
   return latest;
 }
 
+/** Keep the fields separate: a query cannot span a title and its brand. */
+export function searchTerms({ title, brand, vndb, works }: Pick<Game, "title" | "brand" | "vndb" | "works">): string[] {
+  const terms = [title.toLowerCase(), brand.toLowerCase()];
+  if (vndb) {
+    if (vndb.title) terms.push(vndb.title.toLowerCase());
+    if (vndb.alttitle) terms.push(vndb.alttitle.toLowerCase());
+    for (const name of vndb.aliases ?? []) if (name) terms.push(name.toLowerCase());
+  }
+  for (const work of works ?? []) {
+    for (const name of [work.title, work.translated, ...work.aliases]) if (name) terms.push(name.toLowerCase());
+  }
+  return terms;
+}
+
+let collator: Intl.Collator | undefined;
+
 /** The games in display order. Ties keep the custom order. */
 export function sortGames(games: readonly Game[], sort: LibrarySort): Game[] {
   const list = [...games];
-  const collator = new Intl.Collator("ja");
   if (sort === "recent") list.sort((a, b) => (b.lastPlayed ?? -1) - (a.lastPlayed ?? -1));
-  if (sort === "title") list.sort((a, b) => collator.compare(a.title, b.title));
-  if (sort === "brand") list.sort((a, b) => collator.compare(a.brand, b.brand) || collator.compare(a.title, b.title));
+  if (sort === "title" || sort === "brand") {
+    const { compare } = collator ??= new Intl.Collator("ja");
+    list.sort((a, b) => (sort === "brand" && compare(a.brand, b.brand)) || compare(a.title, b.title));
+  }
   if (sort === "year") list.sort((a, b) => b.year - a.year);
   return list;
+}
+
+/** Filter items by playability using the caller's playability predicate. */
+export function filterByPlayability<T>(
+  games: readonly T[],
+  mode: PlayabilityFilter,
+  isPlayable: (game: T) => boolean,
+): T[] {
+  if (mode === "all") return [...games];
+  const want = mode === "playable";
+  return games.filter((game) => isPlayable(game) === want);
+}
+
+/** Count total, playable and unplayable items in a pre-filtered list. */
+export function countPlayability<T>(
+  games: readonly T[],
+  isPlayable: (game: T) => boolean,
+): { all: number; playable: number; unplayable: number } {
+  let playable = 0;
+  for (const game of games) {
+    if (isPlayable(game)) playable++;
+  }
+  return { all: games.length, playable, unplayable: games.length - playable };
 }
 
 /** `ids` with `id` moved to `index`. */

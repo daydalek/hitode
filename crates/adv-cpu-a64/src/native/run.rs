@@ -78,44 +78,37 @@ impl Native {
         fuel: u64,
         bridge: *mut std::ffi::c_void,
     ) -> Result<Option<Run>, String> {
+        // A cached entry can still emit veneers during dispatch or new units
+        // during recovery and promotion. Measure through the final exit.
+        let before = self.code.cache.emitted();
+        let finish = |native: &Self, exit, retired| {
+            Ok(Some(Run {
+                exit,
+                retired,
+                translated: native.code.cache.emitted() - before,
+            }))
+        };
         self.bridge = bridge;
+        self.invalidate(memory);
         if self.want_relocate {
             self.relocate_cache();
         }
-        self.invalidate(memory);
         self.observe_stop(stop);
         self.install_optimized(false);
-        let (entry, translated) = match self.code.tier1(cpu.eip) {
-            Some(entry) => (entry, 0),
+        let entry = match self.code.tier1(cpu.eip) {
+            Some(entry) => entry,
             None if !memory.executable(cpu.eip, 1) => {
-                return Ok(Some(Run {
-                    exit: Exit::Event(Event::Fetch),
-                    retired: 0,
-                    translated: 0,
-                }));
+                return finish(self, Exit::Event(Event::Fetch), 0);
             }
             None if !Fetcher::fetchable(memory, cpu.eip) => {
                 self.diagnostics.untracked += 1;
-                return Ok(Some(Run {
-                    exit: Exit::Untracked,
-                    retired: 0,
-                    translated: 0,
-                }));
+                return finish(self, Exit::Untracked, 0);
             }
             None if self.first_visit(cpu.eip) => {
                 self.diagnostics.first_visits += 1;
-                return Ok(Some(Run {
-                    exit: Exit::FirstVisit,
-                    retired: 0,
-                    translated: 0,
-                }));
+                return finish(self, Exit::FirstVisit, 0);
             }
-            None => {
-                let before = self.code.used();
-                let eip = cpu.eip;
-                let entry = self.translate(memory, eip, Key::read(cpu, facts::ALL));
-                (entry?, self.code.used().saturating_sub(before))
-            }
+            None => self.translate(memory, cpu.eip, Key::read(cpu, facts::ALL))?,
         };
         if fuel == 0 {
             return Ok(None);
@@ -133,20 +126,12 @@ impl Native {
             _ => false,
         };
         if offer && self.offer_job(cpu, memory) {
-            return Ok(Some(Run {
-                exit: Exit::Computation,
-                retired: 0,
-                translated,
-            }));
+            return finish(self, Exit::Computation, 0);
         }
         if entry.retired == 0 {
             self.diagnostics.empty += 1;
             // The first instruction is not translated: skip the round trip.
-            return Ok(Some(Run {
-                exit: Exit::Event(Event::Fetch),
-                retired: 0,
-                translated,
-            }));
+            return finish(self, Exit::Event(Event::Fetch), 0);
         }
         debug_assert_eq!(cpu.lazy_flags[3], 0, "lazy flags settle before entry");
         let budget = fuel.min(SLICE).max(u64::from(entry.retired));
@@ -187,7 +172,6 @@ impl Native {
             native: self,
             memory,
             bridge,
-            translated,
             error: None,
             internal_discovered: Vec::new(),
         };
@@ -225,7 +209,6 @@ impl Native {
         if let Some(error) = owner.error {
             return Err(error);
         }
-        let translated = owner.translated;
         let mut exit = Exit::from_raw(returned.reason as u32)
             .ok_or_else(|| format!("unknown a64 exit {}", returned.reason))?;
         if self.code.slow_paths.is_some() {
@@ -335,7 +318,11 @@ impl Native {
                         }
                         if self.code.offers_split(head, usize::from(version))
                             && (self.offer_computation()
-                                || self.offer_split(job.policy.estimated_cost(payload)))
+                                || self.offer_split(
+                                    job.policy.estimated_cost(payload, self.runtime.row_work),
+                                ))
+                            && (!job.policy.needs_sample(payload, self.runtime.row_work)
+                                || job.policy.sample_offer())
                         {
                             exit = Exit::Computation;
                             scoped = true;
@@ -380,12 +367,7 @@ impl Native {
             self.set_computation_offer(self.offload.enabled, Some(cpu.eip));
             exit = Exit::Dispatch;
         }
-        let retired = retired as u32;
-        Ok(Some(Run {
-            exit,
-            retired,
-            translated,
-        }))
+        finish(self, exit, retired as u32)
     }
 
     pub(super) fn published_gate(&self) -> &OfferGate {
@@ -486,7 +468,12 @@ impl Native {
             };
             (refund, eip, ResidentCold::HostFault, site.checked)
         } else {
-            (refund, record.eip, ResidentCold::Other, false)
+            (
+                refund,
+                crate::translate::opt::ir::pc32(record.eip),
+                ResidentCold::Other,
+                false,
+            )
         }
     }
 }
@@ -585,15 +572,18 @@ impl Native {
         self.forget_dynamic();
     }
 
-    fn clear_full(&mut self) {
-        self.clear();
-        if self.code.cache.can_grow() {
-            if self.runtime.owner == 0 {
-                self.relocate_cache();
-            } else {
-                self.want_relocate = true;
-            }
+    /// New chunks are disjoint and can be opened at dispatch. Reuse and
+    /// relocation wait until execution returns through the root stub.
+    fn advance_cache(&mut self) -> bool {
+        if self.code.grow_chunk() {
+            return true;
         }
+        if self.runtime.owner != 0 {
+            self.want_relocate = true;
+            return false;
+        }
+        self.relocate_cache();
+        true
     }
 
     pub(super) fn count_plan_event(&mut self, event: &'static str) {
@@ -756,9 +746,7 @@ impl Native {
         } else if !self.plans.strike(eip) {
             return;
         }
-        let index = self.code.placed.partition_point(|&(start, _)| start <= pc);
-        let Some(&(start, entry)) = index.checked_sub(1).map(|index| &self.code.placed[index])
-        else {
+        let Some((start, entry)) = self.code.placement(pc) else {
             return;
         };
         // A unit dropped before stays in `placed`.
@@ -787,7 +775,7 @@ impl Native {
         // Translating may have cleared the cache and the link point with it.
         if point != 0 && self.code.generation == generation {
             self.patch(point, eip, entry.unit);
-            if self.code.back_points.contains(&point) {
+            if self.code.back_points.contains_key(&point) {
                 // Reload the back edge's identity after the dispatch stub.
                 return Ok(point - 4);
             }
@@ -810,8 +798,9 @@ impl Native {
     pub(super) fn refuse_body_stack(&mut self, memory: &mut Memory, cpu: &CpuState) {
         let eip = cpu.eip;
         self.plans.mark_checked(eip);
-        if !self.replace_unit(memory, eip, Key::read(cpu, facts::ALL)) {
-            self.clear_full();
+        let key = Key::read(cpu, facts::ALL);
+        if !self.replace_unit(memory, eip, key) && self.advance_cache() {
+            self.replace_unit(memory, eip, key);
         }
     }
 
@@ -851,6 +840,7 @@ impl Native {
         }
         let _w = crate::cache::write_batch();
         let mut dropped = false;
+        self.code.reload.begin_batch();
         for page in dirty_pages.into_keys() {
             self.decodes.invalidate(page);
             let mask = dirty_lines.get(&page).copied().unwrap_or(u64::MAX);
@@ -872,6 +862,9 @@ impl Native {
                 Vec::new()
             };
             for eip in affected {
+                if mask == u64::MAX && !memory.executable(eip, 1) {
+                    self.code.unmap_tier1(eip);
+                }
                 let unit = self.drop_unit(eip);
                 self.diagnostics.dropped_units += u64::from(unit);
                 dropped |= unit;
@@ -930,7 +923,8 @@ impl Native {
     /// Drops the units decoded from the pages of `start..end`, which hold
     /// every unit whose trace runs through a new boundary there, and the
     /// unit starting at it, whose dropping restores the links to it.
-    pub(super) fn cut(&mut self, start: u32, end: u32) {
+    pub(crate) fn cut(&mut self, start: u32, end: u32) {
+        self.code.reload.clear();
         let end = u64::from(end).max(u64::from(start) + 1);
         let mut dropped = false;
         for page in (u64::from(start & !0xfff)..end).step_by(4096) {
@@ -983,7 +977,9 @@ impl Native {
         let entry = match self.emit(memory, eip, observed) {
             Some(entry) => entry,
             None => {
-                self.clear_full();
+                if !self.advance_cache() {
+                    return Err("deferred cache reclamation".into());
+                }
                 self.code.points.clear();
                 self.emit(memory, eip, observed)
                     .ok_or("a64 unit does not fit an empty cache")?
@@ -1025,13 +1021,17 @@ impl Native {
 
     fn emit(&mut self, memory: &mut Memory, eip: u32, observed: Key) -> Option<Tier1Unit> {
         let loops = self.promotion == 0 || self.plans.promoted(eip);
+        if !loops && let Some(entry) = self.reload_unit(memory, eip) {
+            return Some(entry);
+        }
         let unit = self.front_unit(memory, eip, loops, false, None);
         let at = self.code.next();
         let mut work = std::mem::take(&mut self.compiler.tier1);
         let all = self.checks != Checks::Adaptive;
         let mask = unit.fact_mask();
         let key = observed.project(mask);
-        let helpers = self.code.helpers.len() as u32;
+        let chunk = self.code.current;
+        let helpers = self.code.next_helper();
         let arrivals = if mask == 0 {
             0
         } else {
@@ -1044,7 +1044,7 @@ impl Native {
             helpers,
             self.features,
             at,
-            self.code.stubs,
+            self.code.local_stubs(),
             !self.plans.baseline_only,
             key,
             arrivals,
@@ -1054,7 +1054,12 @@ impl Native {
         }
         let entry = self.place_tier1(memory, eip, &work, &unit, key, true);
         if let Some(entry) = entry {
-            self.code.helpers.extend(unit.helpers().iter().cloned());
+            if !loops {
+                self.remember_unit(memory, eip, &unit, entry, &work);
+            }
+            self.code.chunks[chunk]
+                .helpers
+                .extend(unit.helpers().iter().cloned());
             let table_target = unit.table_target;
             let chain = if mask == 0 {
                 self.tier1_scratch = Some(unit);
@@ -1156,7 +1161,7 @@ impl Native {
             chain.helpers,
             self.features,
             self.code.next(),
-            self.code.stubs,
+            self.code.local_stubs(),
             !self.plans.baseline_only,
             key,
             arrivals,
@@ -1164,10 +1169,11 @@ impl Native {
         let entry = self.place_tier1(memory, eip, &work, unit, key, false);
         self.compiler.tier1 = work;
         let Some(entry) = entry else {
-            self.clear_full();
-            return self
-                .translate(memory, eip, observed)
-                .map(|entry| entry.unit);
+            self.code.tier1_chains.insert(eip, chain);
+            if !self.advance_cache() {
+                return Ok(0);
+            }
+            return self.miss_version(memory, eip, observed);
         };
         self.code
             .install_tier1_version(eip, chain, position, Version { key, entry });
@@ -1197,12 +1203,11 @@ impl Native {
             return;
         }
         let unit = self.front_unit(memory, eip, true, true, None);
-        let guarded = unit.trace.insts[..unit.trace.primary].iter().any(|inst| {
-            matches!(inst.op, crate::translate::front::decode::Op::CallIndirect(
-                crate::translate::front::decode::Src::Mem(slot)
-            ) if slot.base.is_some() && slot.index.is_none() && !slot.fs)
+        let indirect = unit.trace.insts[..unit.trace.primary].iter().any(|inst| {
+            use crate::translate::front::decode::Op;
+            matches!(inst.op, Op::CallIndirect(_) | Op::JmpIndirect(_))
         });
-        let extension = guarded.then(|| self.front_unit(memory, eip, true, true, Some(&at.regs)));
+        let extension = indirect.then(|| self.front_unit(memory, eip, true, true, Some(&at.regs)));
         let code = self.code.tier1(source).unwrap().unit;
         self.plans.discover(eip, source, code);
         self.code.prepare_resident(eip, unit, SAMPLE);
@@ -1364,12 +1369,26 @@ impl Native {
         }
     }
 
-    fn restore_resident_retry(&mut self, eip: u32) {
-        let head = self.plans.resident_mut(eip).unwrap();
-        head.reject_append();
-        let period = head.retry_period();
-        self.code.publish_resident(eip, period);
-        self.code.sync();
+    fn reject_append(&mut self, eip: u32) {
+        // An unprofitable target still needs a pass-through entry. Existing
+        // targets keep their installed code and scoped jobs.
+        if let Some(row) = &self.code.resident(eip).unwrap().row_entry {
+            self.publish_row_router(eip, row.slot);
+        } else {
+            let head = self.plans.resident_mut(eip).unwrap();
+            head.reject_append();
+            self.code.publish_resident(eip, head.retry_period());
+            self.code.sync();
+        }
+    }
+
+    fn publish_row_router(&mut self, eip: u32, slot: (u8, u32)) {
+        let head = self.plans.resident(eip).unwrap();
+        if self.code.publish_row_targets(eip, slot, &head.row_targets) {
+            self.repoint_resident_edges(eip, self.code.resident(eip).unwrap().entry());
+        } else {
+            self.decline_resident(eip, Decline::CacheFull);
+        }
     }
 
     pub(super) fn sample_resident_link(&mut self, cpu: &CpuState, eip: u32, point: usize) {
@@ -1642,45 +1661,25 @@ impl Native {
                                     self.publish_scope(eip);
                                 }
                                 Err(Decline::Unprofitable)
-                                    if done.task == compile::Task::Append
-                                        && self.code.resident(eip).unwrap().row_entry.is_none() =>
+                                    if done.task == compile::Task::Append =>
                                 {
-                                    self.restore_resident_retry(eip);
+                                    self.reject_append(eip);
                                 }
                                 Err(reason) => self.decline_resident(eip, reason),
                             }
                         }
-                        (Some(Err(reject)), target) => {
-                            let head = self.plans.resident_mut(eip).unwrap();
-                            let slot = match (done.task, target) {
-                                (compile::Task::Discover, Some(target)) => {
-                                    head.row_targets.push(target.value);
-                                    Some((target.base, target.offset))
-                                }
-                                (compile::Task::Append, _) => self
-                                    .code
-                                    .resident(eip)
+                        (Some(Err(reject)), target) => match (done.task, target) {
+                            (compile::Task::Discover, Some(target)) => {
+                                self.plans
+                                    .resident_mut(eip)
                                     .unwrap()
-                                    .row_entry
-                                    .as_ref()
-                                    .map(|row| row.slot),
-                                _ => None,
-                            };
-                            if let Some(slot) = slot {
-                                if self.code.publish_row_targets(eip, slot, &head.row_targets) {
-                                    self.repoint_resident_edges(
-                                        eip,
-                                        self.code.resident(eip).unwrap().entry(),
-                                    );
-                                } else {
-                                    self.decline_resident(eip, Decline::CacheFull);
-                                }
-                            } else if done.task != compile::Task::Append {
-                                self.decline_resident(eip, Decline::Compile(reject));
-                            } else {
-                                self.restore_resident_retry(eip);
+                                    .row_targets
+                                    .push(target.value);
+                                self.publish_row_router(eip, (target.base, target.offset));
                             }
-                        }
+                            (compile::Task::Append, _) => self.reject_append(eip),
+                            _ => self.decline_resident(eip, Decline::Compile(reject)),
+                        },
                         _ => {}
                     }
                 }
@@ -1898,16 +1897,15 @@ pub(super) unsafe extern "C" fn dispatch(runtime: *mut Runtime, eip: u32, point:
         return 0;
     }
     if point == usize::MAX {
-        let before = native.code.used();
         let observed = Key::read(unsafe { &*(*runtime).cpu }, facts::ALL);
         let entry = match native.miss_version(memory, eip, observed) {
             Ok(entry) => entry,
+            Err(_) if native.want_relocate => return 0,
             Err(error) => {
                 owner.error = Some(error);
                 return 0;
             }
         };
-        owner.translated += native.code.used().saturating_sub(before);
         native.code.sync();
         return entry;
     }
@@ -1928,7 +1926,6 @@ pub(super) unsafe extern "C" fn dispatch(runtime: *mut Runtime, eip: u32, point:
     if entry.is_none() && (!Fetcher::fetchable(memory, eip) || !native.ran(eip)) {
         return 0;
     }
-    let before = native.code.used();
     let observed = if entry.is_none() {
         Key::read(unsafe { &*(*runtime).cpu }, facts::ALL)
     } else {
@@ -1936,6 +1933,7 @@ pub(super) unsafe extern "C" fn dispatch(runtime: *mut Runtime, eip: u32, point:
     };
     let unit = match native.link(memory, point, eip, entry, observed) {
         Ok(unit) => unit,
+        Err(_) if native.want_relocate => return 0,
         Err(error) => {
             owner.error = Some(error);
             return 0;
@@ -1945,7 +1943,6 @@ pub(super) unsafe extern "C" fn dispatch(runtime: *mut Runtime, eip: u32, point:
     if point == 0 {
         native.code.publish_indirect(eip, unit);
     }
-    owner.translated += native.code.used().saturating_sub(before);
     native.code.sync();
     unit
 }
@@ -2074,7 +2071,7 @@ impl Native {
         self.offload
             .admission
             .split_iterations(proof, cpu, memory)
-            .map_or(0, |count| job.estimated_cost(count))
+            .map_or(0, |count| job.estimated_cost(count, 0))
     }
 
     /// An offer event is separate from ordinary owner dispatch.
@@ -2114,6 +2111,7 @@ impl Native {
             self.code
                 .place_worker_relocatable(&mut lowered.words, &lowered.far, &lowered.sites)
         {
+            self.code.record_owner(eip);
             crate::jit_map::record(
                 code.entry,
                 &lowered.words,
@@ -2223,6 +2221,7 @@ impl Native {
             form.built,
             form.lowered,
         ) {
+            self.code.record_owner(eip);
             self.diagnostics.fp.fp_versions += 1;
             self.record_opt_spills(spills, vector_spills, spill_cells);
         }

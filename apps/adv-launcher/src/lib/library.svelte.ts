@@ -1,4 +1,9 @@
-import { inTauri, onHostEvent } from "./bridge";
+import { call, inTauri, onHostEvent } from "./bridge";
+import { androidStorage, permissionBlocked } from "./android-access.svelte";
+import { device } from "./device.svelte";
+import { forgetReplacedCover } from "./cover-upscale.svelte";
+import { network } from "./network.svelte";
+import { uploadMinutes } from "./play-sync.svelte";
 import { fakeLibrary, fakeRecords } from "./fake";
 import {
   libraryDeleteRecord,
@@ -16,11 +21,18 @@ import {
   type LibraryGame,
   type PlayRecord,
 } from "./host";
-import { placeAmong, recentGames, sortGames } from "./arrange";
+import { countPlayability, filterByPlayability, placeAmong, recentGames, searchTerms, sortGames } from "./arrange";
+import { lastGame } from "./last-game.svelte";
+import { workFacts } from "./metadata";
+import { placeholderCover } from "./placeholder-cover";
 import { appearance, prefs, savePrefs } from "./prefs.svelte";
-import { minutesByDay } from "./stats";
+import { dayWindow } from "./stats";
 import { storageSize, takeCopyableUri } from "./storage";
-import type { Game, LibraryFilter } from "./types";
+import type { Game, LibraryFilter, PlayabilityFilter } from "./types";
+
+export function isGamePlayable(game: Game): boolean {
+  return game.offline === null && !permissionBlocked(game);
+}
 
 export const LIBRARY_FILTERS = [
   { filter: "all", label: "全部游戏", short: "全部", icon: "grid" },
@@ -29,25 +41,44 @@ export const LIBRARY_FILTERS = [
   { filter: "unstarted", label: "未开始", short: "未开始", icon: "unstarted" },
 ] as const;
 
-const COVERS = 12;
-
-/** A stable placeholder cover (cv1…cv12) until real cover art is wired. */
-export function placeholderCover(id: string): string {
-  let h = 2166136261;
-  for (const ch of id) h = Math.imul(h ^ (ch.codePointAt(0) ?? 0), 16777619);
-  return `cv${((h >>> 0) % COVERS) + 1}`;
+export interface UnlinkedMatchInput {
+  gameId: string;
+  folder: string;
+  exe: string;
+  codepage: Codepage;
 }
 
-/** The page model of a library entry, including linked VNDB metadata. */
-export function toGame(g: LibraryGame, now: number): Game {
+export interface UnlinkedMatch extends UnlinkedMatchInput {
+  gameTitle: string;
+  confidence: "fingerprint" | "metadata" | "title";
+}
+
+export function matchUnlinked(root: string, maxDepth = 3): Promise<UnlinkedMatch[]> {
+  return call("library_match_unlinked", { root, maxDepth }, []);
+}
+
+export async function applyUnlinkedMatches(matches: UnlinkedMatchInput[]): Promise<number> {
+  const count = await call("library_apply_unlinked_matches", { matches }, 0);
+  if (count) await library.refresh();
+  return count;
+}
+/** The page model of a library entry, including the linked work. */
+export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)): Game {
+  const facts = workFacts(g, prefs.sourceOrder);
+  const bannerNsfw = (g.works ?? []).some(
+    (w) => !!w.banner && ((w.banner_image ?? w.bannerImage)?.sexual ?? 0) >= 1,
+  );
   return {
     id: g.id,
     title: g.title,
     vndb: g.vndb,
+    works: g.works ?? [],
     customCover: g.customCover ?? null,
-    coverUrl: g.customCover ?? g.vndb?.cover ?? undefined,
-    brand: g.vndb?.developers.map((d) => d.name).join(" / ") ?? "",
-    year: Number(g.vndb?.released?.slice(0, 4)) || 0,
+    coverUrl: g.customCover ?? facts.cover,
+    immersiveCover: g.immersiveCover ?? null,
+    immersiveUrl: g.immersiveCover ?? facts.banner ?? g.customCover ?? facts.cover,
+    brand: facts.brand,
+    year: facts.year,
     cover: placeholderCover(g.id),
     codepage: g.codepage,
     path: g.folder,
@@ -55,9 +86,10 @@ export function toGame(g: LibraryGame, now: number): Game {
     lastPlayed: g.lastPlayed,
     playMinutes: Math.round(g.playSeconds / 60),
     favorite: g.favorite,
-    nsfw: g.nsfw,
+    nsfw: g.nsfw || bannerNsfw,
     offline: g.offline,
-    daily: minutesByDay(g.daily, now, 0, 30),
+    external: g.external,
+    daily: days(g.daily),
     history: g.daily,
     lastSummary: g.lastRun?.summary ?? null,
     sessions30: g.sessions.length,
@@ -66,25 +98,30 @@ export function toGame(g: LibraryGame, now: number): Game {
 }
 
 /** Converts an archived host play record into the shared Game shape for stats and save labels. */
-export function recordToGame(r: PlayRecord, now: number): Game {
+export function recordToGame(r: PlayRecord, now: number, days = dayWindow(now, 0, 30)): Game {
+  const facts = workFacts(r, prefs.sourceOrder);
   return {
     id: r.id,
     title: r.title,
     vndb: r.vndb,
+    works: r.works ?? [],
     customCover: r.customCover ?? null,
-    coverUrl: r.customCover ?? r.vndb?.cover ?? undefined,
-    brand: r.vndb?.developers.map((d) => d.name).join(" / ") ?? "",
-    year: Number(r.vndb?.released?.slice(0, 4)) || 0,
+    coverUrl: r.customCover ?? facts.cover,
+    immersiveCover: r.immersiveCover ?? null,
+    immersiveUrl: r.immersiveCover ?? facts.banner ?? r.customCover ?? facts.cover,
+    brand: facts.brand,
+    year: facts.year,
     cover: placeholderCover(r.id),
     codepage: r.codepage,
     path: "",
     exe: r.exe,
+    external: false,
     lastPlayed: r.lastPlayed,
     playMinutes: Math.round(r.playSeconds / 60),
     favorite: r.favorite,
     nsfw: r.nsfw,
     offline: null,
-    daily: minutesByDay(r.daily, now, 0, 30),
+    daily: days(r.daily),
     history: r.daily,
     lastSummary: null,
     sessions30: r.sessions.length,
@@ -101,6 +138,11 @@ export function recordToGame(r: PlayRecord, now: number): Game {
  */
 class Library {
   games = $state<Game[]>(inTauri ? [] : fakeLibrary());
+  // Lazy derived indexes follow replacements, reorders and edits to the
+  // fields they read. Neither typing nor a drag preview changes the source.
+  #byId = $derived(new Map(this.games.map((game) => [game.id, game] as const)));
+  #terms = $derived(new Map(this.games.map((game) => [game, searchTerms(game)] as const)));
+  #ordered = $derived(sortGames(this.games, prefs.librarySort));
   /** Archived play records for games removed from the active library. */
   records = $state<Game[]>(inTauri ? [] : fakeRecords());
   /** Adult covers the user revealed this session; they blur again on restart. */
@@ -109,14 +151,33 @@ class Library {
   now = $state(Date.now());
   #recentNow = $state(Date.now());
   #recent = $derived(recentGames(this.games, this.#recentNow));
+  #recentSet = $derived(new Set(this.#recent.items));
+  #counts = $derived.by(() => {
+    let favorite = 0;
+    let unstarted = 0;
+    for (const game of this.games) {
+      if (game.favorite) favorite++;
+      if (game.lastPlayed === null) unstarted++;
+    }
+    return {
+      all: this.games.length,
+      recent: this.#recent.items.length,
+      favorite,
+      unstarted,
+    };
+  });
   /** An explicit detail destination or a return from a completed session. */
   focus = $state<string | { afterPlay: string } | null>(null);
   /** Game id currently running through `relocate`, and any copy progress status. */
   relocating = $state<string | null>(null);
   relocateStatus = $state("");
+  /** Why the last `relocate` failed. */
+  relocateError = $state<{ id: string; message: string } | null>(null);
 
   /** Removed entries as the host returned them, for undo. */
   #removed: { entry: LibraryGame | null; game: Game; index: number } | null = null;
+  loading = $state(inTauri);
+  refreshing = $state(false);
   #loaded = !inTauri;
   #seq = 0;
 
@@ -134,11 +195,16 @@ class Library {
     if (!inTauri) return;
     void this.refresh();
     onHostEvent("game_finished", () => void this.refresh());
+    window.addEventListener("online", () => this.#retryMinutes());
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => {
         if (!document.hidden && !this.#loaded) void this.refresh();
       });
     }
+  }
+
+  #retryMinutes() {
+    if (prefs.trackPlayTime) for (const game of this.games) void uploadMinutes(game, true);
   }
 
   async refresh(): Promise<void> {
@@ -147,13 +213,32 @@ class Library {
     try {
       const [list, recs] = await Promise.all([libraryList(), libraryRecords()]);
       if (seq !== this.#seq) return;
+      const firstLoad = !this.#loaded;
       this.#loaded = true;
       this.now = Date.now();
       this.#recentNow = this.now;
-      this.games = list.map((g) => toGame(g, this.now));
-      this.records = recs.map((r) => recordToGame(r, this.now));
+      const days = dayWindow(this.now, 0, 30);
+      this.games = list.map((g) => toGame(g, this.now, days));
+      if (firstLoad) this.#retryMinutes();
+      this.records = recs.map((r) => recordToGame(r, this.now, days));
     } catch (error) {
       console.error("library_list failed", error);
+    } finally {
+      if (seq === this.#seq) this.loading = false;
+    }
+  }
+
+  async refreshAvailability(): Promise<void> {
+    if (this.refreshing) return;
+    this.refreshing = true;
+    try {
+      await Promise.all([
+        this.refresh(),
+        inTauri && device.platform === "android" ? androidStorage.refresh().catch(() => {}) : Promise.resolve(),
+        inTauri && !device.windowsNative ? network.loadGames().catch(() => {}) : Promise.resolve(),
+      ]);
+    } finally {
+      this.refreshing = false;
     }
   }
 
@@ -166,7 +251,7 @@ class Library {
   }
 
   get(id: string): Game | undefined {
-    return this.games.find((g) => g.id === id);
+    return this.#byId.get(id);
   }
 
   record(id: string): Game | undefined {
@@ -176,26 +261,42 @@ class Library {
   /** Active library games plus archived play records, for play statistics. */
   get allForStats(): Game[] {
     if (!this.records.length) return this.games;
-    const active = new Set(this.games.map((g) => g.id));
+    const active = this.#byId;
     return [...this.games, ...this.records.filter((r) => !active.has(r.id))];
   }
 
   /** Drag previews already carry the visible order, including the current filter. */
-  visible(filter: LibraryFilter, query: string, preview: string[] | null): Game[] {
-    return preview
-      ? preview.flatMap((id) => this.get(id) ?? [])
-      : sortGames(this.filtered(filter, query), prefs.librarySort);
-  }
-
-  /** The games of a category matching the search, in library order. */
-  filtered(filter: LibraryFilter, query: string): Game[] {
+  visible(
+    filter: LibraryFilter,
+    query: string,
+    preview: string[] | null,
+    playability: PlayabilityFilter = prefs.libraryPlayability,
+  ): Game[] {
+    if (preview) {
+      const result: Game[] = [];
+      const games = this.#byId;
+      for (const id of preview) {
+        const game = games.get(id);
+        if (game) result.push(game);
+      }
+      return result;
+    }
     const q = query.trim().toLowerCase();
-    const games = filter === "recent" ? this.#recent.items : this.games;
-    return games.filter((g) => {
+    // Stable sorts retain library order for ties, even when filtered later.
+    if (!q && filter === "all" && playability === "all") return this.#ordered;
+    const terms = q ? this.#terms : null;
+    const recent = filter === "recent" ? this.#recentSet : null;
+    const base = this.#ordered.filter((g) => {
+      if (recent && !recent.has(g)) return false;
       if (filter === "favorite" && !g.favorite) return false;
       if (filter === "unstarted" && g.lastPlayed !== null) return false;
-      return !q || g.title.toLowerCase().includes(q) || g.brand.toLowerCase().includes(q) || [g.vndb?.title, g.vndb?.alttitle, ...(g.vndb?.aliases ?? [])].some((name) => name?.toLowerCase().includes(q));
+      return !terms || terms.get(g)!.some((term) => term.includes(q));
     });
+    return filterByPlayability(base, playability, isGamePlayable);
+  }
+
+  playabilityCounts(filter: LibraryFilter, query = ""): { all: number; playable: number; unplayable: number } {
+    return countPlayability(this.visible(filter, query, null, "all"), isGamePlayable);
   }
 
   /**
@@ -204,14 +305,14 @@ class Library {
    * on screen moves, and games outside `visible` keep their places.
    */
   move(visible: string[], id: string): void {
-    const order = placeAmong(sortGames(this.games, prefs.librarySort).map((g) => g.id), visible, id);
+    const order = placeAmong(this.#ordered.map((g) => g.id), visible, id);
     prefs.librarySort = "custom";
     savePrefs();
     void this.#reorder(order);
   }
 
   async #reorder(ids: string[]): Promise<void> {
-    const byId = new Map(this.games.map((g) => [g.id, g]));
+    const byId = this.#byId;
     this.games = ids.map((id) => byId.get(id)!);
     if (!inTauri) return;
     try {
@@ -223,7 +324,20 @@ class Library {
   }
 
   count(filter: LibraryFilter): number {
-    return this.filtered(filter, "").length;
+    return this.#counts[filter];
+  }
+
+  /** Re-applies source priority (`prefs.sourceOrder`) to loaded games and archived records. */
+  applySourceOrder(): void {
+    const apply = (game: Game) => {
+      const facts = workFacts(game, prefs.sourceOrder);
+      game.brand = facts.brand;
+      game.year = facts.year;
+      game.coverUrl = game.customCover ?? facts.cover;
+      game.immersiveUrl = game.immersiveCover ?? facts.banner ?? game.coverUrl;
+    };
+    for (const game of this.games) apply(game);
+    for (const record of this.records) apply(record);
   }
 
   /** Puts an entry the host returned in place of the one with its id (or appends it). */
@@ -231,7 +345,19 @@ class Library {
     const game = toGame(entry, this.now);
     const index = this.games.findIndex((g) => g.id === entry.id);
     if (index < 0) this.games = [...this.games, game];
-    else this.games[index] = game;
+    else {
+      const old = this.games[index]!;
+      // A reply about anything but the folder does not say where the files are.
+      if (old.path === game.path) game.external = old.external;
+      this.games[index] = game;
+      for (const url of new Set([old.coverUrl, old.immersiveUrl])) {
+        if (url && url !== game.coverUrl && url !== game.immersiveUrl &&
+            !this.games.some((g) => g.coverUrl === url || g.immersiveUrl === url) &&
+            !this.records.some((r) => r.coverUrl === url || r.immersiveUrl === url)) {
+          forgetReplacedCover(url);
+        }
+      }
+    }
     if (this.records.some((r) => r.id === entry.id)) {
       this.records = this.records.filter((r) => r.id !== entry.id);
     }
@@ -242,21 +368,14 @@ class Library {
   async remove(id: string): Promise<void> {
     const index = this.games.findIndex((g) => g.id === id);
     const game = this.games[index];
-    if (!game) return;
-    let entry: LibraryGame | null = null;
-    if (inTauri) {
-      try {
-        entry = await libraryRemove(id);
-      } catch (error) {
-        console.error("library_remove failed", error);
-        return;
-      }
-    }
+    if (!game) throw new Error("game not found");
+    const entry = inTauri ? await libraryRemove(id) : null;
     this.#removed = { entry, game, index };
     this.games = this.games.filter((g) => g.id !== id);
     if (inTauri) {
       void libraryRecords().then((recs) => {
-        this.records = recs.map((r) => recordToGame(r, this.now));
+        const days = dayWindow(this.now, 0, 30);
+        this.records = recs.map((r) => recordToGame(r, this.now, days));
       }).catch((error) => console.error("library_records failed", error));
     } else if (game.playMinutes > 0 || game.lastPlayed !== null) {
       const archived: Game = { ...game, path: "", offline: null, archived: true, archivedAt: Date.now() };
@@ -265,22 +384,17 @@ class Library {
   }
 
   /** Puts the last removed game back where it was. */
-  async undoRemove(): Promise<void> {
+  async undoRemove(id: string): Promise<boolean> {
     const removed = this.#removed;
-    if (!removed) return;
-    this.#removed = null;
-    if (removed.entry) {
-      try {
-        await libraryRestore(removed.entry, removed.index);
-      } catch (error) {
-        console.error("library_restore failed", error);
-        return;
-      }
-    }
+    if (!removed || removed.game.id !== id) return false;
+    if (removed.entry) await libraryRestore(removed.entry, removed.index);
+    if (this.#removed === removed) this.#removed = null;
+    if (this.get(id)) return true;
     this.records = this.records.filter((r) => r.id !== removed.game.id);
     const games = [...this.games];
     games.splice(Math.min(removed.index, games.length), 0, removed.game);
     this.games = games;
+    return true;
   }
 
   /** Re-imports an archived play record by picking a game folder, restoring its id, stats and saves. */
@@ -294,6 +408,7 @@ class Library {
         ...base,
         path: `~/Games/${rec.title}`,
         offline: null,
+        external: false,
       };
       this.records = this.records.filter((r) => r.id !== id);
       this.games = [...this.games, restored];
@@ -355,6 +470,7 @@ class Library {
     }
     this.relocating = id;
     this.relocateStatus = "";
+    this.relocateError = null;
     let total = 0;
     try {
       const folder = await libraryPickFolder({
@@ -384,6 +500,7 @@ class Library {
       return updated !== null;
     } catch (error) {
       console.error("relocating the game failed", error);
+      this.relocateError = { id, message: String(error) };
       return false;
     } finally {
       this.relocating = null;
@@ -413,21 +530,24 @@ class Library {
   /** The program the game runs and its code page. */
   async setRun(id: string, patch: { exe?: string; codepage?: Codepage }): Promise<void> {
     const game = this.get(id);
-    if (game) await this.#update(game, patch, () => Object.assign(game, patch));
+    if (!game) throw new Error("Missing game");
+    await this.#update(game, patch, () => Object.assign(game, patch), true);
   }
 
-  async #update(game: Game, patch: GamePatch, fake: () => void): Promise<void> {
+  async #update(game: Game, patch: GamePatch, fake: () => void, propagate = false): Promise<void> {
     if (!inTauri) {
       fake();
       return;
     }
     try {
       const updated = await libraryUpdate(game.id, patch);
+      if (!updated && propagate) throw new Error("Missing game");
       if (updated) {
         // The list carries offline state; an update reply does not.
         this.put({ ...updated, offline: game.offline });
       }
     } catch (error) {
+      if (propagate) throw error;
       console.error("library_update failed", error);
     }
   }
@@ -438,25 +558,62 @@ export const library = new Library();
 /** One visit to the library. Swapping the layout must not reopen a dismissed
  * capsule or depend on the order in which the two layouts mount and unmount. */
 export class LibraryView {
-  selectedId = $state<string | null>(null);
-  detailOpen = $state(false);
+  #selectedId = $state<string | null>(null);
+  #detailOpen = $state(false);
   compactId = $state<string | null>(null);
   dismissed = $state(false);
 
   constructor() {
     const focus = library.takeFocus();
-    if (!focus) return;
-    if (focus.afterPlay && appearance.floatingLibrary) {
-      this.compactId = focus.id;
-      return;
+    if (focus) {
+      lastGame.id = focus.id;
+      lastGame.open = !(focus.afterPlay && appearance.floatingLibrary);
     }
-    this.selectedId = focus.id;
-    this.detailOpen = true;
+    if (lastGame.open) {
+      this.#selectedId = lastGame.id;
+      this.#detailOpen = true;
+    } else this.compactId = lastGame.id;
+  }
+
+  get selectedId() { return this.#selectedId; }
+  /** Clearing the selection keeps the last game. */
+  set selectedId(id: string | null) {
+    this.#selectedId = id;
+    if (id) lastGame.id = id;
+  }
+
+  get detailOpen() { return this.#detailOpen; }
+  set detailOpen(open: boolean) {
+    this.#detailOpen = open;
+    lastGame.open = open;
   }
 
   clearSelection() {
     this.selectedId = null;
     this.detailOpen = false;
+  }
+
+  /** The toast and the undo command refer to the same completed removal. */
+  removal = $state<{ id: string; title: string; busy: boolean; failed: boolean } | null>(null);
+
+  removed(game: Game, deletedFiles: boolean): void {
+    this.removal = deletedFiles ? null : { id: game.id, title: game.title, busy: false, failed: false };
+  }
+
+  async undoRemoval(): Promise<string | null> {
+    const notice = this.removal;
+    if (!notice || notice.busy) return null;
+    notice.busy = true;
+    try {
+      const restored = await library.undoRemove(notice.id);
+      if (this.removal === notice) this.removal = null;
+      return restored ? notice.id : null;
+    } catch {
+      notice.failed = true;
+      return null;
+    } finally {
+      notice.busy = false;
+    }
   }
 
   dismiss = () => { this.dismissed = true; };

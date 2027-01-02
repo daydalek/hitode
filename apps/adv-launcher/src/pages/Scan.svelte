@@ -1,12 +1,17 @@
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
+  import { displayWinPath } from "../lib/display-path";
+  import { unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import ImportFooter from "../components/ImportFooter.svelte";
   import ImportMini from "../components/ImportMini.svelte";
-  import ImportSwitch from "../components/ImportSwitch.svelte";
-  import ScanExe from "../components/ScanExe.svelte";
+  import ArchTag from "../components/ArchTag.svelte";
+  import ExeSelect from "../components/ExeSelect.svelte";
   import Icon from "../components/Icon.svelte";
   import { depthLabel, SCAN_DEPTHS, SCAN_ENC_OPTIONS, scanLocked, scanNote, ScanPick } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { segGlide } from "../lib/seg-glide";
+  import { textLang } from "../lib/text-lang";
 
   const scan = new ScanPick();
   void scan.begin();
@@ -16,35 +21,32 @@
   <div class="col theme-panel">
     <header>
       <h1>{t("添加文件夹")}</h1>
-      <div class="mono" style="margin-top: 8px">{scan.root}</div>
+      <div class="mono" style="margin-top: 8px">{displayWinPath(scan.root)}</div>
     </header>
 
     <section class="opts">
       <div class="line wrap">
         <span id="lbl-depth" style="flex: 1 1 200px; font-size: 14px">{t("子文件夹层数")}</span>
-        <div class="seg" role="group" aria-labelledby="lbl-depth">
+        <div class="seg" {@attach segGlide} role="group" aria-labelledby="lbl-depth">
           {#each SCAN_DEPTHS as n (n)}
-            <button class:on={scan.depth === n} aria-pressed={scan.depth === n} aria-label={depthLabel(n)} onclick={() => scan.setDepth(n)}
+            <button disabled={scan.adding || scan.done} class:on={scan.depth === n} aria-pressed={scan.depth === n} aria-label={depthLabel(n)} onclick={() => scan.setDepth(n)}
               >{n}</button
             >
           {/each}
         </div>
       </div>
-      <div class="line">
-        <span style="flex: 1 1 auto; font-size: 14px">{t("以后自动发现新游戏")}</span>
-        <ImportSwitch checked={scan.watch} label={t("以后自动发现新游戏")} onchange={(v) => (scan.watch = v)} />
-      </div>
     </section>
 
+    {#if scan.phase === "ready" && scan.error}<div class="status err" role="alert">{scan.error}</div>{/if}
     {#if scan.phase !== "ready"}
       <div class="status" class:err={scan.phase === "error"} role="status">{scan.phase === "error" ? scan.error : scan.copyStatus || (scan.phase === "picking" ? t("正在选择文件夹…") : t("正在查找游戏…"))}</div>
     {:else}
-        <section aria-labelledby="h-found" style="display: flex; flex-direction: column; gap: 10px">
+        <section inert={scan.adding || scan.done} aria-labelledby="h-found" style="display: flex; flex-direction: column; gap: 10px">
       <div style="display: flex; align-items: baseline; gap: 12px; padding: 0 2px">
         <h2 id="h-found" class="lbl">{t("找到")} {scan.list.length} {t("个")}</h2>
         <div style="flex: 1"></div>
         {#if scan.pickable.length > 0}
-          <button class="link" style="font-size: 13px" onclick={() => scan.toggleAll()}>{scan.allOn ? t("全不选") : t("全选")}</button>
+          <button class="link" onclick={() => scan.toggleAll()}>{scan.allOn ? t("全不选") : t("全选")}</button>
         {/if}
       </div>
       {#if scan.list.length === 0}
@@ -54,24 +56,31 @@
         {#each scan.list as g (g.id)}
           {@const locked = scanLocked(g)}
           {@const on = scan.isOn(g)}
-          <div class="row" class:on class:off={locked && !g.setup}>
+          {@const link = locked ? null : scan.activeLink(g)}
+          <div class="row" transition:unfold class:on class:off={locked && !g.setup}>
             <label class="pick">
               <input type="checkbox" checked={on} disabled={locked} onchange={() => scan.toggle(g)} />
               <span class="box" aria-hidden="true"><Icon name="check" size={12} stroke={2.2} /></span>
               <span style="display: flex; flex-direction: column; gap: 2px; min-width: 0">
-                <span lang="ja" class="ell" style="font-size: 14px">{g.name}</span>
-                <span class="mono ell" lang="ja">{g.path}</span>
+                <span lang={textLang(g.name)} class="ell" style="font-size: 14px">{g.name}</span>
+                <span class="mono ell" lang="ja">{displayWinPath(g.path)}</span>
+                {#if link}
+                  <span class="link-note ell">{link.title === g.name ? t("将关联已有游戏") : t("将关联已有游戏「{0}」", link.title)}</span>
+                {/if}
               </span>
             </label>
             <span class="exe">
               {#if locked}
                 <span class="mono" style="color: var(--fg2); white-space: nowrap">{g.exe}</span>
+                <ArchTag arch={scan.exeOf(g)?.arch} />
               {:else}
-                <ScanExe name={g.name} exes={g.exes} value={scan.exeOf(g)?.path ?? g.exe} onpick={(v) => scan.setExe(g, v)} />
+                <ExeSelect label={t("{0} 的主程序", g.name)} options={g.exes.map((e) => ({ value: e.path, label: e.path, arch: e.arch }))} value={scan.exeOf(g)?.path ?? g.exe} onpick={(v) => scan.setExe(g, v)} />
               {/if}
             </span>
             {#if !locked}
-              <ImportMini options={SCAN_ENC_OPTIONS} value={scan.encOf(g)} label={t("{0} 的编码", g.name)} onpick={(v) => scan.setEnc(g, v)} />
+              {#if !device.windowsNative}
+                <ImportMini options={SCAN_ENC_OPTIONS} value={scan.encOf(g)} label={t("{0} 的编码", g.name)} onpick={(v) => scan.setEnc(g, v)} />
+              {/if}
             {/if}
             {#if g.setup}
               <span class="note" role="status">{t("暂不支持安装")}</span>
@@ -89,7 +98,7 @@
 
 <ImportFooter width={720}>
   <button class="quiet" onclick={() => nav.back()}>{t("取消")}</button>
-  <button class="primary" onclick={() => scan.add()} disabled={scan.adding || (!scan.done && scan.chosen.length === 0)}>{scan.addLabel}</button>
+  <button class="primary" onclick={() => scan.add()} disabled={!scan.canAdd}>{scan.addLabel}</button>
 </ImportFooter>
 
 <style>
@@ -107,6 +116,10 @@
     color: var(--fg3);
     white-space: nowrap;
   }
+  .link-note {
+    font-size: var(--text-caption);
+    color: var(--accent);
+  }
   :global([data-panels="cards"]) .col {
     margin: 32px auto;
     width: calc(100% - 52px);
@@ -114,7 +127,6 @@
     gap: 26px;
     background-image: linear-gradient(var(--control-fill), transparent 36%);
   }
-  :global([data-panels="cards"]) .seg, :global([data-panels="cards"]) .seg button { border-radius: 99px; }
   :global([data-panels="cards"]) .row { border-radius: 16px; }
   :global([data-panels="cards"]) .row.on { background: var(--control-fill); }
   .col {
@@ -156,6 +168,7 @@
     letter-spacing: 0.06em;
   }
   .seg {
+    isolation: isolate;
     --seg-on: #ffffff;
     display: inline-flex;
     padding: 2px;
@@ -168,25 +181,35 @@
   }
   .seg button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     min-width: 40px;
-    height: 30px;
+    min-height: var(--action-height-sm);
     padding: 0 10px;
     display: grid;
     place-items: center;
-    border-radius: 7px;
-    font-size: 13px;
+    border-radius: var(--radius-control);
+    font-size: var(--text-body);
     color: var(--fg2);
     cursor: pointer;
     font-variant-numeric: tabular-nums;
   }
   .seg button.on {
-    background: var(--seg-on);
     color: var(--fg);
     font-weight: 500;
+  }
+  .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--seg-on);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
   }
   .seg button:focus-visible,
+  .link { font-size: var(--text-body); }
   .link:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -205,7 +228,9 @@
   }
   .row .exe {
     display: flex;
+    align-items: center;
     justify-content: flex-end;
+    gap: 7px;
     min-width: 0;
     max-width: 240px;
   }
@@ -260,8 +285,12 @@
       row-gap: 6px;
       padding: 10px 14px;
     }
+    /* Below the title, past the checkbox. */
     .row .exe {
-      display: none;
+      grid-area: 2 / 1 / auto / -1;
+      justify-content: flex-start;
+      max-width: none;
+      padding-left: 32px;
     }
   }
 </style>

@@ -1,11 +1,24 @@
 Subject: qasf: flush every connected output before stopping for a seek
 License: LGPL-2.1-or-later
-Modification date: 2026-11-02
 
-The flush loops used the requesting stream on every iteration. Seeking via
-audio therefore left the video renderer blocked in a paused Receive while
-the reader waited for its delivery thread to report WMT_STOPPED. Flush each
-connected output, and pair its EndFlush after stopping the reader.
+DirectShow's WM ASF Reader must flush every connected output pin before
+stopping its reader thread for a seek and pair each BeginFlush with EndFlush
+after stopping, matching Windows DirectShow seeking semantics. In Wine 11.0's
+dlls/qasf/asfreader.c, both loops flushed `stream->source.pin.peer` (the
+requesting stream) on every iteration instead of `filter->streams[i]`, leaving
+peer renderers blocked in a paused Receive while the reader waited for
+WMT_STOPPED (and dereferencing NULL for disconnected streams).
+
+Established by inspecting Wine 11.0's dlls/qasf/asfreader.c seek handler
+against DirectShow's IMediaSeeking flush protocol.
+
+Why not host code (WINE-SRC-9): Win64 sessions and non-overridden wineqasf
+paths run Wine's own qasf.dll COM implementation, where seek flushing operates
+on qasf's private struct asf_reader and per-stream pin arrays.
+
+Regression check: seeking via an audio pin on a multi-stream ASF filter flushes
+both connected video and audio peer pins without hanging or dereferencing
+unconnected pins.
 
 --- a/dlls/qasf/asfreader.c
 +++ b/dlls/qasf/asfreader.c

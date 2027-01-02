@@ -3,7 +3,7 @@ use super::*;
 use adv_device::surface::{Rect, Region};
 use key::hash;
 use smallvec::SmallVec;
-use std::{hash::Hash, marker::PhantomData, sync::OnceLock};
+use std::{marker::PhantomData, sync::OnceLock};
 
 pub(crate) struct Op<'a, P> {
     pub payload: P,
@@ -73,6 +73,18 @@ impl From<(u64, u64)> for Forgotten {
     }
 }
 
+/// Moves `items[order[n]]` to `n` for every `n`.
+pub(super) fn permute<T>(items: &mut [T], order: &[usize]) {
+    for n in 0..order.len() {
+        // An item swapped out of an earlier place is where that place's went.
+        let mut from = order[n];
+        while from < n {
+            from = order[from];
+        }
+        items.swap(n, from);
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Cursor {
     pub ops: usize,
@@ -80,7 +92,7 @@ pub(crate) struct Cursor {
 }
 
 pub(crate) struct Plan<P> {
-    selected: Option<HashMap<usize, Vec<ResourceKey>>>,
+    selected: Option<damage::Selection>,
     clipped: bool,
     pub promotions: [u64; 2],
     pub dead_passes: u64,
@@ -223,6 +235,8 @@ impl<P> Recording<P> {
     }
 
     pub fn admit(&mut self, op: Op<'_, P>) -> Admitted {
+        // A nonblocking Present can be retried after additional draws.
+        self.verdict = None;
         let p = &op.effects;
         let retained = op.reuse.and_then(|r| r.saved.get());
         let shared = retained.filter(|saved| {
@@ -266,13 +280,20 @@ impl<P> Recording<P> {
                     .map(|(key, _)| self.contents.get(key).copied())
                     .collect()
             });
-        let read_versions: SmallVec<[Option<u128>; 2]> = if shared.is_none() {
+        let set = if shared.is_none() {
+            self.damage.read_set(p, &self.contents)
+        } else {
+            None
+        };
+        let read_versions: damage::Inputs<_> = if let Some(set) = &set {
+            set.versions.clone()
+        } else if shared.is_none() {
             p.reads
                 .iter()
                 .map(|key| self.contents.get(key).copied())
                 .collect()
         } else {
-            SmallVec::new()
+            damage::Inputs::Empty
         };
         // An earlier occurrence's core holds while this one reads the same versions.
         let core = if shared.is_some() {
@@ -280,7 +301,7 @@ impl<P> Recording<P> {
         } else {
             op.reuse
                 .and_then(|r| r.core.or(retained.map(|saved| &saved.core)))
-                .filter(|core| core.reads == read_versions)
+                .filter(|core| *core.pass.read_versions == *read_versions)
         };
         let mut key_hashes = 0;
         let mut keys = None;
@@ -298,19 +319,21 @@ impl<P> Recording<P> {
             (core.command, core.attachment, None)
         } else {
             key_hashes += 1;
-            let mut command = key::SmallXxh3::new();
-            p.key.hash(&mut command);
-            p.reads.len().hash(&mut command);
-            for (&key, &version) in p.reads.iter().zip(&read_versions) {
-                (key, version.unwrap_or(0)).hash(&mut command);
-            }
-            let command = command.digest128();
+            let command = if p.reads.len() < 2 {
+                hash((p.key, p.reads, &*read_versions))
+            } else {
+                let digest = set
+                    .as_ref()
+                    .map_or_else(|| hash((p.reads, &*read_versions)), |set| set.digest);
+                hash((p.key, digest))
+            };
             let attachment = p.attachment_command(command, &read_versions);
             let damage = self.damage.record(
                 p,
                 [command, attachment],
                 &self.contents,
                 &read_versions,
+                set.as_deref(),
                 destinations.is_some(),
             );
             let damage = damage.map(|(damage, occurrence)| {
@@ -364,10 +387,13 @@ impl<P> Recording<P> {
                 });
             }
         } else {
-            let reads = destinations.is_some().then(|| read_versions.clone());
+            let reads = match set {
+                Some(set) => damage::Inputs::Many(set.keys.clone()),
+                None => p.reads.iter().copied().collect(),
+            };
             let pass = self.passes.record(
                 p.kind,
-                SmallVec::from_slice(p.reads),
+                reads,
                 read_versions,
                 SmallVec::from_slice(p.writes),
                 p.bounds,
@@ -380,7 +406,6 @@ impl<P> Recording<P> {
                         attachment,
                         damage: damage.unwrap(),
                         pass: pass.unwrap(),
-                        reads: reads.unwrap(),
                     }),
                     keys: keys.unwrap(),
                     destinations,
@@ -450,7 +475,9 @@ impl<P> Recording<P> {
                     }));
                 }
             }
-            Reason::Readback(target) => plan.selected = Some(self.damage.closure(target)),
+            Reason::Readback(target) => {
+                plan.selected = Some(self.damage.closure(target, &self.nodes))
+            }
             Reason::Map | Reason::Barrier | Reason::Release => self.invalidate_damage(),
             Reason::Query | Reason::Wait | Reason::CommandLimit => (),
         }
@@ -515,6 +542,20 @@ impl<P> Recording<P> {
         self.passes.can_merge(first, next)
     }
 
+    /// The pixels a draw can change, including its rasterization margin.
+    pub fn draw_bounds(&self, n: usize) -> Option<Rect> {
+        self.passes.draw_bounds(n)
+    }
+
+    /// Execute the live draws from `start` in `order`, which holds each
+    /// one's offset from `start`. Identities and damage stay per command.
+    pub fn reorder(&mut self, start: usize, order: &[usize]) {
+        let range = start..start + order.len();
+        permute(&mut self.commands[range.clone()], order);
+        permute(&mut self.nodes[range], order);
+        self.passes.reorder(start, order);
+    }
+
     pub fn forget(&mut self, resource: impl Into<Forgotten>) {
         let resource = resource.into();
         let matches = |key: &ResourceKey| match resource {
@@ -549,14 +590,20 @@ impl<P> Recording<P> {
         self.cursor = Cursor::default();
     }
 
+    pub fn same_output(&self, identity: u128, serial: Option<u64>) -> bool {
+        !self.partial
+            && self.last == Some(identity)
+            && self.last_serial.is_some()
+            && self.last_serial == serial
+    }
+
     pub fn repeated(&mut self, identity: u128, serial: Option<u64>) -> bool {
-        *self.verdict.get_or_insert_with(|| {
-            !self.partial
-                && self.last == Some(identity)
-                && self.last_serial.is_some()
-                && self.last_serial == serial
-                && self.contents.unchanged()
-        })
+        // A retry can follow another publisher even if the recorded writes
+        // did not change. Recheck ownership on every attempt.
+        self.same_output(identity, serial)
+            && *self
+                .verdict
+                .get_or_insert_with(|| self.contents.unchanged())
     }
 
     pub fn force_present(&self) -> bool {
@@ -573,6 +620,35 @@ impl<P> Recording<P> {
 
     pub fn rotatable(&self, slot: u128) -> bool {
         !self.force_present() && !self.partial && self.damage.rotatable(slot)
+    }
+
+    /// Whether the analysis knows what this frame changed on `slot`.
+    pub fn tracks(&self, slot: u128) -> bool {
+        self.damage.changed.contains_key(&slot)
+    }
+
+    /// Everything written to `content` on `slot` since its output was last
+    /// published: `pending` from earlier frames and this frame's changes. A
+    /// write whose changes the analysis lost counts as the whole output.
+    pub fn written(
+        &self,
+        slot: u128,
+        content: Option<&ResourceKey>,
+        size: (u32, u32),
+        pending: Option<Region>,
+    ) -> Option<Region> {
+        let changed = match self.damage.changed.get(&slot) {
+            Some(changed) => changed.clone(),
+            None if content.is_some_and(|key| self.contents.had_base(key)) => Region::whole(size),
+            None => return pending,
+        };
+        Some(match pending {
+            Some(mut pending) => {
+                pending.union(&changed);
+                pending
+            }
+            None => changed,
+        })
     }
 
     pub fn present_damage(

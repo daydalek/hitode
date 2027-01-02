@@ -155,8 +155,8 @@ fn direct3d8_objects_answer_only_direct3d8_interfaces() {
 fn windowed_direct3d8_presents_immediately_unless_it_asks_for_copy_vsync() {
     let mut f = Eight::new();
     let parameters = |f: &mut Eight| {
-        let e = super::super::stretch::tests::env(&mut f.0.m);
-        device(&e, f.0.device).unwrap().parameters
+        f.0.m
+            .with_service_env(|e| device(e, f.0.device).unwrap().chain.parameters)
     };
     let created = parameters(&mut f);
     assert_eq!(created.SwapEffect, 1);
@@ -198,12 +198,15 @@ fn direct3d8_caps_are_the_direct3d9_prefix_within_direct3d8_shader_models() {
     let output = f.packet(<Caps as bytemuck::Zeroable>::zeroed());
     f.okay("IDirect3DDevice8::GetDeviceCaps", &[device, output]);
     let caps: Caps = f.read(output);
-    let e = super::super::stretch::tests::env(&mut f.0.m);
-    let nine = capabilities::caps(&e).unwrap();
+    let nine = f.0.m.with_service_env(|e| capabilities::caps(e).unwrap());
     assert_eq!(caps.DeviceType, nine.DeviceType);
     assert_eq!(caps.DevCaps, nine.DevCaps);
     assert_eq!(caps.RasterCaps, nine.RasterCaps | 0x4000);
-    assert_eq!(caps.Caps2, nine.Caps2 | 0x8_0000);
+    assert_ne!(nine.Caps2 & capabilities::CAN_AUTOGEN_MIPMAP, 0);
+    assert_eq!(
+        caps.Caps2,
+        (nine.Caps2 & !capabilities::CAN_AUTOGEN_MIPMAP) | 0x8_0000
+    );
     assert_eq!(
         (
             caps.VertexShaderVersion,
@@ -501,10 +504,10 @@ fn retired_states_keep_their_direct3d8_meaning() {
         f.get("IDirect3DDevice8::GetTextureStageState", &[device, 1, 13]),
         3
     );
-    let e = super::super::stretch::tests::env(&mut f.0.m);
-    let hot = device_ref(&e, device).hot.borrow();
-    assert_eq!(fixed::sampler_value(&hot.fixed, 1, 1), Some(3));
-    drop(hot);
+    f.0.m.with_service_env(|e| {
+        let hot = super::super::device(e, device).unwrap().hot.borrow();
+        assert_eq!(fixed::sampler_value(&hot.fixed, 1, 1), Some(3));
+    });
     // ZBIAS steps follow the bound depth format.
     let surface = f.packet(0u32);
     f.okay(
@@ -513,18 +516,24 @@ fn retired_states_keep_their_direct3d8_meaning() {
     );
     let surface = f.read::<u32>(surface);
     f.okay("IDirect3DDevice8::SetRenderTarget", &[device, 0, surface]);
-    let e = super::super::stretch::tests::env(&mut f.0.m);
     assert_eq!(
-        device_ref(&e, device).hot.borrow().zbias_scale,
+        f.0.m.with_service_env(|e| super::super::device(e, device)
+            .unwrap()
+            .hot
+            .borrow()
+            .zbias_scale),
         Some(1. / 65535.)
     );
     f.okay("IDirect3DDevice8::SetRenderTarget", &[device, 0, 0]);
-    let e = super::super::stretch::tests::env(&mut f.0.m);
-    assert_eq!(device_ref(&e, device).hot.borrow().zbias_scale, None);
+    assert_eq!(
+        f.0.m.with_service_env(|e| super::super::device(e, device)
+            .unwrap()
+            .hot
+            .borrow()
+            .zbias_scale),
+        None
+    );
     f.call("IDirect3DSurface8::Release", &[surface]);
-}
-fn device_ref<'a>(env: &'a Env<'_>, pointer: u32) -> &'a Device {
-    device(env, pointer).unwrap()
 }
 
 impl Eight {
@@ -650,4 +659,32 @@ fn compressed_textures_need_whole_blocks_at_the_top_level() {
         ),
         INVALID
     );
+}
+
+// spec: GFX-SWAP-1, GFX-D3D8-1
+#[test]
+fn d3d8_additional_swap_chain_exposes_swap_chain8_and_back_buffer() {
+    let mut f = Eight::new();
+    let device = f.device();
+    let output = f.packet(0u32);
+    let params = f.packet(PresentParameters {
+        BackBufferWidth: 8,
+        BackBufferHeight: 6,
+        BackBufferFormat: 22,
+        BackBufferCount: 1,
+        SwapEffect: 1,
+        hDeviceWindow: 0x7788,
+        Windowed: 1,
+        ..PresentParameters::default()
+    });
+    f.okay(
+        "IDirect3DDevice8::CreateAdditionalSwapChain",
+        &[device, params, output],
+    );
+    let chain = f.read::<u32>(output);
+    f.okay("IDirect3DSwapChain8::GetBackBuffer", &[chain, 0, 0, output]);
+    let back = f.read::<u32>(output);
+    assert_ne!(back, 0);
+    assert_eq!(f.call("IDirect3DSurface8::Release", &[back]), 0);
+    assert_eq!(f.call("IDirect3DSwapChain8::Release", &[chain]), 0);
 }

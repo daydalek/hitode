@@ -655,15 +655,7 @@ pub(crate) fn output_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
             } else {
                 333_333
             };
-            filter::VIDEO_SUBTYPES
-                .iter()
-                .map(|&sub| MediaType::video_rgb(sub, width, height, frame))
-                .chain(
-                    width
-                        .is_multiple_of(2)
-                        .then(|| MediaType::video_uyvy(width, height, frame)),
-                )
-                .collect()
+            filter::video_output_types(width, height, frame)
         }
         CodecFormat::Audio { rate, channels, .. } => {
             vec![MediaType::audio_pcm(rate, channels.min(2))]
@@ -1666,27 +1658,24 @@ pub(super) fn interface_methods(interface: &str) -> Option<Vec<(&'static str, Co
 }
 
 pub(super) fn release_method(env: &mut Env<'_>, this: u32) -> Option<Outcome> {
-    let key = canonical(env, this)?;
-    let owner = state(env).pins.get(&key).map_or(key, |p| p.filter);
-    let com = state(env).com;
-    let id = com.identity::<Obj>(&env.sys.objects, owner)?;
-    if com.references(&env.sys.objects, id) != Some(1) {
-        return None;
-    }
     let mut calls = VecDeque::new();
-    match payload(env, owner)? {
-        Obj::DmoBuffer { sample, .. } => calls.push_back(Call(*sample, 2, vec![])),
-        Obj::Filter => {
-            let d = state(env).filters[&owner].dmo.as_ref()?;
-            if d.object == 0 {
-                return None;
-            }
-            calls.push_back(Call(d.object, 2, vec![]));
-            if d.input_allocator != 0 {
-                calls.push_back(Call(d.input_allocator, 2, vec![]));
-            }
+    if let Obj::DmoBuffer { sample, .. } = payload(env, this)? {
+        let com = env.ext.get::<State>().com;
+        let id = com.identity::<Obj>(&env.sys.objects, this.into())?;
+        if com.references(&env.sys.objects, id) != Some(1) {
+            return None;
         }
-        _ => return None,
+        calls.push_back(Call(*sample, 2, vec![]));
+    } else {
+        let filter = last_reference(env, this)?;
+        let d = state(env).filters[&filter].dmo.as_ref()?;
+        if d.object == 0 {
+            return None;
+        }
+        calls.push_back(Call(d.object, 2, vec![]));
+        if d.input_allocator != 0 {
+            calls.push_back(Call(d.input_allocator, 2, vec![]));
+        }
     }
     Some(chain(
         env,

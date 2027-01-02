@@ -2,7 +2,7 @@
 
 ID prefix: HOST
 
-This spec covers the host shells. It includes launcher overlay input, the game view, sessions, macOS lifecycle and packaging and host persistence. The Android player has its own spec, [android.md](android.md). `adv-shell` implements the shared parts, and `apps/adv-launcher` and `apps/adv-run` are the entry points. Devices, fonts and media have their own specs.
+This spec covers the host shells: overlay input, the game view, sessions, menus, macOS lifecycle and packaging. [host-library.md](host-library.md) covers the game library and network games, and [host-saves.md](host-saves.md) covers persistence and saves. The Android and iOS players have their own specs, [android.md](android.md) and [ios.md](ios.md). `adv-shell` implements the shared parts, and `apps/adv-launcher` and `apps/adv-run` are the entry points. Devices, fonts and media have their own specs.
 
 ## Overlay input
 
@@ -16,6 +16,8 @@ This spec covers the host shells. It includes launcher overlay input, the game v
 
 **Rule**: A press MUST go to the webview when it falls inside a region or the overlay is modal. Every other press MUST go to the game. Region edges MUST be half-open.
 **Verification**: Test
+
+On macOS the cursor follows the same regions. The host MUST restore the arrow as soon as the mouse is back over the game, and MUST NOT unhide a cursor the guest hid. WebKit ignores moves and skips cursor changes where `hitTest:` names another view, so the page cannot do it.
 
 ### HOST-OVL-3 Press capture
 
@@ -46,23 +48,79 @@ This spec covers the host shells. It includes launcher overlay input, the game v
 
 ### HOST-OVL-8 Game title bar
 
-**Rule**: On macOS the game screen MUST make the window and title bar opaque and show the game's title above the game. Its pause button MUST send the same `pause` event, and the overlay MUST NOT float one over the game. Leaving the game screen MUST restore the transparent window and title bar.
+**Rule**: In windowed mode the game screen MUST show the game's title in an opaque title bar above the game. Full screen MUST hide the title bar and system menu bar until the pointer reaches the top edge. Leaving the game screen MUST restore the transparent title bar.
 **Applies to**: Launcher, macOS
 **Verification**: Review — AppKit title bars need a headed window, which no test runs.
 
+The window MUST remain opaque. The title bar's pause button MUST send the same `pause` event. The overlay MUST NOT float a pause button over the game.
+
 ### HOST-OVL-9 Hidden overlay
 
-**Rule**: On macOS the webview MUST be hidden over a running game while `visible` is false, and shown otherwise. The host MUST show it before emitting `pause` and when the game ends. Changes published before that `pause` MUST NOT hide it again.
+**Rule**: On macOS the webview MUST be hidden over a running game while `visible` is false, and shown otherwise. The host MUST show it before emitting `pause` or a subtitle shortcut and when the game ends. Changes published before that event MUST NOT hide it again.
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
 `visible` is true while the overlay has a region, a modal layer or other content such as the FPS readout. A hidden WKWebView leaves the window's composition and runs no animation frames, so it cannot publish the change that would show it again.
 
+### HOST-OVL-10 Original text subtitles
+
+**Rule**: A live subtitle reader MUST distinguish GDI sources by drawing thread and font, and hook sources by registration, context and split value. It MUST emit each completed hook buffer, discard the old hook's sources when replaced and stop recording when unsubscribed. The overlay MUST receive only source kind, identifier, an opaque matching hint, Unicode text, the settling delay and the fast-forward state.
+**Applies to**: Launcher
+**Verification**: Test
+
+The execution owner reads the foreground process's live records (WINE-UNIX-8). Changing foreground processes resets the reader and removes the old process's probes. A subscription opened during startup attaches the automatic provider on the first presented frame. An invalid replacement leaves the current hook in place. Automatic probes take priority at a shared address. A conflicting manual request leaves the previous manual hook in place. Replacing a registration clears its partial text even if the identifier is reused. The overlay registers a distinct reading listener before enabling each subscription. Late batches from a previous subscription cannot reach the new reader. Subscription changes and manual hook changes take effect in order. Each subscription starts with fresh direct readings. Each hook source appends decoded characters and strings in arrival order, including repetitions. Two single-byte hits forming a double-byte character decode together. A full string longer than one UTF-16 unit adds a trailing newline. The reader emits the buffer when silence exceeds the selected merge delay or the buffer exceeds 3,000 UTF-16 units. The delay defaults to 500 ms and is stored locally per game. Changes apply on the next hook hit without resetting sources. It preserves control characters, including embedded NULs, and skips empty buffers. GDI sources emit only changed text. The overlay receives one batch per slice with ready readings ordered by each source's last observation. The reader keeps the 128 most recently observed sources. The overlay may show the source's engine name. A matching hint combines the hook name, image-relative site when available and low context and split words, or the GDI face and height. Source hints use fixed SipHash-1-3 with zero keys, little-endian numbers and terminated UTF-8 strings. A saved choice requires unique matches. While any match is missing or ambiguous, automatic selection cannot substitute another source. A group joins selected sources in player order within 150 ms of the latest burst start. Prefix extensions arriving before settling keep their burst start. Source preview and optional cleanup do not issue translation requests during selection. The translation boundary takes owned Unicode readings and never needs access to guest memory.
+
+A native text selection holds the displayed original and translation while the reader and translation stream continue. Clearing the selection shows the latest text. Only selections within the original offer launcher translation and vocabulary actions. The native menu receives action identifiers and localized titles. The overlay owns the selected text and resolves the action against the current selection. Controller selection and hosts without an extensible menu use overlay actions. On the unlocked bar a touch drag before a long press moves the bar, and a drag on the resize grip scales it. Locking always disables dragging and resizing. The default locked mode clears the selection and limits interactive regions to the two side buttons. With selection enabled while locked, the text and translation actions stay interactive.
+
+### HOST-OVL-11 Subtitle translation
+
+**Rule**: Automatic translation MUST require in-game or saved game-specific consent for this provider connection and translate only settled readings using player vocabulary and bounded context. New readings MUST supersede unsent requests, and the HUD MUST show updates only for its current request. Only complete results MAY be reused, within one game session and configuration.
+**Applies to**: Launcher
+**Verification**: Test
+
+The local reader switch and position override persist per game. Automatic translation starts off unless the player explicitly authorized future sessions for this game and saved provider configuration. That permission stays on this device. A connection is the profile's protocol, endpoint, key and model. Automatic source selection checks each reading, including updates from the same source. Japanese hooks and punctuated Japanese GDI readings qualify as candidates. Established hook candidates retain punctuation reactions and short mixed-script dialogue. An unpunctuated GDI caption alone requires player selection before automatic translation. During initial detection, conflicting candidates pause automatic translation while they coexist. Matching draws within 150 ms count as one after Unicode, spacing and punctuation normalization. When one candidate repeats every glyph of another after normalization, automatic selection prefers the original reading. After three settled lines, the reader keeps the established source active when another appears. A suggested source is preselected for confirmation. Unconfirmed previews neither replace a saved choice nor trigger translation. A unique match for each saved source bypasses confirmation. It skips GDI batches with multiple menu accelerators. Within 150 ms it favors a punctuated reading over an unfinished one and rejects shorter subsequences from other hooks. The source picker retains the original readings. All three filters default to enabled unless the player has saved a selection. Filters derive display and translation text from the original reading. Disabling them restores the current reading without waiting for another hook hit. The repeat filter also removes duplicate speaker names after a doubled multi-character Han name before a Japanese quotation on that source. A completed hook buffer needs no further settling delay. GDI readings wait 500 ms before automatic translation. History keeps quick replies before translation settles. Prefix extensions before settling and same-source replacements within a 150 ms burst share a history entry. The target follows the app language unless the player enters a language. The overlay submits the resolved target and its merged tables together. Game entries override inherited global entries. Holding Ctrl or hiding the bar suspends automatic requests and cancels pending automatic work. Capture and history continue. Resuming considers only the current reading. The system message includes the target in the default or custom prompt and keeps the full term and character-name tables in a stable order.
+
+Each request appends the current reading after the previous user and assistant turns. The player can select a limit of 0–16 pairs (default 4) within 4 KiB of UTF-8 dialogue. Zero omits history. On overflow the launcher keeps the newest whole pairs fitting half the turn limit (rounded up) and 2 KiB. Local hits, cancelled work and incomplete responses do not append turns. Changing the resolved target, vocabulary or translation configuration clears both the conversation and cached results.
+
+The overlay registers the translation listener before submitting text. It orders submissions, cancellations and context clears by command acknowledgement, independently of network completion. A cancelled request cannot commit a result to the cache or conversation. When a new line replaces a request already sent for a line in the history, that request finishes without previews. Its result fills the history entry and takes the line's place in dialogue order in the conversation. At most four such requests remain, and the oldest is cancelled first. Every request ends with one final update, also when it is cancelled, so a history entry shows whether its request is still running. Requests to loopback and private network addresses are always cancelled, because a local model often serves one request at a time.
+
+An explicit retry bypasses local reuse and omits the current text from its own context. Translating a history entry or a text selection neither reads nor updates the live conversation. A history entry carries the translated lines before it that were made for the same target, within the player's context limit and 4 KiB. Lines translated before the context was cleared or the connection changed are left out. A selection carries the whole line it was taken from, and that line's translation if the context limit is not zero. The session retains at most 64 previous display lines separately from the local result cache. Clearing context cancels pending work and clears the conversation and results.
+
+Translation and cloud save credentials share device-backed storage. On first read the launcher validates legacy JSON and verifies an encryption round trip before replacing it atomically. Private plaintext storage remains available when system protection fails, with a notice in settings. A failed unlock returns an error and leaves the protected file intact.
+
+The native launcher requires fresh device owner authentication before showing, copying or exporting saved translation keys. It checks the selected profile and revision after authentication. Only an explicit reveal returns a plaintext key to the webview, for up to 15 seconds or until focus changes. Copy uses the native clipboard. Password-protected provider transfers use Argon2id and XChaCha20-Poly1305 with a separate domain from cloud bundles. Import assigns fresh identifiers and commits all profiles together without replacing existing credentials.
+
+The native launcher keeps API keys out of settings responses and scopes each key to a profile, protocol and endpoint. Changing a connection or switching providers requires renewed activation of automatic translation. Other profile settings keep it. The overlay then offers activation in one step. Resuming at the same protocol and endpoint restores the game's permission for later sessions. Plain HTTP beyond loopback requires explicit per-endpoint consent and a literal private IPv4 or unique local IPv6 address. Imports do not grant consent. Authentication and payment errors stop automatic requests and keep the player's permission. The player resumes with or without changing the profile. Rate limiting defers subsequent dispatches. Requests sent before a limit neither extend the backoff step nor clear it. A named unsupported reasoning or stream usage option may be omitted and retried once per option after HTTP 400 or 422. Only successful fallbacks are remembered. Session usage counts actual translation attempts and reported tokens independently of the result cache. A connection test sends only a fixed sample with built-in instructions. Model discovery uses authenticated GET requests to the configured models endpoint without prompts or readings. Only model identifiers cross into the overlay. Each profile stores reasoning effort and an optional output token limit. Provider default omits the effort parameter. Prompt expansion substitutes target, terms and names once without evaluating placeholders in vocabulary entries. OpenAI Chat Completions, Gemini GenerateContent and Claude Messages send only visible assistant text to the requesting window. Reasoning blocks, refusals and truncated responses never enter the translation history. Errors carry a code without service messages, URLs or subtitle text.
+
+### HOST-OVL-12 Dictionary lookup
+
+**Rule**: A lookup MUST list the longest word at the tapped character first and match inflected forms only by the entry's word class. An import MUST accept only Yomitan format version 3 within fixed size limits, and a failed import MUST leave the installed dictionaries unchanged. The overlay MUST receive definitions only as text and a fixed set of plain elements without attributes.
+**Applies to**: Launcher
+**Verification**: Test
+
+An archive is untrusted input. The import unpacks one bank at a time and writes one file per dictionary, with compressed entries and sorted keys. An archive with the title of an installed dictionary replaces it. The launcher keeps only the first key of each page in memory. It reads the rest from the file, which leaves the memory to the running game. Lookups never use the network.
+
+A lookup covers up to 24 characters and stops at punctuation, but continues over a line break. It also tries katakana as hiragana. Forms that need fewer rules come first, then the order of import, then the score of the entry. Spellings with the same reading and definitions share one entry. Links, images, scripts and styles in definitions are dropped, and an image leaves its description.
+
+The displayed line stays in place while a lookup is open. The overlay is modal then, so a tap outside closes the lookup without reaching the game. A tap that clears a selection looks nothing up. The lookup switch is on by default and takes effect once a dictionary is installed. It then shows the original text even with only the translation enabled, and a locked bar takes taps.
+
+### HOST-OVL-13 Anki cards
+
+**Rule**: Anki cards MUST start off, and a card MUST be added only when the player asks for it. It MUST quote the line with the word marked and carry every text as escaped HTML. A word that Anki already has under the launcher's note type MUST NOT be added again, and the overlay MUST say so.
+**Applies to**: Launcher, macOS and Android
+**Verification**: Test — adding through AnkiDroid also requires device review.
+
+On Windows and macOS the launcher uses the AnkiConnect add-on at its default address, `127.0.0.1:8765`, without a proxy. On Android it uses AnkiDroid's content provider, and turning cards on asks for AnkiDroid's permission. Both get the same note type, `Hitode`, which the first card creates along with the deck. The launcher never changes an existing note type, so the player can restyle it.
+
+Windows uses the same dictionary and note type for pasted lines and also accepts a saved glossary entry as the marked word and its translation. Neither has a game frame. The player chooses the entry and requests the card. Dictionaries, decks, cards and review progress stay outside save sync.
+
+A card holds the word, reading, pitch accent, definitions of the first dictionary that has the word, line, translation, game name and a screenshot. The screenshot is the game's frame without the overlay, as a JPEG with a longest edge of up to 1280 pixels. Only the current line gets one, because for an older line the frame shows a later scene. A card is still added if the screenshot fails. Errors carry a code without the text of the card.
+
 ## Game view
 
 ### HOST-VIEW-1 Drawable size and letterbox
 
-**Rule**: The native frame size MUST use physical pixels: content points multiplied by `backingScaleFactor` on macOS. Native GPU presentation MUST default to preserving aspect ratio and black bars, using sharp-bilinear sampling unless the host selects an upscaler. Pointer positions MUST map back through the same letterbox.
+**Rule**: The native frame size MUST use physical pixels: content points multiplied by `backingScaleFactor` on macOS. Native GPU presentation MUST default to preserving aspect ratio and black bars, using sharp-bilinear sampling unless the host selects an upscaler or display style. Pointer positions MUST map back through the same letterbox.
 **Verification**: Test
 
 The planner MUST choose fit, integer, stretch or custom placement. The compositor MUST own the black letterbox. Pointer mapping MUST use the exact rectangle returned by presentation feedback.
@@ -113,8 +171,10 @@ Optimized kernels MUST retain the selected model, weights and arithmetic precisi
 
 ### HOST-VIEW-9 Compositor scaling
 
-**Rule**: Compositor capabilities MUST select direct scaling or a damage-limited output pass on every platform. Scaling without upscaling MUST preserve sharp-bilinear sampling over the compositor's black base.
+**Rule**: Compositor capabilities and display settings MUST select direct scaling or a damage-limited output pass on every platform. Scaling without upscaling or display styles MUST preserve sharp-bilinear sampling over the compositor's black base.
 **Verification**: Test
+
+Output rectangles MUST stay disjoint and aligned to the output tile grid when coarsened to the rectangle limit. The outermost tiles stop at the image edges.
 
 The executor MUST use one render pass per target, including every composed video draw. Its recorder MUST hold pass counts and supported GPU timestamps.
 
@@ -133,7 +193,7 @@ Linear samples load texels and weigh them by phases snapped to 1/256, so equal p
 
 | Frame source | Damage since the last upscaled frame |
 |---|---|
-| Software | The snapshot's damage, when the previous consumed frame was upscaled |
+| Software | The snapshot's damage, when the previous consumed frame was upscaled and de-dithering is off |
 | D3D9 rotating Present | Union of the recorded changes of each publication since the last upscaled one |
 | D3D9 copy Present, a switch between publication sources, more than eight publications, or a skipped frame | Unknown |
 
@@ -164,6 +224,13 @@ Only changes covering an eighth of the canvas's cells or more seek offsets. Each
 
 Compare verifies each hypothesis pixel by pixel over its domain. A nonzero hypothesis's domain is the cells sharing an output field with both S and a cell voting for it. Outside its domain a hypothesis does not match, so domains bound work without changing which copies are exact. An affected output cell copies under the first hypothesis that matched every source cell its field meets. Along an axis the offset does not move, clamped samples move with the content, so the field may meet that border. Gather reads copied cells from the previous output into scratch before any pass writes the output, and scatter writes them back. Copied cells leave their tensors invalid. Work per hypothesis grows with its votes, so scattered votes in fades cost little.
 
+### HOST-VIEW-14 Game picture filters
+
+**Rule**: Adaptive de-dithering MUST blend low-contrast checkerboards before scaling and preserve isolated one-pixel strokes. Display styles MUST affect only the final picture, preserving the unfiltered canvas for redraws and captures. Partial updates MUST match whole-frame rendering.
+**Verification**: Test
+
+De-dithering expands source damage by two pixels before model and output damage propagation. The model compares the filtered inputs. CRT and LCD grids use physical viewport pixels, with CRT scanlines following the original canvas rows. Warm paper changes color without a grid. Video that bypasses super-resolution due to its resolution bypasses both filters.
+
 ### HOST-SES-1 Embedding
 
 **Rule**: Embedded sessions MUST use the shared shell execution and background services. A session MUST NOT take over the host `NSApplication` delegate or the host window.
@@ -172,8 +239,21 @@ Compare verifies each hypothesis pixel by pixel over its domain. A nonzero hypot
 
 ### HOST-SES-12 Player execution lifetime
 
-**Rule**: The player MUST run at most one Wine session on its persistent execution owner. Idle execution MUST block without polling. Bundled Wine files MUST be prepared off the UI thread before game startup, without selecting the built-in stack when unavailable.
-Preparation MUST validate the compressed stream completely before publishing the installation's ready marker.
+**Rule**: The player MUST run at most one Wine session on its persistent execution owner and block without polling while idle. Off the UI thread before startup, it MUST prepare all Wine names, startup files and identity tables without falling back to the built-in stack. Preparation MUST validate every compressed stream before publishing the installation's ready marker.
+**Verification**: Test
+
+Streams of the bundled Wine are decoded completely. Those of a downloaded Win64 half are checked against the digests that its archive lists.
+
+### HOST-SES-15 Deferred Wine files
+
+**Rule**: Deferred Wine files MUST retain length and identity across prefix aliases and return to sparse storage after failed publication. The player MUST verify block and file contents before granting read access and prepare files before opens permitting data, permission or ownership changes. Cache reclamation MUST spare the startup set and MUST NOT run while a session uses the installation.
+**Verification**: Test
+
+This covers the bundled Wine and the downloaded Win64 half (HOST-LIB-17), each with a size limit of its own. Reclamation also spares verified files that the guest marked read-only, and preparation replaces damaged ones. Both limits are higher while the Win64 half is installed.
+
+### HOST-SES-16 Wine module history
+
+**Rule**: The player MUST record the finished session's module usage in memory before the next launch. Background saves MUST NOT change active tracking or overwrite newer history with older observations.
 **Verification**: Test
 
 ### HOST-SES-13 Interactive scheduling
@@ -226,10 +306,8 @@ Default-class background work can otherwise occupy every performance core and le
 
 The folders sit in `screenshots/<game id>` of the app data directory, or `Documents/Screenshots` on iOS so the Files app shows them. Android's Files app reaches them through the provider's screenshots root. A game's files page and Settings' screenshots page open or delete screenshot folders. The storage summary counts them, and a removed game's folder is listed as unlinked. The quick radial's ↗ slot, the pause menu, a bound controller button and a controller's share button take one. On Apple devices the system's capture gesture is turned off for that button. Android reports it as `KEYCODE_MEDIA_RECORD` where the key layout maps it. A notice at the top says whether it worked.
 
-## Desktop game library
 
 ### HOST-SES-8 Presentation rate
-
 **Rule**: Displays faster than 60 Hz MUST cap average presentation at 60 Hz, using fixed whole-multiple vsync steps within 1% and nearest-vsync rational snapping otherwise. Software frames rely on DEV-FRAME-8 boundaries for this cap. Slower displays MUST cap presentation at their own rate.
 **Applies to**: macOS, Android
 **Verification**: Test
@@ -237,140 +315,18 @@ The folders sit in `screenshots/<game id>` of the app data directory, or `Docume
 On integer multiples of 60 Hz, presentation counts strictly every whole-multiple vsync to stay at 60 Hz. On non-integer rates above 60 Hz, snapping the rational 60 Hz cadence to the nearest host vsync aligns with GFX-PACE-1 without repaying missed frames. When the host display period is unknown, presentation enforces at least 90% of 1/60 s between counted refreshes to avoid 120 Hz boundary jitter.
 
 ### HOST-SES-10 Submit before refresh
-
 **Rule**: Published frames MUST schedule upload, scaling and presentation outside guest execution as soon as the presentation cap permits. Display links MUST publish refresh timing without gating submission or running without pending content. Hosts without display links MUST retain deadline timers.
 
 The executor MUST keep at most two unlatched transactions and one newest held frame. Replacing a held frame MUST merge its damage and retire its software, swap and video resources after their reads. Latch notifications MUST submit the held frame without a timer.
 **Verification**: Test
 
 ### HOST-SES-11 Requested display rate
-
 **Rule**: Apple display links and the Android base layer MUST request 60 Hz once, when created. The request MUST NOT follow publication cadence.
 **Verification**: Review — the request is a platform call with no observable result off device.
 
 The request is the presentation cap of HOST-SES-8, not an estimate of the guest's rate. A cadence estimate under load moves every few frames: SurfaceControl honors each value, and the display switches refresh rate on every change. A layer that posts nothing lets its request lapse, so the display still idles.
 
 Android MUST issue that one-time 60 Hz request through runtime-resolved `ASurfaceTransaction_setFrameRate` on the SurfaceControl base layer using `ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE`.
-
-### HOST-LIB-1 Storage and removal
-
-**Rule**: The version 1 library MUST use camelCase fields in `<app_data_dir>/library.json`, atomically replaced through `library.json.tmp`, and retain local-date `daily` totals permanently. Corrupt files MUST be renamed to `library.json.bad-<unix ms>` and logged, then startup MUST use an empty library. Removal MUST leave game files and saves intact, and old libraries lacking `daily` MUST backfill sessions once.
-**Applies to**: Launcher, desktop and Android
-**Verification**: Test
-
-Removing a game with play history or saves archives it under `records`, keeping its `daily` totals and cached cover.
-
-### HOST-LIB-10 Library order
-
-**Rule**: The order of `games` in `library.json` MUST be the launcher's custom order. `library_reorder` MUST accept only a list naming every game exactly once and MUST otherwise leave the order unchanged. Games added later MUST be appended.
-**Applies to**: Launcher, desktop and Android
-**Verification**: Test
-
-### HOST-LIB-11 Registry file discovery
-
-**Rule**: Folder inspection MUST list top-level `.bat`, `.cmd` and `.reg` files case-insensitively. Ordering MUST place registry-named scripts before registry `.reg` files and other entries.
-**Applies to**: Launcher
-**Verification**: Test
-
-### HOST-LIB-2 Executable candidates
-
-**Rule**: Top-level `.exe` candidates, all listed in scan results, MUST use case-insensitive extensions, decreasing size, automatic code pages and Machine mappings `0x14c=x86`, `0x8664=x64`, otherwise `other`. Suggestion MUST select the largest x86 excluding stems starting with `setup`, `install`, `unins` or `config`, NSIS or mostly-appended-payload packages and console programs, or null. Candidate and scan `inLibrary` MUST match canonical folder and case-insensitive exe, while inspection-level `inLibrary` MUST match any entry in the folder.
-**Applies to**: Launcher, desktop and Android
-**Verification**: Test
-
-A scan MUST visit visible subdirectories up to the selected depth, even if an ancestor has executable candidates.
-
-### HOST-LIB-3 Launch and play sessions
-
-**Rule**: `start_game` MUST resolve the id's executable, code page and independent `<app_data_dir>/games/<id>` directory. Completion MUST update `lastPlayed` and persist nullable `lastRun` with end time, summary and any error. The library MUST be saved before emitting `game_finished`, whose exit and error payloads MUST include `gameId`.
-**Applies to**: Launcher, macOS
-**Verification**: Test
-
-### HOST-LIB-9 Missing modules
-
-**Rule**: A program that ends with `STATUS_DLL_NOT_FOUND` MUST fail its launch with the first module in its static import closure that is missing. The closure MUST follow modules beside the program, and the launcher MUST word the error for the player. When a known redistributable supplies that module, the launcher MUST offer one-step installation into `system32` without overwriting Wine CRT modules.
-**Applies to**: Launcher, macOS
-**Verification**: Test
-
-A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with `missing_dll:mscoree.dll` and tell the player to launch the game itself.
-
-### HOST-LIB-4 Stop game
-
-**Rule**: `stop_game` MUST request normal session closure, and force closure only when the game screen's explicit 强制结束 passes `force`. With no running session it MUST return `no game is running`. Completion MUST use the existing finish callback and `game_finished` event without quitting the launcher.
-**Applies to**: Launcher, macOS
-**Verification**: Review — the command runs on the AppKit main thread and requires a native session.
-
-### HOST-LIB-5 Drive C:
-
-**Rule**: Games MUST write their own folders in place, and every game MUST share one Wine prefix in the app data directory. The launcher MUST open its drive C:, which holds what games write elsewhere, in the system file manager. iOS MUST keep drive C: in the app's Documents, and Android MUST serve it through a documents provider.
-**Applies to**: Launcher
-**Verification**: Review — the file managers run on a device.
-
-### HOST-LIB-6 Playtime tracking
-
-**Rule**: With playtime tracking enabled, completion MUST accumulate `playSeconds`, retain 30-day sessions and split `daily` at local midnights. Disabled tracking MUST preserve existing statistics without adding sessions, duration or daily totals. Tracking preferences MUST persist across launcher restarts.
-**Applies to**: Launcher, macOS
-**Verification**: Test
-
-### HOST-LIB-7 Managed game copies
-
-**Rule**: Game storage MUST enumerate complete copies below `<app_data_dir>/imports`. Deleting a copy MUST retain library entries and separate save data. Export MUST retain the source, and relinking MUST validate every affected executable before updating the library.
-**Applies to**: Launcher
-**Verification**: Test
-
-### HOST-LIB-8 Cache clearing
-
-**Rule**: Clearing the launcher cache MUST remove rebuildable graphics caches, obsolete runtimes and crash staging directories without following symbolic links. It MUST NOT modify game files, saves, covers or library records.
-**Applies to**: Launcher
-**Verification**: Test
-
-### HOST-LIB-12 Wine environment maintenance
-
-**Rule**: Wine environment cleanup MUST measure and remove selected prefix areas without following symbolic links or double-counting temporary directories. Non-temporary resets while the Wine server has started MUST be deferred to the next launch before server startup.
-**Applies to**: Launcher
-**Verification**: Test
-
-### HOST-RUN-1 Presentation controls
-
-**Rule**: Host volume MUST scale device output without modifying source samples. Fit, integer, stretch and custom modes MUST use the same physical-pixel rectangle for presentation and pointer mapping. Integer mode and the command-line window MUST show each game pixel as the most whole device pixels that fit, else shrink proportionally.
-**Applies to**: Launcher, macOS
-**Verification**: Test
-
-### HOST-RUN-2 Toggle fast-forward
-
-**Rule**: Toggle mode MUST alternate guest Ctrl presses and releases on physical Ctrl presses, ignoring physical releases. Both Ctrl keys MUST toggle the same guest key. Losing focus or changing modes MUST release latched input.
-**Applies to**: Launcher, macOS
-**Verification**: Test
-
-### HOST-RUN-3 Scripts on the run page
-
-**Rule**: A script started from the run page MUST run there, its console output shown and a line of input sent on Return. The game screen MUST take over only once the guest shows a frame or a dialog. Play time MUST count from then, and a script that never shows anything MUST NOT count.
-**Applies to**: Launcher
-**Verification**: Review — the run page and the game screen need the launcher's views, which no test drives.
-
-### HOST-VNDB-1 Metadata association
-
-**Rule**: VNDB links MUST preserve game files, identifiers and display names unless the user explicitly edits the display name. Import MUST list candidates, default to no link and link only the work the user chooses. Links MUST resolve only visual novel identifiers on VNDB.
-**Applies to**: Launcher, desktop
-**Verification**: Test
-
-### HOST-VNDB-2 Lookup consent
-
-**Rule**: The launcher MUST NOT send an automatic VNDB search at import before the user allows it in a one-time prompt. Dismissing the prompt MUST leave search manual, and the prompt MUST say that only game names are sent.
-**Applies to**: Launcher, desktop
-**Verification**: Review — the launcher frontend has no test runner.
-
-### HOST-UPDATE-1 Update check
-
-**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only VNDB and hitode-project pages.
-**Applies to**: Launcher
-**Verification**: Test
-
-### HOST-UPDATE-2 Signed macOS in-app update
-
-**Rule**: In-app updates MUST download only HTTPS GitHub assets matching the verified release tag. An archive MUST pass hybrid Ed25519 + ML-DSA-87 signature, bundle metadata, and codesign checks before replacing the running bundle. Bundle replacement MUST roll back on failure.
-**Applies to**: Launcher, macOS
-**Verification**: Test
 
 ## Menus and dialogs
 
@@ -449,50 +405,6 @@ On Android and iOS, projected dialogs follow the guest's z-order, enabled state 
 
 > Note: The guest can handle `SC_CLOSE` before its default window procedure sends `WM_CLOSE`. A player who declined the game's own prompt can therefore be asked again. A press within the double-click interval counts as a double click.
 
-## Persistence
-
-### HOST-SAVE-2 Guest file semantics
-
-**Rule**: Guest saves MUST keep Windows per-write file semantics. The host MUST NOT add transactions to guest files or truncate the guest exit path.
-**Verification**: Review — the rule forbids host behavior that no single test can enumerate.
-
-### HOST-SAVE-3 Explicit flushes
-
-**Rule**: On macOS, `FlushFileBuffers` and `NtFlushBuffersFile` MUST request `F_FULLFSYNC`. A same-volume rename with `MOVEFILE_WRITE_THROUGH` MUST sync the parent directory and then request `F_FULLFSYNC`. Other writes MUST NOT flush the drive cache.
-**Applies to**: macOS
-**Verification**: Review — no test can observe the drive cache flush.
-
-### HOST-SAVE-5 Copied installer state
-
-**Rule**: A game folder holding an empty Silky's Plus `<exe>_inst.xml` template MUST get the installer's per-user state on first run. The filled file MUST name the guest game root and executable, and the `save` template MUST be copied beside it unless portable saves serve it.
-Installer state MUST use the active stack's backing directory for the guest C drive.
-**Verification**: Test
-
-### HOST-SAVE-6 Tracked save profiles
-
-**Rule**: The launcher MUST persist tracked save locations per game under `<app_data_dir>/games/<id>/save-profile.json` using atomic replacement and move corrupt profiles aside. Automatic merges MUST preserve ignored rules and manual entries, holding auxiliary program writes as candidates. Overlapping auto-tracked directories on shared prefix roots across distinct games MUST narrow into disjoint subdirectories or split into per-game file entries.
-**Verification**: Test
-
-### HOST-SAVE-7 Save sets, backups and archives
-
-**Rule**: The launcher MUST store save-set snapshots in a SHA-256 content-addressed store with conditional compression, retention pruning and garbage collection. Switches, imports and restores MUST back up overwritten data and persist a recovery transaction first, and MUST NOT write executables, game assets or system folders. Launches MUST block only on that game's interrupted transaction, and swaps MUST touch only same-game slots keyed by canonical host path.
-**Verification**: Test
-
-### HOST-SAVE-8 Cross-device save synchronization model
-
-**Rule**: Cross-device save sync MUST exchange immutable SHA-256 blobs, portable revision manifests and per-device head documents, ordering revisions by causal lineage without silent overwrites. Remote blobs and revisions MUST pass digest and path-safety checks and MUST back up overwritten active saves before transactional materialization. Temporary sets MUST NOT push, interrupted transactions MUST block pulls, and incompatible executable fingerprints MUST NOT overwrite active sets.
-**Verification**: Test
-
-### HOST-SAVE-9 Authenticated LAN peer synchronization
-
-**Rule**: LAN save sync MUST authenticate paired peers with hybrid Ed25519 + ML-DSA-87 signatures and encrypt sessions with ephemeral X25519 + ML-KEM-1024 hybrid keys and ChaCha20-Poly1305. Pairing MUST use a short-lived hybrid CPace + ML-KEM-1024 + Argon2id exchange with 128-bit fingerprints, single-use auto-close and lockout after failed guesses. Incoming LAN writes MUST store only verified blobs, write-once manifests and inbox heads without mutating live directories.
-**Verification**: Test
-
-### HOST-SAVE-10 Cloud WebDAV and S3 synchronization
-
-**Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with Argon2id and encrypting objects with XChaCha20-Poly1305, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
-**Verification**: Test
-
 ## macOS packaging
 
 ### HOST-PKG-1 FFmpeg build
@@ -532,11 +444,11 @@ Installer state MUST use the active stack's backing directory for the guest C dr
 
 ### HOST-PKG-7 Complete package inputs
 
-**Rule**: A local launcher package build MUST bundle a complete Wine installation: the one `ADV_WINE_DIST` names, otherwise the pinned build. It MUST stop before compiling when that installation, or a platform toolchain it needs, is missing. The Cargo wrapper it runs through MUST carry that Wine installation.
+**Rule**: A local launcher package build MUST bundle a complete Wine installation: the one `ADV_WINE_DIST` names, otherwise the pinned build. It MUST stop before compiling when that installation, or a platform toolchain it needs, is missing. The Cargo wrapper MUST carry that Wine installation and preserve explicit release strip and debug settings through Xcode.
 **Applies to**: macOS, iOS, Android
 **Verification**: Test
 
-Withdrawn: HOST-DAMAGE-3, HOST-AND-1, HOST-AND-2, HOST-AND-3, HOST-AND-4, HOST-AND-5, HOST-AND-6, HOST-AND-7, HOST-AND-8, HOST-AND-9, HOST-AND-10, HOST-AND-11, HOST-SES-9, HOST-SAVE-1
+Withdrawn: HOST-DAMAGE-3, HOST-AND-1, HOST-AND-2, HOST-AND-3, HOST-AND-4, HOST-AND-5, HOST-AND-6, HOST-AND-7, HOST-AND-8, HOST-AND-9, HOST-AND-10, HOST-AND-11, HOST-SES-9
 
 ### HOST-DAMAGE-1 Software texture uploads
 

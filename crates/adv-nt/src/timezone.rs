@@ -1,10 +1,11 @@
-//! The guest's time zone, following the session's regional locale when one is
-//! mapped (Tokyo for ja-JP, China for zh-CN, Taipei for zh-TW) and falling
-//! back to the host's time zone as Wine's `get_timezone_info` derives it.
+//! The guest's time zone: the one the player chose, or the one of the
+//! session's region when it is mapped (Tokyo for ja-JP, China for zh-CN,
+//! Taipei for zh-TW). Otherwise it is the host's, as Wine's
+//! `get_timezone_info` derives it.
 
-use adv_machine::Env;
-
+use crate::host::Caller;
 use crate::nls::Locale;
+use crate::profile::Zone;
 use crate::registry;
 use crate::status::Error;
 
@@ -80,6 +81,36 @@ impl Date {
             minute: tm.tm_min as u16,
             second: tm.tm_sec as u16,
             milliseconds: 0,
+        }
+    }
+
+    /// Seconds since 1970 of this change in `tm_year`, reading its fields as
+    /// UTC. Without a year, `day` counts the weekday's occurrences in the
+    /// month, and 5 is the last one.
+    fn in_year(&self, tm_year: i32) -> libc::time_t {
+        let at = |year: i32, day: i32| {
+            // SAFETY: a zeroed tm is valid.
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            tm.tm_year = year;
+            tm.tm_mon = i32::from(self.month) - 1;
+            tm.tm_mday = day;
+            tm.tm_hour = i32::from(self.hour);
+            tm.tm_min = i32::from(self.minute);
+            tm.tm_sec = i32::from(self.second);
+            // SAFETY: timegm normalizes a valid tm in place.
+            unsafe { libc::timegm(&mut tm) }
+        };
+        if self.year != 0 {
+            return at(i32::from(self.year) - 1900, i32::from(self.day));
+        }
+        let first = gmtime(at(tm_year, 1)).tm_wday;
+        let day =
+            1 + (i32::from(self.day_of_week) - first).rem_euclid(7) + 7 * (i32::from(self.day) - 1);
+        let time = at(tm_year, day);
+        if gmtime(time).tm_mon == i32::from(self.month) - 1 {
+            time
+        } else {
+            at(tm_year, day - 7)
         }
     }
 }
@@ -170,6 +201,25 @@ impl TimeZone {
         )
     }
 
+    /// Offset from UTC in minutes at `now`, daylight saving included.
+    fn bias_at(&self, now: libc::time_t) -> i32 {
+        let standard = self.bias + self.standard_bias;
+        let daylight = self.bias + self.daylight_bias;
+        if self.standard_date.month == 0 || self.daylight_date.month == 0 {
+            return standard;
+        }
+        let year = gmtime(now - libc::time_t::from(standard) * 60).tm_year;
+        // Each change happens at a local time of the offset it ends.
+        let starts = self.daylight_date.in_year(year) + libc::time_t::from(standard) * 60;
+        let ends = self.standard_date.in_year(year) + libc::time_t::from(daylight) * 60;
+        let saving = if starts < ends {
+            (starts..ends).contains(&now)
+        } else {
+            !(ends..starts).contains(&now)
+        };
+        if saving { daylight } else { standard }
+    }
+
     /// RTL_DYNAMIC_TIME_ZONE_INFORMATION.
     pub fn encode(&self) -> [u8; DYNAMIC_SIZE] {
         let mut bytes = [0u8; DYNAMIC_SIZE];
@@ -199,15 +249,58 @@ struct Cached {
     zone: TimeZone,
 }
 
-/// The guest's current time zone: regional for East Asian session locales,
-/// otherwise the host's time zone.
-pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
-    let locale = env.ext.try_get::<Locale>().map(|locale| locale.0);
+/// What a process's time zone follows; without one, its [`Locale`].
+enum Selection {
+    Region(u32),
+    Host,
+    Zone(TimeZone),
+}
+
+/// Settles where the process's time zone comes from; a named zone is read
+/// from the registry once, with this year's daylight saving rules.
+pub fn select(env: &mut impl Caller, zone: &Zone, region: u32) -> Result<(), Error> {
+    let selection = match zone {
+        Zone::Region => Selection::Region(region),
+        Zone::Host => Selection::Host,
+        Zone::Named(name) => {
+            let year = gmtime(now(env)).tm_year + 1900;
+            Selection::Zone(
+                read_named_registry_entry(env, name, year)?
+                    .ok_or_else(|| Error::Unsupported(format!("unknown time zone {name}")))?,
+            )
+        }
+    };
+    env.ext_mut().insert(selection);
+    Ok(())
+}
+
+/// The locale whose region the time zone follows, if it follows one.
+fn followed(env: &impl Caller) -> Option<u32> {
+    match env.ext().try_get::<Selection>() {
+        Some(Selection::Region(locale)) => Some(*locale),
+        Some(_) => None,
+        None => env.ext().try_get::<Locale>().map(|locale| locale.0),
+    }
+}
+
+/// The guest's date in seconds since 1970 UTC.
+fn now(env: &impl Caller) -> libc::time_t {
     // SAFETY: time accepts a null pointer.
-    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let host = unsafe { libc::time(std::ptr::null_mut()) };
+    host + (env.services().clock.wall_offset_us / 1_000_000) as libc::time_t
+}
+
+/// The guest's current time zone: the chosen one, the region's for East
+/// Asian regions, otherwise the host's.
+pub fn current(env: &mut impl Caller) -> Result<TimeZone, Error> {
+    if let Some(Selection::Zone(zone)) = env.ext().try_get::<Selection>() {
+        return Ok(zone.clone());
+    }
+    let locale = followed(env);
+    let now = now(env);
     if let Some(regional) = locale.and_then(regional_zone) {
         let year = gmtime(now).tm_year;
-        if let Some(cached) = env.ext.try_get::<Cached>()
+        if let Some(cached) = env.ext().try_get::<Cached>()
             && cached.locale == locale
             && cached.year == year
             && cached.bias == regional.bias_minutes
@@ -229,7 +322,7 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
                 key_name: regional.key_name.encode_utf16().collect(),
             },
         };
-        env.ext.insert(Cached {
+        env.ext_mut().insert(Cached {
             locale,
             year,
             bias: regional.bias_minutes,
@@ -240,7 +333,7 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
 
     let bias = ((mktime(&mut gmtime(now)) - now) / 60) as i32;
     let mut tm = localtime(now);
-    if let Some(cached) = env.ext.try_get::<Cached>()
+    if let Some(cached) = env.ext().try_get::<Cached>()
         && cached.locale == locale
         && cached.year == tm.tm_year
         && cached.bias == bias
@@ -285,7 +378,7 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
     }
 
     find_registry_entry(env, &mut zone, &name, year + 1900)?;
-    env.ext.insert(Cached {
+    env.ext_mut().insert(Cached {
         locale,
         year,
         bias,
@@ -296,16 +389,18 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
 
 /// The guest's current bias from UTC in seconds, daylight saving included,
 /// as the server's `set_user_shared_data_time` computes it.
-pub fn bias_now(env: &Env<'_>) -> libc::time_t {
-    if let Some(regional) = env
-        .ext
-        .try_get::<Locale>()
-        .and_then(|locale| regional_zone(locale.0))
-    {
+pub fn bias_now(env: &impl Caller) -> libc::time_t {
+    let now = now(env);
+    if let Some(Selection::Zone(zone)) = env.ext().try_get::<Selection>() {
+        return libc::time_t::from(zone.bias_at(now)) * 60;
+    }
+    default_bias(followed(env), now)
+}
+
+pub(crate) fn default_bias(locale: Option<u32>, now: libc::time_t) -> libc::time_t {
+    if let Some(regional) = locale.and_then(regional_zone) {
         return libc::time_t::from(regional.bias_minutes) * 60;
     }
-    // SAFETY: time accepts a null pointer.
-    let now = unsafe { libc::time(std::ptr::null_mut()) };
     let mut bias = mktime(&mut gmtime(now)) - now;
     if localtime(now).tm_isdst > 0 {
         bias -= 3600;
@@ -314,13 +409,13 @@ pub fn bias_now(env: &Env<'_>) -> libc::time_t {
 }
 
 /// Active bias from UTC in minutes (`UTC - Local`), daylight saving included.
-pub fn active_bias_minutes(env: &Env<'_>) -> i32 {
+pub fn active_bias_minutes(env: &impl Caller) -> i32 {
     (bias_now(env) / 60) as i32
 }
 
 /// Reads the specific `Time Zones\<key_name>` entry when present.
 fn read_named_registry_entry(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     key_name: &str,
     year: i32,
 ) -> Result<Option<TimeZone>, Error> {
@@ -358,7 +453,7 @@ fn plain_name(explicit: &[u16], primary: &[u16], fallback: &[u16]) -> String {
 
 /// Names `zone` after the registry entry that matches it, if one does.
 fn find_registry_entry(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     zone: &mut TimeZone,
     name: &str,
     year: i32,
@@ -377,7 +472,7 @@ fn find_registry_entry(
 }
 
 fn search(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     zones: u32,
     zone: &TimeZone,
     name: &str,
@@ -406,12 +501,12 @@ fn search(
 
 /// A registry entry, as Wine's `find_reg_tz_info` reads it.
 fn read_entry(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     key: u32,
     key_name: Vec<u16>,
     year: i32,
 ) -> Result<Option<TimeZone>, Error> {
-    let read_str = |env: &mut Env<'_>, name: &str| -> Result<Option<Vec<u16>>, Error> {
+    let read_str = |env: &mut _, name: &str| -> Result<Option<Vec<u16>>, Error> {
         if let Some((REG_SZ, data)) = registry::value(env, key, name, VALUE_LIMIT)? {
             let units = data
                 .as_chunks::<2>()
@@ -532,7 +627,7 @@ fn matches_name(name: &str, entry: &TimeZone) -> bool {
     match ZONES.iter().find(|zone| zone.0 == key) {
         Some(&(_, short, past, past_bias)) => {
             short == name
-                && (past == 0 || (mktime(&mut gmtime(past)) - past) / 60 == past_bias.into())
+                && (past == 0 || (mktime(&mut gmtime(past)) - past) / 60 == i64::from(past_bias))
         }
         None => true,
     }
@@ -633,6 +728,73 @@ mod tests {
             assert_eq!(zone.bias_minutes, bias);
         }
         assert!(regional_zone(0x0409).is_none());
+    }
+
+    // spec: WINE-SES-5
+    #[test]
+    fn chosen_zones_observe_their_daylight_saving_changes() {
+        let rule = |month, day, hour| Date {
+            month,
+            day,
+            hour,
+            ..Date::default()
+        };
+        // 2026: New York changes on March 8 and November 1 at 2:00 local.
+        let eastern = TimeZone {
+            bias: 300,
+            daylight_bias: -60,
+            daylight_date: rule(3, 2, 2),
+            standard_date: rule(11, 1, 2),
+            ..TimeZone::default()
+        };
+        for (now, bias) in [
+            (1_772_953_199, 300),
+            (1_772_953_200, 240),
+            (1_793_512_799, 240),
+            (1_793_512_800, 300),
+        ] {
+            assert_eq!(eastern.bias_at(now), bias, "New York at {now}");
+        }
+        // Sydney saves across the new year, from October 4 to April 5.
+        let sydney = TimeZone {
+            bias: -600,
+            daylight_bias: -60,
+            daylight_date: rule(10, 1, 2),
+            standard_date: rule(4, 1, 3),
+            ..TimeZone::default()
+        };
+        for (now, bias) in [
+            (1_767_225_600, -660),
+            (1_775_318_399, -660),
+            (1_775_318_400, -600),
+            (1_791_043_199, -600),
+            (1_791_043_200, -660),
+        ] {
+            assert_eq!(sydney.bias_at(now), bias, "Sydney at {now}");
+        }
+        // London's changes fall on the last Sundays, March 29 and October 25.
+        let london = TimeZone {
+            daylight_bias: -60,
+            daylight_date: rule(3, 5, 1),
+            standard_date: rule(10, 5, 2),
+            ..TimeZone::default()
+        };
+        for (now, bias) in [
+            (1_774_745_999, 0),
+            (1_774_746_000, -60),
+            (1_792_889_999, -60),
+            (1_792_890_000, 0),
+        ] {
+            assert_eq!(london.bias_at(now), bias, "London at {now}");
+        }
+        assert_eq!(
+            TimeZone {
+                bias: -540,
+                ..TimeZone::default()
+            }
+            .bias_at(0),
+            -540
+        );
     }
 
     #[test]

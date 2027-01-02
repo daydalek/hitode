@@ -90,6 +90,24 @@ impl ActiveContexts {
         }
     }
 
+    pub fn urgent(&self, ready: impl Fn(CtxId) -> bool) -> bool {
+        self.queue
+            .urgent(|slot| self.slots[slot as usize].is_some_and(&ready))
+    }
+
+    pub fn take(&mut self, id: CtxId) -> Option<crate::wake_queue::WakeStamp> {
+        let index = self
+            .entries
+            .binary_search_by_key(&id, |entry| entry.id)
+            .ok()?;
+        self.queue.take(self.entries[index].slot)
+    }
+
+    pub fn waiting(&self, ready: impl Fn(CtxId) -> bool) -> bool {
+        self.queue
+            .waiting(|slot| self.slots[slot as usize].is_some_and(&ready))
+    }
+
     pub fn pick(
         &mut self,
         after: &mut Option<u32>,
@@ -168,7 +186,7 @@ pub enum Wait {
 pub(crate) const TICK_US: u64 = 1000;
 
 /// The first timer tick at or after `us`.
-pub(crate) fn next_tick(us: u64) -> u64 {
+pub fn next_tick(us: u64) -> u64 {
     us.div_ceil(TICK_US).saturating_mul(TICK_US)
 }
 
@@ -277,9 +295,11 @@ pub(crate) enum State {
 }
 
 pub struct Context {
-    /// Last audio trap, measured by the same guest clock as wait deadlines.
+    /// Last audio trap or observed reference on the guest wait clock.
     pub audio_call_us: Option<u64>,
-    /// Guest audio reference calls conservatively protect this thread for its lifetime.
+    /// Most recent audio activity other than a passive playback status poll.
+    pub audio_service_us: Option<u64>,
+    /// Audio references since the execution owner last sampled this context.
     pub audio_guest: Option<crate::GuestWord>,
     pub suspend_count: u32,
     pub completion: std::sync::Arc<crate::process::Completion>,
@@ -310,7 +330,6 @@ pub struct Context {
     pub(crate) spin: crate::frame_spin::FrameSpin,
     pub(crate) progress: crate::poll_progress::PollProgress,
     pub(crate) services: std::rc::Rc<crate::service::Thread>,
-    pub(crate) poll_peek_depth: u32,
     /// Kernel object signaled when this context ends.
     pub thread_handle: Handle,
 }
@@ -506,7 +525,9 @@ pub(crate) fn poll_object(
             s
         }
         Some(Object::Mutex { owner, recursion }) => {
-            let s = owner.is_none_or(|o| o == waiter || contexts[o as usize].is_done());
+            let s = owner.is_none_or(|o| {
+                o == waiter || contexts.get(o as usize).is_some_and(Context::is_done)
+            });
             if s && consume {
                 if *owner != Some(waiter) {
                     *recursion = 0;
@@ -554,7 +575,7 @@ pub(crate) fn poll_objects(
 ) -> Option<WakeReason> {
     let abandoned = |objects: &Objects, handle| {
         matches!(objects.get(handle), Some(Object::Mutex { owner: Some(owner), .. })
-            if *owner != waiter && contexts[*owner as usize].is_done())
+            if *owner != waiter && contexts.get(*owner as usize).is_some_and(Context::is_done))
     };
     if all {
         let mut identities = std::collections::HashSet::new();
@@ -619,32 +640,22 @@ mod active_tests {
 
     fn wait_sys() -> Sys {
         Sys {
-            clock: Clock::virtual_time(),
-            body_services: Vec::new(),
-            poll_wake: None,
-            poll_observed: None,
+            services: crate::Services::new(Clock::virtual_time()),
             invocation_arguments: None,
             trace: Trace::default(),
             thunks: ThunkTable::new(Box::new(Empty)),
-            objects: Objects::default(),
             vm: Vm::new(),
             contexts: Vec::new(),
-            guest_words: GuestWordPool::default(),
             current: 0,
-            frame: 0,
-            completed_frames: 0,
-            frame_pacer: None,
-            frame_observer: None,
             offer_input: None,
             load: crate::frame_load::FrameLoad::default(),
+            frame_context: None,
             offer: Sys::new_offer(),
             offer_policy: Default::default(),
-            pid: 0x1000,
-            peb: crate::layout::PEB_ADDR,
             teb_pages: 1,
-            process_identity: process::ProcessIdentity::new(0x1000),
             next_tid: 0x1004,
             images: Images::default(),
+            loader_manages_tls: false,
             tls_images: Vec::new(),
             process_init: VecDeque::new(),
             process_ready: Vec::new(),
@@ -669,17 +680,15 @@ mod active_tests {
             required_redirects: Default::default(),
             direct_bodies: HashMap::new(),
             call_limit: None,
-            stats: Stats::new(),
-            schedule_trace: schedule_trace::ScheduleTrace::default(),
-            scheduling: scheduling::SchedulingStats::default(),
             wakes: sched::ActiveContexts::default(),
             wait_deadlines: Default::default(),
             finished_contexts: Vec::new(),
             peer_handoff: false,
             peer_woke: false,
-            queued_wake: false,
-            released_waits: 0,
+            queued_wake: None,
+            yield_after_call: false,
             quantum_armed: true,
+            starting: Default::default(),
             rr_last: None,
             scheduler_work: sched::SchedulerWork::default(),
         }
@@ -713,6 +722,7 @@ mod active_tests {
         let thread_handle = sys.objects.insert(Object::Thread { ctx: id });
         sys.contexts.push(super::Context {
             audio_call_us: None,
+            audio_service_us: None,
             audio_guest: None,
             suspend_count: 0,
             completion: std::sync::Arc::new(crate::process::Completion::default()),
@@ -735,7 +745,6 @@ mod active_tests {
             spin: Default::default(),
             progress: Default::default(),
             services: Default::default(),
-            poll_peek_depth: 0,
             thread_handle,
             wait_objects: Vec::new(),
         });
@@ -917,6 +926,71 @@ mod active_tests {
         assert!(
             matches!(sys.objects.get(h), Some(Object::Mutex { owner: Some(id), recursion: 1 }) if *id == waiter)
         );
+    }
+
+    // spec: AND-APP-21, PROC-MACH-1
+    #[test]
+    fn observer_follows_owner_work_and_idle_across_processes() {
+        let mut parent = machine();
+        let mut child = machine();
+        let (send, recv) = std::sync::mpsc::channel();
+        parent
+            .sys
+            .set_frame_observer(Some(Arc::new(move |work| send.send(work).unwrap())));
+        child.inherit_policy(&parent);
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(parent.sys.current_frame_active_ns(start), 0);
+        parent.sys.frame_observer.as_ref().unwrap().frame(start);
+        assert_eq!(recv.try_recv().unwrap().interval_ns, 0);
+        parent.sys.computed_on_owner(Duration::from_millis(5));
+        assert_eq!(parent.sys.current_frame_active_ns(at(40)), 40_000_000);
+        // The child was selected when the owner slept. The shell subsequently
+        // samples the foreground parent, then the child presents its first frame.
+        child.sys.host_idle(Duration::from_millis(200), false);
+        assert_eq!(parent.sys.current_frame_active_ns(at(240)), 40_000_000);
+        child.sys.frame_observer.as_ref().unwrap().frame(at(245));
+        assert_eq!(
+            recv.try_recv().unwrap(),
+            FrameWork {
+                active_ns: 45_000_000,
+                interval_ns: 245_000_000
+            }
+        );
+        assert_eq!(parent.sys.current_frame_active_ns(at(250)), 5_000_000);
+    }
+
+    // spec: PROC-MACH-1
+    #[test]
+    fn only_the_frame_context_paces_frames_with_its_own_deadline() {
+        let period = |wait: fn(u64, Handle) -> Wait| {
+            let mut sys = wait_sys();
+            let now = sys.clock.now_us();
+            let renderer = spawn(&mut sys);
+            let other = spawn(&mut sys);
+            let completion = event(&mut sys);
+            sys.current = renderer;
+            sys.complete_frame();
+            block(&mut sys, renderer, wait(now, completion));
+            block(&mut sys, other, Wait::Until(now));
+            let second = std::time::Duration::from_secs(1);
+            for _ in 0..3 {
+                sys.host_idle(second, true);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                sys.complete_frame();
+            }
+            sys.load.period_ns()
+        };
+        // Its own sleep limits the frame rate; another context's timer that
+        // ends a wait for the GPU does not.
+        assert!(period(|now, _| Wait::Until(now)) >= 20_000_000);
+        assert!(period(|now, _| Wait::Until(now + 20_000)) >= 20_000_000);
+        let waiting = |_, handle| Wait::Object {
+            handle,
+            deadline: None,
+        };
+        assert_eq!(period(waiting), 1_000_000_000 / 60);
     }
 
     // spec: PROC-MACH-10, PROC-MACH-2

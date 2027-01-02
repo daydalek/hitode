@@ -19,7 +19,7 @@ mod macos {
     use adv_gpu::encode::{ColorAttachment, Load, Store};
     use adv_gpu::present::{Export, PoolDesc, PresentPool};
     use adv_gpu::queue::DeviceOptions;
-    use adv_gpu::{Device, Error, Format, Queue, RenderPassDesc};
+    use adv_gpu::{Device, Format, Queue, RenderPassDesc};
     use arrayvec::ArrayVec;
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
@@ -42,14 +42,30 @@ mod macos {
             ..DeviceOptions::default()
         }) {
             Ok(opened) => opened,
-            Err(Error::Unavailable(reason))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                println!("skipped: {reason}");
-                return;
-            }
             Err(error) => panic!("open device: {error}"),
         };
+        // Commits reach the main thread in registration order, whether their
+        // token retired before or after they were registered.
+        let notifier = queue.main_notifier();
+        let order = Arc::new(std::sync::Mutex::new(vec![]));
+        let mut token = adv_gpu::Token(0);
+        for i in 0..4000 {
+            if i % 2 == 1 {
+                let encoder = queue.encoder("order");
+                token = queue.submit(encoder).expect("submit");
+            }
+            let order = order.clone();
+            notifier.on_complete(token, Box::new(move || order.lock().unwrap().push(i)));
+        }
+        let start = Instant::now();
+        while order.lock().unwrap().len() < 4000 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "main callbacks did not run"
+            );
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.005, true);
+        }
+        assert!(order.lock().unwrap().is_sorted());
         let mut pool = device
             .create_present_pool(&PoolDesc {
                 color: None,

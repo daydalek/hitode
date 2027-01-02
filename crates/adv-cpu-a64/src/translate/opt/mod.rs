@@ -81,6 +81,25 @@ use adv_cpu_core::CpuState;
 pub(crate) use crate::facts::Assumed;
 use ir::Source;
 
+/// Compare only the live register inputs of an existing admission. Each
+/// engine separately validates its mapping, segment state and memory reads.
+#[cfg(native)]
+#[inline]
+pub(crate) fn same_inputs<T: Eq, const N: usize>(
+    saved: &[T; N],
+    current: &[T; N],
+    mut inputs: u16,
+) -> bool {
+    while inputs != 0 {
+        let i = inputs.trailing_zeros() as usize;
+        if saved[i] != current[i] {
+            return false;
+        }
+        inputs &= inputs - 1;
+    }
+    true
+}
+
 /// Fills `out` with the entry cells of an optimized form when `cpu` meets the
 /// facts it assumes, returning whether it admitted. `frame` reads `width` guest
 /// bytes at an address.
@@ -101,7 +120,8 @@ pub(crate) fn admit_into(
             && x87.tag == assumed.tags)
         && (!assumed.mmx || x87.status & 0x80 == 0)
         && (cpu.mxcsr ^ assumed.mxcsr) & assumed.mxcsr_mask == 0
-        && assumed.esp_low.is_none_or(|low| (esp & 15) as u8 == low);
+        && assumed.esp_low.is_none_or(|low| (esp & 15) as u8 == low)
+        && (!assumed.forward || cpu.eflags & crate::facts::DIRECTION == 0);
     if !holds {
         return false;
     }
@@ -109,6 +129,7 @@ pub(crate) fn admit_into(
         let cell = match source {
             Source::Reg(i) => u128::from(cpu.regs[usize::from(i)]),
             Source::FsBase => u128::from(cpu.fs_base),
+            Source::GsBase => return false,
             Source::Mxcsr => u128::from(cpu.mxcsr),
             Source::Eflags => u128::from(cpu.eflags),
             Source::Xmm(i) => u128::from_le_bytes(cpu.xmm[usize::from(i)]),

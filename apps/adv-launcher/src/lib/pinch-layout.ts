@@ -1,4 +1,5 @@
 import { coverSlots, type CoverSlot } from "./arrange";
+import { holdCovers } from "./grid-zoom";
 import { hapticTick } from "./host";
 import { REFLOW, reducedMotion } from "./reflow";
 
@@ -14,7 +15,7 @@ const REACH = 0.35;
 /** How far past halfway the fingers go before the next count takes over. */
 const HYSTERESIS = 0.08;
 /** Cards this far off screen still move, so none pops in at an edge. */
-const MARGIN = 120;
+const MARGIN = 360;
 
 /**
  * A pinch over the library grid played with transforms alone. The column
@@ -35,7 +36,7 @@ export class PinchLayout {
   #cards: HTMLElement[];
   #lo: number;
   #hi: number;
-  #onrest: (columns: number, at: Point, clear: () => void) => void;
+  #onrest: (columns: number, anchorIndex: number, clear: () => void) => void;
 
   /** Layout measured at the start: count, column width, gaps, cover ratio, caption height. */
   #n0: number;
@@ -48,9 +49,14 @@ export class PinchLayout {
   #rowGap: number;
   #ratio: number;
   #caption: number;
+  #radius: number;
   /** Screen corner of the first card, the origin of every slot. */
   #left: number;
   #top: number;
+  #top0: number;
+  #scroll0: number;
+  #view: { top: number; bottom: number };
+  #reduced: boolean;
   /** How far the list could scroll at the start (below zero when it was short), and the grid's height then. */
   #room: number;
   #tall: number;
@@ -70,14 +76,16 @@ export class PinchLayout {
   #anchor = { index: 0, along: 0 };
   #frame = 0;
   #then = 0;
-  #touched = new Set<HTMLElement>();
+  #touched = new Map<HTMLElement, { sx: number; sy: number }>();
+  #releaseCovers: () => void;
 
   constructor(
     grid: HTMLElement, scroller: HTMLElement, columns: number, choices: number[],
-    onrest: (columns: number, at: Point, clear: () => void) => void,
+    onrest: (columns: number, anchorIndex: number, clear: () => void) => void,
   ) {
     this.#grid = grid;
     this.#scroller = scroller;
+    this.#releaseCovers = holdCovers(scroller);
     this.#cards = [...grid.children] as HTMLElement[];
     this.#lo = choices[0] ?? columns;
     this.#hi = choices.at(-1) ?? columns;
@@ -85,8 +93,10 @@ export class PinchLayout {
     for (const animation of grid.getAnimations({ subtree: true })) if (animation.id === REFLOW) animation.cancel();
     const style = getComputedStyle(grid);
     const first = this.#cards[0]!;
+    const firstCover = first.firstElementChild as HTMLElement;
     const card = first.getBoundingClientRect();
-    const cover = (first.firstElementChild as HTMLElement).getBoundingClientRect();
+    // A selected floating cover is lifted and scaled independently.
+    const coverHeight = firstCover.offsetHeight;
     this.#n0 = columns;
     this.#wide = this.#cards.map((el, i) => {
       const wide = el.hasAttribute("data-wide");
@@ -96,12 +106,16 @@ export class PinchLayout {
     this.#gap = parseFloat(style.columnGap) || 0;
     this.#rowGap = parseFloat(style.rowGap) || 0;
     this.#width = grid.getBoundingClientRect().width;
-    this.#ratio = cover.height / this.#column(columns);
-    this.#caption = card.height - cover.height;
+    this.#ratio = coverHeight / this.#column(columns);
+    this.#caption = card.height - coverHeight;
+    this.#radius = parseFloat(getComputedStyle(firstCover).borderTopLeftRadius) || 0;
+    this.#reduced = reducedMotion();
     this.#left = card.left;
-    this.#top = card.top;
+    this.#top = this.#top0 = card.top;
     const view = scroller.getBoundingClientRect();
-    const foot = grid.getBoundingClientRect().bottom - view.top + scroller.scrollTop + parseFloat(getComputedStyle(scroller).paddingBottom);
+    this.#view = { top: view.top, bottom: view.bottom };
+    this.#scroll0 = scroller.scrollTop;
+    const foot = grid.getBoundingClientRect().bottom - view.top + this.#scroll0 + parseFloat(getComputedStyle(scroller).paddingBottom);
     this.#room = foot - scroller.clientHeight;
     this.#c = this.#target = this.#gear = columns;
     this.#tall = this.#bottom(columns);
@@ -131,9 +145,19 @@ export class PinchLayout {
     this.#run();
   }
 
+  /** Aborts an in-flight pinch and restores the cards without applying a layout change. */
+  cancel(): void {
+    if (this.#frame) {
+      cancelAnimationFrame(this.#frame);
+      this.#frame = 0;
+    }
+    this.#clear();
+  }
+
   /** A new gesture, maybe while the last one still settles: it starts from what is on screen. */
   #grab(at: Point) {
     this.#held = true;
+    this.#top = this.#top0 - (this.#scroller.scrollTop - this.#scroll0);
     this.#from = this.#column(this.#c);
     this.#at = at;
     // The card nearest the fingers, and how far down it they are, stays under them.
@@ -150,35 +174,39 @@ export class PinchLayout {
 
   #tick = (now: number) => {
     this.#frame = 0;
-    const dt = Math.min((now - this.#then) / 1000, 1 / 30);
+    const dt = Math.max(0, Math.min((now - this.#then) / 1000, 1 / 30));
     this.#then = now;
-    if (reducedMotion()) {
+    if (this.#reduced) {
       [this.#c, this.#v] = [this.#target, 0];
     } else {
       this.#v += (OMEGA * OMEGA * (this.#target - this.#c) - 2 * ZETA * OMEGA * this.#v) * dt;
       this.#c += this.#v * dt;
     }
-    const resting = !this.#held && Math.abs(this.#c - this.#target) < 0.002 && Math.abs(this.#v) < 0.02;
-    if (resting) this.#c = this.#target;
+    const converged = Math.abs(this.#c - this.#target) < 0.002 && Math.abs(this.#v) < 0.02;
+    if (converged) {
+      this.#c = this.#target;
+      this.#v = 0;
+    }
     this.#render();
-    if (resting) {
-      this.#onrest(this.#gear, this.#at, () => this.#clear());
+    if (converged) {
+      if (!this.#held) this.#onrest(this.#gear, this.#anchor.index, () => this.#clear());
     } else {
-      this.#run();
+      this.#frame = requestAnimationFrame(this.#tick);
     }
   };
 
   #render() {
+    const scroll = this.#scroller.scrollTop;
+    this.#top = this.#top0 - (scroll - this.#scroll0);
     const c = this.#c;
     const anchor = this.#place(this.#anchor.index, c);
     const keep = this.#at.y - this.#top - anchor.y - this.#anchor.along * this.#height(anchor.w);
     // Shown as the list could scroll at this count: the grid's top never comes
     // below the top of the list, nor its foot above the bottom, so laying the
     // count out at the end needs no scroll the list cannot make.
-    const scroll = this.#scroller.scrollTop;
     const room = Math.max(0, this.#room - (this.#tall - this.#bottom(c)));
     this.#shift = Math.min(Math.max(keep, scroll - room), scroll);
-    const view = this.#scroller.getBoundingClientRect();
+    const view = this.#view;
     // The cards on screen now or at the start, and those between.
     for (const group of this.#groups) {
       const first = Math.min(this.#firstBelow(group, view.top - MARGIN, c), this.#firstBelow(group, view.top - MARGIN, this.#n0, 0));
@@ -188,23 +216,38 @@ export class PinchLayout {
         const card = this.#cards[i]!;
         const from = this.#slot(i, this.#n0);
         const to = this.#place(i, c);
-        if (!this.#touched.has(card)) {
-          this.#touched.add(card);
+        let painted = this.#touched.get(card);
+        if (!painted) {
+          painted = { sx: 1, sy: 1 };
+          this.#touched.set(card, painted);
           card.style.transformOrigin = "0 0";
           card.style.willChange = "transform";
         }
-        const scale = `scale(${to.width / from.width}, ${to.w / from.w})`;
-        card.style.transform = `translate(${to.x - from.x}px, ${to.y - from.y + this.#shift}px) ${scale}`;
+        const sx = to.width / from.width;
+        const sy = to.w / from.w;
+        card.style.transform = `translate3d(${to.x - from.x}px, ${to.y - from.y + this.#shift}px, 0) scale(${sx}, ${sy})`;
+        // Repainting a clipped cover and its shadow for a subpixel change
+        // defeats layer reuse. Bound the on-screen error to a quarter pixel.
+        if (this.#radius * Math.max(Math.abs(sx / painted.sx - 1), Math.abs(sy / painted.sy - 1)) > 0.25) {
+          painted.sx = sx;
+          painted.sy = sy;
+          const cover = card.firstElementChild as HTMLElement | null;
+          if (cover) cover.style.borderRadius = `${this.#radius / sx}px / ${this.#radius / sy}px`;
+        }
       }
     }
   }
 
   #clear() {
-    for (const card of this.#touched) {
+    for (const card of this.#touched.keys()) {
       card.style.transform = "";
       card.style.transformOrigin = "";
       card.style.willChange = "";
+      const cover = card.firstElementChild as HTMLElement | null;
+      if (cover) cover.style.borderRadius = "";
     }
+    this.#touched.clear();
+    this.#releaseCovers();
     this.#grid.classList.remove("pinching");
   }
 

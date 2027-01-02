@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
+  import { device } from "../lib/device.svelte";
   import type { GameForm } from "../lib/settings-form.svelte";
   import { t } from "../lib/i18n.svelte";
 
@@ -13,19 +15,19 @@
 
 <div class="row">
   <span class="t">{t("字体文件")}</span>
-  <span class="val">{t("启动游戏时安装")}</span>
+  {#if device.embedded}<span class="val">{t("启动游戏时安装")}</span>{/if}
 </div>
 {#each setup.fontFiles as file (file.path)}
   {@const gone = form.unavailableFonts.includes(file.path)}
   <div class="row sm">
-    <span class="name ellipsis" title={file.path}>{fileName(file.path)}</span>
+    <span class="name ellipsis" title={displayWinPath(file.path)}>{fileName(file.path)}</span>
     <span class="val ellipsis" class:gone>{gone ? t("文件丢失") : families(file.families)}</span>
     <button class="quiet end" aria-label={t("移除 {0}", fileName(file.path))} onclick={() => form.removeFont(file.path)}>{t("移除")}</button>
   </div>
 {/each}
 {#each form.shippedFonts as file (file.path)}
   <div class="row sm">
-    <span class="name ellipsis" title={file.path}>{file.path}</span>
+    <span class="name ellipsis" title={displayWinPath(file.path)}>{displayWinPath(file.path)}</span>
     <span class="val ellipsis">{families(file.families)}</span>
     <span class="tag">{t("游戏自带")}</span>
   </div>
@@ -44,12 +46,12 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    min-height: 52px;
+    min-height: var(--row-height);
     border-bottom: 1px solid var(--line);
-    font-size: 14px;
+    font-size: var(--row-size);
   }
   .row.sm {
-    min-height: 44px;
+    min-height: var(--row-height-sm);
     gap: 10px;
   }
   .t {
@@ -60,7 +62,7 @@
     min-width: 0;
     font-size: 12px;
     color: var(--fg3);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .row.sm .val {
     flex: 1 1 0;
@@ -80,9 +82,9 @@
     color: var(--fg3);
   }
   .start {
-    margin-left: -10px;
+    margin-left: var(--outdent);
   }
   .end {
-    margin-right: -10px;
+    margin-right: var(--outdent);
   }
 </style>

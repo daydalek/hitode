@@ -33,6 +33,12 @@ This spec covers the contract that Tier 0 and the AArch64 translator share. The 
 | Other bindings | Not audio; winmm timer functions are excluded |
 | Never called audio / unknown thread | No timestamp; query returns false |
 
+For GFX-PACE-1, the machine MUST also track audio service time per context.
+DirectSound buffer `GetStatus` MUST update the call timestamp without renewing
+service time. Other audio traps and observed guest audio references MUST update
+both timestamps. An unsampled reference MUST count as audio activity until
+the execution owner observes it under PROC-MACH-8.
+
 ### EXEC-CORE-5 Tier 0 baseline accounting
 
 **Rule**: Diagnostic reports MUST count completed Tier 0 instructions separately from instruction/REP-element work units. Throughput MUST divide retired instructions by elapsed host wall seconds, including waits. Disabled counting MUST report null, without adding default hot-path timing.
@@ -44,6 +50,8 @@ Exact retirement is enabled by `--profile`, `--frame-budget`, or the live debugg
 
 **Rule**: Tier 0 MAY skip private and coherent shared view validation only when the block's last validated owner generation matches. Page-version, mapping and permission changes MUST advance that generation, and generations MUST distinguish memory owners. Changed generations and non-coherent SHARED code MUST trigger validation on each entry, retaining decoded blocks only when permissions, mappings and bytes match.
 **Verification**: Test
+
+The AMD64 decode cache checks the version of every page an instruction's bytes touch. Dropping a call binding from a watched page advances that version, because the same bytes then decode differently.
 
 Cached successors MUST match entry EIP and block-cache generation. They MUST pass the same memory and native-publication revision checks as a lookup. Clearing either decode cache MUST advance the cache generation before any entry is reused. Successor hits MUST preserve entry stops, budgets and observation boundaries.
 
@@ -70,6 +78,15 @@ This is the behavior of processors that report FDP_EXCPTN_ONLY. Translated forms
 
 A product that rounds up to the smallest normal number therefore raises underflow only when it is tiny by that measure.
 
+## AMD64 state
+
+### EXEC-AMD64-62 MMX aliases of x87 state
+
+**Rule**: AMD64 MMX registers MUST alias the physical x87 significands independent of TOP, and a register write MUST set the high 16 bits. A successful MMX instruction MUST clear TOP and mark all tags valid. `EMMS` MUST mark all tags empty.
+**Verification**: Test
+
+This covers the 64-bit integer forms of MMX, SSE, SSE2 and SSSE3 and the conversions between MMX integers and XMM floats. CVTPI2PS and CVTPI2PD with a memory source name no MMX register, so they neither check for a pending x87 exception nor change x87 state. An unmasked SIMD exception leaves the registers, TOP and tags unchanged. CPUID leaf 1 reports MMX, and the extended leaf reports no standard feature bits. A pending unmasked x87 exception stops the instruction before its operand access. A faulting operand leaves the registers, TOP and tags unchanged. The interpreter and the native engine execute the same forms. MASKMOVQ addresses memory through RDI and accesses only the selected bytes. It checks them all before the first write, so the native engine runs it as an exact value operation.
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping
@@ -91,8 +108,14 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-PROBE-1 Probed instructions
 
-**Rule**: While its bytes are in place, a probe MUST publish one hit per committed execution, before the owner handles what that execution causes. A faulting attempt MUST publish nothing, and a REP string instruction MUST publish once, on completion, with its first element's inputs. A hit MUST read at most 256 bytes per span, only from readable, ready guest memory, without faulting the guest or starting file reads.
+**Rule**: While its bytes are in place, a probe MUST publish one hit per committed execution, before the owner handles what that execution causes. A faulting attempt MUST publish nothing, and a REP string instruction MUST publish once, on completion, with its first element's inputs. A probe MUST stay within its read limits and use only readable, ready guest memory, without faulting the guest or starting file reads.
 **Verification**: Test
+
+Each i386 span may first follow up to two 32-bit pointers, adding the corresponding displacement after each read. A word-pair span copies two 32-bit words in order without reading the gap between them. The payload limit is 256 bytes unless a zero-terminated or counted span explicitly sets a larger byte limit (at most 65,535). A counted span reads a signed 32-bit count from the stack. A value of -1 requests a terminated span. Other nonpositive counts give no bytes. A positive count gives that many code units up to the byte limit.
+
+AMD64 binds selected instruction starts as decode boundaries. Installing or removing them retires affected native copies and prepared code. At a boundary the owner captures the inputs and steps the instruction, retaining the first inputs through REP. Ordinary linked instructions perform no probe lookup.
+
+An entry observer at an intact redirect commits when the executor takes the redirect, before the host handles the call. A guest reader can run as a separate continuation before an entry. The reader returns to the same PC with the guest architecture restored. The attempt takes the result when it begins and publishes it only at commit. Even an empty callback result takes precedence over a new recipe installed by that callback. The ready-memory rule applies to the probe's spans. The loader, binding of executable image bytes and guest code run under their ordinary memory rules.
 
 A hit holds the general registers and each span its probe's recipe names. They are read before the instruction runs or after it commits, as the probe asks. A span at the instruction's memory operand uses the address the instruction used. Each span records why it ends: complete, at its terminator, truncated at the bound, unreadable, or at an unread file page.
 

@@ -19,9 +19,7 @@ mod wine {
 // spec: WINE-SES-1
 #[test]
 fn host_modules_go_to_a_drive_c_outside_the_prefix() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-drive-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -44,7 +42,7 @@ fn host_modules_go_to_a_drive_c_outside_the_prefix() {
     let mut session = Session::start(&config, wake, |_| Ok(())).unwrap();
     let stop = session.run(Instant::now() + Duration::from_secs(60));
     drop(session);
-    let system = drive.join("windows/system32");
+    let system = drive.join("windows/syswow64");
     let installed = ["winmm.dll", "dsound.dll", "ddraw.dll", "wineadv.drv"]
         .map(|name| std::fs::symlink_metadata(system.join(name)).map(|m| m.is_file()));
     let inside = prefix.join("drive_c").exists();

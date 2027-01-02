@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 use std::hash::Hash;
 type Hasher = xxhash_rust::xxh3::Xxh3;
 
+use crate::record::damage::Inputs;
 pub(in crate::d3d9) use crate::record::key::hash;
 use crate::record::key::rect;
 fn color_shape(i: &Image) -> u8 {
@@ -18,15 +19,17 @@ fn image(i: &Image) -> (u32, u32, u32, u8) {
 }
 pub(super) type TargetKey = (
     (u32, u32, u32, u8),
+    Option<(u32, u32, u32, u8)>,
     Option<(u32, u32, adv_device::gpu::DepthFormat)>,
 );
 pub(super) fn target_key(t: &Target) -> TargetKey {
     (
         image(&t.image),
+        t.extra_colors().first().map(image),
         t.depth().map(|d| (d.width(), d.height(), d.format())),
     )
 }
-pub(super) fn raster(s: DrawState) -> u128 {
+pub(in crate::d3d9) fn raster(s: DrawState) -> u128 {
     let DrawState {
         topology,
         last_pixel,
@@ -84,11 +87,11 @@ struct ResourceIdentity {
     levels: u32,
 }
 impl ResourceIdentity {
-    fn resolve(env: &Env<'_>, id: Id) -> Self {
+    fn resolve(env: &ServiceEnv<'_>, id: Id) -> Self {
         #[cfg(feature = "d3d9-counters")]
         lookup(1);
         let com = com(env);
-        match com.get_identity(&env.sys.objects, id) {
+        match com.get_identity(&env.services.objects, id) {
             Some(Payload::Resource(r)) => {
                 let owner = r.container.unwrap_or(id);
                 Self {
@@ -112,10 +115,10 @@ impl ResourceIdentity {
         )
     }
 }
-pub(super) fn content(env: &Env<'_>, id: Id, level: Option<u32>, aspect: u8) -> Content {
+pub(super) fn content(env: &ServiceEnv<'_>, id: Id, level: Option<u32>, aspect: u8) -> Content {
     ResourceIdentity::resolve(env, id).content(level, aspect)
 }
-fn sample(env: &Env<'_>, id: Id, out: &mut SmallVec<[Content; 4]>) {
+fn sample(env: &ServiceEnv<'_>, id: Id, out: &mut SmallVec<[Content; 4]>) {
     let resource = ResourceIdentity::resolve(env, id);
     out.extend((0..resource.levels).map(|n| resource.content(Some(n), 0)));
 }
@@ -136,26 +139,27 @@ pub(super) struct Bindings {
     signature: BindingSignature,
     pub(super) mask: u32,
     pub(super) output: [Option<Content>; 4],
-    pub(super) samples: SmallVec<[Content; 4]>,
+    pub(super) samples: Inputs<Content>,
 }
 
-pub(in crate::d3d9) fn outputs(env: &Env<'_>, d: &Device) -> [Option<Content>; 4] {
+pub(in crate::d3d9) fn outputs(env: &ServiceEnv<'_>, d: &Device) -> [Option<Content>; 4] {
     let depth = d.depth_stencil.map(|id| ResourceIdentity::resolve(env, id));
     [
         d.render_target
-            .or(d.back_buffer)
+            .or(d.chain.back_buffer)
             .map(|id| content(env, id, None, 0)),
         depth.as_ref().map(|r| r.content(None, 1)),
         depth.as_ref().map(|r| r.content(None, 2)),
-        d.secondary_render_targets[0].map(|id| content(env, id, None, 0)),
+        d.secondary_render_target
+            .map(|id| content(env, id, None, 0)),
     ]
 }
 
 fn binding_signature(d: &Device) -> BindingSignature {
     let hot = d.hot.borrow();
     BindingSignature {
-        color: d.render_target.or(d.back_buffer),
-        color1: d.secondary_render_targets[0],
+        color: d.render_target.or(d.chain.back_buffer),
+        color1: d.secondary_render_target,
         depth: d.depth_stencil,
         target_version: hot.target_version,
         texture_version: hot.versions[12],
@@ -172,10 +176,10 @@ pub(super) fn binding_matches(d: &Device) -> bool {
         .is_some_and(|b| b.signature == signature)
 }
 
-pub(super) fn bind(env: &mut Env<'_>, owner: Id) -> Result<(), u32> {
+pub(super) fn bind(env: &mut ServiceEnv<'_>, owner: Id) -> Result<(), u32> {
     #[cfg(feature = "d3d9-counters")]
     lookup(1);
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner) else {
         return Err(INVALID);
     };
     let signature = binding_signature(d);
@@ -187,7 +191,7 @@ pub(super) fn bind(env: &mut Env<'_>, owner: Id) -> Result<(), u32> {
         return Ok(());
     }
     let hot = d.hot.borrow();
-    let mut samples = SmallVec::new();
+    let mut samples = SmallVec::<[Content; 4]>::new();
     let mask = programmable::sample_mask(env, &hot)?;
     for (_, id) in hot.sampled_textures(mask) {
         sample(env, id, &mut samples);
@@ -200,7 +204,7 @@ pub(super) fn bind(env: &mut Env<'_>, owner: Id) -> Result<(), u32> {
         signature,
         mask,
         output,
-        samples,
+        samples: samples.into_iter().collect(),
     });
     Ok(())
 }
@@ -210,11 +214,12 @@ pub(super) struct Prepared {
     pub lookups: u64,
     pub operation: Operation,
     pub key: u128,
-    pub reads: SmallVec<[Content; 4]>,
+    pub reads: Inputs<Content>,
     pub samples: SmallVec<[damage::sampling::Read; 2]>,
     pub writes: SmallVec<[(Content, bool); 4]>,
     pub bytes: usize,
     pub bounds: adv_device::surface::Rect,
+    pub skipped_placement: bool,
 }
 impl Prepared {
     pub(super) fn kind(&self) -> crate::record::Kind {
@@ -290,9 +295,16 @@ impl Prepared {
                     } else {
                         let extra: SmallVec<[_; 1]> =
                             target.extra_colors().iter().map(image).collect();
+                        let color_outputs: SmallVec<[Content; 2]> = self
+                            .writes
+                            .iter()
+                            .filter(|(c, _)| c.2 == 0)
+                            .map(|(c, _)| *c)
+                            .collect();
                         hash((
                             image(&target.image),
                             extra,
+                            color_outputs,
                             color.map(|c| c.map(f64::to_bits)),
                         ))
                     }
@@ -313,7 +325,11 @@ impl Prepared {
         keys
     }
 }
-pub(super) fn prepare(env: &mut Env<'_>, owner: Id, operation: Operation) -> Result<Prepared, u32> {
+pub(super) fn prepare(
+    env: &mut ServiceEnv<'_>,
+    owner: Id,
+    operation: Operation,
+) -> Result<Prepared, u32> {
     if matches!(operation, Operation::Draw(_)) {
         env.ext.get_mut::<State>().frames.draw_key_hashes += 1;
     }
@@ -321,7 +337,7 @@ pub(super) fn prepare(env: &mut Env<'_>, owner: Id, operation: Operation) -> Res
 }
 
 fn prepare_checked(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     owner: Id,
     mut operation: Operation,
 ) -> Result<Prepared, u32> {
@@ -333,12 +349,13 @@ fn prepare_checked(
     if matches!(operation, Operation::Draw(_)) {
         bind(env, owner)?;
     }
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner) else {
         return Err(INVALID);
     };
     validate(&operation)?;
     let mut h = xxhash_rust::xxh3::Xxh3::new();
-    let (mut reads, mut writes, mut bytes) = (SmallVec::new(), SmallVec::new(), 0);
+    let mut reads = SmallVec::<[Content; 4]>::new();
+    let (mut writes, mut bytes) = (SmallVec::new(), 0);
     let mut write = |c: Content, overwrite| {
         c.hash(&mut h);
         writes.push((c, overwrite));
@@ -411,22 +428,23 @@ fn prepare_checked(
         }
         Operation::Copy {
             source,
-            rectangle,
+            mapping,
             destination,
             region,
             filter,
             resources,
+            levels,
         } => {
             // Retention uses the container. Dependencies follow each view.
             write(
-                content(env, resources[1], Some(destination.image.base_mip()), 0),
+                content(env, resources[1], Some(levels[1]), 0),
                 format::covers(*region, &destination.image),
             );
-            reads.push(content(env, resources[0], Some(source.base_mip()), 0));
+            reads.push(content(env, resources[0], Some(levels[0]), 0));
             (
                 2u8,
                 image(source),
-                rect(*rectangle),
+                mapping,
                 target_key(destination),
                 rect(*region),
                 filter,
@@ -457,7 +475,12 @@ fn prepare_checked(
                 return Err(INVALID);
             }
             if state.color_write != 0 {
-                write(bindings.output[0].ok_or(INVALID)?, false);
+                if programmable
+                    .as_ref()
+                    .is_none_or(|p| p.program.color_outputs & 1 != 0)
+                {
+                    write(bindings.output[0].ok_or(INVALID)?, false);
+                }
                 if !t.extra_colors().is_empty()
                     && programmable
                         .as_ref()
@@ -517,8 +540,33 @@ fn prepare_checked(
         }
         _ => return Err(INVALID),
     }
-    let bounds = super::damage::bounds(env, d, &operation);
+    // Whole execution still needs bounds if a readback baseline can
+    // preserve pixels outside the drawing.
+    let (bounds, skipped_placement) = if let Operation::Draw(draw) = &operation
+        && draw.state.scissor.is_none()
+        && let [(target, false)] = writes.as_slice()
+        && d.frame.first_readback.is_none()
+        && d.frame
+            .predicted_readback
+            .as_ref()
+            .is_some_and(|s| s.target == *target)
+        && d.frame.core.damage.whole_change(target)
+        && !d
+            .frame
+            .readback_targets
+            .contains_key(&draw.target.image.id())
+        && !crate::text::on_ext(env.ext)
+    {
+        (damage::full(&draw.target.image), true)
+    } else {
+        (damage::bounds(env, d, &operation), false)
+    };
     let samples = damage::sampling::prepare(env, d, &operation, &reads);
+    // Draws that only read their textures share the binding's list.
+    let reads = match &d.frame.binding_cache {
+        Some(bindings) if *bindings.samples == *reads => bindings.samples.clone(),
+        _ => reads.into_iter().collect(),
+    };
     // Programmable streams already own these exact inputs; bounds have consumed
     // the neutral representation and backend execution only reads the streams.
     if let Operation::Draw(d) = &mut operation
@@ -531,6 +579,7 @@ fn prepare_checked(
         #[cfg(feature = "d3d9-counters")]
         lookups: lookups() - before,
         bounds,
+        skipped_placement,
         operation,
         key: h.digest128(),
         reads,
@@ -545,7 +594,7 @@ fn draw_state(draw: &fixed::Draw, h: &mut Hasher) {
         3u8,
         target_key(&draw.target),
         draw.image.as_ref().map(image),
-        raster(draw.state),
+        draw.raster_key.unwrap_or_else(|| raster(draw.state)),
         &draw.recording_key,
         &draw.program_key,
     )
@@ -658,11 +707,11 @@ fn validate(operation: &Operation) -> Result<(), u32> {
         }
         Operation::Copy {
             source,
-            rectangle,
+            mapping,
             destination,
             region,
             ..
-        } => bounds(source, *rectangle) && bounds(&destination.image, *region),
+        } => bounds(source, mapping.source_rect()) && bounds(&destination.image, *region),
         Operation::Draw(d) => {
             let s = &d.state;
             let v = s.viewport;
@@ -701,7 +750,7 @@ fn validate(operation: &Operation) -> Result<(), u32> {
                     let last = p
                         .indices
                         .as_ref()
-                        .and_then(|i| i.iter().max().copied())
+                        .and_then(|i| i.maximum())
                         .unwrap_or(p.vertex_count.saturating_sub(1));
                     let mut locations = 0u16;
                     n <= 0x300000

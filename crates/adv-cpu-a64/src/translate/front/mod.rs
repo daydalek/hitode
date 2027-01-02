@@ -5,8 +5,11 @@
 //! snapshots. Tier-1 lowering takes its checked sites and helper indices
 //! separately, so a rebuild can reuse the layout and its watches.
 
+#[cfg(native)]
+pub(crate) mod amd64;
 pub(crate) mod decode;
 pub(crate) mod flags;
+mod foresee;
 pub(crate) mod forms;
 pub(super) mod plans;
 mod quick_form;
@@ -40,6 +43,11 @@ pub struct Unit {
 }
 
 impl Unit {
+    #[cfg(native)]
+    pub(crate) fn has_regions(&self) -> bool {
+        !self.regions.is_empty()
+    }
+
     /// Traces the unit at `eip`, ending before any of `stops`.
     /// The code store registers the resulting dependencies before placement.
     pub fn build<'r>(

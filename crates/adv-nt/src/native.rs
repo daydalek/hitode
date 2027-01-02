@@ -93,11 +93,18 @@ mod crt;
 mod d3dcompiler;
 mod d3dx_frame;
 mod d3dx_math;
+mod dxva2;
+mod media_source;
+pub use dxva2::VideoProcessor;
+pub use media_source::MediaSources;
 mod dib;
 mod fonts;
 pub use fonts::FontFrontend;
 mod imm;
+mod imports;
 mod input;
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+pub use input::queue_key_state;
 pub use input::{
     UserServices, WINDOW_SURFACE_ALPHA_MASK, WINDOW_SURFACE_BOUNDS, WINDOW_SURFACE_COLOR_KEY,
     WINDOW_SURFACE_MUTEX, WINDOW_SURFACE_RECT, WINDOW_SURFACE_SHAPE_BITMAP,
@@ -112,6 +119,7 @@ mod png;
 mod profile;
 mod services;
 mod zlib;
+pub use zlib::{InflateLayout, STATIC_INFLATE_FAST, TooFar, static_inflate_fast};
 
 /// The module the bodies' thunks are registered under.
 pub const MODULE: &str = "hitode.native";
@@ -470,6 +478,9 @@ static COMPAT_BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(
     let mut bodies = d3dx_frame::bodies();
     bodies.extend(d3dcompiler::bodies());
     bodies.extend(imm::bodies());
+    bodies.extend(dxva2::bodies());
+    bodies.extend(media_source::bodies());
+    bodies.push(imports::body());
     bodies.extend(profile::bodies());
     bodies
 });
@@ -748,15 +759,7 @@ pub(crate) fn bind_relocated(
         }
 
         if let Some(link) = ext.try_get::<crate::server::Link>() {
-            #[cfg(any(target_vendor = "apple", target_os = "android"))]
-            {
-                services.thread = link.known_tid(sys.current).unwrap_or(0);
-            }
-            #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
-            {
-                let _ = sys;
-                services.thread = 0;
-            }
+            services.thread = link.known_tid(sys.current).unwrap_or(0);
             services.state = std::rc::Rc::as_ptr(&link.files).cast();
         } else {
             services.thread = 0;
@@ -808,6 +811,11 @@ pub(crate) fn bind_relocated(
         else {
             continue;
         };
+        // This engine relies on the yield in Wine's empty peek to end a
+        // frame and poll for input (PROC-CLOCK-8).
+        if sys.paces_frames && body.name == "win32u.dll!NtUserPeekMessage" {
+            continue;
+        }
         let Some(function) = table.named(name) else {
             continue;
         };
@@ -815,6 +823,12 @@ pub(crate) fn bind_relocated(
         if !identity::intact(cpu, entry, function, relocated) {
             log::debug!("{}: bytes differ from the distribution", body.name);
             continue;
+        }
+        if body.name == imports::NAME {
+            let Some(loader) = imports::loader(cpu, base, &table, relocated) else {
+                continue;
+            };
+            ext.insert(loader);
         }
         if let Err(error) = bind_one(cpu, sys, ext, &body.name, entry, function.size) {
             log::warn!("{}: no native body: {error}", body.name);
@@ -942,8 +956,37 @@ fn bind_one(
     } else if d3dx_frame::is_required_wrap(name)
         || d3dcompiler::is_required_wrap(name)
         || imm::is_required_wrap(name)
+        || dxva2::is_required_wrap(name)
+        || media_source::required(name)
+        || name == imports::NAME
     {
         sys.required_redirects.insert(entry);
+    }
+    Ok(())
+}
+
+/// Binds the body `name` to a library function a game image links statically,
+/// after the caller proved the function (CODEC-CALL-4). `inputs` are its.
+pub fn bind_static(
+    cpu: &mut dyn Guest,
+    sys: &mut Sys,
+    ext: &mut Ext,
+    name: &str,
+    entry: u32,
+    size: u32,
+    inputs: [Option<adv_cpu::body::Input>; 7],
+) -> Result<(), String> {
+    bind_one(cpu, sys, ext, &format!("{name}@{entry:x}"), entry, size)?;
+    let direct = sys
+        .direct_bodies
+        .get_mut(&entry)
+        .ok_or("no direct body to give inputs")?;
+    direct.inputs = inputs;
+    let direct = *direct;
+    for (at, body) in ext.get_or_default::<Entries>().0.iter_mut().flatten() {
+        if *at == entry {
+            *body = direct;
+        }
     }
     Ok(())
 }

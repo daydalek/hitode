@@ -37,6 +37,7 @@ fn fixture(cc: Cc) -> Fixture {
         xmm: [None; 8],
         mmx: [None; 8],
         mmx_meta: None,
+        upper: None,
         frame: Vec::new(),
     });
     func.blocks[split.0 as usize].head = Some(Head { record });
@@ -103,11 +104,14 @@ fn fixture(cc: Cc) -> Fixture {
 }
 
 fn candidate(func: &Func) -> Result<Loop, Reject> {
-    let mut loops = discover(func);
+    let defs = Defs::new(func);
+    let mut loops = discover(func, &defs);
     assert_eq!(loops.len(), 1);
     let (pc, result) = loops.pop().unwrap();
     assert_eq!(pc, 42);
-    result
+    let mut lp = result?;
+    lp.streams = streams(func, &defs, &lp)?;
+    Ok(lp)
 }
 
 struct TestKernel;
@@ -122,7 +126,9 @@ impl LoopKernel for TestKernel {
             name: "test",
             lanes: 16,
             inputs: vec![],
-            conditional: false,
+            arm_pairs: false,
+            exclusive: None,
+            echoes: vec![],
             body: Box::new(Self),
         })
     }
@@ -169,14 +175,14 @@ fn charged_latch_and_frame_bound() {
 #[test]
 fn same_iteration_alias_requires_the_load_before_the_store() {
     let mut fixture = fixture(Cc::ne);
-    let batch = plan(&fixture.func, &[&TestKernel]).pop().unwrap();
+    let batch = plan(&fixture.func, &[&TestKernel], false).pop().unwrap();
     assert_eq!(batch.spans.len(), 2);
     assert!(batch.spans.iter().all(|s| s.width == 1 && s.step == 16));
     assert!(batch.alias.is_empty());
     fixture.func.blocks[fixture.body.0 as usize]
         .insts
         .swap(0, 1);
-    let batch = plan(&fixture.func, &[&TestKernel]).pop().unwrap();
+    let batch = plan(&fixture.func, &[&TestKernel], false).pop().unwrap();
     assert_eq!(batch.alias, [(0, 1, false)]);
 }
 
@@ -245,7 +251,7 @@ fn checked_load_rejects_access() {
 
 #[test]
 fn unavailable_kernel_declines() {
-    assert!(plan(&fixture(Cc::ne).func, &[]).is_empty());
+    assert!(plan(&fixture(Cc::ne).func, &[], false).is_empty());
 }
 
 // spec: A64-OPT-4, A64-OPT-5, A64-OPT-6
@@ -292,6 +298,7 @@ fn wave2c_ir_exact_int_reassoc_and_bounded_exhaustive_proof() {
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         });
         f.blocks[0].head = Some(Head { record: rec });
@@ -408,6 +415,7 @@ fn wave2c_ir_exact_int_reassoc_and_bounded_exhaustive_proof() {
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         });
         f.blocks[0].head = Some(Head { record: rec });
@@ -608,6 +616,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         };
         let rec = f.record(base_rec.clone());
@@ -651,7 +660,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
                         width: 4,
                         addr: a0,
                         checked: false,
-                        pc: 0x10004 + k * 8,
+                        pc: u64::from(0x10004 + k * 8),
                         scope: None,
                         clock: false,
                     },
@@ -683,7 +692,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
                         width: 4,
                         addr: a1,
                         checked: false,
-                        pc: 0x10008 + k * 8,
+                        pc: u64::from(0x10008 + k * 8),
                         scope: None,
                         clock: false,
                     },
@@ -753,7 +762,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
                     addr: dst,
                     value: st,
                     checked: false,
-                    pc: 0x10040 + k as u32 * 4,
+                    pc: 0x10040 + k as u64 * 4,
                     scope: None,
                     after,
                 },
@@ -863,6 +872,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
         xmm: [None; 8],
         mmx: [None; 8],
         mmx_meta: None,
+        upper: None,
         frame: Vec::new(),
     };
     let hrec = f_pc.record(rec0.clone());
@@ -902,6 +912,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
             top: 0,
             tags: 0xffff,
             esp_low: None,
+            forward: false,
             ebp: None,
             denormal: false,
             x87: false,
@@ -950,6 +961,7 @@ fn exact_int_reassoc_rejects_boundary_rounding_overflow_and_accepts_exact_fit() 
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         });
         f.blocks[0].head = Some(Head { record: rec });

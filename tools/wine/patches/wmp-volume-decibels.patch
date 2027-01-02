@@ -1,12 +1,24 @@
 Subject: wmp: convert volume percentages to logarithmic attenuation
 License: LGPL-2.1-or-later
-Modification date: 2026-10-25
 
-Map the WMP volume percentage to IBasicAudio hundredths of a decibel using
-the amplitude ratio. Preserve silence at zero and full volume at one hundred.
-Validate the documented input range before storing the setting.
+Microsoft's IWMPSettings::put_volume accepts integer percentages in [0, 100]
+(returning E_INVALIDARG outside that range) and maps volume perceptually to
+DirectShow's IBasicAudio hundredths of a decibel ([-10000, 0]) using the
+logarithmic amplitude ratio `2000 * log10(v / 100)` with 0 mapped to -10000.
+Wine 11.0 accepted out-of-range values and used a linear formula
+`10000 * v / 100 - 10000`, making mid/low WMP volume sliders nearly inaudible.
 
-diff --git a/dlls/wmp/player.c b/dlls/wmp/player.c
+Established from Microsoft's IWMPSettings::put_volume and
+IBasicAudio::put_Volume documentation and Wine 11.0's dlls/wmp/player.c.
+
+Why not host code (WINE-SRC-9): WMPSettings_put_volume() is a COM vtable method
+inside Wine's wmp.dll mutating the private WindowsMediaPlayer object's `volume`,
+`filter_graph`, and `basic_audio` fields.
+
+Regression check: IWMPSettings::put_volume rejects values < 0 or > 100 with
+E_INVALIDARG, maps 0 to -10000 and 100 to 0, and maps 50 to ~-602 (-6 dB)
+instead of -5000 (-50 dB).
+
 --- a/dlls/wmp/player.c
 +++ b/dlls/wmp/player.c
 @@ -16,6 +16,8 @@

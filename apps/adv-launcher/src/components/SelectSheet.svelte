@@ -1,15 +1,19 @@
 <script lang="ts">
+  import { fade, fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { device } from "../lib/device.svelte";
+  import { appearance } from "../lib/prefs.svelte";
   import { selectSheet } from "../lib/select-sheet.svelte";
+  import { motionMs } from "../lib/reduced-motion";
 
-  // The app's custom picker for every `<select>` on Android (see select-sheet.svelte.ts).
   // Uses a bottom sheet in portrait and an anchored popover in landscape / wide viewports.
 
   $effect(() => selectSheet.install());
 
   const open = $derived(selectSheet.open);
+  const animate = $derived(!device.windowsNative || appearance.cardPanels);
   let vw = $state(typeof window === "undefined" ? 0 : window.innerWidth);
   let vh = $state(typeof window === "undefined" ? 0 : window.innerHeight);
   const popover = $derived(vh <= 540 && vw >= 540 || vw >= 700);
@@ -17,7 +21,8 @@
   const popoverStyle = $derived.by(() => {
     if (!open || !popover) return "";
     const rect = open.select.getBoundingClientRect();
-    const width = Math.round(Math.min(320, Math.max(220, rect.width)));
+    const wide = device.windowsNative && open.options.some(option => option.label.length > 18);
+    const width = Math.round(Math.min(320, Math.max(wide ? 320 : 220, rect.width)));
     const margin = 12;
     const ideal = (open.title ? 30 : 0) + open.options.length * 40 + 14;
     if (rect.width === 0 && rect.height === 0) {
@@ -55,11 +60,11 @@
   let sheet = $state<HTMLElement>();
   $effect(() => {
     if (!open || !sheet) return;
-    const current = sheet.querySelector<HTMLElement>(".si.on") ?? sheet.querySelector<HTMLElement>(".si:not(:disabled)");
+    const current = sheet.querySelector<HTMLElement>(".si.on:not(:disabled)") ?? sheet.querySelector<HTMLElement>(".si:not(:disabled)");
     current?.scrollIntoView({ block: "center" });
     // A touch-opened sheet keeps focus on itself, so no focus ring shows
     // until the keyboard moves it.
-    (open.keyboard ? current : sheet)?.focus({ preventScroll: true });
+    (open.keyboard && current ? current : sheet).focus({ preventScroll: true });
   });
 
   function onkeydown(e: KeyboardEvent) {
@@ -67,7 +72,20 @@
       e.preventDefault();
       e.stopPropagation();
       selectSheet.close();
+      return;
     }
+    if (!sheet || !device.windowsNative || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End", "Tab"].includes(e.key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const items = [...sheet.querySelectorAll<HTMLElement>("button:not(:disabled)")];
+    if (!items.length) return;
+    const current = items.findIndex(item => item === document.activeElement);
+    const start = current >= 0 ? current : items.findIndex(item => item.matches(".on"));
+    const step = e.key === "ArrowUp" || (e.key === "Tab" && e.shiftKey) ? -1 : 1;
+    const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1
+      : (Math.max(start, 0) + step + items.length) % items.length;
+    items[next]?.focus();
   }
 </script>
 
@@ -75,7 +93,7 @@
 
 {#if open}
   <div class="ss" class:pop={popover}>
-    <button class="scrim" aria-label={t("关闭")} onclick={() => selectSheet.close()}></button>
+    <button class="scrim" aria-label={t("关闭")} onclick={() => selectSheet.close()} transition:fade={{ duration: animate ? motionMs("fast") : 0 }}></button>
     <div
       class="sheet"
       class:popover
@@ -86,6 +104,7 @@
       tabindex="-1"
       bind:this={sheet}
       {onkeydown}
+      transition:fly={{ y: popover ? -6 : 240, duration: animate ? motionMs(popover ? "fast" : "medium") : 0 }}
     >
       {#if open.title}<div class="name">{open.title}</div>{/if}
       <div role="listbox" aria-label={open.title || t("选择")} class="items">
@@ -113,20 +132,6 @@
 <style>
   .ss {
     display: contents;
-    --sheet: #ffffff;
-    --press: rgba(24, 24, 22, 0.06);
-    --scrim: rgba(0, 0, 0, 0.32);
-  }
-  :global(:root[data-theme="dark"]) .ss {
-    --sheet: #1e1e20;
-    --press: rgba(255, 255, 255, 0.06);
-    --scrim: rgba(0, 0, 0, 0.55);
-  }
-  .ss.pop {
-    --scrim: rgba(0, 0, 0, 0.14);
-  }
-  :global(:root[data-theme="dark"]) .ss.pop {
-    --scrim: rgba(0, 0, 0, 0.28);
   }
   .scrim {
     all: unset;
@@ -134,7 +139,9 @@
     inset: 0;
     z-index: 1000;
     background: var(--scrim);
-    animation: fade 0.16s ease-out;
+  }
+  .ss.pop .scrim {
+    background: var(--scrim-soft);
   }
   .sheet {
     position: fixed;
@@ -154,18 +161,16 @@
     color: var(--fg);
     box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
     outline: none;
-    animation: up 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .sheet.popover {
     right: auto;
     bottom: auto;
     max-width: none;
     margin: 0;
-    padding: 6px;
-    border-radius: 14px;
+    padding: var(--menu-padding);
+    border-radius: var(--radius-control);
     border: 1px solid var(--line);
     box-shadow: 0 16px 44px rgba(0, 0, 0, 0.26), 0 2px 8px rgba(0, 0, 0, 0.12);
-    animation: pop 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   @keyframes up {
     from {
@@ -195,21 +200,21 @@
   }
   .name {
     flex: 0 0 auto;
-    height: 34px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0 14px;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    text-align: center;
+    line-height: 18px;
+    margin: 8px 14px;
     font-size: 13px;
     color: var(--fg3);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
   .popover .name {
-    height: 28px;
-    justify-content: flex-start;
-    padding: 0 10px;
+    margin: 5px 10px;
+    text-align: start;
     font-size: 12px;
   }
   .items {
@@ -219,6 +224,9 @@
     scrollbar-width: none;
     display: flex;
     flex-direction: column;
+  }
+  .items::-webkit-scrollbar {
+    display: none;
   }
   .si {
     all: unset;
@@ -240,11 +248,14 @@
     gap: 10px;
     padding: 0 10px;
     border-radius: 9px;
-    font-size: 14px;
+    font-size: var(--text-lead);
   }
   .si.on,
   .si:active:not(:disabled) {
     background: var(--press);
+  }
+  @media (hover: hover) {
+    .si:hover:not(:disabled, .on) { background: var(--hover); }
   }
   .si:focus-visible {
     outline: 2px solid var(--accent);
@@ -263,6 +274,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  :global([data-platform="windows"]) .label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding-block: var(--label-gap);
   }
   .ck {
     flex: 0 0 auto;
@@ -296,5 +312,9 @@
     .sheet {
       animation: none;
     }
+  }
+  .cancel:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 </style>

@@ -51,6 +51,11 @@ pub const VIDEO: [Binding; 5] = [
     },
 ];
 
+pub const OUTPUT_SAMPLER: Binding = Binding {
+    slot: 0,
+    kind: BindingKind::Sampler { comparison: false },
+    stages: Stages::FRAGMENT,
+};
 pub const OUTPUT: [Binding; 3] = [
     Binding {
         slot: 0,
@@ -170,4 +175,35 @@ pub const DAMAGE: [Binding; 5] = [
         kind: BindingKind::StorageBuffer { writable: false },
         stages: Stages::COMPUTE,
     },
+];
+
+/// Offline tiled FDAT (`IllustrationJaNai V3`) cover super-resolution compute passes.
+pub const FDAT: [Binding; 6] = [
+    Binding {
+        slot: 0,
+        kind: BindingKind::UniformBuffer,
+        stages: Stages::COMPUTE,
+    },
+    storage(0, false),
+    storage(1, false),
+    storage(2, false),
+    storage(3, false),
+    storage(4, true),
+];
+
+/// Cooperative-matrix FP16 FDAT passes with fused auxiliary input (`s4`) and
+/// secondary LayerNorm output (`out2_buf`).
+pub const FDAT_MATRIX: [Binding; 8] = [
+    Binding {
+        slot: 0,
+        kind: BindingKind::UniformBuffer,
+        stages: Stages::COMPUTE,
+    },
+    storage(0, false),
+    storage(1, false),
+    storage(2, false),
+    storage(3, false),
+    storage(4, true),
+    storage(5, false),
+    storage(6, true),
 ];

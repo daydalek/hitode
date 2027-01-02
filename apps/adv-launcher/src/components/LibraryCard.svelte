@@ -4,7 +4,10 @@
   import type { CardSize } from "../lib/card-size.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import type { Game } from "../lib/types";
+  import { textLang } from "../lib/text-lang";
+  import { withBadges } from "../lib/cover-badge-text";
   import Cover from "./Cover.svelte";
+  import CoverBadges from "./CoverBadges.svelte";
   import Icon from "./Icon.svelte";
 
   interface Props extends Pick<HTMLButtonAttributes, "onclick" | "oncontextmenu" | "ondblclick" | "onfocus"> {
@@ -13,11 +16,15 @@
     blocked: boolean;
     selected?: boolean;
     phone?: boolean;
+    lazy?: boolean;
+    windowed?: boolean;
   }
 
-  let { game, size, blocked, selected = false, phone = false, ...events }: Props = $props();
-  const wide = $derived(game.coverUrl && size.wide.has(game.coverUrl));
-  const status = $derived(game.offline === "disk" ? t("未连接") : blocked ? t("无权限") : t("找不到"));
+  let { game, size, blocked, selected = false, phone = false, lazy = false, windowed = false, ...events }: Props = $props();
+  const artUrl = $derived(game.coverUrl ?? game.immersiveUrl);
+  const wide = $derived(artUrl && size.wide.has(artUrl));
+  const dimmed = $derived(prefs.dimOfflineCards && (!!game.offline || blocked));
+  const status = $derived(game.offline === "unlinked" ? t("未在本机") : game.offline === "disk" ? t("未连接") : blocked ? t("无权限") : t("找不到"));
 </script>
 
 <button
@@ -27,22 +34,25 @@
   style:grid-column={size.columns > 1 && wide ? "span 2" : undefined}
   class:on={selected}
   class:phone
-  class:gone={prefs.dimOfflineCards && (game.offline !== null || blocked)}
+  class:gone={dimmed}
   title={prefs.cardText === "hidden" ? game.title : undefined}
   {...events}
-  aria-label={game.offline === "disk"
+  aria-label={withBadges(game.offline === "unlinked"
+    ? `${game.title} · ${status}`
+    : game.offline === "disk"
     ? `${game.title}，${t("磁盘未连接")}`
     : blocked
       ? `${game.title}，${t("需要文件访问权限")}`
       : game.offline
         ? `${game.title}，${t("找不到文件夹")}`
-        : game.title}
+        : game.title, game)}
 >
-  <Cover {game} measure={size.measureCover}>
+  <Cover {game} {lazy} {windowed} scroller={size.scroller} measure={size.measureCover}>
     {#snippet children({ hidden })}
-      {#if hidden}<span class="veil">{t("已遮挡")}</span>{/if}
-      {#if game.offline || blocked}
-        <span class="badge" aria-hidden="true">
+      <CoverBadges {game} small={phone} bottom={!(dimmed || game.offline === "unlinked")} />
+      {#if hidden}<span class="veil cover-tag">{t("已遮挡")}</span>{/if}
+      {#if dimmed || game.offline === "unlinked"}
+        <span class="badge cover-tag" aria-hidden="true">
           <Icon name={blocked ? "shield" : "unlink"} size={12} stroke={1.6} />
           <span>{status}</span>
         </span>
@@ -51,8 +61,8 @@
   </Cover>
   {#if prefs.cardText !== "hidden"}
     <span class="names" style:text-align={prefs.cardText}>
-      <span class="ttl" lang="ja">{game.title}</span>
-      {#if game.brand}<span class="sub" lang="ja">{game.brand}</span>{/if}
+      <span class="ttl" lang={textLang(game.title)}>{game.title}</span>
+      {#if game.brand}<span class="sub" lang={textLang(game.brand)}>{game.brand}</span>{/if}
     </span>
   {/if}
 </button>
@@ -67,7 +77,11 @@
     gap: 10px;
     cursor: pointer;
     min-width: 0;
-    transition: scale 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s ease;
+    contain: layout style;
+    transition: scale 0.2s var(--ease-glide), opacity 0.2s ease;
+  }
+  .card > :global(.cv) {
+    transform-origin: 0 0;
   }
   /* Arranging (card-drag.ts): the held card rises above the others. */
   .card:global(.lifted),
@@ -103,9 +117,11 @@
     opacity: 0;
     transition-duration: 0.08s;
   }
-  :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
-    transform: translateY(-2px);
-    box-shadow: 0 0 0 1px var(--line), 0 8px 20px rgba(0, 0, 0, 0.12);
+  @media (hover: hover) {
+    :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
+      transform: translateY(-2px);
+      box-shadow: 0 0 0 1px var(--line), 0 8px 20px rgba(0, 0, 0, 0.12);
+    }
   }
   .card.on :global(.cv) {
     box-shadow: 0 0 0 2.5px var(--bg), 0 0 0 5px var(--accent);
@@ -144,6 +160,25 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  /* Keep the same caption height for every row during pinch and drag. */
+  .phone.card { gap: 7px; }
+  .phone .names {
+    min-height: 54px;
+    gap: 2px;
+    padding-inline: 0;
+  }
+  .phone .ttl {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .phone .sub { font-size: 11px; }
   .veil {
     position: absolute;
     left: 50%;
@@ -154,8 +189,6 @@
     gap: 5px;
     padding: 4px 9px;
     border-radius: 999px;
-    background: rgba(20, 20, 20, 0.72);
-    color: #fff;
     font-size: 11px;
     white-space: nowrap;
   }
@@ -168,25 +201,30 @@
     gap: 4px;
     padding: 3px 8px 3px 6px;
     border-radius: 999px;
-    background: rgba(20, 20, 20, 0.78);
-    color: #fff;
     font-size: 11px;
     line-height: 14px;
     white-space: nowrap;
   }
 
-  :global([data-layout="floating"]) .card :global(.cv) { transition: transform .32s cubic-bezier(.2,1.5,.4,1), box-shadow .32s; }
+  :global([data-layout="floating"]) .card :global(.cv) { transition: transform .24s var(--ease-glide); }
   :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card.on :global(.cv) {
-    transform: translateY(-8px) scale(1.048);
-    box-shadow: 0 0 0 4px var(--panel), 0 22px 32px -8px var(--art-shadow);
+    transform: translate3d(0, -7px, 0) scale(1.04);
+    box-shadow: 0 0 0 3.5px var(--panel), 0 14px 38px 2px oklch(var(--glow) var(--glow-hue, var(--hue)) / .6);
+    transition: transform .24s var(--ease-glide), box-shadow .24s ease;
   }
-  :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
-    transform: translateY(-6px);
-    box-shadow: 0 18px 26px -8px var(--art-shadow);
+  :global([data-layout="floating"]) { --glow: .74 .15; }
+  :global([data-layout="floating"][data-theme="dark"]) { --glow: .64 .17; }
+  @media (hover: hover) {
+    :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
+      transform: translate3d(0, -5px, 0);
+      box-shadow: 0 16px 24px -10px var(--art-shadow);
+    }
   }
   .phone .badge, .phone .veil { font-size: 10px; padding: 2px 6px; }
   @media (prefers-reduced-motion: reduce) {
-    .card, :global([data-layout="floating"]) .card :global(.cv),
+    .card,
+    :global([data-layout="floating"]) .card :global(.cv),
+    :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card.on :global(.cv),
     .names, .badge, .veil { transition: none; }
   }
 </style>

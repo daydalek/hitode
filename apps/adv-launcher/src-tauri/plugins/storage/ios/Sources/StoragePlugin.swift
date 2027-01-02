@@ -1,8 +1,14 @@
 #sourceLocation(file: "tauri-plugin-storage/StoragePlugin.swift", line: 2)
+import AVFoundation
 import Foundation
+import LocalAuthentication
 import Tauri
 import UIKit
 import UniformTypeIdentifiers
+
+private struct CredentialArgs: Decodable {
+  let text: String
+}
 
 struct FolderArgs: Decodable {
   let uri: String
@@ -10,6 +16,11 @@ struct FolderArgs: Decodable {
 
 struct PrepareArgs: Decodable {
   let path: String
+}
+
+private struct ShareArgs: Decodable {
+  let path: String
+  let deleteAfterShare: Bool?
 }
 
 struct RestoredFolder {
@@ -31,10 +42,24 @@ struct CancelArgs: Decodable {
 struct Folder: Encodable {
   let uri: String?
   let path: String?
+  var managed: Bool?
 }
 
 struct Copied: Encodable {
   let path: String
+}
+
+private struct FileOptions: Decodable {
+  let multiple: Bool?
+}
+
+private struct PickedFiles: Encodable {
+  let paths: [String]
+}
+
+struct PickArgs: Decodable {
+  /// Where a copy of the picked folder goes; without it the folder is read in place.
+  let dest: String?
 }
 
 struct ExportArgs: Decodable {
@@ -64,9 +89,9 @@ private struct FolderAccessError: LocalizedError {
 /// accessible across launches; coordinated reads download cloud files.
 class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   private let lock = NSLock()
-  private var picking: Invoke?
+  private var picking: (invoke: Invoke, dest: URL?)?
   private var exporting: (invoke: Invoke, args: ExportArgs)?
-  /// A single-file pick, told apart from folder picks by its controller.
+  /// A file pick, told apart from folder picks by its controller.
   private var pickingFile: (picker: UIDocumentPickerViewController, invoke: Invoke)?
   private let bookmarksKey = "hitode.storage.folders"
   private var bookmarks =
@@ -80,14 +105,92 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
     for url in picked.values { url.stopAccessingSecurityScopedResource() }
   }
 
+  @objc public func scanPairingQr(_ invoke: Invoke) {
+    guard let camera = AVCaptureDevice.default(for: .video) else {
+      invoke.resolve(["status": "unavailable"])
+      return
+    }
+    func presentScanner(_ allowed: Bool) {
+      DispatchQueue.main.async {
+        guard allowed else {
+          invoke.resolve(["status": "denied"])
+          return
+        }
+        guard var presenter = self.manager.viewController else {
+          invoke.resolve(["status": "unavailable"])
+          return
+        }
+        while let next = presenter.presentedViewController { presenter = next }
+        guard presenter.view.window != nil, !presenter.isBeingDismissed,
+              !(presenter is PairingScanner) else {
+          invoke.resolve(["status": "unavailable"])
+          return
+        }
+        let scanner = PairingScanner()
+        scanner.modalPresentationStyle = .fullScreen
+        scanner.camera = camera
+        scanner.completion = { status, uri in
+          if let uri = uri { invoke.resolve(["status": status, "uri": uri]) }
+          else { invoke.resolve(["status": status]) }
+        }
+        presenter.present(scanner, animated: true)
+      }
+    }
+    switch AVCaptureDevice.authorizationStatus(for: .video) {
+    case .authorized: presentScanner(true)
+    case .notDetermined: AVCaptureDevice.requestAccess(for: .video, completionHandler: presentScanner)
+    default: presentScanner(false)
+    }
+  }
+
+  @objc public func authorizeCredential(_ invoke: Invoke) {
+    guard let reason = try? invoke.parseArgs(CredentialArgs.self).text else {
+      invoke.reject("verification")
+      return
+    }
+    let context = LAContext()
+    context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+      if success { invoke.resolve() } else { invoke.reject("verification") }
+    }
+  }
+
+  @objc public func copyCredential(_ invoke: Invoke) {
+    guard let value = try? invoke.parseArgs(CredentialArgs.self).text else {
+      invoke.reject("clipboard")
+      return
+    }
+    DispatchQueue.main.async {
+      UIPasteboard.general.setItems(
+        [[UTType.utf8PlainText.identifier: value]],
+        options: [.localOnly: true, .expirationDate: Date(timeIntervalSinceNow: 60)]
+      )
+      invoke.resolve()
+    }
+  }
+
   @objc public func shareFile(_ invoke: Invoke) {
     DispatchQueue.main.async {
       do {
-        let url = URL(fileURLWithPath: try invoke.parseArgs(PrepareArgs.self).path)
-        guard let presenter = self.manager.viewController else {
-          throw StorageError("No view controller to share the report")
+        let args = try invoke.parseArgs(ShareArgs.self)
+        let url = URL(fileURLWithPath: args.path)
+        let temporary = args.deleteAfterShare ?? false
+        guard let presenter = self.manager.viewController,
+              presenter.viewIfLoaded?.window != nil,
+              presenter.presentedViewController == nil else {
+          if temporary { try FileManager.default.removeItem(at: url) }
+          throw StorageError("Cannot present the share sheet")
         }
         let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        // Wait for the share sheet to finish so callers (or temporary cleanup) can safely release staged files.
+        share.completionWithItemsHandler = { _, _, _, activityError in
+          do {
+            if temporary { try FileManager.default.removeItem(at: url) }
+            if let activityError { throw activityError }
+            invoke.resolve()
+          } catch {
+            invoke.reject(error.localizedDescription)
+          }
+        }
         if let popover = share.popoverPresentationController {
           let view = presenter.view!
           popover.sourceView = view
@@ -96,7 +199,6 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
           popover.permittedArrowDirections = []
         }
         presenter.present(share, animated: true)
-        invoke.resolve()
       } catch {
         invoke.reject(error.localizedDescription)
       }
@@ -122,10 +224,20 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
         invoke.reject("No view controller to present the folder picker")
         return
       }
-      let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+      let dest: URL?
+      do {
+        dest = try invoke.parseArgs(PickArgs.self).dest.map { URL(fileURLWithPath: $0) }
+      } catch {
+        invoke.reject(error.localizedDescription)
+        return
+      }
+      // UIKit asserts when copies are limited to folders, and offers the open
+      // folder beside other types only when several items may be picked.
+      let picker = UIDocumentPickerViewController(
+        forOpeningContentTypes: dest == nil ? [.folder] : [.item, .folder], asCopy: dest != nil)
       picker.delegate = self
-      picker.allowsMultipleSelection = false
-      self.picking = invoke
+      picker.allowsMultipleSelection = dest != nil
+      self.picking = (invoke, dest)
       presenter.present(picker, animated: true)
     }
   }
@@ -148,7 +260,7 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
         } + [.propertyList, .xml, .data]
       let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
       picker.delegate = self
-      picker.allowsMultipleSelection = false
+      picker.allowsMultipleSelection = (try? invoke.parseArgs(FileOptions.self).multiple) ?? false
       self.pickingFile = (picker, invoke)
       presenter.present(picker, animated: true)
     }
@@ -221,7 +333,11 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   ) {
     if let file = pickingFile, file.picker === controller {
       pickingFile = nil
-      file.invoke.resolve(PickedFile(path: urls.first?.path))
+      if controller.allowsMultipleSelection {
+        file.invoke.resolve(PickedFiles(paths: urls.map(\.path)))
+      } else {
+        file.invoke.resolve(PickedFile(path: urls.first?.path))
+      }
       return
     }
     if let export = exporting {
@@ -230,22 +346,31 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
       else { export.invoke.resolve(Optional<Exported>.none) }
       return
     }
-    guard let invoke = picking else { return }
+    guard let (invoke, dest) = picking else { return }
     picking = nil
     guard let url = urls.first else {
       invoke.resolve(Folder(uri: nil, path: nil))
       return
     }
+    if let dest = dest {
+      DispatchQueue.global(qos: .userInitiated).async {
+        StoragePlugin.keep(urls, in: dest, invoke)
+      }
+      return
+    }
     do {
       try remember(url)
     } catch {
-      invoke.reject(error.localizedDescription)
+      NSLog("Cannot keep access to the picked folder: %@", error.localizedDescription)
+      invoke.reject("folder_access_denied")
       return
     }
     DispatchQueue.global(qos: .userInitiated).async {
       do {
         if !StoragePlugin.contained(url) { try StoragePlugin.prepare(url) }
         invoke.resolve(Folder(uri: url.absoluteString, path: url.resolvingSymlinksInPath().path))
+      } catch CocoaError.fileReadNoPermission {
+        invoke.reject("folder_access_denied")
       } catch {
         invoke.reject(error.localizedDescription)
       }
@@ -255,7 +380,11 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
     if let file = pickingFile, file.picker === controller {
       pickingFile = nil
-      file.invoke.resolve(PickedFile(path: nil))
+      if controller.allowsMultipleSelection {
+        file.invoke.resolve(PickedFiles(paths: []))
+      } else {
+        file.invoke.resolve(PickedFile(path: nil))
+      }
       return
     }
     if let export = exporting {
@@ -263,8 +392,29 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
       export.invoke.resolve(Optional<Exported>.none)
       return
     }
-    picking?.resolve(Folder(uri: nil, path: nil))
+    picking?.invoke.resolve(Folder(uri: nil, path: nil))
     picking = nil
+  }
+
+  /// Moves the copy Files left in the app's inbox to `dest`. The app owns the
+  /// copy, so this needs neither a security scope nor a bookmark.
+  private static func keep(_ urls: [URL], in dest: URL, _ invoke: Invoke) {
+    let manager = FileManager.default
+    defer { urls.forEach { try? manager.removeItem(at: $0) } }
+    let directory = try? urls[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory
+    guard urls.count == 1, directory == true else {
+      invoke.reject("folder_required")
+      return
+    }
+    let folder = dest.appendingPathComponent(urls[0].lastPathComponent, isDirectory: true)
+    do {
+      try manager.createDirectory(at: dest, withIntermediateDirectories: true)
+      try manager.moveItem(at: urls[0], to: folder)
+      invoke.resolve(Folder(uri: folder.absoluteString, path: folder.path, managed: true))
+    } catch {
+      try? manager.removeItem(at: dest)
+      invoke.reject(error.localizedDescription)
+    }
   }
 
   /// Whether `url` lies in this app's own container.
@@ -521,6 +671,13 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
     }
   }
 
+  /// Servers that announce SMB on the local network within three seconds.
+  @objc public func findServers(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      ServerSearch().start { invoke.resolve(FoundServers(servers: $0)) }
+    }
+  }
+
   @objc public func cancelCopy(_ invoke: Invoke) {
     do {
       let id = try invoke.parseArgs(CancelArgs.self).id
@@ -531,6 +688,47 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
     } catch {
       invoke.reject(error.localizedDescription)
     }
+  }
+}
+
+struct FoundServer: Encodable {
+  let name: String
+  let host: String
+}
+
+struct FoundServers: Encodable {
+  let servers: [FoundServer]
+}
+
+/// One Bonjour search for `_smb._tcp` on the main run loop.
+private class ServerSearch: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+  private let browser = NetServiceBrowser()
+  private var services: [NetService] = []
+
+  func start(_ done: @escaping ([FoundServer]) -> Void) {
+    browser.delegate = self
+    browser.searchForServices(ofType: "_smb._tcp.", inDomain: "local.")
+    // Keeps the search alive until its result is delivered.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+      self.browser.stop()
+      let found = self.services.compactMap { service -> FoundServer? in
+        guard let full = service.hostName else { return nil }
+        let host = full.hasSuffix(".") ? String(full.dropLast()) : full
+        // An address without a port means 445.
+        return FoundServer(
+          name: service.name, host: service.port == 445 ? host : "\(host):\(service.port)")
+      }
+      self.services.forEach { $0.stop() }
+      done(found.sorted { $0.name < $1.name })
+    }
+  }
+
+  func netServiceBrowser(
+    _ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool
+  ) {
+    services.append(service)
+    service.delegate = self
+    service.resolve(withTimeout: 3)
   }
 }
 

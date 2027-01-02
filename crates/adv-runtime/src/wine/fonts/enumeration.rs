@@ -203,8 +203,8 @@ pub(super) fn start_w(
     };
     start(env, dc, face, callback, param, mode, true)
 }
-/// The language whose localized family names enumeration lists for `locale`.
-fn language(locale: u32) -> &'static str {
+/// The language whose localized family names GDI reports for `locale`.
+pub(super) fn language(locale: u32) -> &'static str {
     match locale {
         0x804 => "zh-Hans",
         0x404 => "zh-Hant",
@@ -244,9 +244,7 @@ pub(super) fn start(
         set_last_error(env, 87);
         return Outcome::Return(0);
     }
-    let language = language(env.ext.get::<Fonts>().locale);
-    let text = &mut env.ext.get_mut::<Fonts>().text;
-    text.set_language(language);
+    let text = &env.ext.get::<Fonts>().text;
     let api = match (mode, wide) {
         (FontEnumeration::Families, false) => "gdi32.dll!EnumFontFamiliesA",
         (FontEnumeration::Families, true) => "gdi32.dll!EnumFontFamiliesW",
@@ -386,7 +384,11 @@ pub(super) fn put_string(codec: adv_os::nls::Codec, bytes: &mut [u8], text: &str
         }
     }
 }
-pub(super) fn pack_logfont(env: &Env<'_>, request: &FontRequest, wide: bool) -> [u8; 92] {
+pub(super) fn pack_logfont_ext(
+    ext: &adv_machine::Ext,
+    request: &FontRequest,
+    wide: bool,
+) -> [u8; 92] {
     let mut bytes = [0; 92];
     for (i, value) in [
         request.height,
@@ -443,7 +445,7 @@ pub(super) fn pack_logfont(env: &Env<'_>, request: &FontRequest, wide: bool) -> 
         Pitch::Variable => 2,
         Pitch::Reserved(value) => value,
     } | (encode_family(request.family) << 4);
-    let codec = env.ext.get::<Fonts>().codec;
+    let codec = ext.get::<Fonts>().codec;
     let unit = if wide { 2 } else { 1 };
     put_string(codec, &mut bytes[28..28 + 32 * unit], &request.face, wide);
     bytes
@@ -454,9 +456,18 @@ pub(super) fn pack(
     wide: bool,
     mode: FontEnumeration,
 ) -> [u8; SCRATCH as usize] {
+    pack_ext(env.ext, font, wide, mode)
+}
+
+pub(super) fn pack_ext(
+    ext: &adv_machine::Ext,
+    font: &EnumeratedFont,
+    wide: bool,
+    mode: FontEnumeration,
+) -> [u8; SCRATCH as usize] {
     let mut bytes = [0; SCRATCH as usize];
-    let logical = pack_logfont(env, &font.font, wide);
-    let codec = env.ext.get::<Fonts>().codec;
+    let logical = pack_logfont_ext(ext, &font.font, wide);
+    let codec = ext.get::<Fonts>().codec;
     let unit = if wide { 2 } else { 1 };
     bytes[..28 + 32 * unit].copy_from_slice(&logical[..28 + 32 * unit]);
     if mode != FontEnumeration::Faces {
@@ -555,9 +566,7 @@ pub(super) fn driver(env: &mut Env<'_>, _dc: u32, a: &[u32]) -> Outcome {
             .collect::<Vec<_>>(),
     );
     let mode = FontEnumeration::FamiliesEx(decode_encoding(raw[23]));
-    let language = language(env.ext.get::<Fonts>().locale);
-    let text = &mut env.ext.get_mut::<Fonts>().text;
-    text.set_language(language);
+    let text = &env.ext.get::<Fonts>().text;
     let Ok(fonts) = text.enumeration_snapshot((!face.is_empty()).then_some(face.as_str()), mode)
     else {
         return Outcome::Return(0);

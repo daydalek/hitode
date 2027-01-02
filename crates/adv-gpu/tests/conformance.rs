@@ -5,9 +5,8 @@
 //! and once with `ADV_GPU_TEST_DISABLE=all`, which masks every modern Vulkan
 //! mechanism so the compatibility tier is tested too. On macOS it runs on
 //! Metal. Tests for optional features return early when the device lacks
-//! them, and every test skips on targets whose backend has not landed (see
-//! [`try_gpu`]). Every wait has a timeout, so a broken backend fails instead of
-//! hanging.
+//! them, and every test fails without a device. Every wait has a timeout, so a
+//! broken backend fails instead of hanging.
 
 // Skeleton handles have no drop glue yet; the backends' do. Remove with them.
 #![allow(clippy::drop_non_drop)]
@@ -25,7 +24,7 @@ use adv_gpu::pipeline::{
 use adv_gpu::queue::{DeviceOptions, QueryKind};
 use adv_gpu::resource::{
     Address, BorderColor, BufferDesc, BufferUsage, Dimension, Filter, ImageDesc, Memory,
-    SamplerDesc, Usage,
+    SamplerDesc, Usage, ViewDesc,
 };
 use adv_gpu::shader::{ShaderDesc, Source, Stage};
 use adv_gpu::{
@@ -55,32 +54,18 @@ fn options() -> DeviceOptions {
     }
 }
 
-/// The device, or `None` when this target has no backend yet. CI sets
-/// `ADV_GPU_REQUIRE_BACKEND=1` for every target whose backend has landed, so
-/// there a missing device fails instead of skipping.
-fn try_gpu_with(opts: &DeviceOptions) -> Option<Gpu> {
+/// The device. A test fails without one: a skipped test would pass without
+/// checking anything.
+fn open_gpu(opts: &DeviceOptions) -> Gpu {
     match Device::open(opts) {
-        Ok((device, queue)) => Some(Gpu { device, queue }),
-        Err(Error::Unavailable(reason))
-            if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-        {
-            eprintln!("skipped: {reason}");
-            None
-        }
+        Ok((device, queue)) => Gpu { device, queue },
         Err(error) => panic!("open device: {error}"),
     }
 }
 
-fn try_gpu() -> Option<Gpu> {
-    try_gpu_with(&options())
-}
-
 macro_rules! gpu {
     () => {
-        match try_gpu() {
-            Some(gpu) => gpu,
-            None => return,
-        }
+        open_gpu(&options())
     };
 }
 
@@ -463,9 +448,6 @@ fn disable_masks_modern_mechanisms() {
         disable: Modern::all(),
         ..options()
     };
-    if try_gpu().is_none() {
-        return;
-    }
     let (device, _queue) = Device::open(&options).expect("open masked device");
     assert_eq!(device.caps().modern, Modern::empty());
 }
@@ -554,6 +536,13 @@ fn ring_reports_busy_until_spans_retire() {
 #[test]
 fn tokens_are_ordered_and_callbacks_fire() {
     let mut gpu = gpu!();
+    // Token 0 precedes every submission, so it has completed on a new queue.
+    let (sender, receiver) = mpsc::channel();
+    gpu.queue
+        .on_complete(Token(0), Box::new(move || sender.send(()).unwrap()));
+    receiver
+        .recv_timeout(TIMEOUT)
+        .expect("callback before any submission");
     let tokens: Vec<Token> = (0..3)
         .map(|_| {
             let encoder = gpu.queue.encoder("empty");
@@ -703,9 +692,7 @@ fn scissor_is_clamped_to_the_area() {
 fn render_area_granularity_expands_unaligned_passes_without_corrupting_borders() {
     let mut opts = options();
     opts.render_area_granularity = Some((16, 16));
-    let Some(mut gpu) = try_gpu_with(&opts) else {
-        return;
-    };
+    let mut gpu = open_gpu(&opts);
 
     // 1. Color Clear (clear-only pass), DontCare+Draw, and Load+Draw on a
     //    non-tile-multiple height (32x40) with unaligned 8px offsets.
@@ -1732,48 +1719,67 @@ fn multisampled_targets_resolve() {
 }
 
 #[test]
-fn loaded_multisample_target_resolves_without_draws() {
+fn stored_multisample_target_resolves_in_the_view_format() {
     let mut gpu = gpu!();
     if !gpu.has(Features::MULTISAMPLE) || gpu.device.caps().limits.sample_counts & (1 << 2) == 0 {
         return;
     }
-    let msaa = gpu
-        .device
-        .create_image(&ImageDesc {
-            dimension: Dimension::D2,
-            size: extent(8, 8),
-            format: Format::Rgba8Unorm,
-            mips: 1,
-            samples: 4,
-            usage: Usage::COLOR,
-            view_formats: &[],
-            label: "stored msaa",
-        })
-        .unwrap();
-    let resolved = gpu.target(8, 8, Format::Rgba8Unorm);
-    let mut encoder = gpu.queue.encoder("resolve stored samples");
-    drop(encoder.render_pass(&pass(
-        color(msaa.view(), Load::Clear(GREEN.map(f64::from))),
-        None,
-        whole(8, 8),
-    )));
-    drop(
-        encoder.render_pass(&pass(
-            [ColorAttachment {
-                view: msaa.view(),
-                load: Load::Load,
-                store: Store::DontCare,
-                resolve: Some(resolved.view()),
-            }]
-            .into_iter()
-            .collect(),
-            None,
-            whole(8, 8),
-        )),
+    const FORMATS: [Format; 2] = [Format::Rgba8Unorm, Format::Rgba8Srgb];
+    let image = |samples, label| {
+        gpu.device
+            .create_image(&ImageDesc {
+                dimension: Dimension::D2,
+                size: extent(8, 8),
+                format: FORMATS[0],
+                mips: 1,
+                samples,
+                usage: Usage::COLOR | Usage::COPY_SRC | Usage::COPY_DST,
+                view_formats: &[Format::Rgba8Srgb],
+                label,
+            })
+            .unwrap()
+    };
+    let msaa = image(4, "stored msaa");
+    let resolved = image(1, "resolved");
+    let mut desc = gpu.solid_desc(FORMATS[0]);
+    desc.samples = 4;
+    // The pipeline sample mask is Vulkan-only. Both backends accept fragment coverage.
+    let shader = gpu.shader(
+        "struct Pixel { @location(0) color: vec4<f32>, @builtin(sample_mask) mask: u32 }
+         @fragment fn fs() -> Pixel { return Pixel(vec4<f32>(1.0), 3u); }",
+        7,
     );
-    gpu.submit(encoder);
-    for texel in gpu.read(&resolved).chunks(4) {
-        assert_eq!(texel, rgba8(GREEN));
+    desc.fragment = Some(shader.entry("fs", Stage::Fragment).unwrap());
+    let pipeline = gpu.pipeline(&desc);
+    draw_solid(
+        &mut gpu,
+        &pipeline,
+        pass(color(msaa.view(), Load::Clear([0.0; 4])), None, whole(8, 8)),
+        &[block([1.0; 4], 0.5)],
+        None,
+    );
+    // Half the samples are white. sRGB views average the decoded values.
+    for (format, expected) in FORMATS.into_iter().zip([[128; 4], [188, 188, 188, 128]]) {
+        let view = |image: &Image| {
+            image
+                .create_view(&ViewDesc {
+                    format: (format != FORMATS[0]).then_some(format),
+                    dimension: None,
+                    mips: 0..1,
+                    layers: 0..1,
+                    plane: 0,
+                })
+                .unwrap()
+        };
+        let mut encoder = gpu.queue.encoder("resolve stored samples");
+        encoder.resolve(&view(&msaa), &view(&resolved));
+        gpu.submit(encoder);
+        for texel in gpu.read(&resolved).chunks(4) {
+            assert!(
+                texel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                "{format:?}: {texel:?}"
+            );
+        }
     }
 }
 
@@ -1848,11 +1854,9 @@ fn cpu_yuv_pools_write_sample_and_release() {
         .into_iter()
         .find(|&f| gpu.supports(f, FormatCaps::PRESENTABLE))
     else {
-        assert!(
-            !(cfg!(target_vendor = "apple")
-                && std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_some()),
-            "required device has no presentable YUV format"
-        );
+        if cfg!(target_vendor = "apple") {
+            panic!("the device has no presentable YUV format");
+        }
         return;
     };
     let mut pool = gpu
@@ -1991,11 +1995,9 @@ fn cpu_yuv_pools_write_sample_and_release() {
         .into_iter()
         .find(|&format| gpu.supports(format, FormatCaps::PRESENTABLE))
     else {
-        assert!(
-            !(cfg!(any(target_vendor = "apple", target_os = "android"))
-                && std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_some()),
-            "required device has no presentable YUV format"
-        );
+        if cfg!(any(target_vendor = "apple", target_os = "android")) {
+            panic!("the device has no presentable YUV format");
+        }
         return;
     };
     for color in [YuvColor::Bt601Limited, YuvColor::Bt709Full] {

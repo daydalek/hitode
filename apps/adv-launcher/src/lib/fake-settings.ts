@@ -1,10 +1,18 @@
-import { call } from "./bridge";
+import { createSubscriber } from "svelte/reactivity";
+import { writable } from "svelte/store";
+import { call, commandQueue } from "./bridge";
+import { globalTables, saveGlobalTables } from "./glossary";
 import { fontFileList, type FontFile } from "./font-setup";
-import type { FastForward, Filter } from "./prefs.svelte";
+import { prefs, savePrefs, type DisplayEffects, type FastForward, type Filter } from "./prefs.svelte";
+import { resolveSystem } from "./advanced";
+import type { GuestSystem, Tuning } from "./report";
+import type { Vocabulary } from "./translation";
+import { mergeSubtitles, sharedSettings, sharesSubtitles, subtitlePreferences, type SharedSubtitles } from "./subtitle-sync";
+import type { SubtitleOptions } from "./subtitles";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
 
-export const APP_VERSION = "0.3.4";
+export const APP_VERSION = "0.3.7";
 export const DATA_DIR = "~/Library/Application Support/org.hitode.launcher";
 
 export interface LibraryRoot {
@@ -18,18 +26,6 @@ export const fakeRoots: LibraryRoot[] = [
   { id: "games", path: "~/Games", depth: 2 },
   { id: "adv", path: "~/ADV", depth: 1 },
   { id: "ext", path: "/Volumes/外置硬盘/Games", depth: null },
-];
-
-export interface SentReport {
-  id: string;
-  gameId: string;
-  date: string;
-  kind: string;
-}
-
-export const fakeReports: SentReport[] = [
-  { id: "r1", gameId: "g1", date: "10 月 3 日", kind: "无法启动" },
-  { id: "r2", gameId: "g2", date: "9 月 21 日", kind: "性能问题" },
 ];
 
 /** What every report sends; mirrors the report screen's list. */
@@ -52,7 +48,7 @@ export type GlyphSmoothing = "game" | "on" | "off";
 /** "auto", "sans", "serif", or "font:<name>" for a local or imported font. */
 export type FontChoice = string;
 
-export interface GameValues {
+export interface GameValues extends DisplayEffects {
   scale: GameScale;
   customAspect: number;
   customZoom: number;
@@ -82,18 +78,26 @@ export interface GameSetup {
   exes: string[];
   exe: string;
   launchArguments?: Record<string, string>;
+  /** Per-program paths on this PC. Never included in sharedSettings. */
+  nativeLaunch?: Record<string, import("./locale-profiles").NativeOptions>;
   discs: string[];
   fontFiles: FontFile[];
   /** The player's own font replacements, by requested family. */
   fontMap?: Record<string, string>;
+  /** Player-authored mappings for each translation language. */
+  vocabulary?: Record<string, Vocabulary>;
+  subtitles?: SubtitleOptions;
   /** Per-game remembered audio level (0–100) and mute state. */
   volume?: number;
   muted?: boolean;
   overrides: Partial<GameValues>;
+  /** Advanced settings that differ from the global ones. */
+  tuning?: Tuning;
+  system?: GuestSystem;
 }
 
 const exes: Record<string, string[]> = {
-  g1: ["Natsukage.exe", "config.exe"],
+  g1: ["Natsukage.exe", "Natsukage64.exe", "config.exe"],
   g2: ["Hoshikuzu.exe", "nsconfig.exe"],
   g3: ["Garasu.exe", "Setup.exe"],
   g4: ["Sennen.exe", "config.exe"],
@@ -106,6 +110,11 @@ const exes: Record<string, string[]> = {
   g11: ["Yoake.exe", "config.exe"],
   g12: ["Momiji.exe", "Setup.exe"],
 };
+
+/** Browser-preview width of a sample program. */
+export function fakeArch(exe: string): "x86" | "x64" {
+  return /64\.exe$/i.test(exe) ? "x64" : "x86";
+}
 
 /** Browser-preview registry files for sample library entries. */
 export const fakeRegistryFiles: Record<string, string[]> = {
@@ -122,7 +131,24 @@ function savedSetups(): [string, GameSetup][] {
   }
   catch { return []; }
 }
-const setups = new Map<string, GameSetup>(savedSetups());
+let notifyOverrides = () => {};
+const trackOverrides = createSubscriber(update => {
+  notifyOverrides = update;
+  return () => { notifyOverrides = () => {}; };
+});
+
+export function gameOverrides(id: string) {
+  trackOverrides();
+  return setups.get(id)?.overrides ?? {};
+}
+
+let setups = new Map<string, GameSetup>(savedSetups());
+window.addEventListener("storage", event => {
+  if (event.key === SETUP_KEY) {
+    setups = new Map(savedSetups());
+    notifyOverrides();
+  }
+});
 
 /** The game's run setup; `codepage` is its current code page, taken as native on first load. */
 export function loadGameSetup(gameId: string, codepage: number): GameSetup {
@@ -132,9 +158,86 @@ export function loadGameSetup(gameId: string, codepage: number): GameSetup {
   return { nativeCodepage: codepage, exes: list, exe: list[0] ?? "Game.exe", discs: [], fontFiles: [], overrides: {} };
 }
 
+/** Apply an entire import with a single storage write, preserving local-only setup fields. */
+export function saveGameOverrides(changes: Map<string, { codepage: number; overrides: Partial<GameValues> }>) {
+  if (!changes.size) return;
+  const next = new Map(setups);
+  for (const [id, { codepage, overrides }] of changes) {
+    next.set(id, { ...loadGameSetup(id, codepage), overrides });
+  }
+  localStorage.setItem(SETUP_KEY, JSON.stringify(Object.fromEntries(next)));
+  setups = next;
+  notifyOverrides();
+}
+
 export function saveGameSetup(gameId: string, setup: GameSetup): void {
-  setups.set(gameId, structuredClone(setup));
-  localStorage.setItem(SETUP_KEY, JSON.stringify(Object.fromEntries(setups)));
+  const value = structuredClone(setup);
+  const saved = Object.fromEntries(setups);
+  saved[gameId] = value;
+  localStorage.setItem(SETUP_KEY, JSON.stringify(saved));
+  const previous = setups.get(gameId);
+  setups.set(gameId, value);
+  if (JSON.stringify(previous?.overrides ?? {}) !== JSON.stringify(value.overrides)) notifyOverrides();
+  if (prefs.syncSubtitles && changed(previous, value)) publishSubtitles();
+}
+
+function changed(previous: GameSetup | undefined, next: GameSetup) {
+  return JSON.stringify(sharedSettings(previous)) !== JSON.stringify(sharedSettings(next));
+}
+
+// Keep the native mirror current for LAN peers and after-exit cloud pushes.
+const enqueue = commandQueue();
+export const subtitleSyncFailed = writable(false);
+let publishing = Promise.resolve();
+let installed: Map<string, number> | undefined;
+
+/** Register even games without a saved setup, without writing synthetic setups to disk. */
+export function registerSubtitleGames(games: readonly { id: string; codepage: number }[]) {
+  const next = new Map(games.map(game => [game.id, game.codepage]));
+  const previous = installed;
+  installed = next;
+  if (!previous || previous.size !== next.size || games.some(game => !previous.has(game.id))) publishSubtitles();
+}
+
+export function publishSubtitles() {
+  const ids = (installed ?? setups).keys();
+  let settings;
+  try {
+    settings = subtitlePreferences(prefs.syncSubtitles, ids, setups, globalTables);
+  } catch {
+    // A damaged local glossary must not leave an outdated selection in the companion.
+    settings = undefined;
+  }
+  const mirror = settings ?? { games: {}, global: {} };
+  publishing = enqueue(() => call("set_subtitle_sync", { settings: mirror }, null))
+    .then(() => subtitleSyncFailed.set(!settings), () => subtitleSyncFailed.set(true));
+}
+
+export function prepareSubtitleSync() {
+  return publishing;
+}
+
+export function mergeSubtitleSync(gameId: string, incoming?: SharedSubtitles[]) {
+  const saved = setups.get(gameId);
+  // The player can turn sharing off while a sync is in flight.
+  if (!incoming?.length || !sharesSubtitles(prefs.syncSubtitles, saved?.subtitles)) return;
+  try {
+    applySubtitles(gameId, saved, incoming);
+  } catch {
+    // A full webview storage area cannot invalidate an already completed save transfer.
+    subtitleSyncFailed.set(true);
+  }
+}
+
+function applySubtitles(gameId: string, saved: GameSetup | undefined, incoming: SharedSubtitles[]) {
+  const setup = loadGameSetup(gameId, installed?.get(gameId) ?? 932);
+  const global = globalTables();
+  const before = JSON.stringify(global);
+  mergeSubtitles(setup, global, incoming);
+  const globalChanged = before !== JSON.stringify(global);
+  if (globalChanged) saveGlobalTables(global);
+  if (changed(saved, setup)) saveGameSetup(gameId, setup);
+  else if (globalChanged) publishSubtitles();
 }
 
 // Font families each game's last run asked for that nothing installed
@@ -157,16 +260,25 @@ export function saveMissingFonts(gameId: string, families: string[]): void {
   localStorage.setItem(MISSING_FONTS_KEY, JSON.stringify(all));
 }
 
-/** Returns whether the saved run setup of `gameId` references `path` as a disc or font file. */
+/** Returns whether `gameId` runs with `path` as a disc, a font file or its MIDI bank. */
 export function setupUsesFile(gameId: string, path: string): boolean {
   const setup = setups.get(gameId);
+  if (resolveSystem(prefs.system, setup?.system).soundBank === path) return true;
   return !!setup && (setup.discs.includes(path) || setup.fontFiles.some((file) => file.path === path));
 }
 
-/** Removes a deleted imported file path from every saved game setup. */
+/** Removes a deleted imported file path from the global settings and every saved game setup. */
 export function removeFileFromSetups(path: string): void {
+  if (prefs.system.soundBank === path) {
+    delete prefs.system.soundBank;
+    savePrefs();
+  }
   let changed = false;
   for (const setup of setups.values()) {
+    if (setup.system?.soundBank === path) {
+      delete setup.system.soundBank;
+      changed = true;
+    }
     const discs = setup.discs.filter((item) => item !== path);
     const fonts = setup.fontFiles.filter((item) => item.path !== path);
     if (discs.length !== setup.discs.length || fonts.length !== setup.fontFiles.length) {
@@ -227,9 +339,4 @@ export function codepagePreview(text: string, from: number, to: number): string 
   } catch {
     return text;
   }
-}
-
-/** Host action: reveal the game's folder in Finder or Explorer. */
-export function revealFolder(path: string): Promise<void> {
-  return call("reveal_path", { path }, undefined);
 }

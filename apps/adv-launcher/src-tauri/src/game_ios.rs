@@ -14,14 +14,15 @@ use block2::RcBlock;
 use objc2::{
     MainThreadMarker, class, msg_send,
     rc::{Allocated, Retained},
-    runtime::{AnyObject, ProtocolObject},
+    runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
+    sel,
 };
 use objc2_avf_audio::{
     AVAudioSession, AVAudioSessionCategoryPlayback, AVAudioSessionInterruptionNotification,
     AVAudioSessionInterruptionType, AVAudioSessionInterruptionTypeKey,
 };
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
+    NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString, ns_string,
 };
 use objc2_ui_kit::{
     UIApplication, UIApplicationDidBecomeActiveNotification,
@@ -46,6 +47,7 @@ struct Host {
     save_mode: Option<crate::saves::MergeMode>,
     save_set_id: Option<String>,
     session_gen: u64,
+    playtime: Option<crate::play::PlaytimeSession>,
     playback: Option<Playback>,
     /// Shared lifecycle, audio focus and overlay pause gates.
     lifecycle: adv_shell::mobile::Lifecycle,
@@ -108,10 +110,21 @@ impl Host {
         }
     }
 
+    fn checkpoint_playtime(&self) {
+        if let (Some(app), Some(playtime)) = (&self.app, &self.playtime) {
+            let on_done = begin_background_save_task(app);
+            playtime.checkpoint(app.clone(), on_done);
+        }
+    }
+
     /// The game runs only while active, with audio focus and no overlay pause.
     fn apply_pause(&self) {
         if let Some(session) = &self.session {
-            session.set_paused(self.lifecycle.paused());
+            let paused = self.lifecycle.paused();
+            session.set_paused(paused);
+            if let Some(playtime) = &self.playtime {
+                playtime.set_paused(paused);
+            }
         }
     }
 }
@@ -122,9 +135,16 @@ impl Host {
 /// later is served from a background thread.
 pub fn prepare_jit() {
     fn report(result: Result<(), String>, started: Instant) {
+        let telemetry = adv_shell::CodePoolTelemetry::from_runtime_snapshot();
         match result {
-            Ok(()) => log::info!("JIT code pool ready in {:?}", started.elapsed()),
-            Err(error) => log::warn!("JIT unavailable, guests run Tier 0: {error}"),
+            Ok(()) => log::info!(
+                "JIT code pool ready in {:?}: {telemetry}",
+                started.elapsed()
+            ),
+            Err(error) => {
+                let kind = adv_shell::CodePoolFailure::classify(&error).as_str();
+                log::warn!("JIT unavailable [{kind}] ({telemetry}), guests run Tier 0: {error}");
+            }
         }
     }
     let started = Instant::now();
@@ -184,10 +204,19 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     let handle = app.handle().clone();
     window.with_webview(move |native| {
         sync_ios_device_name();
+        enable_high_refresh_rate(native.inner().cast());
         // with_webview supplies the retained WKWebView on the main thread.
         let webview = unsafe { &*native.inner().cast::<UIView>() };
+        // The launcher and games share tao's root controller. Only games
+        // change orientation and defer edge gestures.
+        // SAFETY: with_webview provides the live controller on the main thread.
+        let controller = native.view_controller().cast::<AnyObject>();
+        unsafe {
+            let _: () = msg_send![controller, setPrefersStatusBarHidden: true];
+        }
         let router = handle.state::<OverlayState>().router.clone();
         let back = handle.clone();
+        crate::subtitle_menu::install(webview, handle.clone());
         let container = match GameContainer::new(webview, router, move |edge| {
             // Wake a hidden WebView so it can publish the new overlay.
             HOST.with_borrow_mut(|host| {
@@ -286,12 +315,77 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                     host.overlay_change = change;
                     if let Some(container) = &host.container {
                         container.set_overlay_visible(visible);
+                        container.focus_keyboard();
                     }
                 }
             })
         });
     });
     Ok(())
+}
+
+/// Disables WebKit's default 60fps rendering cap on ProMotion iPhones, iPads,
+/// and external high-refresh displays. Guarded with `respondsToSelector:` so
+/// future iOS versions remain a safe no-op.
+fn enable_high_refresh_rate(wk: *mut AnyObject) {
+    // SAFETY: `wk` is Tauri's main-thread `WKWebView`, and every private WebKit
+    // selector is verified via `respondsToSelector:` before sending.
+    unsafe {
+        if wk.is_null() {
+            return;
+        }
+        let config: *mut AnyObject = msg_send![wk, configuration];
+        if config.is_null() {
+            return;
+        }
+        let prefs: *mut AnyObject = msg_send![config, preferences];
+        if prefs.is_null() {
+            return;
+        }
+        let set_sel = sel!(_setEnabled:forFeature:);
+        let can_set: bool = msg_send![prefs, respondsToSelector: set_sel];
+        if !can_set {
+            return;
+        }
+        let features_sel = sel!(_features);
+        let prefs_class: *const AnyClass = msg_send![prefs, class];
+        let features: *mut AnyObject = if !prefs_class.is_null() && {
+            let ok: bool = msg_send![prefs_class, respondsToSelector: features_sel];
+            ok
+        } {
+            msg_send![prefs_class, _features]
+        } else {
+            let ok: bool = msg_send![prefs, respondsToSelector: features_sel];
+            if !ok {
+                return;
+            }
+            msg_send![prefs, _features]
+        };
+        if features.is_null() {
+            return;
+        }
+        let count: usize = msg_send![features, count];
+        let target = ns_string!("PreferPageRenderingUpdatesNear60FPSEnabled");
+        for i in 0..count {
+            let feature: *mut AnyObject = msg_send![features, objectAtIndex: i];
+            if feature.is_null() {
+                continue;
+            }
+            let has_key: bool = msg_send![feature, respondsToSelector: sel!(key)];
+            if !has_key {
+                continue;
+            }
+            let key: *mut AnyObject = msg_send![feature, key];
+            if key.is_null() {
+                continue;
+            }
+            let matches: bool = msg_send![key, isEqualToString: target];
+            if matches {
+                let _: () = msg_send![prefs, _setEnabled: Bool::NO, forFeature: feature];
+                break;
+            }
+        }
+    }
 }
 
 fn trim_memory() {
@@ -316,6 +410,9 @@ fn lifecycle(active: bool) {
             session.set_active(active);
         }
         host.apply_pause();
+        if !active {
+            host.checkpoint_playtime();
+        }
         if active { host.app.clone() } else { None }
     });
     if let Some(app) = resume_app {
@@ -353,6 +450,7 @@ fn audio_interruption(notification: &NSNotification) {
         HOST.with_borrow_mut(|host| {
             host.lifecycle.set_audio_focus(false);
             host.apply_pause();
+            host.checkpoint_playtime();
         });
     } else {
         claim_audio();
@@ -373,7 +471,7 @@ fn set_game_mode(active: bool) {
 
 /// Limits tao's root view controller to landscape, or to all orientations
 /// but upside down, and asks the scene to rotate now: iOS 16 and later only
-/// rotate when asked. A game also hides the status bar and defers edge gestures.
+/// rotate when asked. A game also defers edge gestures.
 fn hold_landscape(view: &UIView, landscape: bool) {
     // UIInterfaceOrientationMaskLandscape, or AllButUpsideDown.
     let mask: usize = if landscape { 24 } else { 26 };
@@ -391,7 +489,6 @@ fn hold_landscape(view: &UIView, landscape: bool) {
         let _: () = msg_send![controller, setSupportedInterfaceOrientations: mask];
         let _: () = msg_send![controller, setNeedsUpdateOfSupportedInterfaceOrientations];
         // tao's setters request the appearance updates themselves.
-        let _: () = msg_send![controller, setPrefersStatusBarHidden: landscape];
         // Auto-hiding makes every touch reveal the indicator and suppresses
         // edge deferral. Keep it dim during play, with a second swipe needed
         // to activate system gestures, as in Moonlight's touch controls.
@@ -529,9 +626,10 @@ pub async fn start_game(
             container.set_game(Some(&view));
             host.view = Some(view.clone());
             let finished_window = host_window.clone();
-            let started_at = Instant::now();
             let game_id_for_host = id.clone();
             let session_gen = crate::play::next_session_gen();
+            let playtime = crate::play::PlaytimeSession::new(id.clone(), session_gen, script);
+            let finished_playtime = playtime.clone();
             let save_set_for_host = save_set_id.clone();
             let session = Session::new_with_execution(
                 view,
@@ -540,6 +638,7 @@ pub async fn start_game(
                     // Dropped after the borrow: teardown must not run inside it.
                     let ended = HOST.with_borrow_mut(|host| {
                         host.playback.take();
+                        host.playtime.take();
                         host.game_id = None;
                         host.save_mode = None;
                         host.save_set_id = None;
@@ -555,7 +654,7 @@ pub async fn start_game(
                         &finished_window,
                         id,
                         result,
-                        started_at,
+                        finished_playtime,
                         save_mode,
                         save_set_id,
                         revert_to_set_id,
@@ -586,13 +685,14 @@ pub async fn start_game(
                     let _ = shown_window.run_on_main_thread(|| set_game_mode(true));
                 });
             }
-            crate::play::started(console);
+            crate::play::started(console, &playtime);
             host.session = Some(session);
             host.game_id = Some(game_id_for_host);
             host.app = Some(host_window.app_handle().clone());
             host.save_mode = Some(save_mode);
             host.save_set_id = save_set_for_host;
             host.session_gen = session_gen;
+            host.playtime = Some(playtime);
             host.playback = Some(playback);
             host.lifecycle.set_overlay_pause(false);
             host.apply_pause();
@@ -609,6 +709,9 @@ pub async fn start_game(
 /// Asks the running game to close, or forces it.
 #[tauri::command]
 pub async fn stop_game(window: WebviewWindow, force: bool) -> Result<(), String> {
+    if force {
+        crate::network::abandon();
+    }
     on_ui(window.app_handle(), move || {
         with_session(|_, session| {
             if force {
@@ -681,7 +784,12 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
             }
             host.lifecycle.set_overlay_pause(paused);
         })?;
-        HOST.with_borrow(Host::apply_pause);
+        HOST.with_borrow(|host| {
+            host.apply_pause();
+            if paused {
+                host.checkpoint_playtime();
+            }
+        });
         if paused {
             crate::gamepad::on_pause_or_stop();
         }
@@ -736,6 +844,35 @@ pub async fn game_screenshot(
     })
     .await?;
     crate::screenshot::wait(pending).await
+}
+
+#[tauri::command]
+pub async fn game_set_subtitles(
+    window: WebviewWindow,
+    subscription: Option<u32>,
+) -> Result<(), String> {
+    let sink = subscription.map(|id| crate::play::subtitle_sink(window.clone(), id));
+    on_ui(window.app_handle(), move || {
+        with_session(|_, session| session.set_subtitles(sink))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn game_set_subtitle_delay(window: WebviewWindow, delay_ms: u16) -> Result<(), String> {
+    on_ui(window.app_handle(), move || {
+        with_session(|_, session| session.set_subtitle_delay(delay_ms))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn game_set_text_hook(window: WebviewWindow, code: String) -> Result<(), String> {
+    let pending = on_ui(window.app_handle(), move || {
+        with_session(|_, session| session.set_text_hook(code))
+    })
+    .await?;
+    crate::play::hook_changed(pending).await
 }
 
 #[tauri::command]
@@ -914,7 +1051,7 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
     })
 }
 
-pub(crate) fn wake_overlay_for_gamepad() {
+pub(crate) fn wake_overlay() {
     HOST.with_borrow_mut(|host| {
         if let Some(container) = &host.container {
             if let Some(app) = &host.app {

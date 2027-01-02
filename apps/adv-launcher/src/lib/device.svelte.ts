@@ -1,6 +1,18 @@
 import { flushSync } from "svelte";
 import { hostInfo, inTauri } from "./bridge";
 
+let motionToken = 0;
+
+/** Sets `data-motion` for a View Transition and returns a cleanup guarded against newer transitions. */
+export function claimMotion(motion: string): () => void {
+  const root = document.documentElement;
+  const token = ++motionToken;
+  root.dataset.motion = motion;
+  return () => {
+    if (token === motionToken) delete root.dataset.motion;
+  };
+}
+
 function guessPlatform(): string {
   const ua = navigator.userAgent;
   if (/Android/.test(ua)) return "android";
@@ -25,6 +37,12 @@ class Device {
   version = $state("browser preview");
   /** A native game view is attached under the webview. */
   gameView = $state(false);
+  windowsNative = $state(false);
+  nativeLaunch = $state(false);
+  saveSets = $state(!inTauri);
+  saveSync = $state(!inTauri);
+  readonly canLaunch = $derived(!inTauri || this.nativeLaunch || this.gameView);
+  readonly embedded = $derived(!inTauri || this.gameView);
   /** A Samsung device with an S Pen; a Bluetooth one can send air actions. */
   penAirActions = $state(false);
   /** An iPad, where Apple Pencil can double tap and squeeze. */
@@ -51,6 +69,10 @@ class Device {
             this.platform = info.platform;
             this.version = info.version;
             this.gameView = info.gameView;
+            this.windowsNative = !!info.windowsNative;
+            this.nativeLaunch = !!info.nativeLaunch;
+            this.saveSets = info.saveSets ?? info.gameView;
+            this.saveSync = info.saveSync ?? info.gameView;
             this.penAirActions = info.penAirActions ?? false;
             this.pencilShortcuts = info.pencilShortcuts ?? false;
           },
@@ -84,13 +106,19 @@ class Device {
       apply();
       return;
     }
-    root.dataset.motion = "fade";
+    const releaseMotion = claimMotion("fade");
     this.#resizePending = true;
-    document.startViewTransition(() => {
+    const transition = document.startViewTransition(() => {
       this.#resizePending = false;
       apply();
       flushSync();
     });
+    const done = () => {
+      this.#resizePending = false;
+      releaseMotion();
+    };
+    void transition?.ready.catch(() => {});
+    void transition?.finished.then(done, done);
   }
 }
 

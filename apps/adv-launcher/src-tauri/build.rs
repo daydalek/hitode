@@ -9,7 +9,9 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    wine::bundle();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        wine::bundle();
+    }
     // The report's app.build: the commit the launcher was built from. The
     // reflog changes with every commit and checkout of this worktree.
     if let Some(log) = git(&[
@@ -27,6 +29,13 @@ fn main() {
     // also link macOS-only frameworks on iOS. Android's cdylib links the same
     // static archives, so the APK carries no FFmpeg shared libraries.
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os == "android" && std::env::var("PROFILE").as_deref() == Ok("release") {
+        // The launcher supports API 29. Request Android's original RELR tags
+        // and keep ordinary debug builds and other workspace crates unchanged.
+        println!(
+            "cargo:rustc-link-arg-cdylib=-Wl,--pack-dyn-relocs=android+relr,--use-android-relr-tags"
+        );
+    }
     if os == "ios" || os == "android" {
         println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
         let dir = std::env::var("FFMPEG_DIR")

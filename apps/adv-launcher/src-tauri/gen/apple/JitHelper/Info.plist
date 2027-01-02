@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.4</string>
+	<string>0.3.7</string>
 	<key>CFBundleVersion</key>
-	<string>0.3.4</string>
+	<string>0.3.7</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionAttributes</key>
@@ -33,7 +33,7 @@
 		<string>HitodeJitRequestHandler</string>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect to this device through LocalDevVPN to enable JIT.</string>
+	<string>Connect to this device through a local loopback VPN to enable JIT.</string>
 	<key>XPCService</key>
 	<dict>
 		<key>ServiceType</key>
